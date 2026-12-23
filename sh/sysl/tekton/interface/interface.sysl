@@ -85,6 +85,9 @@ look_for(scheme: Scheme, system: Appearance) -> Look =
 // How long a dragged panel width must stand before it is written to the settings file, in seconds.
 const SETTLE_SECONDS: real = 0.5
 
+// The most of a rest that a view's animation is moved along by, in seconds.
+const FRAME_SECONDS: real = 1.0 / 60.0
+
 // The steps a drag may snap to, in millimetres, as the toolbar offers them.
 val SNAP_STEPS = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0]
 
@@ -143,6 +146,12 @@ enum Asked
     SavingAs(after: Option[Intent])
     ExportingStl
     Exporting3mf
+
+// What the window does between frames.
+enum Pace
+    Running
+    Resting
+    RestingFor(seconds: real)
 
 // What the primary button is doing.
 enum Gesture
@@ -293,6 +302,9 @@ struct Workspace
     // The modifier keys as of the last frame, which a click on the object list reads.
     held: Modifiers
 
+    // Whether the last `pace` let the window sleep.
+    rested: bool
+
     private changed(&self) = self.changes.set(self.changes.read() + 1)
 
     // Whether something is over the viewport that the pointer belongs to instead.
@@ -322,7 +334,10 @@ struct Workspace
     // be asked about again, and a view on its way moves along.
     next_frame(&self, seconds: real = 0.0)
         self.quit_asked = false
-        self.camera.advance(seconds)
+
+        // After a rest the seconds hold the whole of the sleep, and a view that has only just set out has had one
+        // frame of it at most.
+        self.camera.advance(if self.rested then seconds.min(FRAME_SECONDS) else seconds)
 
         val t = self.title()
 
@@ -335,6 +350,26 @@ struct Workspace
 
             if self.unsettled >= SETTLE_SECONDS then self.remember_layout()
     end next_frame
+
+    // What the window may do until the next frame, asked once `next_frame` has run. It goes on drawing while a
+    // view is on its way, while the pointer is at work over the viewport, and while a file dialog is up, whose
+    // answer is only heard from a frame. A dragged panel width still to be written asks for a frame when it is
+    // due. Otherwise the window sleeps until something happens.
+    pace(&self) -> Pace
+        val idle = !self.camera.moving() && !self.in_dialog.read() && self.gesture_is_idle()
+
+        self.rested = idle
+
+        if !idle then return Pace.Running
+        if self.layout_settings() != self.remembered then return Pace.RestingFor(SETTLE_SECONDS - self.unsettled)
+
+        Pace.Resting
+    end pace
+
+    private gesture_is_idle(&self) -> bool =
+        self.gesture match
+            Idle -> true
+            _ -> false
 
     // The panels' sizes and the appearance as they stand.
     layout_settings(&self) -> Settings =
@@ -1125,7 +1160,7 @@ struct Workspace
             self.renderer.draw(f.device, f.cmd, f.color, f.depth, viewport_depth_format(f.device), VIEWPORT_COLOR_FORMAT,
                                self.doc, self.camera, real(f.rect.w), real(f.rect.h), scale, self.overlay.strokes.view(),
                                self.printer, self.show_volume, self.look().palette)
-        , (c, r) -> self.input(c, r))
+        , (c, r) -> self.input(c, r), live = false)
 
         self.view = Some(v)
         v
@@ -2062,4 +2097,4 @@ new_workspace() -> &Workspace =
               () -> appearance(),
               signal(true), signal(true), signal(0), signal(0),
               signal(false), signal(false), signal(false), signal(false),
-              no_modifiers())
+              no_modifiers(), false)
