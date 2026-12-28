@@ -19,7 +19,7 @@ A model is made from a few ideas:
 
 - **Shapes.** Pick one from the library on the left and it stands on the ground plane. The library has three sections
   that fold: Basic (box, cylinder, sphere, cone, torus), More (wedge, pyramid, tube, half sphere, polygon prism) and
-  From an outline (extrusion, revolved shape; § Sketched shapes).
+  From an outline (extrusion, revolved shape, or one of your own; § Sketched shapes).
 - **Move, rotate, resize.** Drag handles on the selected shape, snapped to a grid. Numbers can be typed.
 - **Solid or hole.** Every shape is one or the other. Grouping shapes joins the solids and cuts the
   holes out of them.
@@ -95,7 +95,7 @@ The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of 
 (`Operation.Sketch`, `document/sketch.sysl`), saved in its file.
 
 **In the window**, the library's From an outline section adds one from a ready-made outline: Extrusion an L-shaped
-bracket, Revolved shape a vase. The panel then changes it: an extrusion's Height in millimetres and Top size in percent
+bracket, Revolved shape a vase, and **Draw** opens an empty sheet for one of your own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent
 (100 is straight, 0 a point), a revolved shape's Turn in degrees, and for both the Outline as text, to edit or to paste
 over with a path from a drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it
 was and says why. Height is as seen: a shape stretched by its size shows and takes the stretched height, so it always
@@ -107,13 +107,33 @@ whole loop. A dragged corner, handle or arc moves or bends; a dragged line, curv
 along. A double click or an Option click on an edge puts a corner there. Points go to the toolbar's Snap step or in line
 with another corner, which a thin line shows, and freely with Shift. The toolbar makes the selected edge a line, an arc
 or a curve and the selected corner smooth or sharp, and the panel takes numbers: a corner's X and Y, a line's length, the
-radius of an arc or a circle. A revolved shape's axis is drawn heavy and the side left of it shaded, since nothing can go
-there. An outline of a new shape cannot be drawn there yet: it starts from one the library has.
+radius of an arc or a circle, an upright rectangle's width and height about its lower left corner. A revolved shape's
+axis is drawn heavy and the side left of it shaded, since nothing can go there.
+
+**Four tools draw and edit alike, on a new sheet and on an outline there is**, so an opening is a loop drawn inside
+another. One is always taken up, by the toolbar or by its key:
+
+- **Select** (V) does all of the above.
+- **Pen** (P) places a corner with a click and a point on a curve with a drag, which pulls its handles out. A line runs to
+  the pointer with its length beside it. Shift keeps it straight across or straight up from the last point. A click on the
+  first point, which is marked when the pointer is near enough, or Enter closes the loop; Backspace takes back the last
+  point, and undo goes point by point. A loop left open stays while another tool is used, and the pen goes on with it.
+- **Rectangle** (R) is dragged from one corner to the opposite one, with Shift a square.
+- **Circle** (C) is dragged from its middle outwards, its radius to the snap step.
+
+A finished loop is selected and Select taken up, so its numbers are in the panel at once. Loops may cross or lie apart:
+the sheet shows filled what will be solid.
+
+**A new outline is made into a shape in one of two ways**, chosen in the panel: **Pull up**, 10 mm high, or **Spin**, all
+the way round the axis. Spin turns the axis on, and nothing drawn is moved: what is left of it is said, and Done waits
+until it is moved or Pull up is chosen again. Done adds the shape as one undo step, placed and selected as the library's
+are; Cancel adds nothing.
 
 **The document does not change while an outline is drawn.** Undo, Redo, Delete and the arrows work on the drawing, and
 every command that would change the document or its selection is off. **Done** gives the shape its outline as one undo
-step, or none if it is the same; it is grey while the drawing is no outline, and the status line says why. **Cancel**
-drops the drawing. Escape gives up a drag, then the selection, then the drawing. Save writes the document as it stands,
+step, or none if it is the same; it is grey while the drawing is no outline, and its tip says why. **Cancel** drops the
+drawing. Escape gives up a drag, then with the pen the open loop, then the tool, then the selection, and leaves the board
+only if nothing would be lost: with a loop open or anything changed it says to press Cancel. Save writes the document as it stands,
 without the drawing; New, Open and Quit drop it once they go ahead; and a file changed on disk is looked at after.
 
 **An outline is one or more closed loops in millimetres, x right and y up**, made of straight lines, circular arcs and
@@ -308,7 +328,8 @@ Everything runs without a window, so a test or an agent can use the application 
     intersection `mode`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection` (ids,
     in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
-    `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape, the
+    `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
+    new one, which has a `making`, `extrude` or `revolve`), the `tool` (`select`, `pen`, `rectangle` or `circle`), the
     `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an outline
     now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of the view in
     millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`. A number JSON
