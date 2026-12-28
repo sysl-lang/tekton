@@ -118,9 +118,10 @@ It moves, resizes, groups, cuts, splits, mirrors and hollows like any shape, wit
 0.1 to 20 000 mm, where another shape's is from 1 to 4000; and it takes no hole clearance, since stretching its box
 would not grow it evenly.
 
-**Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: the cavity's section
-0.05 mm below its highest point is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome
-or a point opens by a small hole, and of several necks only the highest opens.
+**Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: its topmost
+section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome, a ridge or a point
+has no section at its very top and opens by the one a tenth of the wall lower, a small hole. Of several necks only the
+highest opens.
 
 **In a file** it is `kind = extrude`, with `outline`, `height` and, unless it is 1, `top`; or `kind = revolve`, with
 `outline` and, unless it is a whole turn, `angle`.
