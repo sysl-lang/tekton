@@ -5,6 +5,14 @@
 A modeller for building solid objects, and a stressor for sysl and syslUI. Every language gap it finds
 is reported rather than worked around.
 
+What it is for, and what a feature is judged by:
+
+- **Generally useful, without Blender's complexity.** The window keeps a small set of obvious tools, and anything
+  unusual is a script: a gear or a hinge is one object with a few sliders, not another tool in a menu.
+- **Scripted in slate**, so a part can be written as well as dragged, and still adjusted afterwards.
+- **Usable by an AI as well as a person.** Whatever can be modelled can be written as a script, run with no person at
+  the screen, looked at from every side, and measured as text (§ Modelling with an AI).
+
 ## The interface
 
 A model is made from a few ideas:
@@ -110,10 +118,62 @@ is written unmoved, since a slicer centres it.
 | viewport | SDL_GPU through `sysl-lang/sdl3`, with a depth buffer |
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
-| scripting | interpreted nex, through its embedding API |
+| scripting | slate, embedded in the application (§ Scripting) |
 
 SDL's `SDL_CreateGPURenderer` lets one GPU device drive both the 2D renderer syslui-sdl already uses
 and the 3D pass, so the interface and the viewport share a window.
+
+## Scripting
+
+The scripting language is [slate](https://github.com/slate-language/slate), as it is: Tekton adds functions and
+classes to it, not syntax. None of this is built yet.
+
+**A script makes one item, not the whole document.** A scripted object is an item like any other: it is moved,
+turned, grouped, cut, arrayed and undone with the same commands. It holds its slate source and the values of its
+parameters, and its parts are ordinary nodes the script generated. Those parts are not edited by hand, since the next
+run would replace them; turning a scripted object into a plain group gives them up for editing and drops the
+script. Dragging never rewrites source.
+
+**A script describes a solid, and Tekton builds it.** The shapes, transforms and combinations a script calls answer
+values describing the document's own operations, with slate's operator methods for combining: `a + b` joins, `a - b`
+cuts, `a * b` keeps what both share. No triangle passes through slate; the kernel sees only the finished tree.
+
+**Parameters are declared by the script and shown in the panel**: a name, a default, and optionally a range, a step
+and a label, as sliders and fields. A change runs the script again, and one drag of a slider is one undo step.
+Lengths are plain numbers in millimetres and angles are in degrees, as everywhere else in Tekton; there are no
+units of measure.
+
+**A run rebuilds only what changed.** Generated nodes are new on every run, so the mesh cache has to find a node's
+solid by its content (operation, numbers and children) as well as by the node it was copied from.
+
+**A failed run changes nothing.** The last good parts stay, and the panel shows slate's diagnostic with its line. A
+script that prints writes to the panel too.
+
+**Files** hold the source, the parameter values and the format version that added them. Opening a file runs its
+scripts, so a script in a file somebody sent is untrusted.
+
+What slate needs first, each a change in slate and not a workaround here:
+
+- **A way to stop a run** from the embedding API, by a step limit or a cancel call, so a loop with no end cannot hang
+  the window and a slider can abandon a stale run.
+- **A restricted mode** with no files, network or processes, which is how Tekton runs every script.
+- **A build without OpenSSL and libuv**, or a decision that Tekton carries them.
+
+## Modelling with an AI
+
+An AI models by writing a script, running it, looking at what it made and correcting it. The control socket and
+`--shot` (§ Driving it without a person) already show a frame and report the document. What this adds, none of it
+built yet:
+
+- **Run a script from the command line**, answering a model, or slate's diagnostic with its line and a failing exit
+  status.
+- **Several views in one picture**: front, side, top and angled, and a slice through the middle. One view hides a
+  mistake, and a slice shows how thick a wall is and whether a hole goes through.
+- **Facts as text**: size, volume, how many separate pieces there are, the thinnest wall, and the gaps between parts.
+  A picture can be misjudged where a number cannot.
+- **A shared model**: when a script's file changes on disk, the open window runs it again, so one side writes while the
+  other watches, moves the sliders and says what is wrong. Slider values the person set are kept where the parameter
+  still exists and its range still allows them.
 
 ## Driving it without a person
 
@@ -159,6 +219,14 @@ is on screen. syslui-sdl joins the two. Tekton adds only its own `state` and `qu
 their own tests, so most changes never need the whole application linked or a window opened.
 
 ## Stages
+
+**The order of what is left** is by use, not by the numbers below, which say what each item is:
+
+1. In slate: stopping a run, and the restricted mode.
+2. Scripted objects (item 8) and the loop in § Modelling with an AI, over the shapes there are now.
+3. Sketching (in item 7), by mouse and from slate alike.
+4. Text, importing models, and threads.
+5. The rest of item 7, with Edit Mesh and Smooth last: they are for sculpted shapes that sketches cannot describe.
 
 1. SDL_GPU in the sdl3 binding, proved by rendering offscreen and reading the pixels back.
 2. A viewport in syslUI and syslui-sdl: a view whose rectangle the application draws 3D into, plus the
@@ -286,4 +354,4 @@ their own tests, so most changes never need the whole application linked or a wi
    - **Smooth**: an editable mesh can be smoothed by subdivision (levels 0–4), its edited cage staying the
      thing that is edited, so organic shapes, a grip that fits a hand, are made by shaping a rough cage. Edges
      can be marked sharp so a smooth body keeps a crisp rim.
-8. nex scripting.
+8. slate scripting: scripted objects with parameters in the panel (§ Scripting).
