@@ -1,12 +1,14 @@
 module sh.sysl.tekton.interface
 
 import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.board.{Board, Inks, new_board}
 import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.cube.view_cube
 import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
 import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, making_key,
                                 making_name, new_document, primitive_key, primitive_name}
+import sh.sysl.tekton.draft.Part
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answer, save_answer, save_file}
 import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Stroke, drag_body, drag_grip, layout}
@@ -14,13 +16,13 @@ import sh.sysl.tekton.measure.{Mark, Measures, measures}
 import sh.sysl.tekton.picking.{box_pick, pick, pick_hit}
 import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
-import sh.sysl.tekton.profile.{Profile, read_profile}
+import sh.sysl.tekton.profile.{MAX_REACH, Profile, read_profile}
 import sh.sysl.tekton.glyphs.*
-import sh.sysl.tekton.renderer.{Renderer, new_renderer}
+import sh.sysl.tekton.renderer.{Renderer, new_renderer, shape_color}
 import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJECTS_HEIGHT, MIN_INSPECTOR_WIDTH, MIN_LIBRARY_WIDTH,
                                 MIN_OBJECTS_HEIGHT, Scheme, Settings, default_settings, save_settings}
 import sh.sysl.tekton.sheet.write_picture
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.space.{Vec2, Vec3}
 import sh.sysl.ui.*
 import sh.sysl.ui_sdl.{Appearance, VIEWPORT_COLOR_FORMAT, Viewport, appearance, set_title, stop, viewport, viewport_depth_format,
                        window}
@@ -118,6 +120,10 @@ val OUTLINE_SHAPES = [(BRACKET, Making.Extrude(10.0, 1.0)), (VASE, Making.Revolv
 val HINTS = ["Drag a shape to move it", "Drag empty space to orbit", "Right-drag to pan, wheel to zoom",
              "Shift-click to select several", "Shift: no snapping or collision", "Option: keep proportions"]
 
+// What it says instead while an outline is on the drawing board.
+val BOARD_HINTS = ["Drag a corner or an arc to change it", "Drag a line or the inside to move it all",
+                   "Double-click an edge to add a corner", "Right-drag to pan, wheel to zoom", "Shift: no snapping"]
+
 // What an array lays its copies out as, in the order its panel offers them: the first three are lines along x, y
 // and z, and the last two rings about an upright axis.
 val ARRAY_KINDS = ["Line along X", "Line along Y", "Line along Z", "Ring about the middle", "Ring about the origin"]
@@ -131,6 +137,10 @@ const ARRAY_ANGLE_ID: int = 122
 // The keyboard id of the hollow panel's wall field, and the choices of its top.
 const HOLLOW_WALL_ID: int = 123
 val HOLLOW_TOPS = ["Closed", "Open top"]
+
+// The keyboard id of the first of the drawing board's fields, and where in `number_fields` they start.
+const FIRST_BOARD_ID: int = 130
+const BOARD_FIELDS: usize = 19
 
 // What the question about unsaved changes answers for each of its buttons, and the line under its title.
 const SAVE_ANSWER: i32 = 1
@@ -183,7 +193,8 @@ enum Gesture
     Edit(drag: Drag)
     Box(x: real, y: real)
 
-// Which of the selection's numbers a field shows, or the text of its outline.
+// Which of the selection's numbers a field shows, or the text of its outline. The last four are of what is selected on
+// the drawing board: where a corner is, a line's length, and the radius of an arc or a circle.
 enum Quantity
     Position
     Size
@@ -198,6 +209,10 @@ enum Quantity
     SketchTop
     SketchAngle
     Outline
+    CornerX
+    CornerY
+    EdgeLength
+    ArcRadius
 
 // A click selected or cleared the selection, or the palette added a shape. What a document's panel
 // shows follows this.
@@ -215,6 +230,14 @@ struct Workspace
 
     gesture: Gesture
     grid: real
+
+    // The outline being drawn, which stands in the place of the 3D view, and where in the window its board was last
+    // painted. **The document does not change while there is one**: what would change it, or its selection, does nothing.
+    board: Option[&Board]
+    board_at: Rect
+
+    // Which press of a run the last one over the view was: 2 for a double click.
+    presses: int
 
     // What the selection last put on the screen.
     overlay: &Layout
@@ -417,12 +440,12 @@ struct Workspace
 
     // Take what another program wrote to the document's file, if it did. The view, and what is selected, stay, and
     // Undo goes back to what was there before. **Edits that are not saved are never replaced**: the panel says the
-    // file changed, and leaves which to keep to the person. Nothing happens while a drag, a field or a dialog is in
-    // the middle of something; the next look finds the same change.
+    // file changed, and leaves which to keep to the person. Nothing happens while a drag, a field, a dialog or a drawing
+    // is in the middle of something; the next look finds the same change.
     look_at_file(&self)
         self.unlooked = 0.0
 
-        if self.file == "" || self.typing || self.is_editing() || self.in_dialog.read() || !self.gesture_is_idle() then return
+        if self.file == "" || self.typing || self.is_busy() || self.in_dialog.read() || !self.gesture_is_idle() then return
 
         val now = stamp_of(self.file)
 
@@ -452,7 +475,7 @@ struct Workspace
 
     private gesture_is_idle(&self) -> bool =
         self.gesture match
-            Idle -> true
+            Idle -> !self.is_dragging_outline()
             _ -> false
 
     // The panels' sizes and the appearance as they stand.
@@ -544,8 +567,10 @@ struct Workspace
         self.changed()
     end dialog_answered
 
-    // Everything about the old document goes with it: what it held, what was being typed about it.
+    // Everything about the old document goes with it: what it held, what was being typed about it, and an outline being
+    // drawn.
     private take_document(&self, doc: &Document, file: string)
+        self.close_board()
         self.doc = doc
         self.file = file
         self.camera.frame(doc)
@@ -677,6 +702,8 @@ struct Workspace
 
     // The palette's command, and what the view does about it.
     add(&self, p: Primitive)
+        if self.is_drawing() then return
+
         self.doc.add_shape(p)
         self.camera.frame_if_out_of_view(self.doc)
         self.problem.set("")
@@ -684,6 +711,8 @@ struct Workspace
 
     // The command behind the library's From an outline section: this outline, made this way.
     add_sketch(&self, outline: string, making: Making)
+        if self.is_drawing() then return
+
         val made = read_profile(outline).and_then(profile -> self.doc.add_sketch(profile, making))
 
         if made.is_ok() then self.camera.frame_if_out_of_view(self.doc)
@@ -701,36 +730,36 @@ struct Workspace
         self.changed()
     end answer
 
-    set_hole(&self, hole: bool) = if !self.is_editing() then self.answer(self.doc.set_hole(hole))
+    set_hole(&self, hole: bool) = if !self.is_busy() then self.answer(self.doc.set_hole(hole))
 
     // Rounds or chamfers the selected box's or cylinder's edges.
     set_edge_chamfer(&self, chamfer: bool)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.answer(self.doc.selected.ok_or("Nothing is selected").and_then(id -> self.doc.set_edge_chamfer(id, chamfer)))
 
-    group(&self) = if !self.is_editing() then self.answer(self.doc.group_selected().map(id -> ()))
+    group(&self) = if !self.is_busy() then self.answer(self.doc.group_selected().map(id -> ()))
 
     // Groups the selection as an intersection: only what all of its solids share.
-    intersect(&self) = if !self.is_editing() then self.answer(self.doc.group_selected(intersect = true).map(id -> ()))
+    intersect(&self) = if !self.is_busy() then self.answer(self.doc.group_selected(intersect = true).map(id -> ()))
 
     // Whether the selected group joins its solids or keeps only what they share.
     set_group_mode(&self, intersect: bool)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.answer(self.doc.selected.ok_or("Nothing is selected").and_then(id -> self.doc.set_group_mode(id, intersect)))
 
     // Whether the selected hollow solid is open at its top.
     set_open_top(&self, open: bool)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.answer(self.doc.selected.ok_or("Nothing is selected").and_then(id -> self.doc.set_open_top(id, open)))
 
-    split(&self, axis: int) = if !self.is_editing() then self.answer(self.doc.split_selected(axis))
+    split(&self, axis: int) = if !self.is_busy() then self.answer(self.doc.split_selected(axis))
 
     // Put up the hollow panel over everything, with nothing typing anywhere else.
     open_hollow(&self)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.open_menu.set(NO_MENU)
 
@@ -765,25 +794,28 @@ struct Workspace
         self.answer(made)
     end accept_hollow
 
-    ungroup(&self) = if !self.is_editing() then self.answer(self.doc.ungroup_selected())
+    ungroup(&self) = if !self.is_busy() then self.answer(self.doc.ungroup_selected())
 
-    delete(&self) = if !self.is_editing() then self.answer(self.doc.delete_selected())
+    // While an outline is drawn, this takes away the corner or the loop selected there.
+    delete(&self) =
+        if self.board is Some(b) then self.on_board(() -> b.draft.delete(b.draft.selection))
+        elif !self.is_busy() then self.answer(self.doc.delete_selected())
 
-    mirror(&self, axis: int) = if !self.is_editing() then self.answer(self.doc.mirror_selected(axis))
+    mirror(&self, axis: int) = if !self.is_busy() then self.answer(self.doc.mirror_selected(axis))
 
-    align(&self, axis: int, edge: Edge) = if !self.is_editing() then self.answer(self.doc.align_selected(axis, edge))
+    align(&self, axis: int, edge: Edge) = if !self.is_busy() then self.answer(self.doc.align_selected(axis, edge))
 
-    drop_to_bed(&self) = if !self.is_editing() then self.answer(self.doc.drop_selected())
+    drop_to_bed(&self) = if !self.is_busy() then self.answer(self.doc.drop_selected())
 
     // Let solids pass into each other if they stop where they meet, and stop them if they pass.
-    toggle_rigid(&self) = if !self.is_editing() then self.answer(Ok(self.doc.set_rigid(!self.doc.rigid)))
+    toggle_rigid(&self) = if !self.is_busy() then self.answer(Ok(self.doc.set_rigid(!self.doc.rigid)))
 
     // A copy of the selection one grid step to the right, selected.
-    duplicate(&self) = if !self.is_editing() then self.answer(self.doc.duplicate_selected(self.grid))
+    duplicate(&self) = if !self.is_busy() then self.answer(self.doc.duplicate_selected(self.grid))
 
     // Keep a copy of everything selected for Paste, which the window holds across New and Open.
     copy(&self)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.doc.copy_selected() match
             Ok(kept) ->
@@ -795,7 +827,7 @@ struct Workspace
 
     // Copy, and then delete: one step.
     cut(&self)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.doc.copy_selected() match
             Ok(kept) ->
@@ -807,7 +839,7 @@ struct Workspace
 
     // What was copied, one grid step along x further for each time it is pasted, selected.
     paste(&self)
-        if self.is_editing() || self.clipboard.len() == 0 then return
+        if self.is_busy() || self.clipboard.len() == 0 then return
 
         val made = self.doc.paste(self.clipboard.view(), self.pastes + 1, self.grid)
 
@@ -819,7 +851,7 @@ struct Workspace
     end paste
 
     select_all(&self)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.doc.select_all()
         self.problem.set("")
@@ -828,13 +860,13 @@ struct Workspace
 
     // The selection moved by this many of the grid's steps along an axis, or this many millimetres.
     nudge(&self, by: Vec3)
-        if self.is_editing() || self.doc.selection.len() == 0 then return
+        if self.is_busy() || self.doc.selection.len() == 0 then return
 
         self.answer(self.doc.nudge_selected(by))
 
     // Put up the array panel over everything, with nothing typing anywhere else.
     open_array(&self)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.open_menu.set(NO_MENU)
 
@@ -883,32 +915,40 @@ struct Workspace
         Ok((int(count.clamp(-1.0e6, 1.0e6)), pattern))
     end array_from_fields
 
+    // Back and forward one step: of the drawing while there is one, and otherwise of the document.
     undo(&self)
-        if !self.is_editing()
+        if self.board is Some(b)
+            self.on_board(() -> b.draft.undo())
+        elif !self.is_editing()
             self.doc.undo()
             self.answer(Ok(()))
 
     redo(&self)
-        if !self.is_editing()
+        if self.board is Some(b)
+            self.on_board(() -> b.draft.redo())
+        elif !self.is_editing()
             self.doc.redo()
             self.answer(Ok(()))
 
-    // Bring everything in the document into view.
+    // Bring everything in the document into view, or the whole outline on the drawing board.
     frame_all(&self)
-        self.camera.frame(self.doc)
+        self.board match
+            Some(b) -> b.frame()
+            None -> self.camera.frame(self.doc)
+
         self.changed()
 
     // Turn to a named view, keeping what is in the middle of it and how far away. Not while a shape is being
     // dragged: the view holding still is what keeps the shape under the pointer.
     look_from(&self, v: NamedView)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.camera.go_to(v)
         self.changed()
 
     // Switch between perspective and orthographic, under the same rule.
     toggle_orthographic(&self)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         self.camera.toggle_orthographic()
         self.changed()
@@ -922,6 +962,178 @@ struct Workspace
     toggle_dimensions(&self)
         self.show_dimensions = !self.show_dimensions
         self.changed()
+
+    // ---- drawing an outline
+
+    is_drawing(&self) -> bool = self.board.is_some()
+
+    private is_dragging_outline(&self) -> bool =
+        self.board match
+            Some(b) -> b.dragging
+            None -> false
+
+    // Whether the document is to be left alone: something is being dragged, or an outline is being drawn.
+    private is_busy(&self) -> bool = self.is_editing() || self.is_drawing()
+
+    // Put the selected sketched shape's outline on the drawing board, in the place of the 3D view. What is half typed
+    // into a field is sent first, as leaving the field sends it.
+    edit_outline(&self)
+        if self.is_busy() then return
+
+        for field in self.fields.view()
+            if field.typed then field.blur()
+
+        self.doc.selected.and_then(id -> self.doc.find(id)) match
+            Some(node) ->
+                node.sketch match
+                    Some((profile, making)) -> self.board = Some(new_board(node.id, profile, making is Revolve(_)))
+                    None -> return self.answer(Err("Only a sketched shape has an outline"))
+            None -> return self.answer(Err("Nothing is selected"))
+
+        self.settle_board()
+        self.problem.set("")
+    end edit_outline
+
+    // Done: the drawing becomes the shape's outline, as one step of the document or none if it is the same. An outline
+    // the document refuses stays on the board, with the reason.
+    accept_drawing(&self)
+        val b = self.board match
+            Some(on) -> on
+            None -> return
+
+        if b.dragging then return
+
+        for field in self.fields.view()
+            if field.typed then field.blur()
+
+        b.outline() match
+            Ok(profile) ->
+                val done = self.doc.set_outline(b.id, profile)
+
+                if done.is_ok() then self.close_board()
+
+                self.answer(done)
+            Err(_) -> self.changed()
+    end accept_drawing
+
+    // Cancel: the document stays as it was, and what was drawn is dropped.
+    cancel_drawing(&self)
+        self.close_board()
+        self.problem.set("")
+
+    // The 3D view again, whatever was on the board.
+    private close_board(&self)
+        if self.is_drawing()
+            self.board = None
+            self.settle_board()
+
+    // Nothing of the one view goes on into the other: a press, an open choice, or what was typed about it.
+    private settle_board(&self)
+        self.gesture = Gesture.Idle
+        self.tap_waiting = false
+        self.open_menu.set(NO_MENU)
+        self.align_open.set(false)
+        self.mirror_open.set(false)
+        self.split_open.set(false)
+        self.snap_open.set(false)
+
+        val fields = self.number_fields()
+
+        for i in BOARD_FIELDS..<fields.len do fields[i].clear()
+
+        self.release_keyboard = true
+        self.changed()
+    end settle_board
+
+    // Do something to the drawing. Not in the middle of a drag, which would overtake it.
+    private on_board(&self, run: &Fn() -> bool)
+        if self.is_editing() then return
+
+        if run() then self.problem.set("")
+
+        self.changed()
+    end on_board
+
+    // The colours of the drawing board: the 3D ground's, and the inside in the shape's own colour, thinly.
+    private board_inks(&self, id: int) -> Inks
+        val look = self.look()
+        val p = look.palette
+        val sheet = packed(p.plane)
+        val hole = self.doc.find(id).map(node -> node.hole).unwrap_or(false)
+
+        Inks(sheet, packed(p.fine), packed(p.coarse), packed(p.off_bed), packed(p.axis_x), packed(p.axis_y), look.mark_ink,
+             mix(sheet, packed(if hole then p.hole else shape_color(self.doc, id)), INSIDE_TINT), CHOSEN)
+    end board_inks
+
+    // What the pointer and the keys did over the drawing board this frame. As in the 3D view, it hears nothing while a
+    // menu or a dialog is over it.
+    private board_input(&self, b: &Board, c: *Canvas, r: Rect)
+        val loops = b.draft.loops()
+        val selection = b.draft.selection
+
+        self.board_at = r
+        b.fit(real(r.w), real(r.h))
+
+        if self.release_keyboard
+            self.release_keyboard = false
+            c.take_focus(NOBODY)
+
+        if self.covered() && c.held(PointerButton.Primary) then self.menu_press = true
+        if !c.held(PointerButton.Primary) then self.menu_press = false
+
+        self.typing = c.focus() != NOBODY
+
+        if self.covered() || self.menu_press then return b.leave()
+
+        val (px, py) = c.pointer()
+        val x = real(px - r.x)
+        val y = real(py - r.y)
+        val keys = c.modifiers()
+        val (ox, oy) = c.drag_by(r, 1, PointerButton.Primary, CLICK_SLOP, CLICK_SLOP)
+
+        if ox != 0 || oy != 0
+            val (bx, by) = c.press_origin()
+
+            b.begin(real(bx - r.x), real(by - r.y))
+
+        b.drag(x, y, self.grid, keys.shift)
+
+        for button in [PointerButton.Middle, PointerButton.Secondary]
+            val (dx, dy) = c.drag_by(r, 2, button, 0, 0)
+
+            if dx != 0 || dy != 0 then b.pan(real(dx), real(dy))
+
+        val (_, wheel) = c.wheel(r)
+
+        if wheel != 0 then b.zoom(real(wheel), x, y)
+
+        if !c.held(PointerButton.Primary)
+            if b.dragging then self.changed()
+
+            b.release()
+
+        if c.tapped(r) then self.presses = c.tap_count()
+
+        if self.tap_waiting
+            val (tx, ty) = c.press_origin()
+
+            self.tap_waiting = false
+            b.click(real(tx - r.x), real(ty - r.y), self.presses, keys.alt)
+
+        c.hit(r, () -> self.tap_waiting = true)
+
+        if !self.typing
+            for p in c.keys()
+                if p.key == Key.Delete || p.key == Key.Backspace then self.delete()
+                if p.key == Key.Escape && !b.back_out() then self.cancel_drawing()
+
+        if !b.dragging
+            if r.holds(px, py) then b.point(x, y) else b.leave()
+
+        if !(b.draft.loops() === loops) || b.draft.selection != selection
+            self.problem.set("")
+            self.changed()
+    end board_input
 
     // What goes over the viewport for the selection, through the camera as it is, in a viewport this many points
     // across: the handles, with the gaps' lines added to their strokes where dimensions show. `hot` is the
@@ -952,6 +1164,14 @@ struct Workspace
 
             val step = if shift then 1.0 else self.grid
             val sign = if code == KEY_LEFT || code == KEY_DOWN then -1.0 else 1.0
+
+            // On the drawing board it moves the corner or the loop selected there, up being y.
+            if self.board is Some(b)
+                val by = if code == KEY_LEFT || code == KEY_RIGHT then Vec2(sign * step, 0.0) else Vec2(0.0, sign * step)
+
+                if (mods & KMOD_GUI) == 0u16 then self.on_board(() -> b.nudge(by))
+
+                return true
 
             if (mods & KMOD_GUI) != 0u16
                 if code == KEY_UP || code == KEY_DOWN then self.nudge(Vec3(0.0, 0.0, sign * step))
@@ -1034,8 +1254,9 @@ struct Workspace
 
     // A click at this point of a viewport at this rectangle. On a handle it does nothing: the handle is
     // part of what is already selected. With `adding` it joins the selection or leaves it, and a click on
-    // nothing changes nothing, so a slip does not lose what has been gathered.
-    click(&self, x: int, y: int, r: Rect, adding: bool = false)
+    // nothing changes nothing, so a slip does not lose what has been gathered. The second press of a double click on a
+    // sketched shape puts its outline on the drawing board.
+    click(&self, x: int, y: int, r: Rect, adding: bool = false, presses: int = 1)
         val lx = real(x - r.x)
         val ly = real(y - r.y)
 
@@ -1060,6 +1281,9 @@ struct Workspace
 
         self.problem.set("")
         self.changed()
+
+        if presses == 2 && !adding && self.doc.selected.and_then(id -> self.doc.find(id)).and_then(node -> node.sketch).is_some()
+            self.edit_outline()
     end click
 
     // A drag has just begun at this point. On the view cube it turns the view; otherwise a handle of the
@@ -1152,10 +1376,11 @@ struct Workspace
         self.changed()
     end follow
 
+    // Whether something is being dragged: a shape, or part of an outline.
     is_editing(&self) -> bool =
         self.gesture match
             Edit(_) -> true
-            _ -> false
+            _ -> self.is_dragging_outline()
 
     // What the pointer did over the viewport this frame.
     //
@@ -1235,11 +1460,13 @@ struct Workspace
 
         // A tap's action is called at the release, between paints, with no canvas to ask where the press
         // was; the next paint asks, and the press may have come and gone since this one.
+        if c.tapped(r) then self.presses = c.tap_count()
+
         if self.tap_waiting
             val (x, y) = c.press_origin()
 
             self.tap_waiting = false
-            self.click(x, y, r, c.modifiers().shift)
+            self.click(x, y, r, c.modifiers().shift, self.presses)
 
         c.hit(r, () -> self.tap_waiting = true)
 
@@ -1289,6 +1516,9 @@ struct Workspace
     // The viewport with the selection's marks over it.
     dimensioned(&self) -> &Dimensioned = Dimensioned(self, self.viewport())
 
+    // The drawing board with an outline on it.
+    private drawn(&self, b: &Board) -> &View = BoardView(self, b)
+
     // The whole window, in the theme of its look.
     tree(&self) -> &View = self.unthemed().restyle(t -> self.look().theme)
 
@@ -1298,12 +1528,15 @@ struct Workspace
         self.changes.read()
 
         val menus = self.menus()
+        val view: &View = self.board match
+            Some(b) -> self.drawn(b).named("drawing")
+            None -> self.dimensioned().named("viewport")
 
         column([menu_bar(menus.view(), self.open_menu),
-                column([self.toolbar(), divider(),
+                column([if self.is_drawing() then self.board_toolbar() else self.toolbar(), divider(),
                         split_row([sized(self.library(), self.library_width, MIN_LIBRARY_WIDTH, MAX_LIBRARY_WIDTH,
                                          default_settings().library_width),
-                                   flexed(self.dimensioned().named("viewport"), 300),
+                                   flexed(view, 300),
                                    sized(self.sidebar(), self.inspector_width, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH,
                                          default_settings().inspector_width)]).flex(),
                         divider(), self.status_line()], 0).flex()], 0)
@@ -1361,9 +1594,26 @@ struct Workspace
         column(parts.view(), 6).padding(16).ground(t -> t.ground, 8).outline(t -> t.edge, 1, 8)
     end hollow_panel
 
+    // Whether Undo, Redo and Delete have anything to do now, on the drawing board or in the document.
+    private can_undo(&self) -> bool =
+        self.board match
+            Some(b) -> b.draft.can_undo
+            None -> self.doc.can_undo
+
+    private can_redo(&self) -> bool =
+        self.board match
+            Some(b) -> b.draft.can_redo
+            None -> self.doc.can_redo
+
+    private can_delete(&self) -> bool =
+        self.board match
+            Some(b) -> b.can_delete
+            None -> self.doc.can_delete
+
     // The menus, each row live only where its command would do something now.
     private menus(&self) -> Buf[Menu]
         val doc = self.doc
+        val free = !self.is_drawing()
         var all: Buf[Menu] = buf()
 
         all.push(menu("File", [item("New", () -> self.new_file(), "Cmd+N"),
@@ -1377,59 +1627,59 @@ struct Workspace
                                item("Export Picture with Shadow…", () -> self.export_picture_file(true)),
                                separator(),
                                item("Quit", () -> self.request_quit())]))
-        all.push(menu("Edit", [item("Undo", () -> self.undo(), "Cmd+Z", enabled = doc.can_undo),
-                               item("Redo", () -> self.redo(), "Cmd+Shift+Z", enabled = doc.can_redo),
+        all.push(menu("Edit", [item("Undo", () -> self.undo(), "Cmd+Z", enabled = self.can_undo()),
+                               item("Redo", () -> self.redo(), "Cmd+Shift+Z", enabled = self.can_redo()),
                                separator(),
-                               item("Cut", () -> self.cut(), "Cmd+X", enabled = doc.can_delete),
-                               item("Copy", () -> self.copy(), "Cmd+C", enabled = doc.can_delete),
-                               item("Paste", () -> self.paste(), "Cmd+V", enabled = self.clipboard.len() > 0),
-                               item("Select All", () -> self.select_all(), "Cmd+A", enabled = doc.items().len > 0),
+                               item("Cut", () -> self.cut(), "Cmd+X", enabled = free && doc.can_delete),
+                               item("Copy", () -> self.copy(), "Cmd+C", enabled = free && doc.can_delete),
+                               item("Paste", () -> self.paste(), "Cmd+V", enabled = free && self.clipboard.len() > 0),
+                               item("Select All", () -> self.select_all(), "Cmd+A", enabled = free && doc.items().len > 0),
                                separator(),
-                               item("Delete", () -> self.delete(), "Delete", enabled = doc.can_delete),
-                               item("Duplicate", () -> self.duplicate(), "Cmd+D", enabled = doc.can_arrange),
+                               item("Delete", () -> self.delete(), "Delete", enabled = self.can_delete()),
+                               item("Duplicate", () -> self.duplicate(), "Cmd+D", enabled = free && doc.can_arrange),
                                separator(),
-                               item("Group", () -> self.group(), "Cmd+G", enabled = doc.can_group()),
-                               item("Ungroup", () -> self.ungroup(), "Cmd+Shift+G", enabled = doc.can_ungroup()),
-                               item("Intersect", () -> self.intersect(), "Cmd+Shift+I", enabled = doc.can_group()),
+                               item("Group", () -> self.group(), "Cmd+G", enabled = free && doc.can_group()),
+                               item("Ungroup", () -> self.ungroup(), "Cmd+Shift+G", enabled = free && doc.can_ungroup()),
+                               item("Intersect", () -> self.intersect(), "Cmd+Shift+I", enabled = free && doc.can_group()),
                                separator(),
-                               item("Solid", () -> self.set_hole(false), enabled = doc.can_set_hole(false)),
-                               item("Hole", () -> self.set_hole(true), enabled = doc.can_set_hole(true))]))
-        all.push(menu("Arrange", [item("Mirror X", () -> self.mirror(0), enabled = doc.can_arrange),
-                                  item("Mirror Y", () -> self.mirror(1), enabled = doc.can_arrange),
-                                  item("Mirror Z", () -> self.mirror(2), enabled = doc.can_arrange),
+                               item("Solid", () -> self.set_hole(false), enabled = free && doc.can_set_hole(false)),
+                               item("Hole", () -> self.set_hole(true), enabled = free && doc.can_set_hole(true))]))
+        all.push(menu("Arrange", [item("Mirror X", () -> self.mirror(0), enabled = free && doc.can_arrange),
+                                  item("Mirror Y", () -> self.mirror(1), enabled = free && doc.can_arrange),
+                                  item("Mirror Z", () -> self.mirror(2), enabled = free && doc.can_arrange),
                                   separator(),
-                                  item("Align Left", () -> self.align(0, Edge.Min), enabled = doc.can_align),
-                                  item("Align Centre X", () -> self.align(0, Edge.Centre), enabled = doc.can_align),
-                                  item("Align Right", () -> self.align(0, Edge.Max), enabled = doc.can_align),
-                                  item("Align Front", () -> self.align(1, Edge.Min), enabled = doc.can_align),
-                                  item("Align Centre Y", () -> self.align(1, Edge.Centre), enabled = doc.can_align),
-                                  item("Align Back", () -> self.align(1, Edge.Max), enabled = doc.can_align),
-                                  item("Align Bottom", () -> self.align(2, Edge.Min), enabled = doc.can_align),
-                                  item("Align Centre Z", () -> self.align(2, Edge.Centre), enabled = doc.can_align),
-                                  item("Align Top", () -> self.align(2, Edge.Max), enabled = doc.can_align),
+                                  item("Align Left", () -> self.align(0, Edge.Min), enabled = free && doc.can_align),
+                                  item("Align Centre X", () -> self.align(0, Edge.Centre), enabled = free && doc.can_align),
+                                  item("Align Right", () -> self.align(0, Edge.Max), enabled = free && doc.can_align),
+                                  item("Align Front", () -> self.align(1, Edge.Min), enabled = free && doc.can_align),
+                                  item("Align Centre Y", () -> self.align(1, Edge.Centre), enabled = free && doc.can_align),
+                                  item("Align Back", () -> self.align(1, Edge.Max), enabled = free && doc.can_align),
+                                  item("Align Bottom", () -> self.align(2, Edge.Min), enabled = free && doc.can_align),
+                                  item("Align Centre Z", () -> self.align(2, Edge.Centre), enabled = free && doc.can_align),
+                                  item("Align Top", () -> self.align(2, Edge.Max), enabled = free && doc.can_align),
                                   separator(),
-                                  item("Drop to Bed", () -> self.drop_to_bed(), "Cmd+B", enabled = doc.can_arrange),
+                                  item("Drop to Bed", () -> self.drop_to_bed(), "Cmd+B", enabled = free && doc.can_arrange),
                                   separator(),
-                                  item("Array…", () -> self.open_array(), enabled = doc.can_arrange),
-                                  item("Hollow…", () -> self.open_hollow(), enabled = doc.can_hollow()),
+                                  item("Array…", () -> self.open_array(), enabled = free && doc.can_arrange),
+                                  item("Hollow…", () -> self.open_hollow(), enabled = free && doc.can_hollow()),
                                   separator(),
-                                  item("Split X", () -> self.split(0), enabled = doc.can_arrange),
-                                  item("Split Y", () -> self.split(1), enabled = doc.can_arrange),
-                                  item("Split Z", () -> self.split(2), enabled = doc.can_arrange),
+                                  item("Split X", () -> self.split(0), enabled = free && doc.can_arrange),
+                                  item("Split Y", () -> self.split(1), enabled = free && doc.can_arrange),
+                                  item("Split Z", () -> self.split(2), enabled = free && doc.can_arrange),
                                   separator(),
-                                  toggle("Rigid", () -> self.toggle_rigid(), doc.rigid)]))
-        all.push(menu("View", [item("Frame All", () -> self.frame_all(), enabled = doc.items().len > 0),
+                                  toggle("Rigid", () -> self.toggle_rigid(), doc.rigid, enabled = free)]))
+        all.push(menu("View", [item("Frame All", () -> self.frame_all(), enabled = !free || doc.items().len > 0),
                                separator(),
-                               item("Home", () -> self.look_from(NamedView.Home), "Cmd+0"),
-                               item("Top", () -> self.look_from(NamedView.Top), "Cmd+1"),
-                               item("Front", () -> self.look_from(NamedView.Front), "Cmd+2"),
-                               item("Right", () -> self.look_from(NamedView.Right), "Cmd+3"),
-                               item("Back", () -> self.look_from(NamedView.Back), "Cmd+4"),
-                               item("Left", () -> self.look_from(NamedView.Left), "Cmd+5"),
-                               toggle("Orthographic", () -> self.toggle_orthographic(), self.camera.orthographic, "Cmd+P"),
+                               item("Home", () -> self.look_from(NamedView.Home), "Cmd+0", enabled = free),
+                               item("Top", () -> self.look_from(NamedView.Top), "Cmd+1", enabled = free),
+                               item("Front", () -> self.look_from(NamedView.Front), "Cmd+2", enabled = free),
+                               item("Right", () -> self.look_from(NamedView.Right), "Cmd+3", enabled = free),
+                               item("Back", () -> self.look_from(NamedView.Back), "Cmd+4", enabled = free),
+                               item("Left", () -> self.look_from(NamedView.Left), "Cmd+5", enabled = free),
+                               toggle("Orthographic", () -> self.toggle_orthographic(), self.camera.orthographic, "Cmd+P", enabled = free),
                                separator(),
-                               toggle("Build Volume", () -> self.toggle_volume(), self.show_volume),
-                               toggle("Dimensions", () -> self.toggle_dimensions(), self.show_dimensions),
+                               toggle("Build Volume", () -> self.toggle_volume(), self.show_volume, enabled = free),
+                               toggle("Dimensions", () -> self.toggle_dimensions(), self.show_dimensions, enabled = free),
                                separator(),
                                toggle("System Appearance", () -> self.choose_scheme(Scheme.System),
                                       self.scheme == Scheme.System),
@@ -1466,7 +1716,7 @@ struct Workspace
 
         for p in shapes
             all.push(tile(primitive_glyph(p), tile_label(primitive_name(p)), () -> self.add(p),
-                          s"Add a ${to_lower(primitive_name(p))}", primitive_key(p)))
+                          s"Add a ${to_lower(primitive_name(p))}", primitive_key(p), !self.is_drawing()))
 
         tile_grid(all)
     end tiles
@@ -1481,7 +1731,7 @@ struct Workspace
                 Revolve(_) -> "Add a revolved shape: an outline turned about its axis"
 
             all.push(tile(making_glyph(making), tile_label(making_name(making)), () -> self.add_sketch(outline, making), tip,
-                          making_key(making)))
+                          making_key(making), !self.is_drawing()))
 
         tile_grid(all)
     end outline_tiles
@@ -1511,10 +1761,46 @@ struct Workspace
                        doc.can_hollow(), "toolbar.hollow"),
              rule(),
              self.rigid_tool(),
-             self.tool(snap_glyph(), s"Snap ${millimetres(self.grid)}", "How far a drag moves at a time",
-                       () -> self.snap_open.set(true), true, "toolbar.snap").popover(self.snap_open, self.snap_choices()),
+             self.snap_tool(),
              spacer().flex()], 4).pad(top = 4, right = 8, bottom = 4, left = 8).panel(0)
     end toolbar
+
+    private snap_tool(&self) -> &View =
+        self.tool(snap_glyph(), s"Snap ${millimetres(self.grid)}", "How far a drag moves at a time",
+                  () -> self.snap_open.set(true), true, "toolbar.snap").popover(self.snap_open, self.snap_choices())
+
+    // The toolbar while an outline is drawn: undo and redo, what the selected edge or corner can be made into, how a drag
+    // snaps, and at the right the two ways out.
+    private board_toolbar(&self) -> &View
+        val b = self.board.unwrap()
+        val draft = b.draft
+
+        row([self.tool(undo_glyph(), "", "Undo (Cmd+Z)", () -> self.undo(), draft.can_undo, "undo"),
+             self.tool(redo_glyph(), "", "Redo (Cmd+Shift+Z)", () -> self.redo(), draft.can_redo, "redo"),
+             rule(),
+             self.tool(line_glyph(), "Line", "Make the edge a straight line",
+                       () -> self.on_board(() -> draft.make_line(draft.selection)), b.can_line, "toolbar.line"),
+             self.tool(arc_glyph(), "Arc", "Make the edge part of a circle",
+                       () -> self.on_board(() -> draft.make_arc(draft.selection)), b.can_arc, "toolbar.arc"),
+             self.tool(curve_glyph(), "Curve", "Make the edge a curve with two handles",
+                       () -> self.on_board(() -> draft.make_curve(draft.selection)), b.can_curve, "toolbar.curve"),
+             rule(),
+             self.tool(smooth_glyph(), "Smooth", "Round the corner into a curve",
+                       () -> self.on_board(() -> draft.make_smooth(draft.selection)), b.can_smooth, "toolbar.smooth"),
+             self.tool(sharp_glyph(), "Sharp", "Give the corner its point back",
+                       () -> self.on_board(() -> draft.make_sharp(draft.selection)), b.can_sharpen, "toolbar.sharp"),
+             rule(),
+             self.tool(delete_glyph(), "Delete", "Delete the corner or the loop (Delete)", () -> self.delete(), b.can_delete,
+                       "toolbar.delete"),
+             rule(),
+             self.snap_tool(),
+             spacer().flex(),
+             button("Cancel", () -> self.cancel_drawing(), Role.Primary, Variant.Soft)
+                 .tooltip("Leave the shape as it was").named("toolbar.cancel"),
+             button("Done", () -> self.accept_drawing(), Role.Primary, Variant.Filled, enabled = b.outline().is_ok())
+                 .tooltip("Give the shape this outline").named("toolbar.done")],
+            4).pad(top = 4, right = 8, bottom = 4, left = 8).panel(0)
+    end board_toolbar
 
     // Rigid, filled while it is on: the same setting as the Arrange menu's row.
     private rigid_tool(&self) -> &View
@@ -1608,7 +1894,7 @@ struct Workspace
     end sidebar
 
     // Every top-level item, a row each, the selected ones highlighted. A click selects one; Shift or Cmd adds it to
-    // the selection or takes it away.
+    // the selection or takes it away. While an outline is drawn they are only a list.
     private objects(&self) -> &View
         val items = self.doc.items()
         val names = object_names(items)
@@ -1624,8 +1910,12 @@ struct Workspace
             val name = names[k]
             val chosen = self.doc.is_selected(id)
 
-            rows.push(reactive((i, t) -> object_row(glyph, name, chosen, i, t)).on_tap(() -> self.pick_object(id))
-                          .named(s"objects.${id}"))
+            if self.is_drawing()
+                rows.push(reactive((i, t) -> object_row(glyph, name, chosen, None, t).foreground(t.table.head_ink))
+                              .named(s"objects.${id}"))
+            else
+                rows.push(reactive((i, t) -> object_row(glyph, name, chosen, Some(i), t)).on_tap(() -> self.pick_object(id))
+                              .named(s"objects.${id}"))
 
         if items.len == 0 then rows.push(text("Nothing here yet").text_style(TextStyle.Caption).pad(left = 4))
 
@@ -1634,7 +1924,7 @@ struct Workspace
 
     // A click on an item of the object list.
     pick_object(&self, id: int)
-        if self.is_editing() then return
+        if self.is_busy() then return
 
         if self.held.shift || self.held.cmd then self.doc.toggle_selected(id) else self.doc.select(Some(id))
 
@@ -1644,26 +1934,89 @@ struct Workspace
 
     // The selection's properties, or a word on how to make one.
     private inspector(&self) -> &View =
-        if self.doc.selection.len() == 0 then
+        if self.is_drawing() then self.board_panel()
+        elif self.doc.selection.len() == 0 then
             column([text("Nothing selected").font_size(12.0),
                     text("Click a shape to see its size and place,").text_style(TextStyle.Caption),
                     text("or add one from the library.").text_style(TextStyle.Caption)], 4)
         else self.selection_panel()
 
+    // What is selected on the drawing board and its measures, or a word on what to do there.
+    private board_panel(&self) -> &View
+        val b = self.board.unwrap()
+        val fields = self.number_fields()
+        val x = fields[BOARD_FIELDS]
+        val y = fields[BOARD_FIELDS + 1]
+        val length = fields[BOARD_FIELDS + 2]
+        val radius = fields[BOARD_FIELDS + 3]
+        var parts: Buf[&View] = buf()
+
+        val name = b.draft.selection match
+            Corner(_, _) -> "Corner"
+            Whole(_) -> if b.draft.radius(b.draft.selection).is_some() then "Circle" else "Loop"
+            Side(_, _) ->
+                b.edge match
+                    Some(Arc(_, _, _, _)) -> "Arc"
+                    Some(Curve(_, _, _)) -> "Curve"
+                    _ -> "Line"
+            else "Outline"
+
+        parts.push(text(name).font_size(16.0))
+
+        if b.on_corner
+            parts.push(text("X and Y, mm").font_size(11.0))
+            parts.push(row([x.view().named("panel.corner_x"), y.view().named("panel.corner_y")], 3))
+
+        if b.draft.radius(b.draft.selection).is_some()
+            parts.push(text("Radius, mm").font_size(11.0))
+            parts.push(row([radius.view().named("panel.arc_radius")], 3))
+
+        b.edge match
+            Some(Line(_)) ->
+                parts.push(text("Length, mm").font_size(11.0))
+                parts.push(row([length.view().named("panel.edge_length")], 3))
+            Some(_) ->
+                parts.push(text(s"Length ${format_number(b.draft.length(b.draft.selection).unwrap_or(0.0))} mm")
+                    .text_style(TextStyle.Caption))
+            None -> ()
+
+        if b.draft.selection == Part.Nothing
+            parts.push(paragraph("Click a corner or an edge to see its numbers and change what it is.")
+                .text_style(TextStyle.Caption))
+            parts.push(paragraph("Done puts the outline in the model. Cancel leaves the shape as it was.")
+                .text_style(TextStyle.Caption))
+
+        column(parts.view(), 4)
+    end board_panel
+
+    // What stands in the way of the outline on the drawing board, or nothing.
+    private outline_problem(&self) -> string =
+        self.board match
+            Some(b) ->
+                b.outline() match
+                    Ok(_) -> ""
+                    Err(why) -> s"Not an outline yet: ${why}"
+            None -> ""
+
     // The line along the bottom: what is wrong, or else what the pointer and the keys do.
     private status_line(&self) -> &View
-        val said: &View = if self.problem.read() != "" then paragraph(self.status()).foreground(self.look().wrong)
-                          else paragraph(self.status())
+        val wrong = self.problem.read() != "" || self.outline_problem() != ""
+        val said: &View = if wrong then paragraph(self.status()).foreground(self.look().wrong) else paragraph(self.status())
 
         said.text_style(TextStyle.Caption).pad(top = 4, right = 12, bottom = 4, left = 12).panel(0)
             .named("status")
     end status_line
 
     // What the status line says now.
-    status(&self) -> string = if self.problem.read() != "" then self.problem.read() else join_hints()
+    status(&self) -> string =
+        if self.problem.read() != "" then self.problem.read()
+        elif self.outline_problem() != "" then self.outline_problem()
+        elif self.is_drawing() then joined(BOARD_HINTS)
+        else joined(HINTS)
 
     // The nine number fields, the segments, clearance, edge radius, sides, tube wall and shell wall fields, then a
-    // sketch's height, top, angle and outline, made once, because each remembers what is being typed in it.
+    // sketch's height, top, angle and outline, then the drawing board's four, made once, because each remembers what is
+    // being typed in it.
     number_fields(&self) -> []const &NumberField
         if self.fields.len() == 0
             for q in [Quantity.Position, Quantity.Size, Quantity.Rotation]
@@ -1675,6 +2028,9 @@ struct Workspace
             for q in [Quantity.Segments, Quantity.Clearance, Quantity.EdgeRadius, Quantity.Sides, Quantity.TubeWall,
                       Quantity.Wall, Quantity.SketchHeight, Quantity.SketchTop, Quantity.SketchAngle, Quantity.Outline]
                 self.fields.push(new_number_field(self, q, 0, FIRST_FIELD_ID + int(self.fields.len())))
+
+            for (i, q) in [(0, Quantity.CornerX), (1, Quantity.CornerY), (2, Quantity.EdgeLength), (3, Quantity.ArcRadius)]
+                self.fields.push(new_number_field(self, q, 0, FIRST_BOARD_ID + i))
 
         self.fields.view()
     end number_fields
@@ -1758,6 +2114,7 @@ struct Workspace
                     parts.push(row([fields[9].view().named("panel.segments")], 3))
 
                 if node.sketch.is_some()
+                    parts.push(self.small_button("Edit outline", () -> self.edit_outline(), "panel.edit_outline", true))
                     parts.push(text("Outline").font_size(11.0))
                     parts.push(fields[18].view().named("panel.outline"))
 
@@ -1825,6 +2182,8 @@ struct Workspace
 
     // The number a field should show now, or nothing where the selection has none.
     private number(&self, q: Quantity, axis: int) -> Option[real]
+        if is_drawn(q) then return self.drawn_number(q)
+
         val node = self.doc.selected.and_then(id -> self.doc.find(id))?
 
         Some(q match
@@ -1849,8 +2208,20 @@ struct Workspace
                 node.sketch? match
                     (_, Revolve(angle)) -> angle
                     _ -> return None
-            Outline -> return None)
+            _ -> return None)
     end number
+
+    // The number of what is selected on the drawing board, where it has this one.
+    private drawn_number(&self, q: Quantity) -> Option[real]
+        val draft = self.board?.draft
+
+        q match
+            CornerX -> if draft.selection is Corner(_, _) then draft.position(draft.selection).map(p -> p.x) else None
+            CornerY -> if draft.selection is Corner(_, _) then draft.position(draft.selection).map(p -> p.y) else None
+            EdgeLength -> draft.length(draft.selection)
+            ArcRadius -> draft.radius(draft.selection)
+            _ -> None
+    end drawn_number
 
     // The command behind what was typed into a field.
     private send(&self, q: Quantity, axis: int, typed: string) -> Result[unit, string]
@@ -1889,6 +2260,8 @@ struct Workspace
 
     // The command behind a number typed into a field.
     private put(&self, q: Quantity, axis: int, value: real) -> Result[unit, string]
+        if is_drawn(q) then return self.put_drawn(q, value)
+
         val id = self.doc.selected.ok_or("nothing selected")?
         val node = self.doc.find(id).ok_or("nothing selected")?
 
@@ -1913,7 +2286,6 @@ struct Workspace
             SketchHeight -> self.put_extrude(id, node, Some(value), None)
             SketchTop -> self.put_extrude(id, node, None, Some(value / 100.0))
             SketchAngle -> self.doc.set_making(id, Making.Revolve(value))
-            Outline -> Err("An outline is not a number")
             Rotation ->
                 if !value.is_finite()
                     Err("Rotation must be a number of degrees")
@@ -1924,12 +2296,45 @@ struct Workspace
                     self.doc.rotate_to(id, Quaternion.from_euler(angles[2] * RADIANS_PER_DEGREE,
                                                                  angles[1] * RADIANS_PER_DEGREE,
                                                                  angles[0] * RADIANS_PER_DEGREE))
+            _ -> Err("An outline is not a number")
 
         done?
         self.changed()
         Ok(())
     end put
+
+    // The same for a number of what is selected on the drawing board. The draft holds it to what there is room for; what
+    // it could not come near is refused here, with the reason.
+    private put_drawn(&self, q: Quantity, value: real) -> Result[unit, string]
+        val b = self.board.ok_or("No outline is being drawn")?
+        val part = b.draft.selection
+
+        q match
+            CornerX | CornerY ->
+                if !(value.abs() <= MAX_REACH) then return Err(s"An outline reaches at most ${int(MAX_REACH)} mm from its origin")
+
+                if q == Quantity.CornerX
+                    if b.draft.axis && value < 0.0 then return Err("Nothing can go left of the axis")
+
+                    b.draft.set_x(part, value)
+                else
+                    b.draft.set_y(part, value)
+            EdgeLength ->
+                if !(value > 0.0) then return Err("The length must be more than 0 mm")
+
+                b.draft.set_length(part, value)
+            _ ->
+                if !(value > 0.0) then return Err("The radius must be more than 0 mm")
+
+                b.draft.set_radius(part, value)
+
+        self.changed()
+        Ok(())
+    end put_drawn
 end Workspace
+
+private is_drawn(q: Quantity) -> bool =
+    q == Quantity.CornerX || q == Quantity.CornerY || q == Quantity.EdgeLength || q == Quantity.ArcRadius
 
 // A rotation as the three angles a panel shows, about x, y and z, in degrees.
 private euler_degrees(q: Quaternion[real]) -> [3]real
@@ -1974,6 +2379,12 @@ struct NumberField
 
     // What is being typed was about a document that has gone, so the next paint throws it away unsent.
     forget(&self) = self.forgetting = true
+
+    // Empty at once, with nothing left to send, for a field whose number has gone from the panel.
+    clear(&self)
+        self.wrong = false
+        self.typed = false
+        self.text.set("")
 
     // The keyboard has left the field: send what was typed, as Enter would, and put the document's own text
     // back where it was refused.
@@ -2086,24 +2497,87 @@ impl View for Dimensioned
         c.clip(r)
         val look = self.owner.look()
 
-        c.push_font_size(MARK_FONT)
-        c.ink(look.mark_ink)
+        for m in self.owner.measured.marks.view() do paint_label(c, look, r.x + int(m.x), r.y + int(m.y), mark_text(m))
 
-        for m in self.owner.measured.marks.view()
-            val words = mark_text(m)
-            val size = c.text_size(words)
-            val x = r.x + int(m.x) - size.w / 2
-            val y = r.y + int(m.y) - size.h / 2
-            val label = Rect(x - MARK_PAD, y - MARK_PAD / 2, size.w + 2 * MARK_PAD, size.h + MARK_PAD)
-
-            c.fill(label, look.mark_back, MARK_PAD)
-            c.stroke(label, look.mark_edge, 1, MARK_PAD)
-            c.text(Rect(x, y, size.w, size.h), words)
-
-        c.unink()
-        c.pop_font_size()
         c.unclip()
     end paint
+
+// These words on a label of their own, in the look's colours, its middle here.
+private paint_label(c: *Canvas, look: Look, x: int, y: int, words: string)
+    c.push_font_size(MARK_FONT)
+    c.ink(look.mark_ink)
+
+    val size = c.text_size(words)
+    val left = x - size.w / 2
+    val top = y - size.h / 2
+    val label = Rect(left - MARK_PAD, top - MARK_PAD / 2, size.w + 2 * MARK_PAD, size.h + MARK_PAD)
+
+    c.fill(label, look.mark_back, MARK_PAD)
+    c.stroke(label, look.mark_edge, 1, MARK_PAD)
+    c.text(Rect(left, top, size.w, size.h), words)
+    c.unink()
+    c.pop_font_size()
+end paint_label
+
+// How much of a shape's colour is in the inside of its outline, in percent, and what is selected there: the blue a
+// selected shape has.
+const INSIDE_TINT: int = 34
+const CHOSEN: u32 = 0x0A7AFFu32
+
+// A colour of the 3D scene as the interface takes one.
+private packed(c: [3]f32) -> u32
+    var out = 0u32
+
+    for v in c do out = out * 256u32 + u32((real(v) * 255.0).round())
+
+    out
+
+// The drawing board with the outline on it, in the place of the viewport.
+private struct BoardView
+    owner: &Workspace
+    board: &Board
+
+impl View for BoardView
+    measure(&self, c: *Canvas, avail: Size) -> Size = avail
+
+    paint(&self, c: *Canvas, r: Rect)
+        // A snapshot paints the tree again, which is not a frame: nothing is read or moved.
+        if c.survey().is_some() then return
+
+        val b = self.board
+
+        self.owner.board_input(b, c, r)
+
+        val inks = self.owner.board_inks(b.id)
+        val square = Rect(r.x, r.y, r.w, r.w)
+
+        c.clip(r)
+        c.fill(r, inks.sheet)
+
+        for p in b.picture(inks).view()
+            c.draw_path(square, real(r.w), p.steps.view(), solid(p.inside), solid(p.outline).map(ink -> (ink, p.width)))
+
+        if b.draft.axis
+            val at = b.on_screen(Vec2(0.0, 0.0))
+
+            if at.x > 0.0 && at.x < real(r.w) then paint_label(c, self.owner.look(), r.x + int(at.x), r.y + 14, "axis")
+
+        if b.label() is Some(m)
+            val length = format_number(m.length)
+            val words = m.radius match
+                Some(radius) -> s"${length} · R ${format_number(radius)}"
+                None -> length
+
+            paint_label(c, self.owner.look(), r.x + int(m.at.x), r.y + int(m.at.y), words)
+
+        c.unclip()
+    end paint
+
+// The colour of a path's fill or line, if it has one.
+private solid(p: Paint) -> Option[u32] =
+    p match
+        Solid(ink) -> Some(ink)
+        _ -> None
 
 private new_number_field(owner: &Workspace, q: Quantity, axis: int, id: int) -> &NumberField
     val shown = signal("")
@@ -2133,12 +2607,12 @@ private wrapped(s: string, room: usize) -> string
     out
 end wrapped
 
-// One of the library's tiles: a glyph over a name, and what a tap adds.
-private tile(glyph: Buf[Path], label: string, tap: &Fn() -> unit, tip: string, key: string) -> &View
+// One of the library's tiles: a glyph over a name, and what a tap adds while it is `live`.
+private tile(glyph: Buf[Path], label: string, tap: &Fn() -> unit, tip: string, key: string, live: bool) -> &View
     val face = column([icon(glyph.view(), TILE_GLYPH, GLYPH_VIEW),
                        paragraph(label, Align.Centre).text_style(TextStyle.Caption)], 4)
 
-    button_with(face, tap, Role.Primary, Variant.Soft).tooltip(tip).named(s"palette.${key}").cell(8)
+    button_with(face, tap, Role.Primary, Variant.Soft, enabled = live).tooltip(tip).named(s"palette.${key}").cell(8)
 
 // A section's tiles, three to a row.
 private tile_grid(all: Buf[&View]) -> &View = grid(all.view()).restyle(t -> t with { pad = 4 }).pad(top = 4, bottom = 8)
@@ -2182,12 +2656,13 @@ object_names(items: []const &Node) -> Buf[string]
     names
 end object_names
 
-// One row of the object list: a glyph and a name, on the selection's colour when chosen and lifted under the pointer.
-private object_row(glyph: Buf[Path], name: string, chosen: bool, i: Interaction, t: Theme) -> &View
+// One row of the object list: a glyph and a name, on the selection's colour when chosen and lifted under the pointer
+// where it can be tapped.
+private object_row(glyph: Buf[Path], name: string, chosen: bool, i: Option[Interaction], t: Theme) -> &View
     val line = row([icon(glyph.view(), ROW_GLYPH, GLYPH_VIEW), text(name)], 8).pad(top = 4, right = 6, bottom = 4, left = 6)
 
     if chosen then line.background(t.selection, t.radius)
-    elif i.hover > 0.5 then line.background(t.alt, t.radius)
+    elif i.map(now -> now.hover > 0.5).unwrap_or(false) then line.background(t.alt, t.radius)
     else line
 end object_row
 
@@ -2206,14 +2681,14 @@ millimetres(v: real) -> string =
     if v == v.floor() then s"${int(v)} mm" else s"${v} mm"
 
 // The status line's hints, one after another.
-private join_hints() -> string
+private joined(hints: []const string) -> string
     var out = ""
 
-    for h in HINTS
+    for h in hints
         out += if out == "" then h else " · " + h
 
     out
-end join_hints
+end joined
 
 // Paints its child after noting which modifier keys are held, which a tap inside it reads when it lands.
 private struct Held
@@ -2314,7 +2789,7 @@ end box_strokes
 
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
-              layout(new_document(), new_camera(), 0.0, 0.0), buf(), None, "", signal(""), buf(), None, false, signal(NO_MENU), false,
+              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), None, "", signal(""), buf(), None, false, signal(NO_MENU), false,
               () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),
               signal(false),

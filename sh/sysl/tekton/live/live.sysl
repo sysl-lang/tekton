@@ -13,7 +13,7 @@ import sh.sysl.tekton.interface.Workspace
 import sh.sysl.tekton.measure.{gaps, selection_box}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.sheet.sheet_png
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.space.{Vec2, Vec3}
 import sysl.encoding.json.quoted
 
 // A number as JSON. JSON has no spelling for infinity or NaN, so they are `null`.
@@ -99,8 +99,9 @@ outside_volume(doc: &Document, printer: Printer) -> bool =
 // The whole report, on one line: the tree, the selected ids in the order they were chosen, the camera (with its
 // projection and the named view it is at or going to, or `custom`), the file
 // (or `null` before there is one), whether anything is unsaved, whether Rigid is on, and whether a part sticks out
-// of the printer's build volume.
-state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: Printer = CORE_ONE) -> string
+// of the printer's build volume, and the outline on the drawing board as `drawing_json` has it.
+state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: Printer = CORE_ONE,
+           drawing: string = "null") -> string
     var out = "{\"items\":["
 
     val items = doc.items()
@@ -122,9 +123,34 @@ state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: 
     out = out + s"\"projection\":\"${if camera.orthographic then "orthographic" else "perspective"}\","
     out = out + s"\"view\":\"${camera.named_view().map(view_name).unwrap_or("custom")}\"},"
     out = out + s"\"file\":${if file == "" then "null" else quoted(file)},\"dirty\":${dirty},\"rigid\":${doc.rigid},"
-    out = out + s"\"outside_volume\":${outside_volume(doc, printer)},\"measure\":${measure_json(doc)}}"
+    out = out + s"\"outside_volume\":${outside_volume(doc, printer)},\"measure\":${measure_json(doc)},\"drawing\":${drawing}}"
     out
 end state_json
+
+// The outline on the drawing board, or `null` without one: the shape it is of, what is selected (a `corner` or an `edge`
+// by its loop and its number in it, or a whole `loop`), whether it could be the shape's outline now, and if not why. A
+// point of the outline is in the window at `origin` + (x, -y) times `scale`, and `center` is the one in the middle of the
+// board.
+drawing_json(w: &Workspace) -> string
+    val b = w.board match
+        Some(on) -> on
+        None -> return "null"
+
+    val selected = b.draft.selection match
+        Corner(l, i) -> s"{\"part\":\"corner\",\"loop\":${l},\"index\":${i}}"
+        Side(l, e) -> s"{\"part\":\"edge\",\"loop\":${l},\"index\":${e}}"
+        Whole(l) -> s"{\"part\":\"loop\",\"loop\":${l}}"
+        _ -> "null"
+    val problem = b.outline() match
+        Ok(_) -> "null"
+        Err(why) -> quoted(why)
+    val o = b.on_screen(Vec2(0.0, 0.0))
+    val c = b.paper.center
+    var out = s"{\"id\":${b.id},\"selection\":${selected},\"usable\":${problem == "null"},\"problem\":${problem},"
+
+    out = out + s"\"scale\":${number(b.paper.scale)},\"center\":[${number(c.x)},${number(c.y)}],"
+    out + s"\"origin\":[${number(real(w.board_at.x) + o.x)},${number(real(w.board_at.y) + o.y)}]}"
+end drawing_json
 
 // What the selection measures: the size of the box around it in millimetres, and with exactly two things
 // selected the gap between their boxes along x, y and z, `null` along an axis where they overlap. `null` with
@@ -157,7 +183,7 @@ routes(w: &Workspace, req: Request) -> Routed
     if req.path == "/tekton/state"
         if req.method != "GET" then return Respond(error_response(405, "/tekton/state takes GET"))
 
-        return Respond(json(200, state_json(w.doc, w.camera, w.file, w.doc.is_dirty(), w.printer) + "\n"))
+        return Respond(json(200, state_json(w.doc, w.camera, w.file, w.doc.is_dirty(), w.printer, drawing_json(w)) + "\n"))
 
     if req.path == "/tekton/report"
         if req.method != "GET" then return Respond(error_response(405, "/tekton/report takes GET"))
