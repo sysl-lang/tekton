@@ -2,7 +2,7 @@ module sh.sysl.tekton.board
 @tests
 
 import sh.sysl.tekton.draft.Part
-import sh.sysl.tekton.profile.{Edge, read_profile}
+import sh.sysl.tekton.profile.{read_profile, regular_polygon}
 import sh.sysl.tekton.space.Vec2
 import sh.sysl.ui.{Paint, Path, PathStep}
 import sysl.buf.Buf
@@ -148,13 +148,17 @@ end grid_lines_go_1_2_5_and_stay_apart
 
 private of_ink(paths: Buf[Path], ink: u32) -> []Path = paths.view().filter(p -> p.outline == Paint.Solid(ink))
 
-private circles(p: Path) -> int
+// How many dots there are with a line of this ink round them, each being a disc of it under a smaller one.
+private dots(paths: Buf[Path], ink: u32) -> int
     var n = 0
 
-    for s in p.steps.view()
-        if s is Arc(_, _, _, _, _, _) then n += 1
+    for i in 1..<paths.len()
+        if round_with(paths[i - 1], ink) && paths[i].steps[1] is Arc(_, _, _, _, _, _) then n += 1
 
     n
+end dots
+
+private round_with(p: Path, ink: u32) -> bool = p.inside == Paint.Solid(ink) && p.steps[1] is Arc(_, _, _, _, _, _)
 
 @test
 a_picture_has_the_outline_its_corners_and_what_is_selected()
@@ -162,7 +166,7 @@ a_picture_has_the_outline_its_corners_and_what_is_selected()
     val plain = b.picture(INKS)
 
     assert_eq(of_ink(plain, 9u32).len, 0, "nothing in the selection's colour")
-    assert_eq(circles(of_ink(plain, 7u32)[1]), 4, "a dot for each corner")
+    assert_eq(dots(plain, 7u32), 4, "a dot for each corner")
     assert_eq(plain.view().filter(p -> p.inside == Paint.Solid(8u32)).len, 1, "filled")
     assert_eq(plain.view().filter(p -> p.inside == Paint.Solid(4u32)).len, 0, "nothing out of bounds")
 
@@ -174,7 +178,7 @@ a_picture_has_the_outline_its_corners_and_what_is_selected()
     assert(side[0].steps[0] == PathStep.Move(500.0, 400.0) && side[0].steps[1] == PathStep.Line(500.0, 200.0), "where it is")
 
     b.draft.select(Part.Corner(0, 2))
-    assert_eq(circles(of_ink(b.picture(INKS), 9u32)[0]), 1, "one dot")
+    assert_eq(dots(b.picture(INKS), 9u32), 1, "one dot")
 end a_picture_has_the_outline_its_corners_and_what_is_selected
 
 @test
@@ -182,13 +186,15 @@ an_arc_shows_its_middle_and_a_curve_its_handles()
     val b = board_of(DOME)
 
     b.draft.select(Part.Side(0, 2))
-    assert_eq(of_ink(b.picture(INKS), 9u32).len, 2, "the arc and its middle")
+    assert_eq(of_ink(b.picture(INKS), 9u32).filter(p -> p.inside == Paint.Solid(INKS.sheet)).len, 1, "the arc's middle")
     b.draft.make_curve(Part.Side(0, 2))
 
-    val marks = of_ink(b.picture(INKS), 9u32)
+    val marks = b.picture(INKS)
 
-    assert_eq(marks.len, 3, "the curve, the lines and the handles")
-    assert_eq(circles(marks[2]), 2)
+    val lines = of_ink(marks, 9u32)
+
+    assert_eq(lines[lines.len - 1].steps.len(), 4, "the lines to its two handles, over the curve")
+    assert_eq(dots(marks, 9u32), 2, "and the handles")
 end an_arc_shows_its_middle_and_a_curve_its_handles
 
 @test
@@ -238,6 +244,35 @@ far_out_of_sight_is_cut_away()
 
     assert(edges.view().any(s -> s is Line(400.0, _)), "the left side")
 end far_out_of_sight_is_cut_away
+
+@test
+an_outline_of_very_many_edges_is_drawn_in_short_runs_and_its_dots_kept_apart()
+    val wheel = regular_polygon(Vec2(10.0, 10.0), 15.0, 512).unwrap()
+    val b = new_board(1, wheel, false)
+
+    b.fit(WIDE, TALL)
+    b.paper = Paper(Vec2(10.0, 10.0), 10.0)
+
+    val all = b.picture(INKS)
+    val lines = of_ink(all, 7u32)
+    var drawn = 0
+
+    for p in lines
+        assert(p.steps.len() <= 60, s"${p.steps.len()} steps in one path")
+
+        for s in p.steps.view()
+            if s is Line(_, _) then drawn += 1
+
+    assert_eq(drawn, 512 + lines.len, "every edge, and one more in each path where it meets the next")
+    assert(dots(all, 7u32) > 40 && dots(all, 7u32) < 160, s"${dots(all, 7u32)} dots round 940 points")
+
+    b.paper = Paper(Vec2(10.0, 10.0), 0.2)
+
+    val small = b.picture(INKS)
+
+    assert_eq(of_ink(small, 7u32).len, 1, "one short line far away")
+    assert(dots(small, 7u32) <= 2, s"${dots(small, 7u32)} dots in three points")
+end an_outline_of_very_many_edges_is_drawn_in_short_runs_and_its_dots_kept_apart
 
 @test
 the_selected_edge_is_measured_outside_its_loop()
@@ -325,7 +360,7 @@ a_dragged_corner_lines_up_with_another()
     hold(b, Vec2(25.0, 20.0), Vec2(20.6, 26.0))
     assert(corner(b, 2) == Vec2(20.3, 26.0), s"${corner(b, 2)}")
     assert(b.lined.unwrap().same_x == Some(Vec2(20.3, 0.0)), "with a guide")
-    assert_eq(circles(of_ink(b.picture(INKS), 9u32)[0]), 1, "drawn")
+    assert_eq(of_ink(b.picture(INKS), 9u32).len, 1, "drawn")
     b.release()
     assert(b.lined.is_none(), "and gone")
 

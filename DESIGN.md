@@ -26,8 +26,9 @@ A model is made from a few ideas:
 - **Group and ungroup.** A group stays editable, because it remembers its parts.
 
 The window is a menu bar across the top and, below it, one viewport, a short shape palette and a small
-panel for the selection. Undo reaches everything. There are no modes: no edit mode, no modifier stack, no
-vertex editing.
+panel for the selection. Undo reaches everything. There are no modes in the model: no modifier stack and no editing
+of a mesh's vertices. The one other view is the drawing board, where a sketched shape's outline is edited until Done or
+Cancel (§ Sketched shapes).
 
 The bar holds File, Edit and View. File has New, Open, Save, Save As, Export STL… and Quit, with Cmd+N, Cmd+O,
 Cmd+S and Cmd+Shift+S. Every other row is a command the palette, the panel or a key already reaches. Edit has Undo, Redo, Delete, Group, Ungroup, Intersect, Solid and Hole. View has Frame All, the named
@@ -98,7 +99,22 @@ bracket, Revolved shape a vase. The panel then changes it: an extrusion's Height
 (100 is straight, 0 a point), a revolved shape's Turn in degrees, and for both the Outline as text, to edit or to paste
 over with a path from a drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it
 was and says why. Height is as seen: a shape stretched by its size shows and takes the stretched height, so it always
-agrees with the size. An outline cannot be drawn with the mouse.
+agrees with the size.
+
+**Edit outline, or a double click on the shape, puts its outline on the drawing board** in the place of the 3D view: a
+flat sheet seen straight on, x right and y up, on a millimetre grid. A click selects a corner, an edge or, inside it, a
+whole loop. A dragged corner, handle or arc moves or bends; a dragged line, curve, circle or inside takes its loop
+along. A double click or an Option click on an edge puts a corner there. Points go to the toolbar's Snap step or in line
+with another corner, which a thin line shows, and freely with Shift. The toolbar makes the selected edge a line, an arc
+or a curve and the selected corner smooth or sharp, and the panel takes numbers: a corner's X and Y, a line's length, the
+radius of an arc or a circle. A revolved shape's axis is drawn heavy and the side left of it shaded, since nothing can go
+there. An outline of a new shape cannot be drawn there yet: it starts from one the library has.
+
+**The document does not change while an outline is drawn.** Undo, Redo, Delete and the arrows work on the drawing, and
+every command that would change the document or its selection is off. **Done** gives the shape its outline as one undo
+step, or none if it is the same; it is grey while the drawing is no outline, and the status line says why. **Cancel**
+drops the drawing. Escape gives up a drag, then the selection, then the drawing. Save writes the document as it stands,
+without the drawing; New, Open and Quit drop it once they go ahead; and a file changed on disk is looked at after.
 
 **An outline is one or more closed loops in millimetres, x right and y up**, made of straight lines, circular arcs and
 cubic curves. A loop inside another is an opening (the even-odd rule), so which way a loop winds does not matter. It
@@ -110,8 +126,10 @@ circular only; and every loop ends with `Z`. It is written one way only, as abso
 numbers that read back the same, so an outline comes back bit for bit. A bad text is refused with the position and the
 problem. An outline reaches at most 10 000 mm from the origin and has at most 10 000 edges.
 
-**The rules of drawing and editing an outline with a mouse are in `sh.sysl.tekton.draft`**, which knows of no window; the
-window does not offer drawing yet. A draft may be unfinished or wrong for the moment, and says why it is not an outline.
+**The rules of drawing and editing an outline with a mouse are in `sh.sysl.tekton.draft`**, which knows of no window. What
+the pointer does with them and what the drawing board shows are in `sh.sysl.tekton.board`, which knows of none either:
+it turns points of the screen into millimetres, picks what a press takes hold of, and answers the picture as plain
+paths, which `interface` paints. A draft may be unfinished or wrong for the moment, and says why it is not an outline.
 Moving a corner takes its edges along: a curve's handle there moves with it, and an arc keeps its angle, so it looks the
 same at another size. Handles in line across a corner stay in line. An arc is bent by its middle, and is a line when
 pulled within a hundredth of a millimetre of straight. A corner put into an edge does not change the shape, and one
@@ -290,7 +308,11 @@ Everything runs without a window, so a test or an agent can use the application 
     intersection `mode`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection` (ids,
     in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
-    `dirty` and `rigid`. A number JSON cannot spell is `null`.
+    `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape, the
+    `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an outline
+    now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of the view in
+    millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`. A number JSON
+    cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer

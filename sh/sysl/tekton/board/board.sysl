@@ -35,11 +35,22 @@ private const GRID_ROOM: real = 9.0
 // How far an arc or a curve is drawn from where it is, in points.
 private const DRAWN_WITHIN: real = 0.1
 
+// Points of an outline nearer than this to the one before are left out of its picture, in points of the screen.
+private const SAME_SPOT: real = 0.5
+
+// How many points one path of a line has at most. **A long line is drawn as many short ones that meet**, because what a
+// path costs to draw grows with its length times its height: a loop of 2000 edges takes a tenth of the time this way.
+private const RUN: usize = 48
+
 // What is outside the board by more than this many points is cut away before it is drawn.
 private const OVERLAP: real = 24.0
 
-// How near two corners' dots may be before one is left out, in points.
-private const DOT_ROOM: real = 8.0
+// Corners' dots are kept apart by squares of this many points: a dot is left out where one is in its square already or in
+// one beside it.
+private const DOT_ROOM: real = 6.0
+
+// How thick the line round a dot is, in points.
+private const DOT_LINE: real = 1.5
 
 // ---- the sheet
 
@@ -399,10 +410,7 @@ struct Board
         val middle = self.on_screen(Vec2(0.0, 0.0))
 
         if self.draft.axis && middle.x > 0.0
-            var beyond = path()
-
-            box(&beyond, 0.0, 0.0, middle.x.min(self.width), self.height)
-            out.push(filled(beyond, inks.beyond))
+            out.push(boxed(0.0, 0.0, middle.x.min(self.width), self.height, inks.beyond))
 
         // The fine lines are under the outline, which is quiet inside then, and the others over it.
         self.add_grid(out, inks)
@@ -415,11 +423,10 @@ struct Board
         out.push(filled(inside, inks.inside))
         self.add_axes(out, inks)
 
-        var edges = path()
+        // The mark of a loop that is selected hides its own line.
+        if self.draft.selection is Whole(l) then shapes[l] = buf()
 
-        for shape in shapes.view() do add_loop(&edges, shape, false)
-
-        out.push(lined_in(edges, 2.0, inks.edge))
+        add_outlines(out, shapes, 2.0, inks.edge)
 
         if self.hover != self.draft.selection then self.add_mark(out, self.hover, 3.0, inks.near)
 
@@ -441,6 +448,9 @@ struct Board
             self.trace(from, edge, &points)
             from = edge.end_point()
 
+        // The end of a closed loop is its start, which is there already.
+        if points.len() > 1 && (points[points.len() - 1] - points[0]).length() < SAME_SPOT then points.pop()
+
         points
     end traced
 
@@ -451,17 +461,17 @@ struct Board
                 val arc = turn_of(from, to, radius, large, ccw)
                 val n = pieces(arc.turn.abs() * (radius * self.paper.scale / (8.0 * DRAWN_WITHIN)).sqrt())
 
-                for i in 1..<n do into.push(self.on_screen(arc.at(real(i) / real(n))))
+                for i in 1..<n do push_apart(into, self.on_screen(arc.at(real(i) / real(n))))
             Curve(c1, c2, to) ->
                 val bend = (from - c1 * 2.0 + c2).length().max((c1 - c2 * 2.0 + to).length()) * self.paper.scale
                 val n = pieces((bend * 0.75 / DRAWN_WITHIN).sqrt())
 
-                for i in 1..<n do into.push(self.on_screen(curve_at(from, c1, c2, to, real(i) / real(n))))
+                for i in 1..<n do push_apart(into, self.on_screen(curve_at(from, c1, c2, to, real(i) / real(n))))
 
-        into.push(self.on_screen(edge.end_point()))
+        push_apart(into, self.on_screen(edge.end_point()))
     end trace
 
-    private add_grid(&self, out: Buf[Path], inks: Inks) = out.push(lined_in(self.grid_lines(false), 1.0, inks.fine))
+    private add_grid(&self, out: Buf[Path], inks: Inks) = self.grid_lines(out, false, inks.fine)
 
     private add_axes(&self, out: Buf[Path], inks: Inks)
         val middle = self.on_screen(Vec2(0.0, 0.0))
@@ -474,35 +484,33 @@ struct Board
         if middle.x >= 0.0 && middle.x <= self.width
             add_line(&up, crisp(middle.x), 0.0, crisp(middle.x), self.height)
 
-        out.push(lined_in(self.grid_lines(true), 1.0, inks.coarse))
+        self.grid_lines(out, true, inks.coarse)
         out.push(lined_in(across, 1.0, inks.axis_x))
         out.push(lined_in(up, if self.draft.axis then 3.0 else 1.0, inks.axis_y))
     end add_axes
 
-    // The grid's stronger lines, or the others.
-    private grid_lines(&self, strong: bool) -> Path
+    // The grid's stronger lines, or the others, each a thin box of its own: a hundred of them in one path would cost
+    // many times as much to draw.
+    private grid_lines(&self, out: Buf[Path], strong: bool, ink: u32)
         val (step, every) = grid_at(self.paper.scale)
         val low = self.on_sheet(0.0, self.height)
         val high = self.on_sheet(self.width, 0.0)
-        var lines = path()
 
         for k in int((low.x / step).ceil())..int((high.x / step).floor())
             val x = crisp(self.on_screen(Vec2(real(k) * step, 0.0)).x)
 
-            if (k % every == 0) == strong then add_line(&lines, x, 0.0, x, self.height)
+            if (k % every == 0) == strong then out.push(boxed(x - 0.5, 0.0, x + 0.5, self.height, ink))
 
         for k in int((low.y / step).ceil())..int((high.y / step).floor())
             val y = crisp(self.on_screen(Vec2(0.0, real(k) * step)).y)
 
-            if (k % every == 0) == strong then add_line(&lines, 0.0, y, self.width, y)
-
-        lines
+            if (k % every == 0) == strong then out.push(boxed(0.0, y - 0.5, self.width, y + 0.5, ink))
     end grid_lines
 
     // An edge, a corner's dot or a whole loop, drawn over the outline to mark it.
     private add_mark(&self, out: Buf[Path], part: Part, width: real, ink: u32)
         val loops = self.draft.loops()
-        var mark = path()
+        val shapes: Buf[Buf[Vec2]] = buf()
 
         part match
             Side(l, e) ->
@@ -515,11 +523,11 @@ struct Board
                 // There and back, so that cutting it off at the board's sides leaves one line.
                 for i in 1..<points.len() - 1 do points.push(points[points.len() - 2 * i])
 
-                add_loop(&mark, clipped(points, self.width, self.height), false)
-            Whole(l) -> add_loop(&mark, clipped(self.traced(loops[l]), self.width, self.height), false)
+                shapes.push(clipped(points, self.width, self.height))
+            Whole(l) -> shapes.push(clipped(self.traced(loops[l]), self.width, self.height))
             else ()
 
-        if mark.steps.len() > 0 then out.push(lined_in(mark, width, ink))
+        add_outlines(out, shapes, width, ink)
     end add_mark
 
     // Thin lines from what is dragged to the corners it lines up with.
@@ -541,29 +549,31 @@ struct Board
         out.push(lined_in(guides, 1.0, inks.chosen))
     end add_guides
 
-    // A dot on every corner in sight, leaving out those that would run into the one before.
+    // A dot on every corner in sight, leaving out those that would run into another.
     private add_dots(&self, out: Buf[Path], inks: Inks)
-        val loops = self.draft.loops()
-        var dots = path()
+        val across = int((self.width + 2.0 * OVERLAP) / DOT_ROOM) + 3
+        val down = int((self.height + 2.0 * OVERLAP) / DOT_ROOM) + 3
+        val taken: Buf[bool] = buf()
 
-        for l in 0..<loops.len()
-            var last: Option[Vec2] = None
+        for _ in 0..<across * down do taken.push(false)
 
-            for i in 0..<loops[l].edges.len()
-                val sheet = if i == 0 then loops[l].start else loops[l].edges[i - 1].end_point()
-                val p = self.on_screen(sheet)
-                val room = last match
-                    Some(q) -> (p - q).length() >= DOT_ROOM
-                    None -> true
+        for path in self.draft.loops().view()
+            for edge in path.edges.view()
+                val p = self.on_screen(edge.end_point())
 
-                if room && self.in_sight(p)
-                    dots.circle(p.x, p.y, 3.5)
-                    last = Some(p)
+                if !self.in_sight(p) then continue
 
-        dots.fill(Paint.Solid(inks.sheet))
-        dots.stroke(1.5, Paint.Solid(inks.edge))
+                val i = int((p.x + OVERLAP) / DOT_ROOM) + 1
+                val j = int((p.y + OVERLAP) / DOT_ROOM) + 1
+                var free = true
 
-        if dots.steps.len() > 0 then out.push(dots)
+                for dj in -1..1
+                    for di in -1..1
+                        if taken[(j + dj) * across + i + di] then free = false
+
+                if free
+                    taken[j * across + i] = true
+                    add_dot(out, p, 3.5, inks.sheet, inks.edge)
     end add_dots
 
     private in_sight(&self, p: Vec2) -> bool =
@@ -573,7 +583,7 @@ struct Board
     // selected corner, and larger what the pointer is on.
     private add_grips(&self, out: Buf[Path], inks: Inks)
         var lines = path()
-        var dots = path()
+        val dots: Buf[Path] = buf()
 
         for grip in self.draft.grips(self.draft.selection).view()
             val p = self.on_screen(self.draft.position(grip).unwrap())
@@ -587,27 +597,20 @@ struct Board
                     val from = self.on_screen(self.draft.position(Part.Corner(l, if second then (e + 1) % n else e)).unwrap())
 
                     add_line(&lines, from.x, from.y, p.x, p.y)
-                    dots.circle(p.x, p.y, if big then 5.0 else 3.5)
-                Middle(_, _) -> add_diamond(&dots, p, if big then 7.0 else 5.5)
+                    add_dot(dots, p, if big then 5.0 else 3.5, inks.sheet, inks.chosen)
+                Middle(_, _) -> dots.push(diamond(p, if big then 7.0 else 5.5, inks.sheet, inks.chosen))
                 else ()
 
         if lines.steps.len() > 0 then out.push(lined_in(lines, 1.0, inks.chosen))
 
-        dots.fill(Paint.Solid(inks.sheet))
-        dots.stroke(1.5, Paint.Solid(inks.chosen))
-
-        if dots.steps.len() > 0 then out.push(dots)
+        for dot in dots.view() do out.push(dot)
 
         for (part, size) in [(self.hover, 5.0), (self.draft.selection, 4.5)]
             if part is Corner(_, _)
                 val p = self.on_screen(self.draft.position(part).unwrap())
-                var dot = path()
 
-                dot.circle(p.x, p.y, size)
-                dot.fill(Paint.Solid(if part == self.draft.selection then inks.chosen else inks.sheet))
-                dot.stroke(1.5, Paint.Solid(inks.chosen))
-
-                if self.in_sight(p) then out.push(dot)
+                if self.in_sight(p)
+                    add_dot(out, p, size, if part == self.draft.selection then inks.chosen else inks.sheet, inks.chosen)
     end add_grips
 
     // The measure of the selected edge, beside its middle and outside its loop, where that is in sight.
@@ -698,23 +701,77 @@ private lined_in(p: Path, width: real, ink: u32) -> Path
     q
 end lined_in
 
+// A dot with a line round it. Two discs, one on the other, are quicker to draw than a disc and its line.
+private add_dot(out: Buf[Path], at: Vec2, r: real, inside: u32, edge: u32)
+    for (size, ink) in [(r + DOT_LINE * 0.5, edge), (r - DOT_LINE * 0.5, inside)]
+        var p = path()
+
+        p.circle(at.x, at.y, size)
+        out.push(filled(p, ink))
+end add_dot
+
+private push_apart(out: *Buf[Vec2], p: Vec2)
+    if out.len() == 0 || (p - out[out.len() - 1]).length() >= SAME_SPOT then out.push(p)
+
+// Closed lines round these shapes, in paths of `RUN` points or so.
+private add_outlines(out: Buf[Path], shapes: Buf[Buf[Vec2]], width: real, ink: u32)
+    var line = path()
+
+    for points in shapes.view()
+        val n = points.len()
+
+        if n <= RUN
+            add_loop(&line, points, false)
+        elif n > 0
+            // Each path starts with the one before's last piece, and the last ends with the first's, so that the corner
+            // where they meet is drawn as a corner.
+            var from = 0usize
+
+            while from < n
+                val to = (from + RUN).min(n)
+
+                if line.steps.len() > 0
+                    out.push(lined_in(line, width, ink))
+                    line = path()
+
+                line.move_to(points[from].x, points[from].y)
+                for i in from + 1..to + 1 do line.line_to(points[i % n].x, points[i % n].y)
+                from = to
+
+        if line.steps.len() > RUN
+            out.push(lined_in(line, width, ink))
+            line = path()
+
+    if line.steps.len() > 0 then out.push(lined_in(line, width, ink))
+end add_outlines
+
 private add_line(p: *Path, ax: real, ay: real, bx: real, by: real)
     p.move_to(ax, ay)
     p.line_to(bx, by)
 
-private box(p: *Path, left: real, top: real, right: real, bottom: real)
+private boxed(left: real, top: real, right: real, bottom: real, ink: u32) -> Path
+    var p = path()
+
     p.move_to(left, top)
     p.line_to(right, top)
     p.line_to(right, bottom)
     p.line_to(left, bottom)
     p.close()
+    filled(p, ink)
+end boxed
 
-private add_diamond(p: *Path, at: Vec2, r: real)
+private diamond(at: Vec2, r: real, inside: u32, edge: u32) -> Path
+    var p = path()
+
     p.move_to(at.x, at.y - r)
     p.line_to(at.x + r, at.y)
     p.line_to(at.x, at.y + r)
     p.line_to(at.x - r, at.y)
     p.close()
+    p.fill(Paint.Solid(inside))
+    p.stroke(DOT_LINE, Paint.Solid(edge))
+    p
+end diamond
 
 // A closed loop through these points, going round one way on the screen, or the other for an `opening`.
 private add_loop(p: *Path, points: Buf[Vec2], opening: bool)
