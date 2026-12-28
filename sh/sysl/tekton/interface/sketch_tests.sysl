@@ -1,8 +1,9 @@
 module sh.sysl.tekton.interface
 @tests
 
-import sh.sysl.tekton.document.{Making, Primitive}
+import sh.sysl.tekton.document.{Making, PRIMITIVES, Primitive, primitive_name}
 import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.space.Vec3
 import sh.sysl.ui.*
 
 private val SCREEN: Rect = Rect(0, 0, 1280, 800)
@@ -32,3 +33,404 @@ a_sketch_is_named_listed_and_shown_on_the_panel()
         assert(shown.click_point("panel.segments").is_ok(), "with its segments")
         assert(shown.click_point("panel.tube_wall").is_err() && shown.click_point("panel.edge_radius").is_err(), "and no edges")
 end a_sketch_is_named_listed_and_shown_on_the_panel
+
+private look(w: &Workspace, c: *Recorder, at: Rect = SCREEN) -> Snapshot
+    render(w.tree(), c, at)
+    snapshot(w.tree(), c, at)
+
+private shows(w: &Workspace, c: *Recorder, name: string) -> bool = look(w, c).find(name).is_ok()
+
+// Tap a named control where a person would.
+private tap(w: &Workspace, c: *Recorder, name: string, at: Rect = SCREEN)
+    c.taps.reset()
+
+    val (x, y) = look(w, c, at).click_point(name).unwrap()
+
+    c.point(x, y, true)
+    render(w.tree(), c, at)
+    c.release(x, y)
+    render(w.tree(), c, at)
+end tap
+
+private height_field(w: &Workspace) -> &NumberField = w.number_fields()[15]
+private top_field(w: &Workspace) -> &NumberField = w.number_fields()[16]
+private angle_field(w: &Workspace) -> &NumberField = w.number_fields()[17]
+private outline_field(w: &Workspace) -> &NumberField = w.number_fields()[18]
+
+private paint_field(f: &NumberField, c: *Recorder) = render(f.view(), c, Rect(0, 0, 200, 30))
+
+// The keyboard in the field and this text in place of what it held.
+private write_into(f: &NumberField, c: *Recorder, s: string)
+    paint_field(f, c)
+    c.take_focus(f.id)
+    paint_field(f, c)
+    f.text.set(s)
+    paint_field(f, c)
+end write_into
+
+private type_into(f: &NumberField, c: *Recorder, s: string, finish: Key = Key.Enter)
+    write_into(f, c, s)
+    c.key(press(finish))
+    paint_field(f, c)
+
+private leave(f: &NumberField, c: *Recorder)
+    c.take_focus(NOBODY)
+    paint_field(f, c)
+    paint_field(f, c)
+
+private making_of(w: &Workspace, id: int) -> Making = w.doc.find(id).unwrap().sketch.unwrap().1
+private outline_of(w: &Workspace, id: int) -> string = w.doc.find(id).unwrap().sketch.unwrap().0.text()
+
+// A window with this shape from the library in it, selected.
+private with_tile(name: string) -> (&Workspace, int)
+    val w = new_workspace()
+    var c = recorder()
+
+    tap(w, &c, name)
+    (w, w.doc.selected.unwrap())
+
+private const SQUARE: string = "M 0 0 L 10 0 L 10 10 L 0 10 Z"
+
+// ## The library
+
+@test
+each_outline_tile_adds_its_shape_selected_as_one_step()
+    for (name, making, size) in [("palette.extrude", Making.Extrude(10.0, 1.0), Vec3(30.0, 20.0, 10.0)),
+                                 ("palette.revolve", Making.Revolve(360.0), Vec3(40.0, 40.0, 40.0))]
+        val w = new_workspace()
+        var c = recorder()
+
+        w.problem.set("something earlier")
+        tap(w, &c, name)
+        assert_eq(w.problem.read(), "", "no complaint")
+        assert_eq(w.doc.items().len, 1, name)
+        assert_eq(w.doc.undos.len(), 1, "one step")
+
+        val node = w.doc.items()[0]
+        val got = w.doc.size_of(node)
+
+        assert(w.doc.selected == Some(node.id), "selected")
+        assert(making_of(w, node.id) == making, "made so")
+
+        for axis in 0..<3
+            assert((got.axis(axis) - size.axis(axis)).abs() < 0.2, s"${name} is ${got.axis(axis)} along ${axis}")
+
+        tap(w, &c, name)
+        assert_eq(w.doc.items().len, 2, "and another beside it")
+        assert(w.doc.selected == Some(w.doc.items()[1].id), "now selected")
+end each_outline_tile_adds_its_shape_selected_as_one_step
+
+@test
+the_outline_tiles_say_what_they_add()
+    val w = new_workspace()
+    var c = recorder()
+    val s = look(w, &c)
+
+    assert_eq(s.find("palette.extrude").unwrap().tip, "Add an extrusion: an outline pulled straight up")
+    assert_eq(s.find("palette.revolve").unwrap().tip, "Add a revolved shape: an outline turned about its axis")
+
+@test
+the_outline_section_folds_apart_from_the_others()
+    val w = new_workspace()
+    var c = recorder()
+
+    assert(shows(w, &c, "palette.extrude") && shows(w, &c, "palette.revolve"), "open to begin with")
+    w.outline_open.set(false)
+    assert(!shows(w, &c, "palette.extrude") && !shows(w, &c, "palette.revolve"), "closed")
+    assert(shows(w, &c, "palette.box") && shows(w, &c, "palette.wedge"), "the others still open")
+    w.outline_open.set(true)
+    w.more_open.set(false)
+    tap(w, &c, "palette.extrude")
+    assert_eq(w.doc.items().len, 1, "open again")
+end the_outline_section_folds_apart_from_the_others
+
+@test
+the_outline_tiles_are_whole_in_a_small_window_and_the_narrowest_library()
+    val w = new_workspace()
+    var c = recorder()
+    val small = Rect(0, 0, 1024, 700)
+
+    w.library_width.set(1)
+
+    for name in ["palette.extrude", "palette.revolve", "palette.box", "palette.polygon_prism"]
+        val e = look(w, &c, small).find(name).unwrap()
+
+        assert(e.shown == e.rect, s"${name} is whole at 1024 by 700")
+
+@test
+the_library_scrolls_where_the_window_is_too_short_for_it()
+    val w = new_workspace()
+    var c = recorder()
+    val short = Rect(0, 0, 1024, 420)
+    val out = look(w, &c, short).find("palette.revolve")
+
+    assert(out.is_err() || out.unwrap().shown != out.unwrap().rect, "out of sight to begin with")
+
+    // Where it stands in a window with room for it, brought up to end above the short one's status line.
+    val tall = look(w, &c, Rect(0, 0, 1024, 900)).find("palette.revolve").unwrap().rect
+
+    w.library_offset.set(tall.y + tall.h - 340)
+
+    val e = look(w, &c, short).find("palette.revolve")
+
+    assert(e.is_ok() && e.unwrap().shown == e.unwrap().rect, "scrolled to")
+    tap(w, &c, "palette.revolve", short)
+    assert_eq(w.doc.items().len, 1, "and it works there")
+end the_library_scrolls_where_the_window_is_too_short_for_it
+
+// ## The panel
+
+@test
+each_sketch_shows_its_own_fields_whole_and_in_order()
+    val up = ["panel.sketch_height", "panel.sketch_top", "panel.segments", "panel.outline"]
+    val turned = ["panel.sketch_angle", "panel.segments", "panel.outline"]
+
+    for (name, mine, others) in [("palette.extrude", up[..], turned[0..<1]), ("palette.revolve", turned[..], up[0..<2])]
+        val (w, _) = with_tile(name)
+        var c = recorder()
+        val s = look(w, &c, Rect(0, 0, 1024, 700))
+        var above = 0
+
+        for one in mine
+            val e = s.find(one).unwrap()
+
+            assert(e.shown == e.rect, s"${one} is whole at 1024 by 700")
+            assert(e.rect.y > above, s"${one} comes after what is above it")
+            above = e.rect.y
+
+        for one in others do assert(s.find(one).is_err(), s"no ${one}")
+end each_sketch_shows_its_own_fields_whole_and_in_order
+
+@test
+no_other_selection_shows_a_sketchs_fields()
+    val w = new_workspace()
+    var c = recorder()
+    val names = ["panel.sketch_height", "panel.sketch_top", "panel.sketch_angle", "panel.outline"]
+
+    for p in PRIMITIVES
+        w.doc.select(Some(w.doc.add_shape(p)))
+
+        for name in names do assert(!shows(w, &c, name), s"${name}, ${primitive_name(p)}")
+
+    val w2 = new_workspace()
+
+    tap(w2, &c, "palette.extrude")
+    tap(w2, &c, "palette.revolve")
+
+    for item in w2.doc.items() do if !w2.doc.is_selected(item.id) then w2.doc.toggle_selected(item.id)
+
+    assert_eq(w2.doc.selection.len(), 2usize)
+    for name in names do assert(!shows(w2, &c, name), s"${name}, two selected")
+
+    w2.doc.group_selected().unwrap()
+    for name in names do assert(!shows(w2, &c, name), s"${name}, a group")
+end no_other_selection_shows_a_sketchs_fields
+
+@test
+the_height_and_top_fields_set_an_extrusion_a_step_each()
+    val (w, id) = with_tile("palette.extrude")
+    var c = recorder()
+
+    paint_field(height_field(w), &c)
+    paint_field(top_field(w), &c)
+    assert_eq(height_field(w).text.read(), "10")
+    assert_eq(top_field(w).text.read(), "100", "straight")
+
+    val steps = w.doc.undos.len()
+
+    type_into(height_field(w), &c, "25")
+    assert(making_of(w, id) == Making.Extrude(25.0, 1.0), "the height alone")
+    type_into(top_field(w), &c, "50")
+    assert(making_of(w, id) == Making.Extrude(25.0, 0.5), "the top alone, a percentage")
+    assert_eq(w.doc.undos.len(), steps + 2, "a step each")
+    type_into(top_field(w), &c, "0")
+    assert(making_of(w, id) == Making.Extrude(25.0, 0.0), "to a point")
+
+    for bad in ["", "wide", "-1", "1001", "nan"]
+        type_into(top_field(w), &c, bad)
+        assert(making_of(w, id) == Making.Extrude(25.0, 0.0), s"kept, for '${bad}'")
+        assert(top_field(w).wrong && w.status() == w.problem.read() && w.problem.read() != "", s"and said, for '${bad}'")
+
+    for bad in ["", "tall", "0", "-5", "10001", "nan"]
+        type_into(height_field(w), &c, bad)
+        assert(making_of(w, id) == Making.Extrude(25.0, 0.0), s"kept, for '${bad}'")
+        assert(height_field(w).wrong, s"marked, for '${bad}'")
+
+    type_into(height_field(w), &c, "10001")
+    assert_eq(w.problem.read(), "The height must be from 0.1 to 10000 mm")
+    leave(height_field(w), &c)
+    assert_eq(height_field(w).text.read(), "25", "the old height is back")
+
+    for _ in 0..<3 do assert(w.doc.undo(), "undone")
+
+    assert(making_of(w, id) == Making.Extrude(10.0, 1.0), "as it was added")
+    paint_field(height_field(w), &c)
+    assert_eq(height_field(w).text.read(), "10", "and the field follows")
+end the_height_and_top_fields_set_an_extrusion_a_step_each
+
+@test
+the_turn_field_sets_a_revolved_shape()
+    val (w, id) = with_tile("palette.revolve")
+    var c = recorder()
+    val f = angle_field(w)
+
+    paint_field(f, &c)
+    assert_eq(f.text.read(), "360")
+    write_into(f, &c, "90")
+    assert(making_of(w, id) == Making.Revolve(360.0), "nothing until it is finished with")
+    leave(f, &c)
+    assert(making_of(w, id) == Making.Revolve(90.0), "leaving the field sets it")
+
+    for bad in ["0", "361", "", "half", "nan"]
+        type_into(f, &c, bad)
+        assert(making_of(w, id) == Making.Revolve(90.0) && f.wrong, s"refused, for '${bad}'")
+
+    type_into(f, &c, "361")
+    assert_eq(w.problem.read(), "The angle must be from 1 to 360 degrees")
+    assert(w.doc.undo(), "undone")
+    assert(making_of(w, id) == Making.Revolve(360.0), "one edit back")
+end the_turn_field_sets_a_revolved_shape
+
+@test
+the_height_of_a_stretched_extrusion_is_in_the_millimetres_seen()
+    val (w, id) = with_tile("palette.extrude")
+    var c = recorder()
+    val f = height_field(w)
+    val size = w.number_fields()[5]
+
+    type_into(size, &c, "20")
+    assert(making_of(w, id) == Making.Extrude(10.0, 1.0), "a resize stretches it")
+    leave(size, &c)
+    paint_field(f, &c)
+    assert_eq(f.text.read(), "20", "the height agrees with the size")
+
+    type_into(f, &c, "30")
+    assert(making_of(w, id) == Making.Extrude(15.0, 1.0), "half of what is seen")
+    leave(f, &c)
+    paint_field(size, &c)
+    assert_eq(size.text.read(), "30", "and the size agrees with the height")
+
+    type_into(f, &c, "0.15")
+    assert(making_of(w, id) == Making.Extrude(15.0, 1.0), "too low once unstretched")
+    assert_eq(w.problem.read(), "The height must be from 0.2 to 20000 mm", "in the millimetres seen")
+
+    type_into(top_field(w), &c, "50")
+    assert(making_of(w, id) == Making.Extrude(15.0, 0.5), "the top leaves the height alone")
+end the_height_of_a_stretched_extrusion_is_in_the_millimetres_seen
+
+// ## The outline
+
+@test
+the_outline_field_shows_the_outline_and_takes_another()
+    val (w, id) = with_tile("palette.extrude")
+    var c = recorder()
+    val f = outline_field(w)
+    val first = outline_of(w, id)
+
+    paint_field(f, &c)
+    assert_eq(f.text.read(), first)
+
+    val steps = w.doc.undos.len()
+
+    type_into(f, &c, first)
+    leave(f, &c)
+    assert_eq(w.doc.undos.len(), steps, "the same outline is no step")
+
+    type_into(f, &c, "m0,0 h10 v10 h-10z")
+    assert_eq(outline_of(w, id), SQUARE, "any path text it reads")
+    assert_eq(f.text.read(), SQUARE, "shown as an outline is written")
+    assert_eq(w.doc.undos.len(), steps + 1, "one step")
+    assert(making_of(w, id) == Making.Extrude(10.0, 1.0), "made as before")
+
+    write_into(f, &c, "M 0 0 L 5 0 L 0 5 Z")
+    assert_eq(outline_of(w, id), SQUARE, "nothing until it is finished with")
+    leave(f, &c)
+    assert_eq(outline_of(w, id), "M 0 0 L 5 0 L 0 5 Z", "leaving the field sets it")
+
+    assert(w.doc.undo() && w.doc.undo(), "undone")
+    assert_eq(outline_of(w, id), first)
+    paint_field(f, &c)
+    assert_eq(f.text.read(), first, "and the field follows")
+end the_outline_field_shows_the_outline_and_takes_another
+
+@test
+a_bad_outline_is_refused_and_says_where()
+    val (w, id) = with_tile("palette.revolve")
+    var c = recorder()
+    val f = outline_field(w)
+    val first = outline_of(w, id)
+    val steps = w.doc.undos.len()
+
+    type_into(f, &c, "M 0 0 L 10 0 A 5 5")
+    assert_eq(outline_of(w, id), first, "unchanged")
+    assert(f.wrong, "marked")
+    assert_eq(f.text.read(), "M 0 0 L 10 0 A 5 5", "what was typed is still there to mend")
+    assert_eq(w.problem.read(), "Outline: at 19: an arc needs 7 numbers")
+    assert_eq(w.status(), w.problem.read(), "on the status line")
+
+    type_into(f, &c, "M -5 0 L 5 0 L 5 5 L -5 5 Z")
+    assert_eq(w.problem.read(), "The outline reaches left of the axis it turns about", "what the document refuses")
+    type_into(f, &c, "")
+    assert(f.wrong && outline_of(w, id) == first, "nor nothing at all")
+    assert_eq(w.doc.undos.len(), steps, "no step")
+
+    c.key(press(Key.Escape))
+    paint_field(f, &c)
+    assert(!f.wrong && f.text.read() == first && w.problem.read() == "", "Escape puts the outline back")
+end a_bad_outline_is_refused_and_says_where
+
+@test
+the_outline_field_follows_the_selection()
+    val (w, up) = with_tile("palette.extrude")
+    var c = recorder()
+
+    tap(w, &c, "palette.revolve")
+
+    val turned = w.doc.selected.unwrap()
+
+    for id in [up, turned, up]
+        w.doc.select(Some(id))
+        paint_field(outline_field(w), &c)
+        assert_eq(outline_field(w).text.read(), outline_of(w, id))
+
+    w.doc.select(None)
+    paint_field(outline_field(w), &c)
+    assert_eq(outline_field(w).text.read(), "", "nothing selected, nothing shown")
+end the_outline_field_follows_the_selection
+
+@test
+an_outline_is_written_out_once_however_often_it_is_painted()
+    val (w, id) = with_tile("palette.extrude")
+    var c = recorder()
+    val f = outline_field(w)
+
+    paint_field(f, &c)
+
+    // Told apart from what the outline would be written as, so writing it again would show.
+    w.outline_text = "kept"
+    paint_field(f, &c)
+    assert_eq(f.text.read(), "kept", "not written again")
+
+    w.doc.set_outline(id, read_profile(SQUARE).unwrap()).unwrap()
+    paint_field(f, &c)
+    assert_eq(f.text.read(), SQUARE, "until the outline is another")
+end an_outline_is_written_out_once_however_often_it_is_painted
+
+@test
+clicking_another_shape_applies_the_outline_to_the_one_it_was_typed_for()
+    val (w, up) = with_tile("palette.extrude")
+    var c = recorder()
+
+    tap(w, &c, "palette.extrude")
+
+    val other = w.doc.selected.unwrap()
+    val before = outline_of(w, up)
+
+    tap(w, &c, "panel.outline")
+    outline_field(w).text.set(SQUARE)
+    render(w.tree(), &c, SCREEN)
+    tap(w, &c, s"objects.${up}")
+    assert(w.doc.selected == Some(up), "the other is selected")
+    assert_eq(outline_of(w, other), SQUARE, "applied where it was typed")
+    assert_eq(outline_of(w, up), before, "and nowhere else")
+end clicking_another_shape_applies_the_outline_to_the_one_it_was_typed_for

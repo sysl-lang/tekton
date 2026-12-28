@@ -17,7 +17,9 @@ What it is for, and what a feature is judged by:
 
 A model is made from a few ideas:
 
-- **Shapes.** Pick a box, cylinder, sphere, cone or torus and drop it on the ground plane.
+- **Shapes.** Pick one from the library on the left and it stands on the ground plane. The library has three sections
+  that fold: Basic (box, cylinder, sphere, cone, torus), More (wedge, pyramid, tube, half sphere, polygon prism) and
+  From an outline (extrusion, revolved shape; § Sketched shapes).
 - **Move, rotate, resize.** Drag handles on the selected shape, snapped to a grid. Numbers can be typed.
 - **Solid or hole.** Every shape is one or the other. Grouping shapes joins the solids and cuts the
   holes out of them.
@@ -89,8 +91,14 @@ question are given the window `syslui-sdl` opened (`window()`), so they belong t
 ## Sketched shapes
 
 The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of the document like any other
-(`Operation.Sketch`, `document/sketch.sysl`), saved in its file. There is no way to draw one in the window yet: one comes
-from a file.
+(`Operation.Sketch`, `document/sketch.sysl`), saved in its file.
+
+**In the window**, the library's From an outline section adds one from a ready-made outline: Extrusion an L-shaped
+bracket, Revolved shape a vase. The panel then changes it: an extrusion's Height in millimetres and Top size in percent
+(100 is straight, 0 a point), a revolved shape's Turn in degrees, and for both the Outline as text, to edit or to paste
+over with a path from a drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it
+was and says why. Height is as seen: a shape stretched by its size shows and takes the stretched height, so it always
+agrees with the size. An outline cannot be drawn with the mouse.
 
 **An outline is one or more closed loops in millimetres, x right and y up**, made of straight lines, circular arcs and
 cubic curves. A loop inside another is an opening (the even-odd rule), so which way a loop winds does not matter. It

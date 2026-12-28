@@ -5,7 +5,8 @@ import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.cube.view_cube
 import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
-import sh.sysl.tekton.document.{Document, Edge, MAX_WALL, MIN_WALL, Node, PRIMITIVES, Pattern, Primitive, Transform, making_name, new_document, primitive_key, primitive_name}
+import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, making_key,
+                                making_name, new_document, primitive_key, primitive_name}
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answer, save_answer, save_file}
 import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Stroke, drag_body, drag_grip, layout}
@@ -13,6 +14,7 @@ import sh.sysl.tekton.measure.{Mark, Measures, measures}
 import sh.sysl.tekton.picking.{box_pick, pick, pick_hit}
 import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
+import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.glyphs.*
 import sh.sysl.tekton.renderer.{Renderer, new_renderer}
 import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJECTS_HEIGHT, MIN_INSPECTOR_WIDTH, MIN_LIBRARY_WIDTH,
@@ -101,9 +103,16 @@ const TILE_GLYPH: int = 28
 const TOOL_GLYPH: int = 18
 const ROW_GLYPH: int = 16
 
-// The library's two sections: what each is called, and its shapes in the order shown.
+// The shapes of the library's Basic and More sections, in the order shown.
 val BASIC_SHAPES = [Primitive.Box, Primitive.Cylinder, Primitive.Sphere, Primitive.Cone, Primitive.Torus]
 val MORE_SHAPES = [Primitive.Wedge, Primitive.Pyramid, Primitive.Tube, Primitive.HalfSphere, Primitive.PolygonPrism]
+
+// What the library's From an outline section adds: an L-shaped bracket 30 by 20 mm with rounded corners, pulled
+// straight up, and half the silhouette of a vase 40 mm across and 40 mm high, turned all the way round.
+const BRACKET: string = "M -13 -10 L 13 -10 A 2 2 0 0 1 15 -8 L 15 -4 A 2 2 0 0 1 13 -2 L -4 -2 A 3 3 0 0 0 -7 1 " +
+                        "L -7 8 A 2 2 0 0 1 -9 10 L -13 10 A 2 2 0 0 1 -15 8 L -15 -8 A 2 2 0 0 1 -13 -10 Z"
+const VASE: string = "M 0 0 L 12 0 C 17 3 20 8 20 14 C 20 22 9 24 9 31 C 9 35 11 38 13 40 L 0 40 Z"
+val OUTLINE_SHAPES = [(BRACKET, Making.Extrude(10.0, 1.0)), (VASE, Making.Revolve(FULL_TURN))]
 
 // What the status line says while nothing is wrong.
 val HINTS = ["Drag a shape to move it", "Drag empty space to orbit", "Right-drag to pan, wheel to zoom",
@@ -174,7 +183,7 @@ enum Gesture
     Edit(drag: Drag)
     Box(x: real, y: real)
 
-// Which of the selection's numbers a field shows.
+// Which of the selection's numbers a field shows, or the text of its outline.
 enum Quantity
     Position
     Size
@@ -185,6 +194,10 @@ enum Quantity
     Sides
     TubeWall
     Wall
+    SketchHeight
+    SketchTop
+    SketchAngle
+    Outline
 
 // A click selected or cleared the selection, or the palette added a shape. What a document's panel
 // shows follows this.
@@ -206,6 +219,11 @@ struct Workspace
     // What the selection last put on the screen.
     overlay: &Layout
     fields: Buf[&NumberField]
+
+    // The outline last written out for its field, and its text: an outline may have thousands of edges, and the field
+    // is painted every frame.
+    written_outline: Option[&Profile]
+    outline_text: string
 
     // What is wrong with the number last typed or the command last asked for, or nothing.
     problem: &Signal[string]
@@ -310,9 +328,12 @@ struct Workspace
     scheme: Scheme
     system: &Fn() -> Appearance
 
-    // Which of the library's sections are open, and how far the object list and the inspector are scrolled.
+    // Which of the library's sections are open, and how far the library, the object list and the inspector are
+    // scrolled.
     basic_open: &Signal[bool]
     more_open: &Signal[bool]
+    outline_open: &Signal[bool]
+    library_offset: &Signal[int]
     objects_offset: &Signal[int]
     inspector_offset: &Signal[int]
 
@@ -660,6 +681,15 @@ struct Workspace
         self.camera.frame_if_out_of_view(self.doc)
         self.problem.set("")
         self.changed()
+
+    // The command behind the library's From an outline section: this outline, made this way.
+    add_sketch(&self, outline: string, making: Making)
+        val made = read_profile(outline).and_then(profile -> self.doc.add_sketch(profile, making))
+
+        if made.is_ok() then self.camera.frame_if_out_of_view(self.doc)
+
+        self.answer(made.map(id -> ()))
+    end add_sketch
 
     // Report how a command went. A command in the middle of a drag would be undone or overtaken by the drag, so
     // nothing asks for one then.
@@ -1421,26 +1451,40 @@ struct Workspace
         false
     end show_menu
 
-    // The shape library: a section of tiles for each kind of shape, a tap on a tile adding that shape.
+    // The shape library: a section of tiles for each kind of shape, a tap on a tile adding that shape. It scrolls in a
+    // window too short for all of it.
     private library(&self) -> &View
         val body = column([section("Basic", self.basic_open, self.tiles(BASIC_SHAPES)),
-                           section("More", self.more_open, self.tiles(MORE_SHAPES)), spacer().flex()], 4)
+                           section("More", self.more_open, self.tiles(MORE_SHAPES)),
+                           section("From an outline", self.outline_open, self.outline_tiles())], 4)
 
-        body.padding(8).panel(0)
+        scroll(body.padding(8), self.library_offset).panel(0)
 
     // Three tiles to a row, each a glyph over its name.
     private tiles(&self, shapes: []const Primitive) -> &View
         var all: Buf[&View] = buf()
 
         for p in shapes
-            val face = column([icon(primitive_glyph(p).view(), TILE_GLYPH, GLYPH_VIEW),
-                               paragraph(tile_label(p), Align.Centre).text_style(TextStyle.Caption)], 4)
+            all.push(tile(primitive_glyph(p), tile_label(primitive_name(p)), () -> self.add(p),
+                          s"Add a ${to_lower(primitive_name(p))}", primitive_key(p)))
 
-            all.push(button_with(face, () -> self.add(p), Role.Primary, Variant.Soft).tooltip(s"Add a ${to_lower(primitive_name(p))}")
-                         .named(s"palette.${primitive_key(p)}").cell(8))
-
-        grid(all.view()).restyle(t -> t with { pad = 4 }).pad(top = 4, bottom = 8)
+        tile_grid(all)
     end tiles
+
+    // The two shapes made from an outline.
+    private outline_tiles(&self) -> &View
+        var all: Buf[&View] = buf()
+
+        for (outline, making) in OUTLINE_SHAPES
+            val tip = making match
+                Extrude(_, _) -> "Add an extrusion: an outline pulled straight up"
+                Revolve(_) -> "Add a revolved shape: an outline turned about its axis"
+
+            all.push(tile(making_glyph(making), tile_label(making_name(making)), () -> self.add_sketch(outline, making), tip,
+                          making_key(making)))
+
+        tile_grid(all)
+    end outline_tiles
 
     // The toolbar under the menus: undo and redo, grouping, arranging, and how a drag snaps.
     private toolbar(&self) -> &View
@@ -1576,9 +1620,7 @@ struct Workspace
             val glyph = node.operation match
                 Shape(p, _, _, _) -> primitive_glyph(p)
                 Group(_) -> group_glyph()
-                Sketch(_, _, making) -> making match
-                    Extrude(_, _) -> primitive_glyph(Primitive.PolygonPrism)
-                    Revolve(_) -> primitive_glyph(Primitive.Cylinder)
+                Sketch(_, _, making) -> making_glyph(making)
             val name = names[k]
             val chosen = self.doc.is_selected(id)
 
@@ -1620,8 +1662,8 @@ struct Workspace
     // What the status line says now.
     status(&self) -> string = if self.problem.read() != "" then self.problem.read() else join_hints()
 
-    // The nine number fields, the segments, clearance, edge radius, sides, tube wall and shell wall fields, made once,
-    // because each remembers what is being typed in it.
+    // The nine number fields, the segments, clearance, edge radius, sides, tube wall and shell wall fields, then a
+    // sketch's height, top, angle and outline, made once, because each remembers what is being typed in it.
     number_fields(&self) -> []const &NumberField
         if self.fields.len() == 0
             for q in [Quantity.Position, Quantity.Size, Quantity.Rotation]
@@ -1631,7 +1673,7 @@ struct Workspace
                     self.fields.push(new_number_field(self, q, axis, id))
 
             for q in [Quantity.Segments, Quantity.Clearance, Quantity.EdgeRadius, Quantity.Sides, Quantity.TubeWall,
-                      Quantity.Wall]
+                      Quantity.Wall, Quantity.SketchHeight, Quantity.SketchTop, Quantity.SketchAngle, Quantity.Outline]
                 self.fields.push(new_number_field(self, q, 0, FIRST_FIELD_ID + int(self.fields.len())))
 
         self.fields.view()
@@ -1700,9 +1742,24 @@ struct Workspace
                     parts.push(text(label).font_size(11.0))
                     parts.push(row([fields[i].view(), fields[i + 1].view(), fields[i + 2].view()], 3))
 
+                node.sketch match
+                    Some((_, Extrude(_, _))) ->
+                        parts.push(text("Height, mm").font_size(11.0))
+                        parts.push(row([fields[15].view().named("panel.sketch_height")], 3))
+                        parts.push(text("Top size, %").font_size(11.0))
+                        parts.push(row([fields[16].view().named("panel.sketch_top")], 3))
+                    Some((_, Revolve(_))) ->
+                        parts.push(text("Turn, degrees").font_size(11.0))
+                        parts.push(row([fields[17].view().named("panel.sketch_angle")], 3))
+                    None -> ()
+
                 if node.segments.is_some()
                     parts.push(text("Segments").font_size(11.0))
                     parts.push(row([fields[9].view().named("panel.segments")], 3))
+
+                if node.sketch.is_some()
+                    parts.push(text("Outline").font_size(11.0))
+                    parts.push(fields[18].view().named("panel.outline"))
 
                 if node.sides.is_some()
                     parts.push(text("Sides").font_size(11.0))
@@ -1746,6 +1803,27 @@ struct Workspace
     end selection_panel
 
     // What a field should show now.
+    private shown(&self, q: Quantity, axis: int) -> string =
+        if q == Quantity.Outline then self.outline_shown() else self.number(q, axis).map(v -> format_number(v)).unwrap_or("")
+
+    // The selected sketch's outline as its field shows it, written out only when it is not the outline last asked for.
+    private outline_shown(&self) -> string
+        val profile = self.doc.selected.and_then(id -> self.doc.find(id)).and_then(node -> node.sketch) match
+            Some((p, _)) -> p
+            None -> return ""
+
+        val known = self.written_outline match
+            Some(p) -> p === profile
+            None -> false
+
+        if !known
+            self.outline_text = profile.text()
+            self.written_outline = Some(profile)
+
+        self.outline_text
+    end outline_shown
+
+    // The number a field should show now, or nothing where the selection has none.
     private number(&self, q: Quantity, axis: int) -> Option[real]
         val node = self.doc.selected.and_then(id -> self.doc.find(id))?
 
@@ -1758,8 +1836,56 @@ struct Workspace
             EdgeRadius -> node.edges?.radius
             Sides -> real(node.sides?)
             TubeWall -> node.tube_wall?
-            Wall -> node.shell.wall)
+            Wall -> node.shell.wall
+            SketchHeight ->
+                node.sketch? match
+                    (_, Extrude(height, _)) -> height * node.transform.scale.z
+                    _ -> return None
+            SketchTop ->
+                node.sketch? match
+                    (_, Extrude(_, top)) -> top * 100.0
+                    _ -> return None
+            SketchAngle ->
+                node.sketch? match
+                    (_, Revolve(angle)) -> angle
+                    _ -> return None
+            Outline -> return None)
     end number
+
+    // The command behind what was typed into a field.
+    private send(&self, q: Quantity, axis: int, typed: string) -> Result[unit, string]
+        if q == Quantity.Outline then return self.put_outline(typed)
+
+        parse_real(typed) match
+            Ok(v) -> self.put(q, axis, v)
+            Err(_) -> if typed == "" then Err("A number is needed here") else Err(s"\"${typed}\" is not a number")
+    end send
+
+    // The command behind an outline typed or pasted into its field.
+    private put_outline(&self, typed: string) -> Result[unit, string]
+        val id = self.doc.selected.ok_or("nothing selected")?
+        val profile = read_profile(typed).map_err(why -> s"Outline: ${why}")?
+
+        self.doc.set_outline(id, profile)?
+        self.changed()
+        Ok(())
+    end put_outline
+
+    // An extrusion's height and top as its fields give them. **A height is in millimetres as seen**, the outline's own
+    // times the node's stretch, so it agrees with the size above it, and one out of range is refused in the same
+    // millimetres.
+    private put_extrude(&self, id: int, node: &Node, height: Option[real], top: Option[real]) -> Result[unit, string]
+        val (own, now) = node.sketch match
+            Some((_, Extrude(h, t))) -> (h, t)
+            _ -> return Err("Only an extrusion has a height and a top")
+        val stretch = node.transform.scale.z
+        val wanted = height.map(h -> h / stretch).unwrap_or(own)
+
+        if stretch != 1.0 && !(wanted >= MIN_HEIGHT && wanted <= MAX_HEIGHT)
+            return Err(s"The height must be from ${format_number(MIN_HEIGHT * stretch)} to ${format_number(MAX_HEIGHT * stretch)} mm")
+
+        self.doc.set_making(id, Making.Extrude(wanted, top.unwrap_or(now)))
+    end put_extrude
 
     // The command behind a number typed into a field.
     private put(&self, q: Quantity, axis: int, value: real) -> Result[unit, string]
@@ -1784,6 +1910,10 @@ struct Workspace
             Clearance -> self.doc.set_clearance(id, value)
             EdgeRadius -> self.doc.set_edge_radius(id, value)
             Wall -> self.doc.set_wall(id, value)
+            SketchHeight -> self.put_extrude(id, node, Some(value), None)
+            SketchTop -> self.put_extrude(id, node, None, Some(value / 100.0))
+            SketchAngle -> self.doc.set_making(id, Making.Revolve(value))
+            Outline -> Err("An outline is not a number")
             Rotation ->
                 if !value.is_finite()
                     Err("Rotation must be a number of degrees")
@@ -1822,10 +1952,10 @@ format_number(v: real) -> string
     if shown == "-0" then "0" else shown
 end format_number
 
-// One of the selection's numbers, in a text field.
+// One of the selection's numbers, or its outline, in a text field.
 //
 // **Typing changes nothing until it is finished with**: enter, or the field's `on_blur`, sends it to
-// the document. A value the document refuses, or text that is no number, keeps the old value, marks the field
+// the document. A value the document refuses, or text that cannot be read, keeps the old value, marks the field
 // and says why. Escape puts the old text back. A field nobody is typing in follows the document.
 struct NumberField
     owner: &Workspace
@@ -1853,9 +1983,7 @@ struct NumberField
         self.wrong = false
         self.text.set(self.shown())
 
-    private shown(&self) -> string = self.owner.number(self.quantity, self.axis) match
-        Some(v) -> format_number(v)
-        None -> ""
+    private shown(&self) -> string = self.owner.shown(self.quantity, self.axis)
 
     // The text says what is already there, so there is nothing to send. Otherwise, send it.
     private accept(&self, shown: string)
@@ -1865,11 +1993,7 @@ struct NumberField
             self.wrong = false
             return
 
-        val answer = parse_real(typed) match
-            Ok(v) -> self.owner.put(self.quantity, self.axis, v)
-            Err(_) -> if typed == "" then Err("A number is needed here") else Err(s"\"${typed}\" is not a number")
-
-        answer match
+        self.owner.send(self.quantity, self.axis, typed) match
             Ok(_) ->
                 self.wrong = false
                 self.owner.problem.set("")
@@ -1903,7 +2027,7 @@ impl View for NumberField
                     self.accept(shown)
 
                     if !self.wrong then self.typed = false
-                    if !self.wrong then self.text.set(format_number(self.owner.number(self.quantity, self.axis).unwrap_or(0.0)))
+                    if !self.wrong then self.text.set(self.shown())
 
                 if p.key == Key.Escape
                     self.wrong = false
@@ -1912,11 +2036,7 @@ impl View for NumberField
                     self.text.set(shown)
                     c.take_focus(NOBODY)
         else
-            val now = self.owner.number(self.quantity, self.axis) match
-                Some(v) -> format_number(v)
-                None -> ""
-
-            if !self.typed && self.text.read() != now then self.text.set(now)
+            if !self.typed && self.text.read() != shown then self.text.set(shown)
 
             if !self.typed then self.wrong = false
 
@@ -2013,11 +2133,21 @@ private wrapped(s: string, room: usize) -> string
     out
 end wrapped
 
+// One of the library's tiles: a glyph over a name, and what a tap adds.
+private tile(glyph: Buf[Path], label: string, tap: &Fn() -> unit, tip: string, key: string) -> &View
+    val face = column([icon(glyph.view(), TILE_GLYPH, GLYPH_VIEW),
+                       paragraph(label, Align.Centre).text_style(TextStyle.Caption)], 4)
+
+    button_with(face, tap, Role.Primary, Variant.Soft).tooltip(tip).named(s"palette.${key}").cell(8)
+
+// A section's tiles, three to a row.
+private tile_grid(all: Buf[&View]) -> &View = grid(all.view()).restyle(t -> t with { pad = 4 }).pad(top = 4, bottom = 8)
+
 // What a shape's tile says, a word to a line, so a two-word name stands as two short lines rather than being cut.
-tile_label(p: Primitive) -> string
+tile_label(name: string) -> string
     var out = ""
 
-    for word in split(primitive_name(p), " ")
+    for word in split(name, " ")
         if out != "" then out += "\n"
 
         out += word
@@ -2184,7 +2314,7 @@ end box_strokes
 
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
-              layout(new_document(), new_camera(), 0.0, 0.0), buf(), signal(""), buf(), None, false, signal(NO_MENU), false,
+              layout(new_document(), new_camera(), 0.0, 0.0), buf(), None, "", signal(""), buf(), None, false, signal(NO_MENU), false,
               () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),
               signal(false),
@@ -2199,6 +2329,6 @@ new_workspace() -> &Workspace =
               signal(default_settings().library_width), signal(default_settings().inspector_width),
               signal(default_settings().objects_height), "", default_settings(), 0.0, default_settings().scheme,
               () -> appearance(),
-              signal(true), signal(true), signal(0), signal(0),
+              signal(true), signal(true), signal(true), signal(0), signal(0), signal(0),
               signal(false), signal(false), signal(false), signal(false),
               no_modifiers(), false)
