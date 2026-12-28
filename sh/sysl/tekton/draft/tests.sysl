@@ -1,0 +1,1001 @@
+module sh.sysl.tekton.draft
+@tests
+
+import sh.sysl.tekton.profile.{Edge, Loop, MAX_REACH, circle, edge_bounds, flattened, read_profile}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+
+// The rules of drawing an outline, each against numbers worked out by hand.
+
+private const SQUARE: string = "M 0 0 L 20 0 L 20 20 L 0 20 Z"
+
+// A quarter of a disc: its arc is edge 1, about the origin.
+private const QUARTER: string = "M 0 0 L 10 0 A 10 10 0 0 1 0 10 Z"
+
+// Two curves that meet smoothly at corner 1, their handles there 5 and 4 long.
+private const HILL: string = "M 0 0 C 0 5 5 10 10 10 C 14 10 20 5 20 0 Z"
+
+// An arc over a box, from left to right, so clockwise.
+private const ARCH: string = "M 0 0 A 10 10 0 0 0 20 0 L 20 -30 L 0 -30 Z"
+
+private at(x: real, y: real) -> Vec2 = Vec2(x, y)
+
+private near(a: real, b: real, within: real = 0.000001) -> bool = (a - b).abs() <= within
+
+private near_point(a: Vec2, b: Vec2, within: real = 0.000001) -> bool = (a - b).length() <= within
+
+private drafted(text: string, axis: bool = false) -> &Draft = draft_of(read_profile(text).unwrap(), axis)
+
+private said(d: &Draft) -> string =
+    d.profile() match
+        Ok(p) -> p.text()
+        Err(e) -> e
+
+private edge(d: &Draft, l: usize, e: usize) -> Edge = d.loops()[l].edges[e]
+
+private is_at(d: &Draft, part: Part, p: Vec2, what: string)
+    d.position(part) match
+        Some(q) -> assert(near_point(q, p), s"${what}: at ${q}, not ${p}")
+        None -> assert(false, s"${what}: not there")
+
+private arc_is(e: Edge, r: real, big: bool, turns_ccw: bool, what: string)
+    e match
+        Arc(_, radius, large, ccw) ->
+            assert(near(radius, r), s"${what}: radius ${radius}, not ${r}")
+            assert_eq(large, big, s"${what}: large")
+            assert_eq(ccw, turns_ccw, s"${what}: ccw")
+        else assert(false, s"${what}: not an arc")
+
+private is_line(e: Edge) -> bool = e is Line(_)
+
+private area(d: &Draft) -> real
+    var sum = 0.0
+
+    for points in d.profile().unwrap().polygons(512).view()
+        for i in 0..<points.len() do sum += points[i].cross(points[(i + 1) % points.len()])
+
+    sum * 0.5
+
+@test
+a_profile_comes_back_as_it_was()
+    val texts = [SQUARE, QUARTER, HILL, ARCH,
+        "M 0 0 L 40 0 L 40 40 L 0 40 Z M 10 10 L 30 10 L 20 30 Z",
+        "M 0.1 0.2 C 1.1 7.3 9.7 8.9 10.3 0.7 A 7.77 7.77 0 1 0 3.3 -2.9 Z",
+        "M 0 0 C 10 10 -10 10 0 0 Z"]
+
+    for text in texts
+        val p = read_profile(text).unwrap()
+
+        assert(draft_of(p).profile().unwrap() == p, text)
+        assert_eq(said(drafted(text)), text)
+
+    val round = circle(at(3.3, 4.7), 1.9).unwrap()
+
+    assert(draft_of(round).profile().unwrap() == round, "a circle")
+end a_profile_comes_back_as_it_was
+
+@test
+an_unfinished_outline_says_why()
+    val d = empty_draft()
+
+    assert_eq(said(d), "nothing is drawn yet")
+    assert(d.add_point(at(0.0, 0.0)), "begun")
+    assert_eq(said(d), "the loop being drawn is not closed yet")
+
+    val flat = drafted("M 0 0 L 20 0 L 10 10 Z")
+
+    assert(flat.move(Part.Corner(0, 2), at(10.0, 0.0)), "flattened")
+    assert_eq(said(flat), "this loop encloses no area")
+end an_unfinished_outline_says_why
+
+// ---- moving
+
+@test
+a_moved_corner_takes_its_edges_with_it()
+    val d = drafted(SQUARE)
+
+    assert(d.move(Part.Corner(0, 2), at(30.0, 25.0)), "moved")
+    assert_eq(said(d), "M 0 0 L 20 0 L 30 25 L 0 20 Z")
+    assert(d.move(Part.Corner(0, 0), at(-5.0, -5.0)), "the start moved")
+    assert_eq(said(d), "M -5 -5 L 20 0 L 30 25 L 0 20 Z")
+
+    val c = drafted("M 0 0 C 0 10 20 10 20 0 L 20 -10 L 0 -10 Z")
+
+    c.move(Part.Corner(0, 1), at(25.0, 5.0))
+    assert_eq(said(c), "M 0 0 C 0 10 25 15 25 5 L 20 -10 L 0 -10 Z", "the handle at that corner goes along")
+    c.move(Part.Corner(0, 0), at(-2.0, 1.0))
+    assert_eq(said(c), "M -2 1 C -2 11 25 15 25 5 L 20 -10 L 0 -10 Z", "and at the start")
+end a_moved_corner_takes_its_edges_with_it
+
+@test
+an_arc_keeps_its_look_when_a_corner_moves()
+    val d = drafted(QUARTER)
+
+    d.move(Part.Corner(0, 1), at(20.0, -10.0))
+    arc_is(edge(d, 0, 1), 20.0, false, true, "twice as long, twice the radius")
+    assert(near(d.length(Part.Side(0, 1)).unwrap(), 10.0 * real.pi()), "still a quarter turn")
+
+    val large = drafted("M 10 0 A 10 10 0 1 1 0 -10 Z")
+
+    large.move(Part.Corner(0, 1), at(7.0, -4.0))
+    arc_is(edge(large, 0, 0), 10.0 * 5.0 / 200.0.sqrt(), true, true, "three quarters of a turn")
+    assert(near(large.length(Part.Side(0, 0)).unwrap() / large.radius(Part.Side(0, 0)).unwrap(), 1.5 * real.pi()), "still")
+end an_arc_keeps_its_look_when_a_corner_moves
+
+@test
+an_arc_comes_through_a_drag_over_its_other_end()
+    val d = drafted(QUARTER)
+
+    assert(d.begin_drag(Part.Corner(0, 1), at(10.0, 0.0)), "held")
+    d.drag_to(at(0.0, 10.0))
+    assert(is_line(edge(d, 0, 1)), "no length, so no arc")
+    d.drag_to(at(10.0, 0.0))
+    assert_eq(said(d), QUARTER, "and back")
+    assert(!d.end_drag(), "ending where it began is no step")
+    assert(!d.can_undo, "nothing to undo")
+end an_arc_comes_through_a_drag_over_its_other_end
+
+@test
+smooth_handles_stay_in_line()
+    val d = drafted(HILL)
+
+    assert(d.is_smooth(Part.Corner(0, 1)), "smooth")
+    assert(d.move(Part.Handle(0, 0, true), at(7.0, 6.0)), "moved")
+    is_at(d, Part.Handle(0, 1, false), at(12.4, 13.2), "the other keeps its 4 mm")
+    assert(d.move(Part.Handle(0, 1, false), at(10.0, 20.0)), "the other one moved")
+    is_at(d, Part.Handle(0, 0, true), at(10.0, 5.0), "this one keeps its 5 mm")
+
+    val sharp = drafted("M 0 0 C 0 5 5 10 10 10 C 14 12 20 5 20 0 Z")
+
+    assert(!sharp.is_smooth(Part.Corner(0, 1)), "bent")
+    sharp.move(Part.Handle(0, 0, true), at(7.0, 6.0))
+    is_at(sharp, Part.Handle(0, 1, false), at(14.0, 12.0), "a handle not in line stays")
+end smooth_handles_stay_in_line
+
+@test
+a_handle_is_smooth_by_how_the_drag_began()
+    val d = drafted(HILL)
+
+    d.begin_drag(Part.Handle(0, 0, true), at(5.0, 10.0))
+    d.drag_to(at(10.0, 10.0))
+    is_at(d, Part.Handle(0, 1, false), at(14.0, 10.0), "with no direction the other stays")
+    d.drag_to(at(7.0, 6.0))
+    is_at(d, Part.Handle(0, 1, false), at(12.4, 13.2), "in line again")
+    assert(d.end_drag(), "one step")
+end a_handle_is_smooth_by_how_the_drag_began
+
+@test
+an_arc_goes_through_its_middle_from_every_side()
+    val cases = [(at(10.0, 5.0), 12.5, false, false), (at(10.0, 20.0), 12.5, true, false),
+        (at(10.0, -5.0), 12.5, false, true), (at(10.0, -20.0), 12.5, true, true),
+        (at(16.0, 8.0), 10.0, false, false), (at(4.0, -8.0), 10.0, false, true)]
+
+    for (p, r, large, ccw) in cases
+        val d = drafted(ARCH)
+
+        d.move(Part.Middle(0, 0), p)
+
+        edge(d, 0, 0) match
+            Arc(_, radius, is_large, is_ccw) ->
+                assert(near(radius, r), s"${p}: radius ${radius}")
+                assert_eq(is_ccw, ccw, s"${p}: ccw")
+                assert(r == 10.0 || is_large == large, s"${p}: large")
+            else assert(false, s"${p}: not an arc")
+
+        assert(d.hit(p, 0.000001, Part.Nothing).part == Part.Side(0, 0), s"${p}: the arc runs through it")
+
+        // The same arc from its other end.
+        val back = drafted("M 20 0 A 10 10 0 0 1 0 0 L 0 -30 L 20 -30 Z")
+
+        back.move(Part.Middle(0, 0), p)
+        assert(back.hit(p, 0.000001, Part.Nothing).part == Part.Side(0, 0), s"${p}: and the other way")
+        assert(edge(back, 0, 0) is Arc(_, _, _, c) && c != ccw, s"${p}: turning the other way")
+    end for
+end an_arc_goes_through_its_middle_from_every_side
+
+@test
+an_arc_all_but_straight_is_a_line()
+    for p in [at(10.0, 0.005), at(10.0, 0.0), at(40.0, 0.0), at(-3.0, 0.0), at(0.0, 0.0)]
+        val d = drafted(ARCH)
+
+        assert(d.move(Part.Middle(0, 0), p), s"${p}: moved")
+        assert(is_line(edge(d, 0, 0)), s"${p}: a line")
+
+    val d = drafted(ARCH)
+
+    d.begin_drag(Part.Middle(0, 0), at(10.0, 10.0))
+    d.drag_to(at(10.0, 0.0))
+    d.drag_to(at(10.0, 0.02))
+    arc_is(edge(d, 0, 0), 100.0004 / 0.04, false, false, "an arc again in the same drag")
+end an_arc_all_but_straight_is_a_line
+
+@test
+a_loop_moves_whole_and_stops_at_the_edge()
+    val d = drafted("M 0 0 C 0 5 5 10 10 10 A 10 10 0 0 0 20 0 Z M 40 0 L 50 0 L 50 10 Z")
+
+    d.begin_drag(Part.Whole(0), at(3.0, 3.0))
+    d.drag_to(at(4.0, 5.0))
+    d.end_drag()
+    assert_eq(said(d), "M 1 2 C 1 7 6 12 11 12 A 10 10 0 0 0 21 2 Z M 40 0 L 50 0 L 50 10 Z")
+
+    val far = drafted(SQUARE)
+
+    far.move(Part.Whole(0), at(99999.0, -99999.0))
+    assert_eq(said(far), "M 9980 -10000 L 10000 -10000 L 10000 -9980 L 9980 -9980 Z", "its shape is kept")
+end a_loop_moves_whole_and_stops_at_the_edge
+
+// ---- corners
+
+// Every point of what the outline was is still on it.
+private still_runs_through(d: &Draft, before: string, what: string)
+    for loop_ in read_profile(before).unwrap().loops.view()
+        for p in flattened(loop_, 100).view()
+            assert(d.hit(p, 0.000001, Part.Nothing).part != Part.Nothing, s"${what}: ${p} is off it")
+
+@test
+a_corner_put_in_a_line_splits_it()
+    val d = drafted(SQUARE)
+
+    assert(d.insert_corner(Part.Side(0, 0), at(8.0, 3.0)), "put in")
+    assert_eq(said(d), "M 0 0 L 8 0 L 20 0 L 20 20 L 0 20 Z")
+    assert(d.selection == Part.Corner(0, 1), "selected")
+    assert(d.insert_corner(Part.Side(0, 4), at(0.0, 10.0)), "in the closing edge")
+    assert_eq(said(d), "M 0 0 L 8 0 L 20 0 L 20 20 L 0 20 L 0 10 Z")
+    assert(d.selection == Part.Corner(0, 5), "selected")
+    assert(!d.insert_corner(Part.Side(0, 0), at(-9.0, 0.0)), "not on a corner that is there")
+end a_corner_put_in_a_line_splits_it
+
+@test
+a_corner_put_in_an_arc_keeps_the_circle_and_taking_it_out_restores_it()
+    val large = "M 10 0 A 10 10 0 1 1 0 -10 Z"
+
+    for (text, e, p) in [(QUARTER, 1usize, at(6.0, 8.0)), (QUARTER, 1, at(9.0, 9.0)), (large, 0, at(-1.0, 0.0)),
+                         (large, 0, at(0.0, -12.0)), (large, 0, at(6.0, 8.0)), (large, 0, at(-6.0, -8.0))]
+        val d = drafted(text)
+        val length = d.length(Part.Side(0, e)).unwrap()
+        val before = area(d)
+
+        if !d.insert_corner(Part.Side(0, e), p)
+            assert(p == at(0.0, -12.0), s"${p}: put in")
+            continue
+
+        still_runs_through(d, text, s"${text} at ${p}")
+        assert(near(d.radius(Part.Side(0, e)).unwrap(), 10.0) && near(d.radius(Part.Side(0, e + 1)).unwrap(), 10.0), "one radius")
+        assert(near(d.length(Part.Side(0, e)).unwrap() + d.length(Part.Side(0, e + 1)).unwrap(), length), "one length")
+        assert(near(area(d), before, 0.01), s"area ${area(d)}, not ${before}")
+        assert(d.delete(d.selection), "taken out")
+        assert_eq(said(d), text, "restored")
+        assert(d.selection == Part.Side(0, e), "the arc is selected")
+    end for
+end a_corner_put_in_an_arc_keeps_the_circle_and_taking_it_out_restores_it
+
+@test
+a_corner_put_in_a_curve_does_not_change_it()
+    val text = "M 0 0 C 0 30 24 12 20 0 Z"
+    val d = drafted(text)
+    val before = area(d)
+
+    // At a quarter of the way: 27 parts of the start, 27, 9 and 1 of the others, of 64.
+    val p = at((9.0 * 24.0 + 20.0) / 64.0, (27.0 * 30.0 + 9.0 * 12.0) / 64.0)
+
+    assert(d.insert_corner(Part.Side(0, 0), p), "put in")
+    is_at(d, Part.Corner(0, 1), p, "where it was asked for")
+    is_at(d, Part.Handle(0, 0, false), at(0.0, 7.5), "the first handle, a quarter along")
+    is_at(d, Part.Handle(0, 1, true), at(23.0, 9.0), "the last, three quarters along")
+    assert(d.is_smooth(Part.Corner(0, 1)), "it runs on")
+    still_runs_through(d, text, "the curve")
+    assert(near(area(d), before, 0.01), "the area")
+end a_corner_put_in_a_curve_does_not_change_it
+
+@test
+a_corner_taken_out_joins_its_edges()
+    val d = drafted(SQUARE)
+
+    assert(d.delete(Part.Corner(0, 2)), "taken out")
+    assert_eq(said(d), "M 0 0 L 20 0 L 0 20 Z")
+    assert(d.selection == Part.Side(0, 1), "the edge left there")
+
+    val first = drafted(SQUARE)
+
+    first.delete(Part.Corner(0, 0))
+    assert_eq(said(first), "M 20 0 L 20 20 L 0 20 Z")
+    assert(first.selection == Part.Side(0, 2), "the edge left there")
+
+    val curves = drafted("M 0 0 C 0 5 5 10 10 10 C 14 10 20 5 20 0 L 10 -5 Z")
+
+    curves.delete(Part.Corner(0, 1))
+    assert_eq(said(curves), "M 0 0 C 0 5 20 5 20 0 L 10 -5 Z", "one curve with the outer handles")
+
+    val mixed = drafted("M 0 0 L 10 0 A 10 10 0 0 1 0 10 A 7 7 0 0 1 -5 5 Z")
+
+    mixed.delete(Part.Corner(0, 2))
+    assert_eq(said(mixed), "M 0 0 L 10 0 L -5 5 Z", "arcs of two circles make a line")
+end a_corner_taken_out_joins_its_edges
+
+@test
+deleting_goes_down_to_nothing()
+    val d = drafted("M 0 0 L 20 0 L 20 20 L 0 20 Z M 40 0 L 50 0 L 50 10 Z")
+
+    assert(d.delete(Part.Corner(0, 1)), "a triangle")
+    assert(d.delete(Part.Corner(0, 1)), "two lines enclose nothing")
+    assert_eq(said(d), "M 40 0 L 50 0 L 50 10 Z", "so the loop goes")
+    assert(d.selection == Part.Nothing, "nothing is selected")
+    assert(d.delete(Part.Whole(0)), "the other loop")
+    assert_eq(said(d), "nothing is drawn yet")
+    assert(!d.delete(Part.Whole(0)), "there is none")
+
+    for _ in 0..<3 do assert(d.undo(), "undone")
+
+    assert_eq(said(d), "M 0 0 L 20 0 L 20 20 L 0 20 Z M 40 0 L 50 0 L 50 10 Z")
+
+    val round = empty_draft()
+
+    round.add_circle(at(0.0, 0.0), 5.0)
+    round.delete(Part.Corner(0, 0))
+    assert_eq(said(round), "nothing is drawn yet", "one edge is no loop")
+
+    val drop = drafted("M 0 0 C 10 10 -10 10 0 0 Z")
+
+    drop.delete(Part.Corner(0, 0))
+    assert_eq(said(drop), "nothing is drawn yet", "nor is none")
+end deleting_goes_down_to_nothing
+
+@test
+a_corner_is_made_smooth_and_sharp_again()
+    val d = drafted(SQUARE)
+    val k = 20.0 / 3.0 / 2.0.sqrt()
+
+    assert(d.make_smooth(Part.Corner(0, 1)), "smooth")
+    is_at(d, Part.Handle(0, 0, true), at(20.0 - k, -k), "back along the bottom")
+    is_at(d, Part.Handle(0, 1, false), at(20.0 + k, k), "up the side")
+    is_at(d, Part.Handle(0, 0, false), at(20.0 / 3.0, 0.0), "the far one is at its third")
+    assert(d.is_smooth(Part.Corner(0, 1)), "in line")
+    assert(!d.make_smooth(Part.Corner(0, 1)), "it is already")
+    assert(d.make_sharp(Part.Corner(0, 1)), "sharp")
+    assert_eq(said(d), SQUARE, "as it was")
+    assert(!d.make_sharp(Part.Corner(0, 1)), "it is already")
+end a_corner_is_made_smooth_and_sharp_again
+
+// ---- edges
+
+@test
+an_edge_changes_its_kind()
+    val d = drafted("M 0 0 L 30 0 L 30 30 L 0 30 Z")
+
+    assert(d.make_curve(Part.Side(0, 0)), "a curve")
+    is_at(d, Part.Handle(0, 0, false), at(10.0, 0.0), "a third")
+    is_at(d, Part.Handle(0, 0, true), at(20.0, 0.0), "two thirds")
+    assert(d.make_line(Part.Side(0, 0)), "a line")
+    assert(!d.make_line(Part.Side(0, 0)), "it is one")
+    assert_eq(said(d), "M 0 0 L 30 0 L 30 30 L 0 30 Z")
+    assert(d.make_arc(Part.Side(0, 0)), "an arc")
+    arc_is(edge(d, 0, 0), 30.0, false, true, "a sixth of a turn")
+    assert(near(d.profile().unwrap().bounds().min.y, -30.0 * (1.0 - 0.75.sqrt())), "outward")
+
+    val clockwise = drafted("M 0 0 L 0 30 L 30 30 L 30 0 Z")
+
+    clockwise.make_arc(Part.Side(0, 3))
+    arc_is(edge(clockwise, 0, 3), 30.0, false, false, "outward the other way round")
+
+    val quarter = drafted(QUARTER)
+    val k = 10.0 * 4.0 / 3.0 * (real.pi() / 8.0).tan()
+
+    quarter.make_curve(Part.Side(0, 1))
+    is_at(quarter, Part.Handle(0, 1, false), at(10.0, k), "along the arc")
+    is_at(quarter, Part.Handle(0, 1, true), at(k, 10.0), "and back")
+
+    for p in flattened(read_profile(QUARTER).unwrap().loops[0]).view()
+        assert(quarter.hit(p, 0.003, Part.Nothing).part != Part.Nothing, "within 0.03 percent")
+end an_edge_changes_its_kind
+
+@test
+typed_lengths_and_places()
+    val d = drafted(SQUARE)
+
+    assert(d.set_length(Part.Side(0, 1), 5.0), "shorter")
+    assert_eq(said(d), "M 0 0 L 20 0 L 20 5 L 0 20 Z")
+    assert(d.set_length(Part.Side(0, 3), 5.0), "the closing edge")
+    assert_eq(said(d), "M 0 15 L 20 0 L 20 5 L 0 20 Z")
+    assert(d.set_x(Part.Corner(0, 1), 25.0) && d.set_y(Part.Corner(0, 1), -1.0), "a corner")
+    assert_eq(said(d), "M 0 15 L 25 -1 L 20 5 L 0 20 Z")
+
+    val slanted = drafted("M 0 0 L 3 4 L -10 10 Z")
+
+    slanted.set_length(Part.Side(0, 0), 1000000.0)
+    is_at(slanted, Part.Corner(0, 1), at(7500.0, 10000.0), "it stops at the edge, in its own direction")
+
+    for bad in [0.0, -1.0, 0.0 / 0.0] do assert(!d.set_length(Part.Side(0, 1), bad), s"${bad} is no length")
+
+    assert(!drafted(QUARTER).set_length(Part.Side(0, 1), 5.0), "an arc has no length to set")
+end typed_lengths_and_places
+
+@test
+typed_radii()
+    val d = drafted(QUARTER)
+
+    assert(d.set_radius(Part.Side(0, 1), 20.0), "wider")
+    assert_eq(said(d), "M 0 0 L 10 0 A 20 20 0 0 1 0 10 Z")
+    assert(d.set_radius(Part.Side(0, 1), 1.0), "too small")
+    arc_is(edge(d, 0, 1), 50.0.sqrt(), false, true, "half the way between its ends")
+    assert(!d.set_radius(Part.Side(0, 0), 5.0), "a line has none")
+    assert(!d.set_radius(Part.Whole(0), 5.0), "nor has this loop")
+
+    val round = empty_draft()
+
+    assert(round.add_circle(at(5.0, 6.0), 3.0), "a circle")
+    assert_eq(round.radius(Part.Whole(0)), Some(3.0))
+    assert(round.set_radius(Part.Whole(0), 4.0), "set")
+    is_at(round, Part.Corner(0, 0), at(9.0, 6.0), "right")
+    is_at(round, Part.Corner(0, 1), at(1.0, 6.0), "left")
+    round.insert_corner(Part.Side(0, 0), at(5.0, 10.0))
+    round.set_radius(Part.Whole(0), 8.0)
+    is_at(round, Part.Corner(0, 1), at(5.0, 14.0), "whatever its corners")
+end typed_radii
+
+@test
+whole_loops_are_added()
+    val d = empty_draft()
+
+    assert(d.add_rectangle(at(20.0, 0.0), at(0.0, 10.0)), "a rectangle")
+    assert_eq(said(d), "M 0 0 L 20 0 L 20 10 L 0 10 Z")
+    assert(d.selection == Part.Whole(0), "selected")
+    assert(d.add_circle(at(10.0, 5.0), 2.0), "a circle")
+    assert_eq(said(d), "M 0 0 L 20 0 L 20 10 L 0 10 Z M 12 5 A 2 2 0 0 1 8 5 A 2 2 0 0 1 12 5 Z")
+    assert(d.selection == Part.Whole(1), "selected")
+    assert(!d.add_rectangle(at(3.0, 0.0), at(3.0, 10.0)), "no width")
+    assert(!d.add_circle(at(3.0, 0.0), 0.0), "no radius")
+end whole_loops_are_added
+
+// ---- drawing point by point
+
+@test
+a_loop_is_drawn_point_by_point()
+    val d = empty_draft()
+
+    assert(d.add_point(at(0.0, 0.0), 1.0), "begun")
+    assert(!d.add_point(at(0.5, 0.0), 1.0), "the same point")
+    assert(d.add_point(at(20.0, 0.0), 1.0), "a line")
+    assert(!d.add_point(at(0.5, 0.0), 1.0), "a line out and back encloses nothing")
+    assert(!d.close_loop(), "nor closed so")
+    assert(d.open_loop().is_some(), "and it stays open")
+    assert(d.add_point(at(20.0, 20.0), 1.0), "another")
+    assert(d.selection == Part.Corner(0, 2), "the last point is selected")
+    assert(d.add_point(at(0.5, 0.5), 1.0), "near the start")
+    assert_eq(said(d), "M 0 0 L 20 0 L 20 20 Z", "closed")
+    assert(d.selection == Part.Whole(0), "the loop is selected")
+
+    // One step for each point.
+    for _ in 0..<4 do assert(d.undo(), "undone")
+
+    assert(!d.undo(), "all of it")
+
+    for _ in 0..<3 do assert(d.redo(), "redone")
+
+    assert(d.close_loop(), "closed outright")
+    assert_eq(said(d), "M 0 0 L 20 0 L 20 20 Z")
+end a_loop_is_drawn_point_by_point
+
+@test
+a_point_added_with_a_drag_is_smooth()
+    val d = empty_draft()
+
+    d.add_point(at(0.0, 0.0))
+    assert(d.begin_point(at(20.0, 0.0), 1.0), "pressed")
+    d.drag_to(at(20.5, 0.0))
+    assert(is_line(d.open_loop().unwrap().edges[0]), "within reach it is still a corner")
+    d.drag_to(at(20.0, 7.0))
+    d.drag_to(at(20.0, 10.0))
+    assert(d.end_drag(), "one step")
+    assert(d.open_handle().unwrap() == at(20.0, 10.0), "the handle out")
+    is_at(d, Part.Handle(0, 0, true), at(20.0, -10.0), "and the one across")
+    is_at(d, Part.Handle(0, 0, false), at(20.0 / 3.0, -10.0 / 3.0), "a third of the way to it")
+    d.add_point(at(0.0, 20.0))
+    is_at(d, Part.Handle(0, 1, false), at(20.0, 10.0), "the next edge leaves along it")
+    is_at(d, Part.Handle(0, 1, true), at(20.0 / 3.0, 50.0 / 3.0), "a third of the way to it")
+    assert(d.is_smooth(Part.Corner(0, 1)), "smooth")
+
+    assert(d.drop_last(), "dropped")
+    assert(d.open_handle().unwrap() == at(20.0, 10.0), "its handle is back")
+    d.drop_last()
+    assert(d.open_handle().is_none(), "the first point had none")
+    assert(d.selection == Part.Corner(0, 0), "the first point is left")
+    d.drop_last()
+    assert_eq(said(d), "nothing is drawn yet")
+end a_point_added_with_a_drag_is_smooth
+
+@test
+a_loop_closes_smoothly_with_a_drag()
+    val d = empty_draft()
+
+    d.begin_point(at(0.0, 0.0))
+    d.drag_to(at(0.0, -5.0))
+    d.end_drag()
+    d.add_point(at(20.0, 0.0))
+    assert(d.begin_point(at(0.0, 0.0)), "on the start")
+    d.drag_to(at(-3.0, -4.0))
+    assert(d.end_drag(), "a curve back encloses something")
+    is_at(d, Part.Handle(0, 1, true), at(3.0, 4.0), "coming in")
+    is_at(d, Part.Handle(0, 0, false), at(-3.0, -4.0), "the first handle turned, 5 mm long")
+    assert(d.is_smooth(Part.Corner(0, 0)), "smooth")
+end a_loop_closes_smoothly_with_a_drag
+
+@test
+an_open_loop_can_be_edited_and_given_up()
+    val d = drafted(SQUARE)
+
+    for p in [at(40.0, 0.0), at(50.0, 0.0), at(50.0, 10.0), at(40.0, 10.0)] do d.add_point(p)
+
+    assert(d.move(Part.Corner(1, 3), at(45.0, 12.0)), "its last point")
+    assert(d.delete(Part.Corner(1, 0)), "its first")
+    assert(d.selection == Part.Corner(1, 0), "the next is first now")
+    assert_eq(d.open_loop().unwrap().edges.len(), 2)
+    assert(d.delete(Part.Corner(1, 1)), "one between")
+    assert(d.open_loop().unwrap().start == at(50.0, 0.0) && d.open_loop().unwrap().edges[0].end_point() == at(45.0, 12.0), "joined")
+    assert(d.add_rectangle(at(0.0, 30.0), at(5.0, 35.0)), "a loop beside it")
+    assert(d.selection == Part.Whole(1) && d.position(Part.Corner(2, 0)) == Some(at(50.0, 0.0)), "the open one comes after")
+    assert(d.give_up(), "given up")
+    assert_eq(said(d), s"${SQUARE} M 0 30 L 5 30 L 5 35 L 0 35 Z")
+    assert(!d.give_up() && !d.drop_last() && !d.close_loop(), "there is none")
+end an_open_loop_can_be_edited_and_given_up
+
+// ---- steps
+
+@test
+a_drag_is_one_step()
+    val d = drafted(SQUARE)
+
+    assert(d.begin_drag(Part.Corner(0, 2), at(20.0, 20.0)), "held")
+
+    for i in 0..<50 do d.drag_to(at(20.0 + real(i), 25.0))
+
+    assert(d.end_drag(), "a step")
+    assert_eq(said(d), "M 0 0 L 20 0 L 69 25 L 0 20 Z")
+    assert(d.undo(), "undone")
+    assert_eq(said(d), SQUARE, "all of it")
+    assert(!d.can_undo && d.can_redo, "in one")
+
+    d.begin_drag(Part.Corner(0, 2), at(20.0, 20.0))
+    d.drag_to(at(1.0, 1.0))
+    d.cancel_drag()
+    assert_eq(said(d), SQUARE, "cancelled")
+    assert(!d.can_undo && d.can_redo, "no step, and what was undone can still be redone")
+    assert(!d.drag_to(at(5.0, 5.0)) && !d.end_drag(), "nothing is held")
+
+    d.begin_drag(Part.Corner(0, 2), at(20.0, 20.0))
+    d.drag_to(at(30.0, 30.0))
+    assert(d.undo(), "an undo ends the drag and takes it back")
+    assert_eq(said(d), SQUARE)
+end a_drag_is_one_step
+
+@test
+every_edit_is_undone_and_redone()
+    val text = "M 0 0 L 20 0 A 10 10 0 0 1 20 20 C 15 25 5 25 0 20 C -5 15 -4 6 0 0 Z M 6 6 A 2 2 0 0 0 10 6 A 2 2 0 0 0 6 6 Z"
+    val edits: Buf[(string, &Fn(&Draft) -> bool)] = buf()
+
+    edits.push(("corner", d -> d.move(Part.Corner(0, 2), at(25.0, 22.0))))
+    edits.push(("handle", d -> d.move(Part.Handle(0, 2, true), at(4.0, 28.0))))
+    edits.push(("middle", d -> d.move(Part.Middle(0, 1), at(35.0, 12.0))))
+    edits.push(("loop", d -> d.move(Part.Whole(1), at(7.0, 7.0))))
+    edits.push(("insert", d -> d.insert_corner(Part.Side(0, 2), at(10.0, 24.0))))
+    edits.push(("delete a corner", d -> d.delete(Part.Corner(0, 3))))
+    edits.push(("delete a loop", d -> d.delete(Part.Whole(0))))
+    edits.push(("line", d -> d.make_line(Part.Side(0, 1))))
+    edits.push(("arc", d -> d.make_arc(Part.Side(0, 2))))
+    edits.push(("curve", d -> d.make_curve(Part.Side(0, 0))))
+    edits.push(("smooth", d -> d.make_smooth(Part.Corner(0, 1))))
+    edits.push(("length", d -> d.set_length(Part.Side(0, 0), 15.0)))
+    edits.push(("x", d -> d.set_x(Part.Corner(0, 1), 18.0)))
+    edits.push(("y", d -> d.set_y(Part.Corner(0, 1), 1.0)))
+    edits.push(("radius", d -> d.set_radius(Part.Side(0, 1), 14.0)))
+    edits.push(("circle's radius", d -> d.set_radius(Part.Whole(1), 1.0)))
+    edits.push(("rectangle", d -> d.add_rectangle(at(1.0, 1.0), at(3.0, 3.0))))
+    edits.push(("circle", d -> d.add_circle(at(15.0, 15.0), 1.0)))
+    edits.push(("point", d -> d.add_point(at(1.0, 1.0))))
+
+    for (name, edit) in edits.view()
+        val d = drafted(text)
+
+        d.select(Part.Side(1, 1))
+        assert(edit(d), s"${name}: changed")
+
+        val after = said(d)
+        val chosen = d.selection
+
+        assert(after != text, s"${name}: something is different")
+        assert(d.undo(), s"${name}: undone")
+        assert_eq(said(d), text, name)
+        assert(d.selection == Part.Side(1, 1), s"${name}: the selection is back")
+        assert(!d.can_undo, s"${name}: it was one step")
+        assert(d.redo(), s"${name}: redone")
+        assert_eq(said(d), after, name)
+        assert(d.selection == chosen, s"${name}: and its selection")
+    end for
+end every_edit_is_undone_and_redone
+
+@test
+history_is_bounded_and_a_new_edit_ends_what_was_undone()
+    val d = drafted(SQUARE)
+
+    for i in 1..250 do d.set_x(Part.Corner(0, 1), 20.0 + real(i))
+
+    var steps: usize = 0
+
+    while d.undo() do steps += 1
+
+    assert_eq(steps, HISTORY_STEPS)
+    is_at(d, Part.Corner(0, 1), at(70.0, 0.0), "the oldest kept")
+    d.set_x(Part.Corner(0, 1), 1.0)
+    assert(!d.can_redo, "nothing to redo")
+end history_is_bounded_and_a_new_edit_ends_what_was_undone
+
+// ---- the axis
+
+// Its left edge, edge 3, bulges 5 mm towards the axis and touches it.
+private const BARREL: string = "M 5 0 L 20 0 L 20 20 L 5 20 A 12.5 12.5 0 0 1 5 0 Z"
+
+private left_of(d: &Draft) -> real = d.profile().unwrap().bounds().min.x
+
+@test
+nothing_crosses_the_axis()
+    val d = drafted(SQUARE, true)
+
+    d.move(Part.Corner(0, 1), at(-7.0, 3.0))
+    is_at(d, Part.Corner(0, 1), at(0.0, 3.0), "a corner is held at 0")
+
+    val c = drafted("M 5 0 C 5 5 5 10 5 15 C 5 20 20 20 20 0 Z", true)
+
+    c.move(Part.Handle(0, 0, false), at(-9.0, 4.0))
+    is_at(c, Part.Handle(0, 0, false), at(0.0, 4.0), "a handle is")
+
+    // From (5, 15) towards (13, 9), so the other is 5 mm along (-4, 3) / 5, just short of the axis at x = 1.
+    c.move(Part.Handle(0, 1, false), at(13.0, 9.0))
+    is_at(c, Part.Handle(0, 0, true), at(1.0, 18.0), "with room, the one across keeps its length")
+    c.move(Part.Handle(0, 0, true), at(5.0, 5.0))
+    c.move(Part.Handle(0, 1, false), at(13.0, 9.0))
+    is_at(c, Part.Handle(0, 0, true), at(0.0, 18.75), "and is cut short at the axis, still in line")
+    assert(c.is_smooth(Part.Corner(0, 1)), "smooth")
+
+    val whole = drafted("M 5 0 L 9 0 L 9 9 Z", true)
+
+    whole.move(Part.Whole(0), at(-50.0, 2.0))
+    assert_eq(said(whole), "M 0 2 L 4 2 L 4 11 Z", "a loop stops there whole")
+
+    val barrel = drafted(BARREL, true)
+
+    assert(!barrel.move(Part.Whole(0), at(1.0, 0.0)), "by the reach of its arc")
+
+    val added = empty_draft(true)
+
+    assert(!added.add_circle(at(-3.0, 0.0), 2.0), "no room for a circle")
+    added.add_circle(at(3.0, 0.0), 5.0)
+    assert_eq(added.radius(Part.Whole(0)), Some(3.0), "or only for so much")
+    assert(!added.set_radius(Part.Whole(0), 9.0), "and no more")
+    added.add_rectangle(at(-5.0, 5.0), at(5.0, 9.0))
+    is_at(added, Part.Corner(1, 0), at(0.0, 5.0), "a rectangle")
+    added.add_point(at(-5.0, 5.0))
+    is_at(added, Part.Corner(2, 0), at(0.0, 5.0), "a point")
+end nothing_crosses_the_axis
+
+@test
+an_arc_is_held_to_where_it_touches_the_axis()
+    val by_middle = drafted(BARREL, true)
+
+    by_middle.move(Part.Middle(0, 3), at(-10.0, 15.0))
+    arc_is(edge(by_middle, 0, 3), 12.5, false, true, "bent past it")
+    assert(near(left_of(by_middle), 0.0), "it touches")
+
+    val by_radius = drafted(BARREL, true)
+
+    by_radius.set_radius(Part.Side(0, 3), 10.0)
+    arc_is(edge(by_radius, 0, 3), 12.5, false, true, "a smaller radius")
+
+    val by_corner = drafted(BARREL, true)
+
+    by_corner.move(Part.Corner(0, 0), at(5.0, -20.0))
+    arc_is(edge(by_corner, 0, 3), 42.5, false, true, "twice as long, and only 5 mm of room")
+    assert(near(left_of(by_corner), 0.0), "it touches")
+
+    val free = drafted(BARREL)
+
+    free.move(Part.Corner(0, 0), at(5.0, -20.0))
+    arc_is(edge(free, 0, 3), 25.0, false, true, "with no axis it bulges as before")
+
+    val on_axis = drafted(SQUARE, true)
+
+    assert(!on_axis.make_arc(Part.Side(0, 3)), "a line on the axis has no room to bulge")
+    assert(on_axis.make_smooth(Part.Corner(0, 0)), "a corner on the axis")
+    is_at(on_axis, Part.Handle(0, 0, false), at(0.0, -20.0 / 3.0), "has its handles along it")
+    is_at(on_axis, Part.Handle(0, 3, true), at(0.0, 20.0 / 3.0), "both ways")
+end an_arc_is_held_to_where_it_touches_the_axis
+
+@test
+what_was_left_of_the_axis_stays_until_it_is_moved()
+    val d = drafted("M -5 0 L 20 0 L 20 20 L -5 20 Z")
+
+    d.set_axis(true)
+    assert(!d.can_undo, "no step")
+    assert_eq(said(d), "M -5 0 L 20 0 L 20 20 L -5 20 Z")
+    assert(!d.insert_corner(Part.Side(0, 3), at(-5.0, 9.0)), "no new corner there")
+    d.move(Part.Whole(0), at(-6.0, 1.0))
+    is_at(d, Part.Corner(0, 0), at(0.0, 1.0), "moved further left, it is held")
+end what_was_left_of_the_axis_stays_until_it_is_moved
+
+// ---- pointing
+
+@test
+a_corner_is_hit_before_a_grip_and_a_grip_before_an_edge()
+    val d = drafted("M 0 0 C 0 1 20 10 20 0 Z")
+    val side = Part.Side(0, 0)
+
+    assert(d.hit(at(0.0, 0.9), 1.0, side) == Hit(Part.Corner(0, 0), at(0.0, 0.0)), "the corner, though the handle is nearer")
+    assert(d.hit(at(0.0, 0.9), 0.5, side) == Hit(Part.Handle(0, 0, false), at(0.0, 1.0)), "out of the corner's reach")
+    assert(d.hit(at(20.0, 10.5), 1.0, side).part == Part.Handle(0, 0, true), "the other handle")
+    assert(d.hit(at(20.0, 10.5), 1.0, Part.Nothing).part == Part.Nothing, "only while selected")
+    assert(d.hit(at(20.0, 10.5), 1.0, Part.Corner(0, 1)).part == Part.Handle(0, 0, true), "or while its corner is")
+    assert(d.hit(at(20.0, 10.5), 1.0, Part.Corner(0, 0)).part == Part.Nothing, "not the other one's")
+
+    val arch = drafted(ARCH)
+
+    assert(arch.hit(at(10.0, 10.2), 0.5, Part.Side(0, 0)).part == Part.Middle(0, 0), "an arc's middle before the arc")
+    assert(arch.hit(at(10.0, 10.2), 0.5, Part.Side(0, 1)).part == Part.Side(0, 0), "the arc where it is not selected")
+    assert(arch.hit(at(10.0, -5.0), 1.0, Part.Nothing) == Hit(Part.Nothing, at(10.0, -5.0)), "nothing inside")
+    assert(arch.hit(at(1.0, -29.0), 2.0, Part.Nothing).part == Part.Corner(0, 3), "a corner before two edges")
+end a_corner_is_hit_before_a_grip_and_a_grip_before_an_edge
+
+@test
+the_nearest_point_of_an_edge()
+    val line = drafted(SQUARE).hit(at(7.0, 0.4), 1.0, Part.Nothing)
+
+    assert(line == Hit(Part.Side(0, 0), at(7.0, 0.0)), "of a line")
+
+    val arc = drafted(QUARTER).hit(at(6.6, 8.8), 2.0, Part.Nothing)
+
+    assert(arc.part == Part.Side(0, 1) && near_point(arc.at, at(6.0, 8.0)), s"of an arc: ${arc.at}")
+
+    val curve = drafted("M 0 0 C 0 10 20 10 20 0 Z").hit(at(10.0, 9.0), 2.0, Part.Nothing)
+
+    assert(curve.part == Part.Side(0, 0) && near_point(curve.at, at(10.0, 7.5)), s"of a curve: ${curve.at}")
+end the_nearest_point_of_an_edge
+
+@test
+a_point_snaps_to_steps_and_more_strongly_to_corners()
+    val d = drafted(SQUARE)
+
+    assert(d.snap(at(7.4, 7.6), 1.0, 0.5) == Snapped(at(7.0, 8.0), None, None), "to the step")
+    assert(d.snap(at(0.34, 0.71), 0.1, 0.0).at == at(0.3, 0.7), "with no crumbs")
+    assert(d.snap(at(7.4, 7.6), 0.0, 0.5).at == at(7.4, 7.6), "no step")
+    assert(d.snap(at(20.9, 7.4), 1.0, 1.0) == Snapped(at(20.0, 7.0), Some(at(20.0, 0.0)), None), "a corner's x before 21")
+    assert(d.snap(at(20.9, 17.4), 1.0, 1.0).same_x == Some(at(20.0, 20.0)), "of the nearer corner")
+    assert(d.snap(at(20.9, 7.4), 1.0, 0.5) == Snapped(at(21.0, 7.0), None, None), "out of reach")
+    assert(d.snap(at(20.3, 19.8), 5.0, 1.0) == Snapped(at(20.0, 20.0), Some(at(20.0, 20.0)), Some(at(20.0, 20.0))), "both")
+    assert(d.snap(at(20.9, 7.4), 1.0, 1.0, off = true) == Snapped(at(20.9, 7.4), None, None), "off")
+
+    val moving = d.snap(at(19.6, 20.6), 0.25, 1.0, Part.Corner(0, 2))
+
+    assert(moving == Snapped(at(20.0, 20.0), Some(at(20.0, 0.0)), Some(at(0.0, 20.0))), "with the others, not itself")
+    assert(d.snap(at(20.3, 0.3), 0.25, 1.0, Part.Whole(0)) == Snapped(at(20.25, 0.25), None, None), "a loop not with itself")
+    assert(d.snap(at(10.2, 4.0), 1.0, 0.5, straight_from = Some(at(3.0, 3.3))) == Snapped(at(10.0, 3.3), None, None), "across")
+    assert(d.snap(at(4.0, 19.8), 1.0, 0.5, straight_from = Some(at(3.3, 3.0))) == Snapped(at(3.3, 20.0), None, Some(at(0.0, 20.0))), "up")
+    assert(d.snap(at(10.2, 4.0), 1.0, 0.5, straight_from = Some(at(3.0, 3.3)), off = true).at == at(10.2, 3.3), "straight, though off")
+    assert(drafted(SQUARE, true).snap(at(-4.0, 7.0), 1.0, 0.5).at == at(0.0, 7.0), "held at the axis")
+end a_point_snaps_to_steps_and_more_strongly_to_corners
+
+@test
+measures()
+    val ell = drafted("M 0 0 L 20 0 L 20 10 L 10 10 L 10 20 L 0 20 Z")
+
+    assert(near(ell.angle(Part.Corner(0, 0)).unwrap(), 90.0), "a corner")
+    assert(near(ell.angle(Part.Corner(0, 3)).unwrap(), 270.0), "one that points in")
+    assert(near(drafted("M 0 0 L 0 20 L 20 20 L 20 0 Z").angle(Part.Corner(0, 2)).unwrap(), 90.0), "clockwise too")
+    assert(near(drafted(HILL).angle(Part.Corner(0, 1)).unwrap(), 180.0), "a smooth one")
+    assert(near(drafted(QUARTER).angle(Part.Corner(0, 1)).unwrap(), 90.0), "a radius meets its arc square")
+
+    assert_eq(ell.length(Part.Side(0, 0)), Some(20.0))
+    assert(near(drafted(QUARTER).length(Part.Side(0, 1)).unwrap(), 5.0 * real.pi()), "a quarter of a circle")
+    assert_eq(drafted(QUARTER).radius(Part.Side(0, 1)), Some(10.0))
+    assert(ell.radius(Part.Side(0, 0)).is_none(), "a line has no radius")
+
+    // A parabola from (0, 0) to (10, 10) towards (10, 0) is 5 sqrt(2) (sqrt(2) + asinh(1)) long.
+    val parabola = drafted("M 0 0 Q 10 0 10 10 Z")
+    val exact = 50.0.sqrt() * (2.0.sqrt() + (1.0 + 2.0.sqrt()).ln())
+
+    assert(near(parabola.length(Part.Side(0, 0)).unwrap(), exact, exact * 0.00001), "a curve")
+end measures
+
+// ---- odd input
+
+@test
+what_is_not_there_changes_nothing()
+    val d = drafted(HILL)
+    val parts = [Part.Nothing, Part.Corner(0, 2), Part.Corner(1, 0), Part.Corner(9, 9), Part.Handle(0, 7, true),
+        Part.Handle(3, 0, false), Part.Middle(0, 0), Part.Side(0, 2), Part.Side(1, 0), Part.Whole(1), Part.Whole(77)]
+    val p = at(1.0, 2.0)
+
+    // The hill's closing line makes a third edge, so its corner 2 and edge 2 are there; without it they are not.
+    d.delete(Part.Corner(0, 1))
+
+    val before = said(d)
+
+    for part in parts
+        assert(!d.move(part, p) && !d.begin_drag(part, p) && !d.insert_corner(part, p) && !d.delete(part), s"${part}")
+        assert(!d.make_line(part) && !d.make_arc(part) && !d.make_curve(part), s"${part}")
+        assert(!d.make_smooth(part) && !d.make_sharp(part) && !d.is_smooth(part), s"${part}")
+        assert(!d.set_x(part, 1.0) && !d.set_y(part, 1.0) && !d.set_length(part, 3.0) && !d.set_radius(part, 3.0), s"${part}")
+        assert(d.position(part).is_none() && d.angle(part).is_none() && d.length(part).is_none(), s"${part}")
+        assert(d.radius(part).is_none() && d.grips(part).len() == 0, s"${part}")
+        d.hit(p, 1.0, part)
+        d.snap(p, 1.0, 1.0, part)
+        d.select(part)
+        assert(d.selection == Part.Nothing, s"${part}: selects nothing")
+
+    assert_eq(said(d), before)
+end what_is_not_there_changes_nothing
+
+@test
+what_is_not_a_number_is_refused_and_what_is_too_far_is_held()
+    val nan = 0.0 / 0.0
+    val far = 1.0 / 0.0
+    val d = drafted(QUARTER)
+
+    for p in [at(nan, 0.0), at(0.0, nan)]
+        assert(!d.move(Part.Corner(0, 0), p) && !d.insert_corner(Part.Side(0, 1), p) && !d.add_point(p), "a point")
+        assert(!d.add_rectangle(p, at(5.0, 5.0)) && !d.add_circle(p, 1.0) && !d.begin_drag(Part.Corner(0, 0), p), "a loop")
+        assert(d.hit(p, 1.0, Part.Nothing).part == Part.Nothing, "a hit")
+        assert(d.snap(p, 1.0, 0.0).at == at(0.0, 0.0), "a snap")
+
+    assert(!d.set_radius(Part.Side(0, 1), nan) && !d.set_x(Part.Corner(0, 0), nan), "a number")
+    assert_eq(said(d), QUARTER)
+    d.move(Part.Corner(0, 0), at(-far, far))
+    is_at(d, Part.Corner(0, 0), at(-MAX_REACH, MAX_REACH), "held")
+    d.set_radius(Part.Side(0, 1), far)
+    assert_eq(d.radius(Part.Side(0, 1)), Some(MAX_REACH))
+    assert(d.snap(at(far, -far), 1.0, 1.0).at == at(MAX_REACH, -MAX_REACH), "a snap")
+end what_is_not_a_number_is_refused_and_what_is_too_far_is_held
+
+// ---- a long run of edits
+
+private struct Dice
+    state: u64
+
+    next(*self) -> u64
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        self.state >> 33
+
+    below(*self, n: u64) -> usize = usize(self.next() % n)
+
+    // Mostly near the origin on whole and half millimetres, so points meet, and now and then far off or no number.
+    coordinate(*self) -> real
+        val kind = self.below(40)
+
+        if kind == 0 then return 0.0 / 0.0
+        if kind == 1 then return 1.0 / 0.0
+        if kind < 5 then return real(self.below(50000)) - 25000.0
+        if kind < 25 then return real(self.below(80)) * 0.5 - 15.0
+
+        real(self.below(1000000)) * 0.00004 - 15.0
+    end coordinate
+
+    point(*self) -> Vec2
+        val x = self.coordinate()
+
+        Vec2(x, self.coordinate())
+
+    part(*self, d: &Draft) -> Part
+        val l = self.below(u64(d.loops().len()) + 2)
+        val i = self.below(6)
+
+        self.below(8) match
+            0 | 1 -> Part.Corner(l, i)
+            2 -> Part.Handle(l, i, false)
+            3 -> Part.Handle(l, i, true)
+            4 -> Part.Middle(l, i)
+            5 -> Part.Side(l, i)
+            6 -> Part.Whole(l)
+            else d.selection
+    end part
+end Dice
+
+private in_reach(p: Vec2, axis: bool) -> bool =
+    p.x.abs() <= MAX_REACH && p.y.abs() <= MAX_REACH && (!axis || p.x >= 0.0)
+
+private check_loop(loop_: Loop, axis: bool, what: string)
+    assert(in_reach(loop_.start, axis), s"${what}: starts at ${loop_.start}")
+
+    var from = loop_.start
+
+    for e in loop_.edges.view()
+        assert(in_reach(e.end_point(), axis), s"${what}: a corner at ${e.end_point()}")
+
+        e match
+            Line(_) -> ()
+            Arc(_, radius, _, _) ->
+                assert(radius > 0.0 && radius <= MAX_REACH, s"${what}: a radius of ${radius}")
+
+                val left = edge_bounds(from, e).min.x
+
+                assert(left == left && (!axis || left >= -0.000001), s"${what}: an arc reaches ${left}")
+            Curve(c1, c2, _) -> assert(in_reach(c1, axis) && in_reach(c2, axis), s"${what}: handles ${c1} ${c2}")
+
+        from = e.end_point()
+    end for
+end check_loop
+
+private run_of_edits(seed: u64, axis: bool, count: int) -> int
+    var dice = Dice(seed)
+    var d = empty_draft(axis)
+    var valid = 0
+
+    for step in 0..<count
+        if step % 300 == 0 then d = drafted("M 5 0 L 20 0 A 10 10 0 0 1 20 20 C 15 25 8 25 5 20 Z", axis)
+
+        val part = dice.part(d)
+        val p = dice.point()
+        val size = dice.coordinate()
+        val action = dice.below(26)
+
+        action match
+            0 | 1 -> d.move(part, p)
+            2 -> d.insert_corner(part, p)
+            3 -> d.delete(part)
+            4 -> d.make_line(part)
+            5 -> d.make_arc(part)
+            6 -> d.make_curve(part)
+            7 -> d.make_smooth(part)
+            8 -> d.make_sharp(part)
+            9 -> d.set_length(part, size)
+            10 -> d.set_x(part, size)
+            11 -> d.set_radius(part, size)
+            12 -> d.add_rectangle(p, dice.point())
+            13 -> d.add_circle(p, size)
+            14 | 15 -> d.add_point(p, 1.0)
+            16 -> d.begin_point(p, 1.0)
+            17 -> d.close_loop()
+            18 -> d.drop_last()
+            19 -> d.undo()
+            20 -> d.redo()
+            21 -> d.begin_drag(part, p)
+            22 | 23 -> d.drag_to(p)
+            24 -> d.end_drag()
+            else
+                d.select(part)
+                false
+
+        val what = s"seed ${seed} step ${step} action ${action} on ${part} at ${p}"
+
+        for loop_ in d.loops().view() do check_loop(loop_, axis, what)
+
+        if d.open_loop() is Some(o) then check_loop(o, axis, what)
+        if d.open_handle() is Some(h) then assert(in_reach(h, axis), what)
+
+        val chosen = d.selection
+
+        d.select(chosen)
+        assert(d.selection == chosen, s"${what}: ${chosen} is selected and not there")
+
+        for grip in d.grips(chosen).view() do assert(d.position(grip).is_some(), what)
+
+        val near_p = d.snap(p, 0.5, 1.0, chosen).at
+
+        assert(in_reach(near_p, axis), s"${what}: snapped to ${near_p}")
+        assert(in_reach(d.hit(near_p, 5.0, chosen).at, false) || !in_reach(p, false), what)
+
+        d.profile() match
+            Ok(outline) ->
+                val box = outline.bounds()
+
+                assert(box.min.x <= box.max.x && box.min.y <= box.max.y, s"${what}: a box")
+                valid += 1
+            Err(e) -> assert(e.len > 0, what)
+    end for
+
+    valid
+end run_of_edits
+
+@test
+a_long_run_of_edits_is_never_broken()
+    for seed in [1u64, 2, 3]
+        val free = run_of_edits(seed, false, 3000)
+        val held_right = run_of_edits(seed + 100, true, 3000)
+
+        assert(free > 300 && held_right > 300, s"${free} and ${held_right} of them outlines")
+end a_long_run_of_edits_is_never_broken

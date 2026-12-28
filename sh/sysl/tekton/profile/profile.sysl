@@ -132,7 +132,7 @@ end Profile
 // ---- arcs and curves
 
 // An arc as an angle turned about a centre: counter-clockwise from `from` where `turn` is above zero.
-private struct Turn
+struct Turn
     center: Vec2
     radius: real
     from: real
@@ -153,8 +153,8 @@ private struct Turn
 end Turn
 
 // The centre is on the perpendicular through the middle of the chord: to the left of the way from start to end for a
-// short counter-clockwise arc or a long clockwise one, to the right for the other two.
-private turn_of(from: Vec2, to: Vec2, radius: real, large: bool, ccw: bool) -> Turn
+// short counter-clockwise arc or a long clockwise one, to the right for the other two. The two ends must be apart.
+turn_of(from: Vec2, to: Vec2, radius: real, large: bool, ccw: bool) -> Turn
     val chord = to - from
     val length = chord.length()
     val half = length * 0.5
@@ -168,7 +168,8 @@ private turn_of(from: Vec2, to: Vec2, radius: real, large: bool, ccw: bool) -> T
     Turn(center, radius, out.y.atan2(out.x), if ccw then angle else -angle)
 end turn_of
 
-private curve_at(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2, t: real) -> Vec2
+// The point of a curve at `t`, from 0 at its start to 1 at its end.
+curve_at(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2, t: real) -> Vec2
     val u = 1.0 - t
 
     from * (u * u * u) + c1 * (3.0 * u * u * t) + c2 * (3.0 * u * t * t) + to * (t * t * t)
@@ -196,7 +197,9 @@ end curve_turn
 private pieces_of(turn: real, sides: int, least: int) -> int =
     max(least, min(sides, int((real(sides) * turn.abs() / (2.0 * real.pi()) - 0.000001).ceil())))
 
-private flattened(loop_: Loop, sides: int, least: int) -> Buf[Vec2]
+// A loop as points along it, a full turn taking `sides` sides and an arc or a curve `least` pieces at least. A loop that
+// does not come back to its start is a path that ends where its last edge does.
+flattened(loop_: Loop, sides: int = DEFAULT_SEGMENTS, least: int = 1) -> Buf[Vec2]
     var out: Buf[Vec2] = buf()
     var from = loop_.start
 
@@ -226,6 +229,9 @@ end flattened
 
 private push_new(out: *Buf[Vec2], p: Vec2)
     if out[out.len() - 1] != p then out.push(p)
+
+// Whether a loop encloses the least area a profile's loop may.
+encloses(loop_: Loop) -> bool = encloses_area(flattened(loop_, 16, 3))
 
 // Whether a polygon encloses anything by the even-odd rule.
 //
@@ -284,6 +290,9 @@ private width_inside(points: Buf[Vec2], y: real) -> real
 
     sum
 end width_inside
+
+// The box of one edge as it really runs, both its ends included.
+edge_bounds(from: Vec2, edge: Edge) -> Extent = widened(Extent(from, from), from, edge)
 
 private widened(box: Extent, from: Vec2, edge: Edge) -> Extent
     var out = box.with_point(edge.end_point())
@@ -391,7 +400,7 @@ private struct Pen
         self.edges = buf()
         self.open = false
 
-        if !encloses_area(flattened(made, 16, 3)) then return Err("this loop encloses no area")
+        if !encloses(made) then return Err("this loop encloses no area")
 
         self.loops.push(made)
         Ok(())
@@ -470,6 +479,26 @@ polyline(points: []const Vec2) -> Result[&Profile, string]
     pen.close()?
     pen.finish()
 end polyline
+
+// A profile of these loops as they are. An edge of no length is left out, and a loop that has not come back to its start
+// is closed with a line. The loops of a profile give a profile equal to it, bit for bit.
+from_loops(loops: []const Loop) -> Result[&Profile, string]
+    var pen = new_pen()
+
+    for loop_ in loops
+        pen.move_to(loop_.start)?
+
+        for edge in loop_.edges.view()
+            edge match
+                Line(to) -> pen.line_to(to)?
+                Arc(to, radius, large, ccw) -> pen.arc_to(to, radius, large, ccw)?
+                Curve(c1, c2, to) -> pen.curve_to(c1, c2, to)?
+
+        pen.close()?
+    end for
+
+    pen.finish()
+end from_loops
 
 // ---- writing
 

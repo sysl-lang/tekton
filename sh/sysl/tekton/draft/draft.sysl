@@ -1,0 +1,1502 @@
+module sh.sysl.tekton.draft
+
+import sh.sysl.tekton.profile.{Edge, Loop, MAX_REACH, Profile, Turn, curve_at, edge_bounds, encloses, flattened, from_loops, turn_of}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf, Frozen}
+
+// An outline while it is drawn and edited with a mouse.
+//
+// A draft is any number of closed loops and at most one still **open**, being drawn point by point. It may be wrong for
+// the moment, so `profile()` answers either the outline or a sentence saying why it is not one yet. Points are in
+// millimetres, y up, and nothing here knows of a window: a caller turns pixels into millimetres first.
+//
+// Loops are numbered from 0, the open one after every closed one. **Edge `i` of a loop runs from its corner `i` to the
+// next**, so a closed loop has as many corners as edges, and an open one has one more.
+//
+// **What an edit promises.** Every number stays finite and within `MAX_REACH`: a point asked for further out is held at
+// the edge of it, and one that is not a number is refused. An edit of something that is not there, or that cannot be,
+// changes nothing. Each edit answers whether it changed anything, and one that did is one undo step.
+//
+// **With the axis on**, for an outline that will be turned about x = 0, no edit takes a corner, a handle or an arc left of
+// it. A point asked for there is held at 0, and an arc that would bulge across is held to where it touches. A curve
+// stays right of it because its ends and handles do. What was already left of the axis stays until it is moved.
+//
+// **What is selected** after an edit: one that adds or removes a corner or a loop selects what it made, which is the new
+// corner, the edge left where a corner was deleted, or the new loop; deleting a loop selects nothing. Any other edit
+// leaves the selection alone. Undo and redo bring back the selection that went with the outline. So it never names
+// something that is not there.
+
+// How many steps undo reaches back.
+const HISTORY_STEPS: usize = 200
+
+// An arc whose middle is dragged nearer than this to the line between its ends, in millimetres, becomes that line. For a
+// short arc it is a hundredth of that line's length. So does one whose radius would pass `MAX_REACH`.
+const STRAIGHT_WITHIN: real = 0.01
+
+// Two handles are in line across a corner when the sine of the angle between them is under this: 0.06 degrees.
+private const IN_LINE: real = 0.001
+
+// Points nearer than this, in millimetres, are one point where an edge is split or an arc drawn between them.
+private const SAME_POINT: real = 0.000001
+
+// How far an arc may be computed left of the axis and still touch it, in millimetres.
+private const TOUCHING: real = 0.000000001
+
+// Something in a draft that can be pointed at.
+enum Part derives Eq
+    Nothing
+    Corner(loop_: usize, index: usize)
+
+    // A curve's handle: the one at its start, or with `second` the one at its end.
+    Handle(loop_: usize, edge: usize, second: bool)
+
+    // The middle of an arc, which bends it.
+    Middle(loop_: usize, edge: usize)
+    Side(loop_: usize, edge: usize)
+    Whole(loop_: usize)
+end Part
+
+// What is under a point, and the nearest point of it.
+struct Hit derives Eq
+    part: Part
+    at: Vec2
+
+// Where a wanted point goes. `same_x` and `same_y` are the corners it lined up with, which a guide line can be drawn to.
+struct Snapped derives Eq
+    at: Vec2
+    same_x: Option[Vec2]
+    same_y: Option[Vec2]
+
+// ---- the outline as it stands
+
+// Everything drawn, as a value. `pull` is the handle leaving the last point of the open loop.
+private struct Drawing derives Eq
+    loops: &Frozen[Loop]
+    open: Option[Loop]
+    pull: Option[Vec2]
+
+    count(self) -> usize = self.loops.len() + (if self.open.is_some() then 1 else 0)
+
+    path(self, l: usize) -> Option[Path]
+        if l < self.loops.len() then return Some(path_of(self.loops[l], true))
+        if l > self.loops.len() then return None
+
+        self.open match
+            Some(o) -> Some(path_of(o, false))
+            None -> None
+    end path
+
+    // This drawing with loop `l` replaced.
+    with_path(self, l: usize, path: Path) -> Drawing
+        val made = path.made()
+
+        if l == self.loops.len() then return Drawing(self.loops, Some(made), self.pull)
+
+        var loops: Buf[Loop] = buf()
+
+        for i in 0..<self.loops.len() do loops.push(if i == l then made else self.loops[i])
+
+        Drawing(loops.freeze(), self.open, self.pull)
+    end with_path
+
+    with_loop(self, made: Loop) -> Drawing
+        var loops: Buf[Loop] = buf()
+
+        loops.extend(self.loops.view())
+        loops.push(made)
+        Drawing(loops.freeze(), self.open, self.pull)
+
+    without(self, l: usize) -> Drawing
+        if l == self.loops.len() then return Drawing(self.loops, None, None)
+
+        var loops: Buf[Loop] = buf()
+
+        for i in 0..<self.loops.len() do if i != l then loops.push(self.loops[i])
+
+        Drawing(loops.freeze(), self.open, self.pull)
+    end without
+
+    has(self, part: Part) -> bool = part == Part.Nothing || self.holds(part)
+
+    private holds(self, part: Part) -> bool
+        val l = loop_of(part)
+
+        self.path(l) match
+            None -> false
+            Some(path) ->
+                part match
+                    Nothing -> false
+                    Corner(_, i) -> i < path.corners()
+                    Handle(_, e, _) -> e < path.edges.len() && path.edges[e] is Curve(_, _, _)
+                    Middle(_, e) -> e < path.edges.len() && path.edges[e] is Arc(_, _, _, _)
+                    Side(_, e) -> e < path.edges.len()
+                    Whole(_) -> true
+    end holds
+end Drawing
+
+private loop_of(part: Part) -> usize =
+    part match
+        Nothing -> 0
+        Corner(l, _) -> l
+        Handle(l, _, _) -> l
+        Middle(l, _) -> l
+        Side(l, _) -> l
+        Whole(l) -> l
+
+// One loop while it is worked on.
+private struct Path
+    start: Vec2
+    edges: Buf[Edge]
+    closed: bool
+
+    corners(self) -> usize = if self.closed then self.edges.len() else self.edges.len() + 1
+
+    // Where edge `i` starts, and one past the last edge where the last one ends.
+    corner(self, i: usize) -> Vec2 = if i == 0 then self.start else self.edges[i - 1].end_point()
+
+    // The corner edge `e` ends at.
+    end_corner(self, e: usize) -> usize = if self.closed && e + 1 == self.edges.len() then 0 else e + 1
+
+    // The edges that end and start at a corner. The ends of an open loop have only one of them.
+    edge_before(self, i: usize) -> Option[usize] =
+        if i > 0 then Some(i - 1) elif self.closed then Some(self.edges.len() - 1) else None
+
+    edge_after(self, i: usize) -> Option[usize] = if i < self.edges.len() then Some(i) else None
+
+    put_corner(*self, i: usize, p: Vec2)
+        if i == 0 then self.start = p
+
+        if self.edge_before(i) is Some(e) then self.edges[e] = ending_at(self.edges[e], p)
+
+    made(self) -> Loop = Loop(self.start, self.edges.copy().freeze())
+end Path
+
+private path_of(loop_: Loop, closed: bool) -> Path
+    var edges: Buf[Edge] = buf()
+
+    edges.extend(loop_.edges.view())
+    Path(loop_.start, edges, closed)
+
+private ending_at(edge: Edge, p: Vec2) -> Edge =
+    edge match
+        Line(_) -> Edge.Line(p)
+        Arc(_, radius, large, ccw) -> Edge.Arc(p, radius, large, ccw)
+        Curve(c1, c2, _) -> Edge.Curve(c1, c2, p)
+
+// ---- the draft
+
+// What undo puts back.
+private struct State
+    drawing: Drawing
+    selection: Part
+
+// What a drag under way does with the pointer.
+private enum Action
+    // Moves a part. A loop keeps the point it was `grabbed` at under the pointer.
+    Move(part: Part, grabbed: Vec2)
+
+    // Pulls a handle out of a point being added, once the pointer is further than `reach` from it.
+    Place(at: Vec2, reach: real)
+
+// A drag, always worked out from the state it began at, so nothing gathers up on the way.
+private struct Drag
+    base: State
+    action: Action
+
+struct Draft
+    private now: Drawing
+
+    // What is selected. Change it with `select`.
+    selection: Part
+
+    // Whether the outline is kept right of x = 0. Change it with `set_axis`.
+    axis: bool
+    private undos: Buf[State]
+    private redos: Buf[State]
+    private drag: Option[Drag]
+
+    // The outline drawn, or why it is not one yet.
+    profile(&self) -> Result[&Profile, string]
+        if self.now.open.is_some() then return Err("the loop being drawn is not closed yet")
+        if self.now.loops.len() == 0 then return Err("nothing is drawn yet")
+
+        from_loops(self.now.loops.view())
+
+    // ---- what a picture draws
+
+    // The closed loops.
+    loops(&self) -> &Frozen[Loop] = self.now.loops
+
+    // The loop being drawn, its edges ending at the last point added.
+    open_loop(&self) -> Option[Loop] = self.now.open
+
+    // The handle leaving the last point of the open loop, which the next edge will start along.
+    open_handle(&self) -> Option[Vec2] = self.now.pull
+
+    // Where a corner, a handle, or the middle of an arc or an edge is.
+    position(&self, part: Part) -> Option[Vec2]
+        if !self.now.holds(part) then return None
+
+        val path = self.now.path(loop_of(part)).unwrap()
+
+        part match
+            Corner(_, i) -> Some(path.corner(i))
+            Handle(_, e, second) -> Some(handle_of(path.edges[e], second))
+            Middle(_, e) -> Some(point_on(path.corner(e), path.edges[e], 0.5))
+            Side(_, e) -> Some(point_on(path.corner(e), path.edges[e], 0.5))
+            else None
+    end position
+
+    // The handles and arc middles that can be taken hold of while this is selected: an edge's own, or those that meet at
+    // a corner, with the middles of the arcs that do.
+    grips(&self, selection: Part) -> Buf[Part]
+        val out: Buf[Part] = buf()
+
+        if !self.now.holds(selection) then return out
+
+        val path = self.now.path(loop_of(selection)).unwrap()
+
+        selection match
+            Side(l, e) ->
+                path.edges[e] match
+                    Line(_) -> ()
+                    Arc(_, _, _, _) -> out.push(Part.Middle(l, e))
+                    Curve(_, _, _) ->
+                        out.push(Part.Handle(l, e, false))
+                        out.push(Part.Handle(l, e, true))
+            Corner(l, i) ->
+                if path.edge_before(i) is Some(e) then push_grip(out, path, l, e, true)
+                if path.edge_after(i) is Some(e) then push_grip(out, path, l, e, false)
+            else ()
+
+        out
+    end grips
+
+    // What is under a point, no further from it than `reach`: the nearest corner, or else the nearest of the selection's
+    // grips, or else the nearest edge.
+    hit(&self, at: Vec2, reach: real, selection: Part) -> Hit
+        var best = Hit(Part.Nothing, at)
+        var least = reach
+
+        for l in 0..<self.now.count()
+            val path = self.now.path(l).unwrap()
+
+            for i in 0..<path.corners()
+                val away = (path.corner(i) - at).length()
+
+                if away < least || (away == least && best.part == Part.Nothing)
+                    best = Hit(Part.Corner(l, i), path.corner(i))
+                    least = away
+
+        if best.part != Part.Nothing then return best
+
+        for grip in self.grips(selection).view()
+            val p = self.position(grip).unwrap()
+            val away = (p - at).length()
+
+            if away < least || (away == least && best.part == Part.Nothing)
+                best = Hit(grip, p)
+                least = away
+
+        if best.part != Part.Nothing then return best
+
+        for l in 0..<self.now.count()
+            val path = self.now.path(l).unwrap()
+
+            for e in 0..<path.edges.len()
+                val p = nearest(path.corner(e), path.edges[e], at).at
+                val away = (p - at).length()
+
+                if away < least || (away == least && best.part == Part.Nothing)
+                    best = Hit(Part.Side(l, e), p)
+                    least = away
+
+        best
+    end hit
+
+    // Where a wanted point goes, one coordinate at a time: onto the x or the y of the nearest corner within `reach`, or
+    // else to the nearest whole `step`, a step of 0 being none. `moving` is what is being moved, whose own corners are
+    // not lined up with. With `straight_from`, the point is straight across or straight up from there, whichever is
+    // nearer, and only the other coordinate is looked for. `off` leaves out steps and corners, but not `straight_from`.
+    // The answer is held where any point is, and a coordinate that is not a number is taken for 0.
+    snap(&self, wanted: Vec2, step: real, reach: real, moving: Part = Part.Nothing,
+         straight_from: Option[Vec2] = None, off: bool = false) -> Snapped
+        val want = Vec2(if wanted.x == wanted.x then wanted.x else 0.0, if wanted.y == wanted.y then wanted.y else 0.0)
+        var x = want.x
+        var y = want.y
+        var same_x: Option[Vec2] = None
+        var same_y: Option[Vec2] = None
+
+        if !off
+            x = to_step(x, step)
+            y = to_step(y, step)
+
+            var least_x = reach
+            var least_y = reach
+
+            for l in 0..<self.now.count()
+                val path = self.now.path(l).unwrap()
+
+                for i in 0..<path.corners()
+                    if moving == Part.Corner(l, i) || moving == Part.Whole(l) then continue
+
+                    val c = path.corner(i)
+                    val across = (c.x - want.x).abs()
+                    val up = (c.y - want.y).abs()
+
+                    if across <= reach && (across < least_x || nearer(c, same_x, want, across == least_x))
+                        same_x = Some(c)
+                        least_x = across
+                        x = c.x
+
+                    if up <= reach && (up < least_y || nearer(c, same_y, want, up == least_y))
+                        same_y = Some(c)
+                        least_y = up
+                        y = c.y
+                end for
+            end for
+        end if
+
+        if straight_from is Some(from)
+            if (want.x - from.x).abs() >= (want.y - from.y).abs()
+                y = from.y
+                same_y = None
+            else
+                x = from.x
+                same_x = None
+
+        val at = held(if sound(Vec2(x, y)) then Vec2(x, y) else want, self.axis)
+
+        Snapped(at, lined(same_x, c -> c.x == at.x), lined(same_y, c -> c.y == at.y))
+    end snap
+
+    // ---- measures
+
+    // An edge's length: exact for a line and an arc, and for a curve within a hundred-thousandth part of it.
+    length(&self, side: Part) -> Option[real]
+        side match
+            Side(l, e) ->
+                if !self.now.holds(side) then return None
+
+                val path = self.now.path(l).unwrap()
+                val from = path.corner(e)
+
+                path.edges[e] match
+                    Line(to) -> Some((to - from).length())
+                    Arc(to, radius, large, ccw) -> Some(radius * turn_of(from, to, radius, large, ccw).turn.abs())
+                    Curve(c1, c2, to) -> Some(curve_length(from, c1, c2, to, 14))
+            else None
+    end length
+
+    // The radius of an edge that is an arc, or of a loop that is a circle.
+    radius(&self, part: Part) -> Option[real]
+        if !self.now.holds(part) then return None
+
+        val path = self.now.path(loop_of(part)).unwrap()
+
+        part match
+            Side(_, e) ->
+                path.edges[e] match
+                    Arc(_, r, _, _) -> Some(r)
+                    else None
+            Whole(_) ->
+                circle_of(path) match
+                    Some(c) -> Some(c.radius)
+                    None -> None
+            else None
+    end radius
+
+    // The angle at a corner in degrees, inside the loop, so one that points inwards has more than 180. In the open loop,
+    // which has no inside, it is the smaller of the two, and its ends have none.
+    angle(&self, corner: Part) -> Option[real]
+        if !(corner is Corner(_, _)) || !self.now.holds(corner) then return None
+
+        val path = self.now.path(loop_of(corner)).unwrap()
+        val i = corner match
+            Corner(_, k) -> k
+            else 0
+
+        if path.edge_before(i).is_none() || path.edge_after(i).is_none() then return None
+
+        val a = path.edge_before(i).unwrap()
+        val b = path.edge_after(i).unwrap()
+        val back = leaving_end(path.corner(a), path.edges[a])
+        val out = leaving_start(path.corner(b), path.edges[b])
+
+        if back.length() == 0.0 || out.length() == 0.0 then return None
+
+        val turned = out.cross(back).atan2(out.dot(back)) * 180.0 / real.pi()
+
+        if !path.closed then return Some(turned.abs())
+
+        val inside = if winds_ccw(path) then turned else -turned
+
+        Some(if inside < 0.0 then inside + 360.0 else inside)
+    end angle
+
+    // Whether the handles that meet at a corner are in line, so the outline runs through it without a bend.
+    is_smooth(&self, corner: Part) -> bool =
+        corner match
+            Corner(l, i) -> self.now.holds(corner) && smooth_at(self.now.path(l).unwrap(), i)
+            else false
+
+    // ---- selecting
+
+    // Selects a corner, an edge or a loop. A handle or an arc's middle selects its edge, and something that is not there
+    // selects nothing.
+    select(&self, part: Part)
+        self.selection =
+            if !self.now.has(part) then Part.Nothing
+            else
+                part match
+                    Handle(l, e, _) -> Part.Side(l, e)
+                    Middle(l, e) -> Part.Side(l, e)
+                    else part
+    end select
+
+    // Holding to the axis from now on, or not. This moves nothing and is not a step.
+    set_axis(&self, on: bool)
+        self.end_drag()
+        self.axis = on
+
+    // ---- history
+
+    can_undo = self.undos.len() > 0
+    can_redo = self.redos.len() > 0
+
+    // Back one step. A drag under way is ended first, so this takes it back.
+    undo(&self) -> bool
+        self.end_drag()
+
+        self.undos.pop() match
+            Some(s) ->
+                self.redos.push(self.state())
+                self.restore(s)
+                true
+            None -> false
+    end undo
+
+    // Forward one step that was undone, unless something has been changed since.
+    redo(&self) -> bool
+        self.end_drag()
+
+        self.redos.pop() match
+            Some(s) ->
+                self.undos.push(self.state())
+                self.restore(s)
+                true
+            None -> false
+    end redo
+
+    private state(&self) -> State = State(self.now, self.selection)
+
+    private restore(&self, s: State)
+        self.now = s.drawing
+        self.selection = s.selection
+
+    private push_step(&self, s: State)
+        self.undos.push(s)
+        self.redos = buf()
+
+        while self.undos.len() > HISTORY_STEPS do self.undos.remove(0)
+
+    // Becomes this drawing as one step, if it is another.
+    private commit(&self, next: Drawing, selection: Part) -> bool
+        if next == self.now then return false
+
+        self.push_step(self.state())
+        self.restore(State(next, selection))
+        true
+
+    // ---- dragging
+
+    // Takes hold of a corner, a handle, an arc's middle or a loop at a point, for `drag_to` to move. It is selected as
+    // `select` does, except that a handle or a middle taken while its corner or edge is selected leaves that selected.
+    begin_drag(&self, part: Part, at: Vec2) -> bool
+        self.end_drag()
+
+        if !sound(at) || !self.now.holds(part) || part is Side(_, _) then return false
+
+        if !contains(self.grips(self.selection), part) then self.select(part)
+
+        self.drag = Some(Drag(self.state(), Action.Move(part, at)))
+        true
+    end begin_drag
+
+    // Moves what is held to a point. However many times it is called, the drag is one step.
+    drag_to(&self, to: Vec2) -> bool
+        if !sound(to) then return false
+
+        self.drag match
+            None -> false
+            Some(d) ->
+                d.action match
+                    Move(part, grabbed) -> self.now = moved(d.base.drawing, part, grabbed, to, self.axis)
+                    Place(at, reach) ->
+                        val pull = if (to - at).length() <= reach then None else Some(to)
+
+                        if placed(d.base.drawing, at, reach, pull, self.axis) is Some(next) then self.now = next
+                true
+    end drag_to
+
+    // Lets go, making the whole drag one step, and answers whether it was one. A drag that ended where it began is none,
+    // and neither is a point that would close a loop around nothing, which is taken back.
+    end_drag(&self) -> bool
+        self.drag.take() match
+            None -> false
+            Some(d) ->
+                if d.action is Place(_, _) && closes_nothing(d.base.drawing, self.now)
+                    self.restore(d.base)
+                    return false
+
+                if self.now == d.base.drawing then return false
+
+                self.push_step(d.base)
+                true
+    end end_drag
+
+    // Lets go, leaving everything as it was when the drag began.
+    cancel_drag(&self)
+        if self.drag.take() is Some(d) then self.restore(d.base)
+
+    // A corner, a handle, an arc's middle or a loop moved to a point as one step. A loop is moved by its first
+    // corner.
+    //
+    // - **A corner** takes the ends of its edges with it. A curve's handle at the corner moves as far as it does, and an
+    //   arc keeps its angle, so it bulges as much for its length as before.
+    // - **A handle** that was in line with the one across the corner turns that one to stay in line, at its own length,
+    //   or as much of it as there is room for.
+    // - **An arc's middle** makes the arc through its ends and that point, or a line (`STRAIGHT_WITHIN`).
+    // - **A loop** keeps its shape, and stops where any of it would be held.
+    move(&self, part: Part, to: Vec2) -> bool
+        self.end_drag()
+
+        val from = if part is Whole(l) then self.position(Part.Corner(l, 0)) else self.position(part)
+
+        from match
+            Some(p) -> sound(to) && self.commit(moved(self.now, part, p, to, self.axis), self.selection)
+            None -> false
+    end move
+
+    // ---- corners
+
+    // A new corner on an edge, at the point of it nearest to `at`. The outline's shape does not change: a line and a
+    // curve are split, and an arc becomes two of the same circle. There is none at a corner that is already there.
+    insert_corner(&self, side: Part, at: Vec2) -> bool
+        self.end_drag()
+
+        if !sound(at) || !self.now.holds(side) then return false
+
+        side match
+            Side(l, e) ->
+                var path = self.now.path(l).unwrap()
+
+                if !split(&path, e, at, self.axis) then return false
+
+                self.commit(self.now.with_path(l, path), Part.Corner(l, e + 1))
+            else false
+    end insert_corner
+
+    // Takes away a corner or a loop. The two edges at a corner become one: a curve if both were, keeping the outer
+    // handles, an arc if both were of one circle, and otherwise a line. A closed loop left with one edge, or enclosing
+    // nothing, goes with it. An end of the open loop goes with its edge.
+    delete(&self, part: Part) -> bool
+        self.end_drag()
+
+        if !self.now.holds(part) then return false
+
+        part match
+            Whole(l) -> self.commit(self.now.without(l), Part.Nothing)
+            Corner(l, i) ->
+                var path = self.now.path(l).unwrap()
+
+                if !path.closed
+                    if i == path.edges.len() then return self.drop_last()
+
+                    if i == 0
+                        path.start = path.corner(1)
+                        path.edges.remove(0)
+
+                        return self.commit(self.now.with_path(l, path), Part.Corner(l, 0))
+
+                if path.closed && path.edges.len() <= 2 then return self.commit(self.now.without(l), Part.Nothing)
+
+                val left = join_at(&path, i)
+
+                if path.closed && !encloses(path.made()) then
+                    return self.commit(self.now.without(l), Part.Nothing)
+
+                self.commit(self.now.with_path(l, path), Part.Side(l, left))
+            else false
+    end delete
+
+    // Moves a corner along x, or along y, to a coordinate.
+    set_x(&self, corner: Part, x: real) -> bool =
+        corner match
+            Corner(_, _) ->
+                self.position(corner) match
+                    Some(p) -> self.move(corner, Vec2(x, p.y))
+                    None -> false
+            else false
+
+    set_y(&self, corner: Part, y: real) -> bool =
+        corner match
+            Corner(_, _) ->
+                self.position(corner) match
+                    Some(p) -> self.move(corner, Vec2(p.x, y))
+                    None -> false
+            else false
+
+    // Runs the outline through a corner without a bend. Both edges become curves if they are not, and their handles
+    // turn in line, halfway between where the two pointed, each keeping its length. On the axis they point straight up
+    // and down, which is the only line both have room on. An end of the open loop cannot be smooth.
+    make_smooth(&self, corner: Part) -> bool = self.at_corner(corner, smoothed)
+
+    // Gives a smooth corner its bend back: the handles there go to a third of the way along their edges, and a curve
+    // that is straight then is a line. So a corner of two lines made smooth and then sharp is as it was.
+    make_sharp(&self, corner: Part) -> bool = self.at_corner(corner, sharpened)
+
+    private at_corner(&self, corner: Part, edit: (*Path, usize, bool) -> bool) -> bool
+        self.end_drag()
+
+        if !self.now.holds(corner) then return false
+
+        corner match
+            Corner(l, i) ->
+                var path = self.now.path(l).unwrap()
+
+                edit(&path, i, self.axis) && self.commit(self.now.with_path(l, path), self.selection)
+            else false
+    end at_corner
+
+    // ---- edges
+
+    // Makes an edge a straight line.
+    make_line(&self, side: Part) -> bool = self.remake(side, (path, e) -> Edge.Line(path.edges[e].end_point()))
+
+    // Makes an edge that is not an arc one: a sixth of a turn, bulging out of its loop. In the open loop, that is out of
+    // what a line back to its start would close.
+    make_arc(&self, side: Part) -> bool
+        val axis = self.axis
+
+        self.remake(side, (path, e) ->
+            val from = path.corner(e)
+            val to = path.edges[e].end_point()
+
+            if path.edges[e] is Arc(_, _, _, _) then path.edges[e]
+            else arc_edge(from, to, (to - from).length(), false, winds_ccw(path), axis))
+    end make_arc
+
+    // Makes an edge a curve. A line looks the same, its handles at its thirds. An arc is followed closely up to a
+    // quarter turn, within 0.03 percent of its radius, and less closely beyond.
+    make_curve(&self, side: Part) -> bool
+        val axis = self.axis
+
+        self.remake(side, (path, e) -> as_curve(path.corner(e), path.edges[e], axis))
+
+    private remake(&self, side: Part, make: (Path, usize) -> Edge) -> bool
+        self.end_drag()
+
+        if !self.now.holds(side) then return false
+
+        side match
+            Side(l, e) ->
+                val path = self.now.path(l).unwrap()
+
+                path.edges[e] = make(path, e)
+                self.commit(self.now.with_path(l, path), self.selection)
+            else false
+    end remake
+
+    // Sets a line's length by moving the corner it ends at along it, as far as there is room.
+    set_length(&self, side: Part, length: real) -> bool
+        self.end_drag()
+
+        if !(length > 0.0) || !self.now.holds(side) then return false
+
+        side match
+            Side(l, e) ->
+                var path = self.now.path(l).unwrap()
+                val from = path.corner(e)
+                val way = path.edges[e].end_point() - from
+
+                if !(path.edges[e] is Line(_)) || way.length() == 0.0 then return false
+
+                val to = along(from, way * (1.0 / way.length()), length, self.axis)
+
+                if to == from then return false
+
+                self.commit(moved(self.now, Part.Corner(l, path.end_corner(e)), from, to, self.axis), self.selection)
+            else false
+    end set_length
+
+    // Sets the radius of an edge that is an arc, whose ends stay, so it is half the way between them at least; or of a
+    // loop that is a circle, whose centre stays, as far as there is room.
+    set_radius(&self, part: Part, radius: real) -> bool
+        self.end_drag()
+
+        if !(radius > 0.0) || !self.now.holds(part) then return false
+
+        val l = loop_of(part)
+        val path = self.now.path(l).unwrap()
+
+        part match
+            Side(_, e) ->
+                path.edges[e] match
+                    Arc(to, _, large, ccw) ->
+                        path.edges[e] = arc_edge(path.corner(e), to, radius.min(MAX_REACH), large, ccw, self.axis)
+                    else return false
+            Whole(_) ->
+                circle_of(path) match
+                    None -> return false
+                    Some(c) ->
+                        val r = radius.min(room_around(c.center, self.axis))
+
+                        if !(r > SAME_POINT) then return false
+
+                        return self.commit(self.now.with_path(l, resized(path, c, r, self.axis)), self.selection)
+            else return false
+
+        self.commit(self.now.with_path(l, path), self.selection)
+    end set_radius
+
+    // ---- whole loops
+
+    // Adds a rectangle by two opposite corners.
+    add_rectangle(&self, a: Vec2, b: Vec2) -> bool
+        if !sound(a) || !sound(b) then return false
+
+        val p = held(a, self.axis)
+        val q = held(b, self.axis)
+        val low = Vec2(p.x.min(q.x), p.y.min(q.y))
+        val high = Vec2(p.x.max(q.x), p.y.max(q.y))
+        var edges: Buf[Edge] = buf()
+
+        for to in [Vec2(high.x, low.y), high, Vec2(low.x, high.y), low] do edges.push(Edge.Line(to))
+
+        self.add_loop(Loop(low, edges.freeze()))
+    end add_rectangle
+
+    // Adds a circle, its radius no more than there is room for around its centre.
+    add_circle(&self, center: Vec2, radius: real) -> bool
+        if !sound(center) || !(radius > 0.0) then return false
+
+        val c = held(center, self.axis)
+        val r = radius.min(room_around(c, self.axis))
+
+        if !(r > SAME_POINT) then return false
+
+        val right = c + Vec2(r, 0.0)
+        val left = c - Vec2(r, 0.0)
+        val half = (right - left).length() * 0.5
+        var edges: Buf[Edge] = buf()
+
+        edges.push(Edge.Arc(left, half, false, true))
+        edges.push(Edge.Arc(right, half, false, true))
+        self.add_loop(Loop(right, edges.freeze()))
+    end add_circle
+
+    private add_loop(&self, made: Loop) -> bool
+        self.end_drag()
+
+        encloses(made) && self.commit(self.now.with_loop(made), Part.Whole(self.now.loops.len()))
+
+    // ---- drawing point by point
+
+    // Presses the pointer down where the next point goes, starting a loop if none is open. It is a drag: `drag_to` pulls
+    // a handle out of the point, once further than `reach` from it, with another in line and as long on the other side,
+    // which makes it a smooth curve point; and `end_drag` or `cancel_drag` lets go.
+    //
+    // A point within `reach` of the loop's start closes the loop. One within `reach` of the last point is refused.
+    begin_point(&self, at: Vec2, reach: real = 0.0) -> bool
+        self.end_drag()
+
+        if !sound(at) then return false
+
+        val p = held(at, self.axis)
+
+        placed(self.now, p, reach, None, self.axis) match
+            None -> false
+            Some(next) ->
+                self.drag = Some(Drag(self.state(), Action.Place(p, reach)))
+                self.now = next
+                self.selection =
+                    if next.open is Some(o) then Part.Corner(next.loops.len(), o.edges.len())
+                    else Part.Whole(next.loops.len() - 1)
+                true
+    end begin_point
+
+    // Adds a point with a line to it, or a curve where the last point was pulled. Near the start it closes the loop.
+    add_point(&self, at: Vec2, reach: real = 0.0) -> bool = self.begin_point(at, reach) && self.end_drag()
+
+    // Closes the loop being drawn, with a line or a curve back to its start. It must enclose something.
+    close_loop(&self) -> bool
+        self.end_drag()
+
+        self.now.open match
+            None -> false
+            Some(o) ->
+                if o.edges.len() == 0 then return false
+
+                placed(self.now, o.start, 0.0, None, self.axis) match
+                    Some(next) ->
+                        !closes_nothing(self.now, next) && self.commit(next, Part.Whole(next.loops.len() - 1))
+                    None -> false
+    end close_loop
+
+    // Takes back the last point of the loop being drawn, and the loop with its only one.
+    drop_last(&self) -> bool
+        self.end_drag()
+
+        self.now.open match
+            None -> false
+            Some(o) ->
+                val l = self.now.loops.len()
+
+                if o.edges.len() == 0 then return self.commit(self.now.without(l), Part.Nothing)
+
+                val path = path_of(o, false)
+                val gone = path.edges.pop().unwrap()
+                val from = path.corner(path.edges.len())
+
+                // A handle that only the lost point gave the one before it goes too.
+                val pull = gone match
+                    Curve(c1, c2, _) -> if c1 == third_of(from, c2) then None else Some(c1)
+                    else None
+
+                self.commit(Drawing(self.now.loops, Some(path.made()), pull), Part.Corner(l, path.edges.len()))
+    end drop_last
+
+    // Gives up the loop being drawn.
+    give_up(&self) -> bool
+        self.end_drag()
+        self.now.open.is_some() && self.commit(self.now.without(self.now.loops.len()), Part.Nothing)
+end Draft
+
+empty_draft(axis: bool = false) -> &Draft
+    val none: Buf[Loop] = buf()
+
+    Draft(Drawing(none.freeze(), None, None), Part.Nothing, axis, buf(), buf(), None)
+
+// The outline to edit, unchanged: its draft's `profile()` is equal to it, bit for bit.
+draft_of(profile: &Profile, axis: bool = false) -> &Draft =
+    Draft(Drawing(profile.loops, None, None), Part.Nothing, axis, buf(), buf(), None)
+
+private push_grip(out: Buf[Part], path: Path, l: usize, e: usize, second: bool)
+    path.edges[e] match
+        Line(_) -> ()
+        Arc(_, _, _, _) -> out.push(Part.Middle(l, e))
+        Curve(_, _, _) -> out.push(Part.Handle(l, e, second))
+
+private contains(parts: Buf[Part], part: Part) -> bool
+    for p in parts.view() do if p == part then return true
+
+    false
+
+// ---- where a point may be
+
+private sound(p: Vec2) -> bool = p.x == p.x && p.y == p.y
+
+private least_x(axis: bool) -> real = if axis then 0.0 else -MAX_REACH
+
+// The nearest point within reach, and right of the axis where there is one. No zero is negative.
+private held(p: Vec2, axis: bool) -> Vec2
+    val x = p.x.min(MAX_REACH).max(least_x(axis))
+    val y = p.y.min(MAX_REACH).max(-MAX_REACH)
+
+    Vec2(if x == 0.0 then 0.0 else x, if y == 0.0 then 0.0 else y)
+
+// The point this far from `p` in a direction of length 1, or as far as there is room.
+private along(p: Vec2, way: Vec2, length: real, axis: bool) -> Vec2
+    var far = length
+
+    if way.x > 0.0 then far = far.min((MAX_REACH - p.x) / way.x)
+    if way.x < 0.0 then far = far.min((least_x(axis) - p.x) / way.x)
+    if way.y > 0.0 then far = far.min((MAX_REACH - p.y) / way.y)
+    if way.y < 0.0 then far = far.min((-MAX_REACH - p.y) / way.y)
+
+    held(p + way * far.max(0.0), axis)
+end along
+
+// The largest circle about a centre that stays within reach.
+private room_around(c: Vec2, axis: bool) -> real =
+    (c.x - least_x(axis)).min(MAX_REACH - c.x).min(MAX_REACH - c.y.abs())
+
+private third_of(from: Vec2, to: Vec2) -> Vec2 = from + (to - from) * (1.0 / 3.0)
+
+private to_step(x: real, step: real) -> real
+    if !(step > 0.0) then return x
+
+    // A step such as 0.1 has no exact value but ten of them do, so its multiples are the nearest numbers to 0.3 or 0.7.
+    val parts = (1.0 / step).round()
+
+    if parts >= 1.0 && (parts * step - 1.0).abs() < 0.000000001 then return (x * parts).round() / parts
+
+    (x / step).round() * step
+end to_step
+
+// Whether a corner as far off along one coordinate as the one lined up with is nearer to the point as a whole.
+private nearer(c: Vec2, best: Option[Vec2], want: Vec2, tied: bool) -> bool =
+    tied && (best match
+        Some(b) -> (c - want).length() < (b - want).length()
+        None -> true)
+
+private lined(corner: Option[Vec2], still: Vec2 -> bool) -> Option[Vec2] =
+    corner match
+        Some(c) -> if still(c) then corner else None
+        None -> None
+
+// ---- edges
+
+private handle_of(edge: Edge, second: bool) -> Vec2 =
+    edge match
+        Curve(c1, c2, _) -> if second then c2 else c1
+        else edge.end_point()
+
+private with_handle(edge: Edge, second: bool, p: Vec2) -> Edge =
+    edge match
+        Curve(c1, c2, to) -> if second then Edge.Curve(c1, p, to) else Edge.Curve(p, c2, to)
+        else edge
+
+private point_on(from: Vec2, edge: Edge, t: real) -> Vec2 =
+    if t <= 0.0 then from
+    elif t >= 1.0 then edge.end_point()
+    else
+        edge match
+            Line(to) -> from + (to - from) * t
+            Arc(to, radius, large, ccw) -> turn_of(from, to, radius, large, ccw).at(t)
+            Curve(c1, c2, to) -> curve_at(from, c1, c2, to, t)
+
+// A point of an edge, and how far along it that is, from 0 to 1.
+private struct Near
+    t: real
+    at: Vec2
+
+private nearest(from: Vec2, edge: Edge, p: Vec2) -> Near
+    val t = edge match
+        Line(to) ->
+            val way = to - from
+            val square = way.dot(way)
+
+            if square > 0.0 then (p - from).dot(way) / square else 0.0
+        Arc(to, radius, large, ccw) ->
+            val arc = turn_of(from, to, radius, large, ccw)
+            val out = p - arc.center
+            val angle = out.y.atan2(out.x)
+            val whole = 2.0 * real.pi()
+            val ahead = if ccw then angle - arc.from else arc.from - angle
+            val passed = ahead - (ahead / whole).floor() * whole
+
+            if passed <= arc.turn.abs() then passed / arc.turn.abs()
+            elif (p - from).length() <= (p - to).length() then 0.0
+            else 1.0
+        Curve(c1, c2, to) -> nearest_on_curve(from, c1, c2, to, p)
+
+    Near(t.max(0.0).min(1.0), point_on(from, edge, t))
+end nearest
+
+// The nearest of 64 even steps, and then the least distance between the steps either side of it.
+private nearest_on_curve(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2, p: Vec2) -> real
+    var best = 0.0
+    var least = (from - p).length()
+
+    for i in 1..64
+        val t = real(i) / 64.0
+        val away = (curve_at(from, c1, c2, to, t) - p).length()
+
+        if away < least
+            best = t
+            least = away
+
+    var low = (best - 1.0 / 64.0).max(0.0)
+    var high = (best + 1.0 / 64.0).min(1.0)
+
+    for _ in 0..<60
+        val a = low + (high - low) / 3.0
+        val b = high - (high - low) / 3.0
+
+        if (curve_at(from, c1, c2, to, a) - p).length() <= (curve_at(from, c1, c2, to, b) - p).length() then high = b
+        else low = a
+
+    val t = (low + high) * 0.5
+
+    if (curve_at(from, c1, c2, to, t) - p).length() < least then t else best
+end nearest_on_curve
+
+// A curve is no shorter than the line between its ends and no longer than the way through its handles, so halfway between
+// them is off by half their difference at most. It is halved until that is a hundred-thousandth part.
+private curve_length(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2, depth: int) -> real
+    val straight = (to - from).length()
+    val around = (c1 - from).length() + (c2 - c1).length() + (to - c2).length()
+
+    if depth == 0 || around - straight <= around * 0.00001 then return (straight + around) * 0.5
+
+    val s = halves(from, c1, c2, to, 0.5)
+
+    curve_length(from, s.a1, s.a2, s.middle, depth - 1) + curve_length(s.middle, s.b1, s.b2, to, depth - 1)
+end curve_length
+
+// The two curves one makes when it is split: `a1` and `a2` the handles of the first, `b1` and `b2` of the second.
+private struct Halves
+    a1: Vec2
+    a2: Vec2
+    middle: Vec2
+    b1: Vec2
+    b2: Vec2
+
+private halves(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2, t: real) -> Halves
+    val a1 = between(from, c1, t)
+    val across = between(c1, c2, t)
+    val b2 = between(c2, to, t)
+    val a2 = between(a1, across, t)
+    val b1 = between(across, b2, t)
+
+    Halves(a1, a2, between(a2, b1, t), b1, b2)
+end halves
+
+private between(a: Vec2, b: Vec2, t: real) -> Vec2 = a * (1.0 - t) + b * t
+
+// The way an edge leaves its start, and the way back into it from its end. A handle at its own corner says nothing, so
+// the next point does.
+private leaving_start(from: Vec2, edge: Edge) -> Vec2 =
+    edge match
+        Line(to) -> to - from
+        Arc(to, radius, large, ccw) ->
+            val out = from - turn_of(from, to, radius, large, ccw).center
+
+            if ccw then Vec2(-out.y, out.x) else Vec2(out.y, -out.x)
+        Curve(c1, c2, to) -> if c1 != from then c1 - from elif c2 != from then c2 - from else to - from
+
+private leaving_end(from: Vec2, edge: Edge) -> Vec2 =
+    edge match
+        Line(to) -> from - to
+        Arc(to, radius, large, ccw) ->
+            val out = to - turn_of(from, to, radius, large, ccw).center
+
+            if ccw then Vec2(out.y, -out.x) else Vec2(-out.y, out.x)
+        Curve(c1, c2, to) -> if c2 != to then c2 - to elif c1 != to then c1 - to else from - to
+
+// Whether a loop goes round counter-clockwise, its two ends joined if it is open.
+private winds_ccw(path: Path) -> bool
+    val points = flattened(path.made())
+    var sum = 0.0
+
+    for i in 1..<points.len() do sum += (points[i - 1] - points[0]).cross(points[i] - points[0])
+
+    sum >= 0.0
+end winds_ccw
+
+// ---- arcs
+
+// An arc held to its promises: its radius reaches both ends, and it does not pass the axis. One that cannot be, its ends
+// together or its radius past `MAX_REACH`, is a line.
+private arc_edge(from: Vec2, to: Vec2, radius: real, large: bool, ccw: bool, axis: bool) -> Edge
+    val half = (to - from).length() * 0.5
+    val r = radius.max(half)
+
+    if half < SAME_POINT || !(r <= MAX_REACH) then return Edge.Line(to)
+
+    val made = Edge.Arc(to, r, large, ccw)
+    val limit = from.x.min(to.x).min(0.0)
+
+    if !axis || edge_bounds(from, made).min.x >= limit - TOUCHING then return made
+
+    // Arcs on one side of a line lie within each other, so the more it bulges the further left it reaches.
+    var low = 0.0
+    var high = (turn_of(from, to, r, large, ccw).turn.abs() * 0.25).tan()
+
+    for _ in 0..<120
+        val middle = (low + high) * 0.5
+
+        if edge_bounds(from, bulging(from, to, middle, ccw)).min.x >= limit then low = middle else high = middle
+
+    bulging(from, to, low, ccw)
+end arc_edge
+
+// The arc whose middle is `bulge` times half its chord away from it: 1 is half a turn.
+private bulging(from: Vec2, to: Vec2, bulge: real, ccw: bool) -> Edge
+    val half = (to - from).length() * 0.5
+    val r = half * (1.0 + bulge * bulge) / (2.0 * bulge)
+
+    if bulge > 0.0 && r <= MAX_REACH then Edge.Arc(to, r.max(half), bulge > 1.0, ccw) else Edge.Line(to)
+end bulging
+
+// The arc from one point to another through a third, or a line where it would be all but straight.
+//
+// The two ends are seen from any point of an arc at one angle, and the arc turns by twice what that lacks of half a turn.
+private arc_through(from: Vec2, to: Vec2, p: Vec2, axis: bool) -> Edge
+    val a = from - p
+    val b = to - p
+    val chord = (to - from).length()
+    val cross = a.cross(b)
+
+    if cross == 0.0 then return Edge.Line(to)
+
+    val seen = cross.abs().atan2(a.dot(b))
+    val rise = chord * 0.5 * ((real.pi() - seen) * 0.5).tan()
+
+    if rise < STRAIGHT_WITHIN.min(chord * 0.01) then return Edge.Line(to)
+
+    arc_edge(from, to, chord * a.length() * b.length() / (2.0 * cross.abs()), a.dot(b) > 0.0, cross < 0.0, axis)
+end arc_through
+
+// A circle a closed loop of arcs goes once round, if it is one.
+private circle_of(path: Path) -> Option[Turn]
+    if !path.closed then return None
+
+    var center = Vec2(0.0, 0.0)
+    var turned = 0.0
+    var arcs: Buf[Turn] = buf()
+
+    for e in 0..<path.edges.len()
+        path.edges[e] match
+            Arc(to, radius, large, ccw) ->
+                val arc = turn_of(path.corner(e), to, radius, large, ccw)
+
+                if arcs.len() > 0 && !same_circle(arcs[0], arc) then return None
+
+                arcs.push(arc)
+                center = center + arc.center
+                turned += arc.turn
+            else return None
+
+    if (turned.abs() - 2.0 * real.pi()).abs() > 0.000001 then return None
+
+    // The centres of half turns are off by a little to either side, and that cancels.
+    Some(Turn(center * (1.0 / real(arcs.len())), arcs[0].radius, 0.0, turned))
+end circle_of
+
+// Within a millionth of the radius, because a centre is known no better where an arc is close to half a turn.
+private same_circle(a: Turn, b: Turn) -> bool =
+    (a.turn > 0.0) == (b.turn > 0.0) && (a.radius - b.radius).abs() <= a.radius * 0.000001 &&
+        (a.center - b.center).length() <= a.radius * 0.000001
+
+private resized(path: Path, circle: Turn, radius: real, axis: bool) -> Path
+    val onto = p -> held(circle.center + (p - circle.center) * (radius / circle.radius), axis)
+    var edges: Buf[Edge] = buf()
+
+    for edge in path.edges.view()
+        edge match
+            Arc(to, _, large, ccw) -> edges.push(Edge.Arc(onto(to), radius, large, ccw))
+            else ()
+
+    Path(onto(path.start), edges, true)
+end resized
+
+// ---- moving
+
+private moved(drawing: Drawing, part: Part, grabbed: Vec2, to: Vec2, axis: bool) -> Drawing
+    val l = loop_of(part)
+
+    drawing.path(l) match
+        None -> drawing
+        Some(found) ->
+            var path = found
+            var pull = drawing.pull
+
+            part match
+                Corner(_, i) ->
+                    val by = move_corner(&path, i, held(to, axis), axis)
+
+                    if !path.closed && i == path.edges.len() then pull = shifted(pull, by, axis)
+                Handle(_, e, second) -> move_handle(&path, e, second, held(to, axis), axis)
+                Middle(_, e) ->
+                    path.edges[e] = arc_through(path.corner(e), path.edges[e].end_point(), held(to, axis), axis)
+                Whole(_) ->
+                    val by = room_to_move(path, if path.closed then None else pull, to - grabbed, axis)
+
+                    path = shifted_path(path, by, axis)
+
+                    if !path.closed then pull = shifted(pull, by, axis)
+                else ()
+
+            val next = drawing.with_path(l, path)
+
+            Drawing(next.loops, next.open, pull)
+end moved
+
+private shifted(p: Option[Vec2], by: Vec2, axis: bool) -> Option[Vec2] =
+    p match
+        Some(q) -> Some(held(q + by, axis))
+        None -> None
+
+// Moves a corner and answers how far it went.
+private move_corner(path: *Path, i: usize, to: Vec2, axis: bool) -> Vec2
+    val by = to - path.corner(i)
+    val before = path.edge_before(i)
+    val after = path.edge_after(i)
+    val chord_before = if before is Some(e) then (path.corner(i) - path.corner(e)).length() else 0.0
+    val chord_after = if after is Some(e) then (path.edges[e].end_point() - path.corner(i)).length() else 0.0
+
+    path.put_corner(i, to)
+
+    if before is Some(e) then path.edges[e] = followed(path.corner(e), path.edges[e], true, by, chord_before, axis)
+    if after is Some(e) then path.edges[e] = followed(path.corner(e), path.edges[e], false, by, chord_after, axis)
+
+    by
+end move_corner
+
+// An edge one of whose ends, the second or the first, has moved by this much, from when its ends were `chord` apart.
+private followed(from: Vec2, edge: Edge, second: bool, by: Vec2, chord: real, axis: bool) -> Edge =
+    edge match
+        Line(_) -> edge
+        Arc(to, radius, large, ccw) -> arc_edge(from, to, radius * ((to - from).length() / chord), large, ccw, axis)
+        Curve(_, _, _) -> with_handle(edge, second, held(handle_of(edge, second) + by, axis))
+
+private move_handle(path: *Path, e: usize, second: bool, to: Vec2, axis: bool)
+    val i = if second then path.end_corner(e) else e
+    val corner = path.corner(i)
+    val across = if second then path.edge_after(i) else path.edge_before(i)
+    val smooth = smooth_at(*path, i)
+
+    path.edges[e] = with_handle(path.edges[e], second, to)
+
+    val way = corner - to
+
+    if across is Some(o) && smooth && way.length() > 0.0
+        val length = (handle_of(path.edges[o], !second) - corner).length()
+
+        path.edges[o] = with_handle(path.edges[o], !second, along(corner, way * (1.0 / way.length()), length, axis))
+end move_handle
+
+// How much of a move a loop has room for: every corner, handle and `pull` within reach, and its arcs too at the axis.
+private room_to_move(path: Path, pull: Option[Vec2], by: Vec2, axis: bool) -> Vec2
+    var low = path.start
+    var high = path.start
+    var left = path.start.x
+    val points: Buf[Vec2] = buf()
+
+    if pull is Some(p) then points.push(p)
+
+    for e in 0..<path.edges.len()
+        points.push(path.edges[e].end_point())
+
+        path.edges[e] match
+            Line(_) -> ()
+            Arc(_, _, _, _) -> left = left.min(edge_bounds(path.corner(e), path.edges[e]).min.x)
+            Curve(c1, c2, _) ->
+                points.push(c1)
+                points.push(c2)
+
+    for p in points.view()
+        low = Vec2(low.x.min(p.x), low.y.min(p.y))
+        high = Vec2(high.x.max(p.x), high.y.max(p.y))
+
+    left = left.min(low.x)
+
+    val x = by.x.max(-MAX_REACH - low.x).min(MAX_REACH - high.x)
+    val y = by.y.max(-MAX_REACH - low.y).min(MAX_REACH - high.y)
+
+    Vec2(if axis then x.max((-left).min(0.0)) else x, y)
+end room_to_move
+
+private shifted_path(path: Path, by: Vec2, axis: bool) -> Path
+    var edges: Buf[Edge] = buf()
+
+    for edge in path.edges.view()
+        edges.push(edge match
+            Line(to) -> Edge.Line(held(to + by, axis))
+            Arc(to, radius, large, ccw) -> Edge.Arc(held(to + by, axis), radius, large, ccw)
+            Curve(c1, c2, to) -> Edge.Curve(held(c1 + by, axis), held(c2 + by, axis), held(to + by, axis)))
+
+    Path(held(path.start + by, axis), edges, path.closed)
+end shifted_path
+
+// ---- splitting and joining
+
+private split(path: *Path, e: usize, at: Vec2, axis: bool) -> bool
+    val from = path.corner(e)
+    val edge = path.edges[e]
+    val to = edge.end_point()
+    val near = nearest(from, edge, at)
+    val p = held(near.at, axis)
+
+    if (p - from).length() < SAME_POINT || (p - to).length() < SAME_POINT then return false
+
+    // The bulge of an arc may be where no corner can.
+    if (p - near.at).length() > SAME_POINT then return false
+
+    edge match
+        Line(_) ->
+            path.edges[e] = Edge.Line(p)
+            path.edges.insert(e + 1, edge)
+        Arc(_, radius, large, ccw) ->
+            val turn = turn_of(from, to, radius, large, ccw).turn.abs()
+
+            path.edges[e] = Edge.Arc(p, radius, turn * near.t > real.pi(), ccw)
+            path.edges.insert(e + 1, Edge.Arc(to, radius, turn * (1.0 - near.t) > real.pi(), ccw))
+        Curve(c1, c2, _) ->
+            val s = halves(from, c1, c2, to, near.t)
+
+            path.edges[e] = Edge.Curve(held(s.a1, axis), held(s.a2, axis), p)
+            path.edges.insert(e + 1, Edge.Curve(held(s.b1, axis), held(s.b2, axis), to))
+
+    true
+end split
+
+// Takes corner `i` out from between two edges of a loop that has more and answers which edge joins them now.
+private join_at(path: *Path, i: usize) -> usize
+    val a = path.edge_before(i).unwrap()
+    val made = joined(path.corner(a), path.edges[a], path.edges[i])
+
+    path.edges[a] = made
+    path.edges.remove(i)
+
+    if i > 0 then return a
+
+    // The lost corner was where the loop started, so it starts at the next one, where its last edge ends now.
+    path.start = made.end_point()
+    path.edges.len() - 1
+end join_at
+
+private joined(from: Vec2, a: Edge, b: Edge) -> Edge
+    val to = b.end_point()
+
+    if a is Curve(c1, _, _) && b is Curve(_, c2, _) then return Edge.Curve(c1, c2, to)
+
+    if a is Arc(p, radius, large, ccw) && b is Arc(_, radius_b, large_b, ccw_b)
+        val first = turn_of(from, p, radius, large, ccw)
+        val second = turn_of(p, to, radius_b, large_b, ccw_b)
+        val turn = first.turn.abs() + second.turn.abs()
+
+        if same_circle(first, second) && (to - from).length() >= SAME_POINT && turn < 2.0 * real.pi() then
+            return Edge.Arc(to, radius, turn > real.pi(), ccw)
+
+    Edge.Line(to)
+end joined
+
+// ---- smooth corners
+
+private as_curve(from: Vec2, edge: Edge, axis: bool) -> Edge =
+    edge match
+        Line(to) -> Edge.Curve(third_of(from, to), third_of(to, from), to)
+        Arc(to, radius, large, ccw) ->
+            val arc = turn_of(from, to, radius, large, ccw)
+            val reach = radius * ((arc.turn.abs() * 0.25).tan() * 4.0 / 3.0).min(4.0)
+            val out = leaving_start(from, edge)
+            val back = leaving_end(from, edge)
+
+            Edge.Curve(held(from + out * (reach / out.length()), axis), held(to + back * (reach / back.length()), axis), to)
+        Curve(_, _, _) -> edge
+
+private smooth_at(path: Path, i: usize) -> bool
+    if path.edge_before(i) is Some(a) && path.edge_after(i) is Some(b)
+        if path.edges[a] is Curve(_, _, _) && path.edges[b] is Curve(_, _, _)
+            val back = handle_of(path.edges[a], true) - path.corner(i)
+            val out = handle_of(path.edges[b], false) - path.corner(i)
+
+            return back.dot(out) < 0.0 && back.cross(out).abs() <= IN_LINE * back.length() * out.length()
+
+    false
+end smooth_at
+
+private smoothed(path: *Path, i: usize, axis: bool) -> bool
+    if path.edge_before(i).is_none() || path.edge_after(i).is_none() || smooth_at(*path, i) then return false
+
+    val a = path.edge_before(i).unwrap()
+    val b = path.edge_after(i).unwrap()
+    val p = path.corner(i)
+
+    path.edges[a] = as_curve(path.corner(a), path.edges[a], axis)
+    path.edges[b] = as_curve(path.corner(b), path.edges[b], axis)
+
+    val back = handle_or_third(handle_of(path.edges[a], true), p, path.corner(a)) - p
+    val out = handle_or_third(handle_of(path.edges[b], false), p, path.edges[b].end_point()) - p
+
+    if back.length() == 0.0 || out.length() == 0.0 then return false
+
+    val ahead = out * (1.0 / out.length())
+    var way = ahead - back * (1.0 / back.length())
+
+    // Two handles that point the same way have no halfway, so the line is square to them.
+    if way.length() < TOUCHING then way = Vec2(-ahead.y, ahead.x)
+    if axis && p.x <= 0.0 then way = Vec2(0.0, if way.y < 0.0 then -1.0 else 1.0)
+
+    way = way * (1.0 / way.length())
+    path.edges[a] = with_handle(path.edges[a], true, along(p, way * -1.0, back.length(), axis))
+    path.edges[b] = with_handle(path.edges[b], false, along(p, way, out.length(), axis))
+    true
+end smoothed
+
+private handle_or_third(handle: Vec2, corner: Vec2, other: Vec2) -> Vec2 =
+    if handle == corner then third_of(corner, other) else handle
+
+private sharpened(path: *Path, i: usize, axis: bool) -> bool
+    if !smooth_at(*path, i) then return false
+
+    val a = path.edge_before(i).unwrap()
+    val b = path.edge_after(i).unwrap()
+    val p = path.corner(i)
+
+    path.edges[a] = with_handle(path.edges[a], true, third_of(p, path.corner(a)))
+    path.edges[b] = with_handle(path.edges[b], false, third_of(p, path.edges[b].end_point()))
+    path.edges[a] = line_if_straight(path.corner(a), path.edges[a])
+    path.edges[b] = line_if_straight(path.corner(b), path.edges[b])
+    true
+end sharpened
+
+// A curve whose handles are both between its ends on the line that joins them is that line.
+private line_if_straight(from: Vec2, edge: Edge) -> Edge =
+    edge match
+        Curve(c1, c2, to) -> if on_segment(from, to, c1) && on_segment(from, to, c2) then Edge.Line(to) else edge
+        else edge
+
+private on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool =
+    a != b && (nearest(a, Edge.Line(b), p).at - p).length() <= TOUCHING
+
+// ---- drawing point by point
+
+// The drawing with a point added to its open loop, or a loop begun there, and with the loop closed where the point is
+// within `reach` of its start. Nothing where the point is the last one again.
+private placed(drawing: Drawing, at: Vec2, reach: real, pull: Option[Vec2], axis: bool) -> Option[Drawing]
+    val out = shifted(pull, Vec2(0.0, 0.0), axis)
+
+    drawing.open match
+        None ->
+            val none: Buf[Edge] = buf()
+
+            Some(Drawing(drawing.loops, Some(Loop(at, none.freeze())), out))
+        Some(o) ->
+            var path = path_of(o, false)
+            val last = path.corner(path.edges.len())
+            val closes = path.edges.len() > 0 && (at - o.start).length() <= reach.max(0.0)
+
+            if !closes && (at - last).length() <= reach.max(0.0) then return None
+
+            val to = if closes then o.start else at
+            val edge = edge_to(last, drawing.pull, to, out, axis)
+
+            if last != to || edge is Curve(_, _, _) then path.edges.push(edge)
+            if !closes then return Some(Drawing(drawing.loops, Some(path.made()), out))
+
+            path.closed = true
+
+            // A curve that left the start turns to run on from the one that came back to it.
+            if out is Some(h) && path.edges[0] is Curve(c1, _, _) && h != to
+                val way = (h - to) * (1.0 / (h - to).length())
+
+                path.edges[0] = with_handle(path.edges[0], false, along(to, way, (c1 - to).length(), axis))
+
+            Some(Drawing(drawing.loops, None, None).with_loop(path.made()))
+end placed
+
+// The edge to a point being added: a line, or a curve where the point before it or this one has a handle. An end with
+// none gets one a third of the way to the other's.
+private edge_to(from: Vec2, left_by: Option[Vec2], to: Vec2, out: Option[Vec2], axis: bool) -> Edge
+    val into: Option[Vec2] = out match
+        Some(h) ->
+            val way = to - h
+
+            if way.length() > 0.0 then Some(along(to, way * (1.0 / way.length()), way.length(), axis)) else None
+        None -> None
+
+    (left_by, into) match
+        (Some(a), Some(b)) -> Edge.Curve(a, b, to)
+        (Some(a), None) -> Edge.Curve(a, third_of(to, a), to)
+        (None, Some(b)) -> Edge.Curve(third_of(from, b), b, to)
+        (None, None) -> Edge.Line(to)
+end edge_to
+
+// Whether going from one drawing to the other closed a loop around nothing.
+private closes_nothing(before: Drawing, after: Drawing) -> bool =
+    before.open.is_some() && after.open.is_none() && !encloses(after.loops[after.loops.len() - 1])
