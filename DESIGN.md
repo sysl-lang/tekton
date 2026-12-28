@@ -384,9 +384,10 @@ their own tests, so most changes never need the whole application linked or a wi
      cavity exactly (moved in by the wall, rounds and chamfers with it, a cone's slope parallel); a torus, wedge,
      pyramid, tube, half sphere, polygon prism or group is eroded by a ball (Minkowski difference; about a second for
      a torus); a tube's shell is made inside its own wall, which stays the tube's. Open carries the cavity straight up
-     through the node's own top (a sketched shape's only by its topmost section: see Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file
-     says `mode = intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports
-     `mode`, `wall` and `open_top`.
+     through the node's own top (a sketched shape's only by its topmost section: see
+     Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file says `mode =
+     intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports `mode`, `wall` and
+     `open_top`.
    - **Shapes**: wedge, pyramid, tube (its own wall thickness: "Tube wall, mm", `tube_wall` in the file and in
      `/tekton/state`, apart from a shell's `wall`), half sphere, polygon prism (3–64 sides), each with the
      fields its shape needs, and text (a line of characters, font size, depth) once its kerning is settled.
