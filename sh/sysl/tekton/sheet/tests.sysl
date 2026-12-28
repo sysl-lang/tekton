@@ -3,7 +3,8 @@ module sh.sysl.tekton.sheet
 
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.document.{Document, Primitive, Transform, new_document}
-import sh.sysl.tekton.camera.NamedView
+import sh.sysl.png
+import sh.sysl.tekton.camera.{NamedView, new_camera}
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
@@ -177,3 +178,97 @@ private a_sheet_is_written_as_a_png_and_a_failure_writes_nothing()
     assert(!exists(s"${dir}/none.png"), "and no file")
     remove_dir_all(dir).unwrap()
 end a_sheet_is_written_as_a_png_and_a_failure_writes_nothing
+
+@test
+private what_two_grounds_agree_on_is_opaque_and_the_rest_shows_through()
+    // Solid orange, clear ground, a black shadow of about 40%, and an edge half covered by orange.
+    var light: Buf[u8] = buf()
+    var dark: Buf[u8] = buf()
+
+    for b in [200, 100, 40, 255, 255, 255, 255, 255, 153, 153, 153, 255, 227, 177, 147, 255] do light.push(u8(b))
+    for b in [200, 100, 40, 255, 0, 0, 0, 255, 0, 0, 0, 255, 100, 50, 20, 255] do dark.push(u8(b))
+
+    see_through(light, dark)
+
+    val want = [200, 100, 40, 255, 0, 0, 0, 0, 0, 0, 0, 102, 199, 99, 39, 128]
+
+    for i in 0..<want.len do assert_eq(int(light[i]), want[i], s"byte ${i}")
+end what_two_grounds_agree_on_is_opaque_and_the_rest_shows_through
+
+@test
+private a_picture_is_trimmed_to_what_is_in_it()
+    var p: Buf[u8] = buf()
+
+    for i in 0..<100 * 80 * 4 do p.push(0)
+
+    p[(30 * 100 + 40) * 4 + 3] = 255
+    p[(35 * 100 + 95) * 4 + 3] = 1
+
+    val t = trimmed(Picture(p, 100, 80))
+
+    assert_eq((t.width, t.height), (72, 30), "a margin on three sides, and the edge where there is no room")
+    assert_eq(t.pixels.len(), usize(72 * 30 * 4))
+    assert_eq(int(t.pixels[(12 * 72 + 12) * 4 + 3]), 255, "the first is where the margin ends")
+end a_picture_is_trimmed_to_what_is_in_it
+
+@test
+private a_picture_file_keeps_what_is_clear()
+    var p: Buf[u8] = buf()
+
+    for b in [10, 20, 30, 0, 40, 50, 60, 128] do p.push(u8(b))
+
+    val back = png.decode(picture_png(Picture(p, 2, 1)).unwrap().view()).unwrap()
+
+    assert_eq(back.data.view(), p.view(), "all four of each pixel come back")
+end a_picture_file_keeps_what_is_clear
+
+// How many of a picture's pixels are solid, part clear, and clear.
+private opacities(p: Picture) -> (int, int, int)
+    var (solid, part, clear) = (0, 0, 0)
+
+    for i in 0..<usize(p.width * p.height)
+        val alpha = int(p.pixels[i * 4 + 3])
+
+        if alpha == 255 then solid += 1 elif alpha == 0 then clear += 1 else part += 1
+
+    (solid, part, clear)
+end opacities
+
+@test
+private a_picture_is_the_model_alone_and_its_shadow_only_if_asked()
+    val camera = new_camera()
+
+    assert_eq(picture_of(new_document(), camera, SIDE_W, SIDE_H, false).unwrap_err(), "There is nothing solid to draw")
+    assert_eq(picture_of(blind_hole(), camera, 100, 400, false).unwrap_err(), "A picture is from 300 to 6000 pixels a side")
+
+    if !can_draw("a_picture_is_the_model_alone") then return
+
+    // From behind, where the shadow falls toward the eye and past the box.
+    camera.turn = 2.5
+
+    val doc = blind_hole()
+    val bare = picture_of(doc, camera, SIDE_W, SIDE_H, false).unwrap()
+    val shaded = picture_of(doc, camera, SIDE_W, SIDE_H, true).unwrap()
+    val (solid, part, clear) = opacities(bare)
+    val (solid_too, part_too, _) = opacities(shaded)
+
+    assert(solid > 5000, s"the box, ${solid} pixels")
+    assert(clear > 1000, s"clear round it, ${clear} pixels")
+    assert(part < solid / 10, s"only its edges are part clear, ${part} pixels")
+    assert(part_too > part + 200, s"a shadow, ${part_too} pixels part clear")
+    assert(solid_too > 5000, s"the box is there too, ${solid_too} pixels")
+
+    assert(!touches_edge(bare) && !touches_edge(shaded), "nothing is cut off, the shadow's far end included")
+
+    camera.tilt = 1.5
+    assert(picture_of(doc, camera, SIDE_W, SIDE_H, false).unwrap().pixels.view() != bare.pixels.view(), "seen from where the camera is")
+
+    // A loose hole is not part of the model.
+    val id = doc.add_shape(Primitive.Sphere)
+
+    doc.set_transform(id, Transform(Vec3(80.0, 0.0, 10.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+    doc.select(Some(id))
+    assert(doc.set_hole(true).is_ok(), "a loose hole")
+    camera.tilt = new_camera().tilt
+    assert(picture_of(doc, camera, SIDE_W, SIDE_H, false).unwrap().pixels.view() == bare.pixels.view(), "nor drawn")
+end a_picture_is_the_model_alone_and_its_shadow_only_if_asked

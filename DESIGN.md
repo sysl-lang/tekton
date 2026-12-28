@@ -87,6 +87,15 @@ question are given the window `syslui-sdl` opened (`window()`), so they belong t
 
 ## Export
 
+**File > Export Picture…** and **Export Picture with Shadow…** write a PNG of the model alone (`write_picture` in
+`sheet`), from the way the viewport looks, framed and then trimmed to the model. The ground is clear, so it prints or
+lies on any page. The model is drawn over white and over black, and how far the two differ at a pixel is how clear it
+is, so soft edges and the shadow are exact. Loose holes are left out. `--picture`, with `--shadow`, does it with no window.
+
+An item's colour is a `tint`, a turn round the renderer's own six, or an exact `color = "9298a0"` in its place, which
+makes the file format 4. The panel does not set an exact colour yet; a script or a hand-written file does.
+
+
 **File > Export STL…** writes what a slicer is sent, in `sh.sysl.tekton.export`: the document's one final solid
 (`Document.final_solid`): every solid on the ground joined, each group with its own holes cut. A hole standing
 loose on the ground is not written and cuts nothing, however it overlaps a solid. It is binary STL in millimetres: an 80-byte header that says

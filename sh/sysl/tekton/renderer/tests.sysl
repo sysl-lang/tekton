@@ -9,6 +9,7 @@ import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Primitive, Transform, moved_to, new_document}
+import sh.sysl.tekton.files.document_from_text
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.space.Vec3
@@ -494,3 +495,67 @@ private the_scene_stands_on_the_palettes_background()
 
     assert(int(dr) + int(dg) + int(db) < int(lr) + int(lg) + int(lb) - 300, "the dark bed is dark")
 end the_scene_stands_on_the_palettes_background
+
+// A spot in shadow is as dark however many things stand between it and the light, and however their triangles cross
+// on the ground. On an all white ground every grey pixel is then the one shade a black shadow of half strength makes.
+@test
+a_shadow_is_one_shade_where_many_shapes_cast_it()
+    if !can_use_gpu("a_shadow_is_one_shade") then return
+
+    val white: [3]f32 = [1.0, 1.0, 1.0]
+    var plain = LIGHT_PALETTE
+
+    plain.background = white
+    plain.plane = white
+    plain.fine = white
+    plain.coarse = white
+    plain.off_bed = white
+    plain.border = white
+    plain.axis_x = white
+    plain.axis_y = white
+    plain.shadow = [0.0, 0.0, 0.0, 0.5]
+
+    val dev = device()
+    val doc = new_document(rigid = false)
+
+    for i in 0..<6
+        val id = doc.add_shape(if i % 2 == 0 then Primitive.Sphere else Primitive.Cylinder)
+        val turn = Quaternion.from_axis_angle([0.6, 0.0, 0.8], real(i) * 0.7)
+
+        doc.set_transform(id, Transform(Vec3(real(i) * 5.0 - 12.0, 0.0, 25.0), turn, Vec3(0.7, 0.5, 1.1)))
+
+    doc.select(None)
+
+    for tilt in [0.5, 1.1, 1.5]
+        val camera = new_camera()
+
+        camera.tilt = tilt
+
+        val p = frame(dev, new_renderer(), doc, volume = false, palette = plain, camera = camera)
+        var shaded = 0
+        var wrong = 0
+
+        for i in 0..<usize(SIZE * SIZE)
+            val (r, g, b) = (int(p[i * 4]), int(p[i * 4 + 1]), int(p[i * 4 + 2]))
+
+            // The shapes themselves are coloured, never grey.
+            if r == g && g == b && r < 250
+                shaded += 1
+
+                if (r - 128).abs() > 2 then wrong += 1
+
+        assert(shaded > 200, s"a shadow to look at, ${shaded} pixels")
+        assert_eq(wrong, 0, s"pixels of another shade, of ${shaded}, at tilt ${tilt}")
+end a_shadow_is_one_shade_where_many_shapes_cast_it
+
+@test
+an_exact_colour_is_drawn_as_that_colour()
+    if !can_use_gpu("an_exact_colour_is_drawn") then return
+
+    val dev = device()
+    val made = document_from_text("tekton = 4\nnext = 2\nnodes = [ { id = 1, kind = box, color = \"808080\", hole = false, at = [0.0, 0.0, 0.0], turn = [1.0, 0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] } ]\n").unwrap()
+    val (x, y) = new_camera().project(made.bounds_of(made.items()[0]).center(), real(SIZE), real(SIZE)).unwrap()
+    val (r, g, b) = pixel_at(frame(dev, new_renderer(), made), x, y)
+
+    assert((int(r) - int(g)).abs() <= 1 && (int(g) - int(b)).abs() <= 1, s"grey, not ${r} ${g} ${b}")
+end an_exact_colour_is_drawn_as_that_colour

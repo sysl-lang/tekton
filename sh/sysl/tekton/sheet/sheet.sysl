@@ -13,8 +13,10 @@ import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXT
 import sh.sysl.sdl3.control.rgba_png
 import sh.sysl.manifold.Manifold
 import sh.sysl.tekton.camera.{Camera, NamedView, new_camera, view_tilt, view_turn}
-import sh.sysl.tekton.document.{Document, solid_document}
+import sh.sysl.png
+import sh.sysl.tekton.document.{Document, Node, restored_document, solid_document}
 import sh.sysl.tekton.handles.Stroke
+import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.renderer.new_renderer
 import sysl.buf.{Buf, buf}
 import sysl.fs.write_bytes_atomic
@@ -26,6 +28,16 @@ const ROWS: int = 2
 // How wide and tall a sheet is unless it is asked for otherwise, and the least and most it may be, in pixels.
 const SHEET_WIDTH: int = 1800
 const SHEET_HEIGHT: int = 1200
+
+// How large a picture is drawn unless told otherwise, enough for a page's width in print, and the clear margin left
+// round what is in it.
+const PICTURE_WIDTH: int = 2400
+const PICTURE_HEIGHT: int = 1800
+const TRIM_MARGIN: int = 12
+
+// How many times a picture is drawn again from a quarter farther back while something is cut off.
+const STEPS_BACK: int = 8
+
 const LEAST_SIDE: int = 300
 const MOST_SIDE: int = 6000
 
@@ -135,10 +147,7 @@ end sheet_pixels
 private draw_panels(doc: &Document, width: int, height: int) -> Result[Buf[u8], string]
     val shown = panels(doc)?
 
-    if !in_desktop_session() then return Err("Views need the graphics device, which only the desktop session has")
-    if !init(INIT_VIDEO) then return Err("SDL could not start")
-
-    val dev = gpu_device(GPU_SHADERFORMAT_MSL).ok().ok_or("There is no graphics device to draw views with")?
+    val dev = drawing_device()?
     val w = width / COLUMNS
     val h = height / ROWS
     var out: Buf[u8] = buf()
@@ -154,13 +163,20 @@ private draw_panels(doc: &Document, width: int, height: int) -> Result[Buf[u8], 
         val p = shown[usize(i)]
 
         // A line's width is left between panels, showing what the sheet was filled with.
-        paste(out, width, i % COLUMNS * w, i / COLUMNS * h, w - 1, h - 1, draw_panel(dev, p, doc, w - 1, h - 1)?)
+        paste(out, width, i % COLUMNS * w, i / COLUMNS * h, w - 1, h - 1, draw_view(dev, p.doc, camera_for(p.view, doc), p.title, LIGHT_PALETTE, w - 1, h - 1)?)
 
     Ok(out)
 end draw_panels
 
+private drawing_device() -> Result[&GpuDevice, string]
+    if !in_desktop_session() then return Err("Views need the graphics device, which only the desktop session has")
+    if !init(INIT_VIDEO) then return Err("SDL could not start")
+
+    gpu_device(GPU_SHADERFORMAT_MSL).ok().ok_or("There is no graphics device to draw views with")
+end drawing_device
+
 // Whether this is the session at the screen. Asked before SDL starts, since anywhere else its start never returns.
-private[sheet] in_desktop_session() -> bool =
+in_desktop_session() -> bool =
     process.capture("/bin/launchctl", ["managername"]) match
         Ok(out) -> out.text.starts_with("Aqua")
         Err(_) -> false
@@ -176,8 +192,9 @@ private[sheet] camera_for(view: NamedView, doc: &Document) -> &Camera
     c
 end camera_for
 
-// One panel's pixels at `OVERSAMPLE` times its size.
-private draw_panel(dev: &GpuDevice, p: Panel, whole: &Document, width: int, height: int) -> Result[Buf[u8], string]
+// One view's pixels at `OVERSAMPLE` times its size, with a title written in its corner.
+private draw_view(dev: &GpuDevice, doc: &Document, camera: &Camera, name: string, palette: Palette, width: int,
+                  height: int) -> Result[Buf[u8], string]
     val w = u32(width * OVERSAMPLE)
     val h = u32(height * OVERSAMPLE)
     val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, w, h).ok().ok_or("No room for a view")?
@@ -186,9 +203,9 @@ private draw_panel(dev: &GpuDevice, p: Panel, whole: &Document, width: int, heig
     val cmd = dev.command_buffer().ok_or("The graphics device took no commands")?
     var title: Buf[Stroke] = buf()
 
-    letter(title, p.title, TITLE_MARGIN, TITLE_MARGIN, TITLE_HEIGHT, TITLE_INK)
-    new_renderer().draw(dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, p.doc,
-                        camera_for(p.view, whole), real(w), real(h), real(OVERSAMPLE), title.view(), volume = false)
+    letter(title, name, TITLE_MARGIN, TITLE_MARGIN, TITLE_HEIGHT, TITLE_INK)
+    new_renderer().draw(dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc,
+                        camera, real(w), real(h), real(OVERSAMPLE), title.view(), volume = false, palette = palette)
 
     val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
 
@@ -205,7 +222,7 @@ private draw_panel(dev: &GpuDevice, p: Panel, whole: &Document, width: int, heig
     pixels.extend(bytes[0..<usize(w * h * 4)])
     readback.unmap()
     Ok(pixels)
-end draw_panel
+end draw_view
 
 // Average a panel down into its place on the sheet.
 private paste(out: Buf[u8], across: int, x: int, y: int, width: int, height: int, from: Buf[u8])
@@ -222,6 +239,152 @@ private paste(out: Buf[u8], across: int, x: int, y: int, width: int, height: int
 
                 out[usize(((y + row) * across + x + col) * 4 + c)] = u8(sum / (OVERSAMPLE * OVERSAMPLE))
 end paste
+
+// A picture's colours over a ground of one colour, with nothing on it but the shadow, if that is wanted.
+private picture_palette(ground: [3]f32, shadow: bool) -> Palette
+    var p = LIGHT_PALETTE
+
+    p.background = ground
+    p.plane = ground
+    p.fine = ground
+    p.coarse = ground
+    p.off_bed = ground
+    p.border = ground
+    p.axis_x = ground
+    p.axis_y = ground
+    p.shadow = [0.0, 0.0, 0.0, if shadow then 0.35 else 0.0]
+    p
+end picture_palette
+
+// Turn a picture drawn on white, and the same one drawn on black, into the one picture that gives both: where the
+// ground shows through by some amount, the two differ by that much. It is left in the first.
+private[sheet] see_through(light: Buf[u8], dark: Buf[u8])
+    for i in 0..<light.len() / 4
+        val at = i * 4
+        var gap = 0
+
+        for c in 0..<3usize do gap += int(light[at + c]) - int(dark[at + c])
+
+        val alpha = (255 - (gap + 1) / 3).max(0).min(255)
+
+        for c in 0..<3usize
+            light[at + c] = if alpha == 0 then 0 else u8((int(dark[at + c]) * 255 / alpha).min(255))
+
+        light[at + 3] = u8(alpha)
+end see_through
+
+// A picture of a document alone: four bytes a pixel from the top left, the last how opaque it is.
+struct Picture
+    pixels: Buf[u8]
+    width: int
+    height: int
+end Picture
+
+// The document's solid parts alone, seen from the way this camera looks, and trimmed to what was drawn. The shapes are
+// opaque and the rest is clear, so it prints or lies on any page; with `shadow`, theirs on the ground is a black that
+// shows what is under it. A loose hole cuts nothing and is left out. It is drawn at this size and is at most that.
+picture_of(doc: &Document, looking: &Camera, width: int, height: int, shadow: bool) -> Result[Picture, string]
+    if width < LEAST_SIDE || height < LEAST_SIDE || width > MOST_SIDE || height > MOST_SIDE
+        return Err(s"A picture is from ${LEAST_SIDE} to ${MOST_SIDE} pixels a side")
+
+    var solids: Buf[&Node] = buf()
+
+    for item in doc.items() do if !item.hole then solids.push(item)
+
+    if solids.len() == 0 then return Err("There is nothing solid to draw")
+
+    val shown = restored_document(solids, doc.next_id, None, 1, false)
+    val camera = new_camera()
+
+    camera.turn = looking.turn
+    camera.tilt = looking.tilt
+    camera.orthographic = looking.orthographic
+    camera.frame(shown)
+
+    val dev = drawing_device()?
+    var p = clear_picture(dev, shown, camera, width, height, shadow)?
+
+    // The camera frames the shapes, and a shadow can reach past them: step back until nothing is cut off.
+    for _ in 0..<STEPS_BACK
+        if !touches_edge(p) then break
+
+        camera.distance *= 1.25
+        p = clear_picture(dev, shown, camera, width, height, shadow)?
+
+    Ok(trimmed(p))
+end picture_of
+
+// The document through this camera on a clear ground, at this size.
+private clear_picture(dev: &GpuDevice, doc: &Document, camera: &Camera, width: int, height: int, shadow: bool) -> Result[Picture, string]
+    val on_white = draw_view(dev, doc, camera, "", picture_palette([1.0, 1.0, 1.0], shadow), width, height)?
+    val on_black = draw_view(dev, doc, camera, "", picture_palette([0.0, 0.0, 0.0], shadow), width, height)?
+    var light: Buf[u8] = buf()
+    var dark: Buf[u8] = buf()
+
+    for i in 0..<width * height * 4
+        light.push(255)
+        dark.push(255)
+
+    paste(light, width, 0, 0, width, height, on_white)
+    paste(dark, width, 0, 0, width, height, on_black)
+    see_through(light, dark)
+    Ok(Picture(light, width, height))
+end clear_picture
+
+// Whether anything but clear ground reaches the picture's edge, where it may be cut off.
+private[sheet] touches_edge(p: Picture) -> bool
+    val seen = (x: int, y: int) -> p.pixels[usize((y * p.width + x) * 4 + 3)] != 0
+
+    for x in 0..<p.width do if seen(x, 0) || seen(x, p.height - 1) then return true
+    for y in 0..<p.height do if seen(0, y) || seen(p.width - 1, y) then return true
+
+    false
+end touches_edge
+
+// The picture cut down to the pixels that are not clear, with a small clear margin where there is room for one.
+private[sheet] trimmed(p: Picture) -> Picture
+    var (left, right, top, bottom) = (p.width, -1, p.height, -1)
+
+    for y in 0..<p.height
+        for x in 0..<p.width
+            if p.pixels[usize((y * p.width + x) * 4 + 3)] != 0
+                left = left.min(x)
+                right = right.max(x)
+                top = top.min(y)
+                bottom = bottom.max(y)
+
+    if right < 0 then return p
+
+    left = (left - TRIM_MARGIN).max(0)
+    top = (top - TRIM_MARGIN).max(0)
+    right = (right + TRIM_MARGIN).min(p.width - 1)
+    bottom = (bottom + TRIM_MARGIN).min(p.height - 1)
+
+    var out: Buf[u8] = buf()
+
+    for y in top..<bottom + 1
+        out.extend(p.pixels.view()[usize((y * p.width + left) * 4)..<usize((y * p.width + right + 1) * 4)])
+
+    Picture(out, right - left + 1, bottom - top + 1)
+end trimmed
+
+// A picture as a PNG that keeps how opaque each pixel is.
+picture_png(p: Picture) -> Result[Buf[u8], string]
+    var bytes = p.pixels
+    val image = png.image(usize(p.width), usize(p.height), 6, 8, bytes.view_mut()).map_err(e -> s"The picture is not an image: ${e}")?
+
+    png.encode(image) match
+        Ok(b) -> Ok(b)
+        Err(e) -> Err(s"The picture could not be encoded: ${e}")
+end picture_png
+
+// Write a picture to a PNG. A failure leaves whatever was there as it was.
+write_picture(doc: &Document, file: string, looking: &Camera, shadow: bool, width: int = PICTURE_WIDTH,
+              height: int = PICTURE_HEIGHT) -> Result[unit, string]
+    val bytes = picture_png(picture_of(doc, looking, width, height, shadow)?)?
+
+    write_bytes_atomic(file, bytes.view()).map_err(e -> s"Could not write ${file}: ${e}")
+end write_picture
 
 // The sheet as a PNG.
 sheet_png(doc: &Document, width: int = SHEET_WIDTH, height: int = SHEET_HEIGHT) -> Result[Buf[u8], string] =

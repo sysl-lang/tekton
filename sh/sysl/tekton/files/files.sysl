@@ -4,7 +4,7 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, MAX_CLEARANCE, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TUBE_WALL, MAX_WALL, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Shell, Transform, default_segments, is_round, primitive_key, restored_document, restored_group, restored_shape, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, MAX_CLEARANCE, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TUBE_WALL, MAX_WALL, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Shell, Transform, default_segments, exact_color, exact_tint, is_round, primitive_key, restored_document, restored_group, restored_shape, takes_edges}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf, byte_sink}
 import sysl.container.{Set, set}
@@ -64,10 +64,14 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // and one open at the top says `open_top = true`; a solid one says neither. A document with Rigid off says
 // `rigid = false`, after `last`; one with it on says nothing, so a file from before opens with Rigid on.
 
+// Format 4 added `color`, an exact colour as six hexadecimal digits, red, green and blue: `color = "9298a0"`. A node
+// has it in place of `tint`, never beside it.
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
-// rather than "unknown key"; and a document that uses none of format 3's keys is written as format 2, so that an
+// rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 3
+const FORMAT_VERSION: long = 4
+const SHELL_FORMAT: long = 3
 const PLAIN_FORMAT: long = 2
 
 // Whether this node or one under it says something only format 3 can.
@@ -78,6 +82,15 @@ private needs_format_3(node: &Node) -> bool
 
     false
 end needs_format_3
+
+// Whether this node or one under it has an exact colour, which only format 4 can say.
+private needs_format_4(node: &Node) -> bool
+    if exact_color(node.tint).is_some() then return true
+
+    for child in node.children.view() do if needs_format_4(child) then return true
+
+    false
+end needs_format_4
 
 // The largest id or tint a file may hold, far past what any model reaches, so that counting on from one is safe.
 const NUMBER_LIMIT: long = 1 << 30
@@ -127,7 +140,12 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
         Shape(p, _, _, _) -> primitive_key(p)
         Group(_) -> "group"
 
-    b.push(s"${indent}{\n${inner}id = ${node.id}\n${inner}kind = ${kind}\n${inner}tint = ${node.tint}\n")
+    b.push(s"${indent}{\n${inner}id = ${node.id}\n${inner}kind = ${kind}\n")
+
+    exact_color(node.tint) match
+        Some(rgb) -> b.push(s"${inner}color = \"${color_text(rgb)}\"\n")
+        None -> b.push(s"${inner}tint = ${node.tint}\n")
+
     b.push(s"${inner}hole = ${node.hole}\n")
     b.push(s"${inner}at = ${numbers_text([t.translation.x, t.translation.y, t.translation.z])}\n")
     b.push(s"${inner}turn = ${numbers_text([q.w, q.x, q.y, q.z])}\n")
@@ -181,7 +199,9 @@ end write_node
 document_text(doc: &Document) -> string
     var b: &StrBuilder = str_builder()
 
-    val format = if !doc.rigid || needs_format_3(doc.root) then FORMAT_VERSION else PLAIN_FORMAT
+    val format = if needs_format_4(doc.root) then FORMAT_VERSION
+                 elif !doc.rigid || needs_format_3(doc.root) then SHELL_FORMAT
+                 else PLAIN_FORMAT
 
     b.push(s"tekton = ${format}\nnext = ${doc.next_id}\n")
 
@@ -276,6 +296,19 @@ private struct Reading
         Ok(Mirror(on[0], on[1], on[2]))
     end mirror
 
+    // A node's `tint`, or the exact `color` it has in its place.
+    private tint(&self, v: Value) -> Result[int, string]
+        val given = v.get("color") match
+            Some(c) -> c
+            None -> return self.count(v, "tint")
+
+        if v.get("tint").is_some() then return Err(self.refusal(given.span, "a node has a `tint` or a `color`, not both"))
+
+        val why = self.refusal(given.span, "`color` must be six hexadecimal digits, as \"9298a0\"")
+
+        Ok(exact_tint(color_from(given.as_text().ok_or(why)?).ok_or(why)?))
+    end tint
+
     // One node and everything under it.
     node(&self, v: Value) -> Result[&Node, string]
         if !v.is_obj() then return Err(self.refusal(v.span, "a node must be an object"))
@@ -286,7 +319,7 @@ private struct Reading
         val kind_value = self.needed(v, "kind")?
         val kind = kind_value.as_text().ok_or(self.refusal(kind_value.span, "`kind` must be the name of a kind"))?
         val id = self.count(v, "id")?
-        val tint = self.count(v, "tint")?
+        val tint = self.tint(v)?
         val hole_value = self.needed(v, "hole")?
         val hole = hole_value.as_bool().ok_or(self.refusal(hole_value.span, "`hole` must be true or false"))?
         val t = self.transform(v)?
@@ -451,8 +484,38 @@ private struct Reading
         1
 end Reading
 
+// A colour as six hexadecimal digits, red, green and blue.
+color_text(rgb: int) -> string
+    val digits = "0123456789abcdef"
+    var out: &StrBuilder = str_builder()
+
+    for i in 0..<6
+        val d = usize(rgb >> (20 - i * 4) & 0xF)
+
+        out.push(digits[d..<d + 1])
+
+    out.finish()
+end color_text
+
+// The colour six hexadecimal digits say, if that is what these are.
+color_from(text: string) -> Option[int]
+    if text.len != 6 then return None
+
+    var rgb = 0
+
+    for c in text.bytes
+        val d = if c >= '0' && c <= '9' then int(c - '0')
+                elif c >= 'a' && c <= 'f' then int(c - 'a') + 10
+                elif c >= 'A' && c <= 'F' then int(c - 'A') + 10
+                else return None
+
+        rgb = rgb * 16 + d
+
+    Some(rgb)
+end color_from
+
 private is_node_key(key: string) -> bool
-    for k in ["id", "kind", "tint", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
+    for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
               "edge_radius", "edge_style", "mode", "wall", "open_top", "parts"]
         if k == key then return true
 
