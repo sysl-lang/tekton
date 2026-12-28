@@ -85,6 +85,17 @@ File dialogs are SDL's. What an answer means is a pure function (`open_answer`, 
 is up nothing behind it takes input, because what it answers was asked about this document. The dialogs and the
 question are given the window `syslui-sdl` opened (`window()`), so they belong to it.
 
+## A file changed by another program
+
+The window looks at its document's file once a second (`look_at_file`), and takes what another program wrote there: a
+script that makes the model, or an editor. The view and the selection stay, and it is one undo step. Edits that are
+not saved are never replaced; the panel says the file changed, and Save or Open settles it. A file that cannot be read
+changes nothing and says why. A drag, a field being typed in or a dialog puts the look off.
+
+Nodes read from a file are new, so they share what the kernel derived for equal nodes, among themselves and in the
+document they replace (`shared_items` in `sharing.sysl`): only what changed is built again. A scripted object's next
+run is to use the same.
+
 ## Export
 
 **File > Export Picture…** and **Export Picture with Shadow…** write a PNG of the model alone (`write_picture` in
@@ -152,8 +163,8 @@ and a label, as sliders and fields. A change runs the script again, and one drag
 Lengths are plain numbers in millimetres and angles are in degrees, as everywhere else in Tekton; there are no
 units of measure.
 
-**A run rebuilds only what changed.** Generated nodes are new on every run, so the mesh cache has to find a node's
-solid by its content (operation, numbers and children) as well as by the node it was copied from.
+**A run rebuilds only what changed.** Generated nodes are new on every run, so `shared_items` finds a node's solid by
+its content (operation, numbers and children). That much is built, and a file read again uses it.
 
 **A failed run changes nothing.** The last good parts stay, and the panel shows slate's diagnostic with its line. A
 script that prints writes to the panel too.

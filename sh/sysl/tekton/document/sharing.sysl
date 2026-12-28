@@ -1,0 +1,107 @@
+module sh.sysl.tekton.document
+
+import sysl.buf.{Buf, buf, Frozen}
+import sysl.container.{Map, map}
+
+// Finding what the kernel has already made by what it was made from.
+//
+// Nodes read from a file, or made by a script's next run, are all new, and a new node has derived nothing. Most of
+// them say exactly what a node the document already holds says, so they can share what that one derived, and a
+// changed file or a moved slider asks the kernel only for what is different. Two new nodes that say the same share
+// too, so ninety equal balls are one mesh.
+
+// What nodes already seen derived, by the text of what it was derived from.
+private struct Known
+    own: Map[string, &Derived]
+    placed: Map[string, &Node]
+
+// These items, each node sharing what an equal node under `like` derived, and what equal nodes among themselves
+// will. The items' ids, places, colours and order are their own.
+//
+// The root of `like` is passed over: loose holes on the ground cut nothing, so what it derived is not what a group
+// of the same parts would.
+shared_items(items: Buf[&Node], like: Option[&Node] = None) -> Buf[&Node]
+    var known = Known(map(), map())
+
+    like match
+        Some(root) -> for item in root.children.view() do learn(&known, item)
+        None -> ()
+
+    var out: Buf[&Node] = buf()
+
+    for item in items.view() do out.push(shared(&known, item).0)
+
+    out
+end shared_items
+
+// What a node's own solid is made from, given what its children say: everything `local_of` reads, every number
+// exact. Its id and its colour are not among it, and its scale is only where the solid is built at its real size.
+private own_text(node: &Node, parts: string) -> string
+    val t = node.transform
+    val name = node.operation match
+        Shape(p, n, e, w) -> s"${primitive_name(p)}/${n}${edges_text(e)}/${w}"
+        Group(i) -> if i then "Intersection" else "Group"
+    val sized = if node.sized_by_scale then s" at ${t.scale.x} ${t.scale.y} ${t.scale.z} ${node.hole} ${node.clearance}" else ""
+
+    s"${name}${mirror_text(node.mirror)}${shell_text(node.shell)}${sized} (${parts})"
+end own_text
+
+// The same with where it stands, which is what its solid in its parent is made from, and what a parent reads of it.
+private placed_text(node: &Node, own: string) -> string
+    val t = node.transform
+    val q = t.rotation
+
+    s"[${own} ${node.hole} ${node.clearance} ${t.translation.x} ${t.translation.y} ${t.translation.z} " +
+    s"${q.w} ${q.x} ${q.y} ${q.z} ${t.scale.x} ${t.scale.y} ${t.scale.z}]"
+end placed_text
+
+// Take note of what this node and those under it derived, and answer what a parent reads of it. Of equal nodes, one
+// that has derived something is worth more than one that has not.
+private learn(known: *Known, node: &Node) -> string
+    var parts = ""
+
+    for child in node.children.view() do parts = parts + learn(known, child)
+
+    val own = own_text(node, parts)
+    val placed = placed_text(node, own)
+    val better = known.own.get(own) match
+        Some(d) -> d.mesh.is_none() && node.derived.mesh.is_some()
+        None -> true
+
+    if better then known.own.put(own, node.derived)
+
+    val better_placed = known.placed.get(placed) match
+        Some(n) -> n.solid.is_none() && node.solid.is_some()
+        None -> true
+
+    if better_placed then known.placed.put(placed, node)
+
+    placed
+end learn
+
+// This node with everything under it sharing what is known, and what a parent reads of it.
+private shared(known: *Known, node: &Node) -> (&Node, string)
+    var children: Buf[&Node] = buf()
+    var parts = ""
+
+    for child in node.children.view()
+        val (made, text) = shared(known, child)
+
+        children.push(made)
+        parts = parts + text
+
+    val own = own_text(node, parts)
+    val placed = placed_text(node, own)
+    val derived = known.own.get(own) match
+        Some(d) -> d
+        None ->
+            known.own.put(own, node.derived)
+            node.derived
+    val (solid, bounds) = known.placed.get(placed) match
+        Some(n) -> (n.solid, n.bounds)
+        None -> (None, None)
+    val made = Node(node.id, node.operation, node.transform, node.mirror, node.tint, node.hole, node.clearance,
+                    node.shell, children.freeze(), derived, solid, bounds)
+
+    (made, placed)
+end shared

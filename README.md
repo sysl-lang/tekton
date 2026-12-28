@@ -45,6 +45,8 @@ sysl build . && ./tekton
   name ends in `.3mf`, and exits. `--demo` or `--holes` in place of the file exports that scene. A failure is one
   line on standard error and exit status 1: a name that ends in neither `.stl` nor `.3mf`, a file that cannot be
   read, or nothing solid to export.
+- A window follows its file: when another program writes `part.tekton`, the window shows it within about a second, and
+  Undo goes back. Edits not yet saved are never replaced.
 - `./tekton --views sheet.png part.tekton` opens no window: it writes six views to one picture,
   angled, front, right and top, and the part sliced both ways. `--size` sets the picture's size (1800x1200 unless given).
 - `./tekton --picture part.png part.tekton` writes a picture of the part alone, clear behind it, to print or put on a

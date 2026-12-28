@@ -1,0 +1,139 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.document.{Document, Primitive, moved_to, new_document}
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.space.Vec3
+import sysl.fs.{make_temp_dir, remove_dir_all, remove_file, write_text}
+
+// The window's file changed by another program while the window is open.
+
+private boxes(count: int) -> string
+    val doc = new_document()
+
+    for _ in 0..<count do doc.add_shape(Primitive.Box)
+
+    document_text(doc)
+end boxes
+
+// A workspace with a file of one box open, and where that file is.
+private opened() -> (&Workspace, string, string)
+    val dir = make_temp_dir("tekton-reload").unwrap()
+    val file = s"${dir}/part.tekton"
+    val w = new_workspace()
+
+    write_text(file, boxes(1)).unwrap()
+    assert(w.open_path(file), "opened")
+    (w, dir, file)
+end opened
+
+@test
+a_file_changed_on_disk_is_taken_and_undo_goes_back()
+    val (w, dir, file) = opened()
+
+    w.camera.turn = 1.25
+    w.next_frame(LOOK_SECONDS)
+    assert(!w.doc.can_undo, "nothing changed, nothing taken")
+
+    write_text(file, boxes(3)).unwrap()
+    w.next_frame(LOOK_SECONDS * 0.5)
+    assert_eq(w.doc.items().len, 1, "not looked at yet")
+    w.next_frame(LOOK_SECONDS * 0.5)
+    assert_eq(w.doc.items().len, 3, "taken")
+    assert_eq(w.camera.turn, 1.25, "seen from where it was")
+    assert(!w.doc.is_dirty() && w.file == file, "saved, as the file is")
+    assert(w.doc.undo() && w.doc.items().len == 1, "undo goes back")
+    remove_dir_all(dir).unwrap()
+end a_file_changed_on_disk_is_taken_and_undo_goes_back
+
+@test
+edits_that_are_not_saved_are_never_replaced()
+    val (w, dir, file) = opened()
+
+    w.add(Primitive.Sphere)
+    write_text(file, boxes(3)).unwrap()
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 2, "the edits stay")
+    assert_eq(w.problem.read(), "part.tekton changed on disk.\nSave writes over it; Open takes it.", "and the panel says so")
+
+    w.problem.set("")
+    w.look_at_file()
+    assert_eq(w.problem.read(), "", "once")
+
+    w.doc.undo()
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 3, "with the edits undone it is taken")
+    remove_dir_all(dir).unwrap()
+end edits_that_are_not_saved_are_never_replaced
+
+@test
+a_file_that_cannot_be_read_or_is_gone_changes_nothing()
+    val (w, dir, file) = opened()
+
+    write_text(file, "tekton = 2\nnext = ").unwrap()
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 1, "what was there stays")
+    assert(w.problem.read().starts_with("part.tekton changed on disk,\nbut could not be read: line "), w.problem.read())
+
+    remove_file(file).unwrap()
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 1, "gone, and still there")
+
+    write_text(file, boxes(2)).unwrap()
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 2, "back, and taken")
+    assert_eq(w.problem.read(), "", "nothing wrong any more")
+    remove_dir_all(dir).unwrap()
+end a_file_that_cannot_be_read_or_is_gone_changes_nothing
+
+@test
+a_save_and_the_same_text_written_again_are_no_change()
+    val (w, dir, file) = opened()
+
+    w.add(Primitive.Sphere)
+    w.save()
+    assert(!w.doc.is_dirty(), "saved")
+
+    val steps = w.doc.undos.len()
+
+    w.look_at_file()
+    write_text(file, document_text(w.doc)).unwrap()
+    w.look_at_file()
+    assert_eq(w.doc.undos.len(), steps, "no step for either")
+    assert_eq(w.problem.read(), "")
+    remove_dir_all(dir).unwrap()
+end a_save_and_the_same_text_written_again_are_no_change
+
+@test
+a_look_waits_while_something_is_in_hand()
+    val (w, dir, file) = opened()
+
+    write_text(file, boxes(2)).unwrap()
+    w.in_dialog.set(true)
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 1, "a dialog is up")
+    w.in_dialog.set(false)
+    w.typing = true
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 1, "a number is being typed")
+    w.typing = false
+    w.gesture = Gesture.Orbit
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 1, "the view is being turned")
+    w.gesture = Gesture.Idle
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 2, "then it is taken")
+    remove_dir_all(dir).unwrap()
+end a_look_waits_while_something_is_in_hand
+
+@test
+a_window_with_a_file_wakes_to_look_at_it()
+    val (w, dir, _) = opened()
+
+    w.next_frame(LOOK_SECONDS * 0.25)
+    w.pace() match
+        RestingFor(seconds) -> assert((seconds - LOOK_SECONDS * 0.75).abs() < 1.0e-9, s"${seconds}")
+        _ -> assert(false, "rests until the next look")
+
+    remove_dir_all(dir).unwrap()
+end a_window_with_a_file_wakes_to_look_at_it

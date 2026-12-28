@@ -7,7 +7,7 @@ import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KE
                      ask_save_file, message_button}
 import sh.sysl.tekton.document.{Document, Edge, MAX_WALL, MIN_WALL, Node, PRIMITIVES, Pattern, Primitive, Transform, new_document, primitive_key, primitive_name}
 import sh.sysl.tekton.export.{export_3mf, export_stl}
-import sh.sysl.tekton.files.{export_answer, load_file, open_answer, save_answer, save_file}
+import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answer, save_answer, save_file}
 import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Stroke, drag_body, drag_grip, layout}
 import sh.sysl.tekton.measure.{Mark, Measures, measures}
 import sh.sysl.tekton.picking.{box_pick, pick, pick_hit}
@@ -22,6 +22,7 @@ import sh.sysl.tekton.space.Vec3
 import sh.sysl.ui.*
 import sh.sysl.ui_sdl.{Appearance, VIEWPORT_COLOR_FORMAT, Viewport, appearance, set_title, stop, viewport, viewport_depth_format,
                        window}
+import sysl.fs.metadata
 import sysl.buf.{Buf, buf}
 import sysl.math.{max, min}
 import sysl.path.file_name
@@ -86,6 +87,9 @@ look_for(scheme: Scheme, system: Appearance) -> Look =
 // How long a dragged panel width must stand before it is written to the settings file, in seconds.
 const SETTLE_SECONDS: real = 0.5
 
+// How often the document's file is looked at, in case another program changed it.
+const LOOK_SECONDS: real = 1.0
+
 // The most of a rest that a view's animation is moved along by, in seconds.
 const FRAME_SECONDS: real = 1.0 / 60.0
 
@@ -140,6 +144,14 @@ enum Unsaved
     SaveFirst
     Discard
     Stay(problem: string)
+
+// When a file was last changed and how long it is: enough to tell that it is not what it was.
+struct FileStamp derives Eq
+    modified: long
+    size: long
+
+// A file's stamp now, or nothing where there is no file to ask about.
+stamp_of(file: string) -> Option[FileStamp] = metadata(file).ok().map(m -> FileStamp(m.modified.us, long(m.size)))
 
 // What a file dialog is up for.
 enum Asked
@@ -219,6 +231,14 @@ struct Workspace
 
     // The file this document came from or went to, or nothing.
     file: string
+
+    // What that file was when this window last read or wrote it, and how long ago it was last looked at. Another
+    // program may change it: a script that makes the model, or an editor.
+    file_seen: Option[FileStamp]
+    unlooked: real
+
+    // The change to the file the panel last said was not taken, so it is said once.
+    file_refused: Option[FileStamp]
 
     // How the question about unsaved changes is asked, given its title and the window it belongs to, which a
     // test answers for itself. It answers once the question has been answered: the box is the system's own and
@@ -342,6 +362,10 @@ struct Workspace
         // frame of it at most.
         self.camera.advance(if self.rested then seconds.min(FRAME_SECONDS) else seconds)
 
+        self.unlooked += seconds
+
+        if self.unlooked >= LOOK_SECONDS then self.look_at_file()
+
         val t = self.title()
 
         if t != self.titled && (self.retitle)(t) then self.titled = t
@@ -365,9 +389,45 @@ struct Workspace
 
         if !idle then return Pace.Running
         if self.layout_settings() != self.remembered then return Pace.RestingFor(SETTLE_SECONDS - self.unsettled)
+        if self.file != "" then return Pace.RestingFor((LOOK_SECONDS - self.unlooked).max(0.0))
 
         Pace.Resting
     end pace
+
+    // Take what another program wrote to the document's file, if it did. The view, and what is selected, stay, and
+    // Undo goes back to what was there before. **Edits that are not saved are never replaced**: the panel says the
+    // file changed, and leaves which to keep to the person. Nothing happens while a drag, a field or a dialog is in
+    // the middle of something; the next look finds the same change.
+    look_at_file(&self)
+        self.unlooked = 0.0
+
+        if self.file == "" || self.typing || self.is_editing() || self.in_dialog.read() || !self.gesture_is_idle() then return
+
+        val now = stamp_of(self.file)
+
+        // A file that is gone may be on its way back: many programs save by putting a new file in the old one's place.
+        if now.is_none() || now == self.file_seen then return
+
+        if self.doc.is_dirty()
+            // Not marked as seen: undoing the edits, or saving, settles it, and until then it stands.
+            if now == self.file_refused then return
+
+            self.file_refused = now
+            self.problem.set(s"${name_of(self.file)} changed on disk.\nSave writes over it; Open takes it.")
+        else
+            self.file_seen = now
+
+            load_file(self.file, self.doc.next_revision, Some(self.doc)) match
+                Ok(doc) ->
+                    self.problem.set("")
+
+                    if document_text(doc) != document_text(self.doc)
+                        self.doc.take_over(doc)
+                        self.camera.frame_if_out_of_view(self.doc)
+                Err(why) -> self.problem.set(s"${name_of(self.file)} changed on disk,\nbut could not be read: ${why}")
+
+        self.changed()
+    end look_at_file
 
     private gesture_is_idle(&self) -> bool =
         self.gesture match
@@ -516,6 +576,7 @@ struct Workspace
         done match
             Ok(_) ->
                 self.file = file
+                self.file_seen = stamp_of(file)
                 self.problem.set("")
             Err(why) -> self.problem.set(s"Could not save ${name_of(file)}: ${why}")
 
@@ -580,9 +641,12 @@ struct Workspace
 
     // Replace the document with this file's, or say why not and leave everything as it is.
     open_path(&self, file: string) -> bool
+        val stamp = stamp_of(file)
+
         load_file(file, self.doc.next_revision) match
             Ok(doc) ->
                 self.take_document(doc, file)
+                self.file_seen = stamp
                 true
             Err(why) ->
                 self.problem.set(s"Could not open ${name_of(file)}: ${why}")
@@ -2116,7 +2180,7 @@ end box_strokes
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
               layout(new_document(), new_camera(), 0.0, 0.0), buf(), signal(""), buf(), None, false, signal(NO_MENU), false,
-              () -> stop(), "",
+              () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),
               signal(false),
               (answer, parent) -> ask_open_file(answer, parent, document_filters().view(), title = "Open"),

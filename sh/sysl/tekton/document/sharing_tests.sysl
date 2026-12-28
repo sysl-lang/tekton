@@ -1,0 +1,138 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+private ball(id: int, at: Vec3, tint: int = 0, hole: bool = false, clearance: real = 0.0, scale: real = 1.0) -> &Node =
+    restored_shape(id, Primitive.Sphere, Transform(at, moved_to(at).rotation, Vec3(scale, scale, scale)), tint, hole,
+                   clearance = clearance)
+
+private edged(id: int, scale: real) -> &Node =
+    restored_shape(id, Primitive.Box, Transform(Vec3(0.0, 0.0, 0.0), moved_to(Vec3(0.0, 0.0, 0.0)).rotation, Vec3(scale, 1.0, 1.0)), 0, false,
+                   edges = Edges(2.0, false))
+
+private listed(nodes: []const &Node) -> Buf[&Node]
+    var out: Buf[&Node] = buf()
+
+    for n in nodes do out.push(n)
+
+    out
+end listed
+
+private document_of(items: Buf[&Node], like: Option[&Document] = None) -> &Document =
+    restored_document(shared_items(items, like.map(d -> d.root)), 100, None, like.map(d -> d.next_revision).unwrap_or(1))
+
+// Ask for every item's triangles, and answer how many times the kernel was asked for something.
+private built(doc: &Document) -> int
+    val before = doc.builds
+
+    for item in doc.items() do doc.mesh_of(item)
+
+    doc.builds - before
+end built
+
+private group(id: int, parts: []const &Node, intersect: bool = false) -> &Node =
+    restored_group(id, moved_to(Vec3(0.0, 0.0, 0.0)), 0, false, listed(parts), intersect = intersect)
+
+private val HERE: Vec3 = Vec3(0.0, 0.0, 0.0)
+private val THERE: Vec3 = Vec3(9.0, 0.0, 0.0)
+
+@test
+equal_new_nodes_are_built_once()
+    val doc = document_of(listed([ball(1, HERE), ball(2, THERE, tint = 3), ball(3, HERE, scale = 2.0)]))
+
+    assert_eq(built(doc), 2, "one solid and its triangles, for three balls")
+    assert_eq(doc.items()[1].tint, 3, "each its own colour")
+    assert(doc.bounds_of(doc.items()[0]) != doc.bounds_of(doc.items()[1]), "and its own place")
+    assert(doc.bounds_of(doc.items()[0]) != doc.bounds_of(doc.items()[2]), "and size")
+
+@test
+the_same_nodes_read_again_ask_the_kernel_for_nothing()
+    val parts = () -> listed([group(1, [ball(2, HERE), ball(3, THERE, hole = true)]), edged(4, 2.0)])
+    val old = document_of(parts())
+
+    assert(built(old) > 0)
+    assert_eq(built(document_of(parts(), Some(old))), 0, "all of it known")
+end the_same_nodes_read_again_ask_the_kernel_for_nothing
+
+@test
+only_what_changed_is_built_again()
+    val old = document_of(listed([group(1, [ball(2, HERE), ball(3, THERE)]), group(4, [edged(5, 2.0), ball(6, THERE)])]))
+
+    built(old)
+
+    val now = document_of(listed([group(1, [ball(2, HERE), ball(3, THERE)]), group(4, [edged(5, 2.0), ball(6, HERE)])]), Some(old))
+
+    assert_eq(now.mesh_of(now.items()[0]).revision, old.mesh_of(old.items()[0]).revision, "the untouched group is the same mesh")
+    assert(now.mesh_of(now.items()[1]).revision >= old.next_revision, "the other is new")
+end only_what_changed_is_built_again
+
+// Everything that makes a solid what it is must keep two nodes apart. Each pair here differs in one thing, and the
+// second has to come out as it does when nothing is known.
+@test
+nodes_that_differ_are_never_taken_for_each_other()
+    val at = moved_to(HERE)
+    val wide = Transform(HERE, at.rotation, Vec3(2.0, 1.0, 1.0))
+    val pairs = [
+        ("kind", ball(1, HERE), restored_shape(1, Primitive.Cylinder, at, 0, false)),
+        ("segments", ball(1, HERE), restored_shape(1, Primitive.Sphere, at, 0, false, 12)),
+        ("tube wall", restored_shape(1, Primitive.Tube, at, 0, false), restored_shape(1, Primitive.Tube, at, 0, false, wall = 5.0)),
+        ("edges", restored_shape(1, Primitive.Box, at, 0, false), restored_shape(1, Primitive.Box, at, 0, false, edges = Edges(2.0, false))),
+        ("edge style", restored_shape(1, Primitive.Box, at, 0, false, edges = Edges(2.0, true)), restored_shape(1, Primitive.Box, at, 0, false, edges = Edges(2.0, false))),
+        ("edge size", edged(1, 2.0), edged(1, 3.0)),
+        ("shell", restored_shape(1, Primitive.Box, at, 0, false), restored_shape(1, Primitive.Box, at, 0, false, shell = Shell(2.0, false))),
+        ("open top", restored_shape(1, Primitive.Box, at, 0, false, shell = Shell(2.0, true)), restored_shape(1, Primitive.Box, at, 0, false, shell = Shell(2.0, false))),
+        ("shell size", restored_shape(1, Primitive.Box, at, 0, false, shell = Shell(2.0, false)), restored_shape(1, Primitive.Box, wide, 0, false, shell = Shell(2.0, false))),
+        ("mirror", restored_shape(1, Primitive.Wedge, at, 0, false), restored_shape(1, Primitive.Wedge, at, 0, false, mirror = Mirror(true, false, false))),
+        ("combining", group(1, [ball(2, HERE), ball(3, THERE)]), group(1, [ball(2, HERE), ball(3, THERE)], intersect = true)),
+        ("a part's hole", group(1, [ball(2, HERE), ball(3, THERE)]), group(1, [ball(2, HERE), ball(3, THERE, hole = true)])),
+        ("a hole's clearance", group(1, [ball(2, HERE), ball(3, THERE, hole = true)]), group(1, [ball(2, HERE), ball(3, THERE, hole = true, clearance = 1.0)])),
+        ("a part's place", group(1, [ball(2, HERE), ball(3, THERE)]), group(1, [ball(2, HERE), ball(3, Vec3(5.0, 0.0, 0.0))])),
+        ("a part's size", group(1, [ball(2, HERE), ball(3, THERE)]), group(1, [ball(2, HERE), ball(3, THERE, scale = 1.5)]))]
+
+    for (what, first, second) in pairs
+        val known = restored_document(listed([first]), 100, None, 1)
+
+        known.mesh_of(first)
+        known.solid_of(first)
+
+        val shared = document_of(listed([second]), Some(known))
+        val alone = restored_document(listed([second]), 100, None, 1)
+        val (a, b) = (shared.solid_of(shared.items()[0]), alone.solid_of(alone.items()[0]))
+
+        assert((a.volume() - b.volume()).abs() < 1.0e-6 && a.surface_area() == b.surface_area(), what)
+        assert(shared.bounds_of(shared.items()[0]) == alone.bounds_of(alone.items()[0]), s"${what}, its box")
+        assert(shared.mesh_of(shared.items()[0]).revision >= known.next_revision, s"${what}, a mesh of its own")
+end nodes_that_differ_are_never_taken_for_each_other
+
+// Loose holes cut nothing, so what the ground derived must not pass for a group of the same parts.
+@test
+a_group_is_not_taken_for_the_ground_it_stands_like()
+    val parts = () -> listed([ball(2, HERE), ball(3, THERE, hole = true)])
+    val ground = document_of(parts())
+    val whole = ground.final_solid().unwrap().volume()
+    val now = document_of(listed([restored_group(1, moved_to(HERE), 0, false, parts())]), Some(ground))
+
+    assert(now.final_solid().unwrap().volume() < whole * 0.99, "the hole cuts inside the group")
+end a_group_is_not_taken_for_the_ground_it_stands_like
+
+@test
+taking_over_another_document_is_one_step_that_undo_takes_back()
+    val doc = document_of(listed([ball(1, HERE), ball(2, THERE)]))
+
+    doc.mark_saved()
+    doc.select(Some(1))
+    doc.toggle_selected(2)
+
+    val before = doc.describe()
+    val other = document_of(listed([ball(2, HERE), ball(7, THERE)]), Some(doc))
+
+    doc.take_over(other)
+    assert_eq(doc.items().len, 2)
+    assert(doc.is_selected(2) && doc.selection.len() == 1, "what is still there stays selected")
+    assert(!doc.is_dirty(), "it is what the file holds")
+    assert(doc.undo() && doc.describe() == before, "one step back to all of it")
+    assert(doc.is_dirty(), "which the file no longer holds")
+    assert(doc.redo() && !doc.is_dirty())
+end taking_over_another_document_is_one_step_that_undo_takes_back
