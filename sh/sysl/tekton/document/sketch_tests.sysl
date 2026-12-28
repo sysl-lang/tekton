@@ -1,0 +1,368 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.tekton.profile.{MAX_REACH, Profile, circle, read_profile, rectangle}
+import sh.sysl.tekton.space.{Aabb, Vec2, Vec3}
+import sysl.buf.{Buf, buf}
+
+private near(a: real, b: real, within: real = 1.0e-6) -> bool = (a - b).abs() <= within
+
+private near_box(a: Aabb, low: Vec3, high: Vec3) -> bool = (a.min - low).length() <= 1.0e-6 && (a.max - high).length() <= 1.0e-6
+
+// The area of a regular polygon of `n` sides in a circle of this radius.
+private polygon_area(r: real, n: int) -> real = 0.5 * real(n) * r * r * (2.0 * real.pi() / real(n)).sin()
+
+private outline(text: string) -> &Profile = read_profile(text).unwrap()
+
+// A rectangle from one corner to the other.
+private plate(x0: real, y0: real, x1: real, y1: real) -> &Profile =
+    rectangle(Vec2((x0 + x1) / 2.0, (y0 + y1) / 2.0), x1 - x0, y1 - y0).unwrap()
+
+private free() -> &Document = new_document(rigid = false)
+
+// A document of this sketch alone, and its id.
+private sketched(profile: &Profile, making: Making) -> (&Document, int)
+    val doc = free()
+    val id = doc.add_sketch(profile, making).unwrap()
+
+    (doc, id)
+
+private volume(doc: &Document, id: int) -> real = doc.solid_of(doc.find(id).unwrap()).volume()
+
+private box_of(doc: &Document, id: int) -> Aabb = doc.bounds_of(doc.find(id).unwrap())
+
+private volume_of(profile: &Profile, making: Making) -> real
+    val (doc, id) = sketched(profile, making)
+
+    volume(doc, id)
+
+@test
+an_extruded_rectangle_is_a_box_at_its_own_size()
+    val (doc, id) = sketched(plate(-10.0, -5.0, 10.0, 5.0), Making.Extrude(5.0, 1.0))
+
+    assert(near(volume(doc, id), 1000.0), s"${volume(doc, id)}")
+    assert(near_box(box_of(doc, id), Vec3(-10.0, -5.0, 0.0), Vec3(10.0, 5.0, 5.0)), "standing on the ground")
+    assert_eq(doc.find(id).unwrap().transform.scale, Vec3(1.0, 1.0, 1.0), "no scale")
+    assert_eq(doc.find(id).unwrap().tint, id - 1, "coloured as any shape")
+    assert(doc.selected == Some(id) && doc.last_placed == Some(id), "selected, and what the next is placed beside")
+    assert(doc.problem().is_none(), "sound")
+end an_extruded_rectangle_is_a_box_at_its_own_size
+
+@test
+a_tapered_square_is_a_pyramid_or_a_part_of_one()
+    val square = plate(-10.0, -10.0, 10.0, 10.0)
+
+    assert(near(volume_of(square, Making.Extrude(30.0, 0.0)), 4000.0), "to a point, a third of the box")
+    assert(near(volume_of(square, Making.Extrude(30.0, 0.5)), 7000.0), "to half")
+    assert(near(volume_of(square, Making.Extrude(30.0, 2.0)), 28000.0), "flared to twice")
+
+@test
+a_taper_is_about_the_middle_of_the_outlines_box_wherever_it_is_drawn()
+    val away = plate(40.0, 20.0, 60.0, 40.0)
+    val (flared, id) = sketched(away, Making.Extrude(30.0, 2.0))
+
+    assert(near_box(box_of(flared, id), Vec3(30.0, 10.0, 0.0), Vec3(70.0, 50.0, 30.0)), s"${box_of(flared, id)}")
+    assert(near(volume(flared, id), 28000.0), "the same solid as at the origin")
+
+    // The middle of a triangle's box is not the middle of the triangle.
+    val (pointed, tip) = sketched(outline("M 100 0 L 130 0 L 100 30 Z"), Making.Extrude(10.0, 0.0))
+    val mesh = pointed.mesh_of(pointed.find(tip).unwrap())
+    var tips = 0
+
+    for i in 0u32..<u32(mesh.vertex_count())
+        val p = mesh.position(i)
+
+        if p.z == 10.0
+            tips += 1
+            assert((p - Vec3(115.0, 15.0, 10.0)).length() < 1.0e-4, s"${p}")
+
+    assert(tips > 0, "it comes to a point")
+end a_taper_is_about_the_middle_of_the_outlines_box_wherever_it_is_drawn
+
+@test
+a_loop_within_another_is_an_opening_whichever_way_it_winds()
+    for inner in ["M 10 10 L 20 10 L 20 20 L 10 20 Z", "M 10 10 L 10 20 L 20 20 L 20 10 Z"]
+        val (doc, id) = sketched(outline(s"M 0 0 L 30 0 L 30 30 L 0 30 Z ${inner}"), Making.Extrude(2.0, 1.0))
+
+        assert(near(volume(doc, id), 1600.0), s"${volume(doc, id)}")
+        assert_eq(doc.solid_of(doc.find(id).unwrap()).genus(), 1, "a hole right through")
+
+    val pointed = volume_of(outline("M 0 0 L 30 0 L 30 30 L 0 30 Z M 10 10 L 20 10 L 20 20 L 10 20 Z"), Making.Extrude(3.0, 0.0))
+
+    assert(near(pointed, 800.0), s"a third of the plate, ${pointed}")
+end a_loop_within_another_is_an_opening_whichever_way_it_winds
+
+@test
+a_turned_rectangle_is_a_cylinder_or_a_tube()
+    val (doc, id) = sketched(plate(0.0, 0.0, 10.0, 20.0), Making.Revolve(360.0))
+
+    assert(near(volume(doc, id), polygon_area(10.0, 64) * 20.0), s"${volume(doc, id)}")
+    assert(near_box(box_of(doc, id), Vec3(-10.0, -10.0, 0.0), Vec3(10.0, 10.0, 20.0)), s"${box_of(doc, id)}")
+
+    val tube = volume_of(plate(5.0, 0.0, 10.0, 20.0), Making.Revolve(360.0))
+
+    assert(near(tube, (polygon_area(10.0, 64) - polygon_area(5.0, 64)) * 20.0), s"${tube}")
+end a_turned_rectangle_is_a_cylinder_or_a_tube
+
+@test
+part_of_a_turn_is_that_part_of_the_solid()
+    val profile = plate(5.0, 0.0, 10.0, 20.0)
+    val whole = volume_of(profile, Making.Revolve(360.0))
+
+    assert(near(volume_of(profile, Making.Revolve(180.0)), whole / 2.0), "half")
+
+    val (doc, id) = sketched(plate(0.0, 0.0, 10.0, 20.0), Making.Revolve(90.0))
+
+    assert(near(volume(doc, id), polygon_area(10.0, 64) * 5.0), "a quarter")
+    assert(near_box(box_of(doc, id), Vec3(0.0, 0.0, 0.0), Vec3(10.0, 10.0, 20.0)), s"from x toward y: ${box_of(doc, id)}")
+
+    doc.set_making(id, Making.Revolve(MIN_ANGLE)).unwrap()
+    assert(volume(doc, id) > 0.0, "the smallest turn is still a solid")
+end part_of_a_turn_is_that_part_of_the_solid
+
+@test
+segments_are_the_sides_of_the_outlines_arcs_and_of_the_turn()
+    val (doc, id) = sketched(circle(Vec2(0.0, 0.0), 10.0).unwrap(), Making.Extrude(4.0, 1.0))
+
+    assert(doc.find(id).unwrap().segments == Some(ROUND_SEGMENTS), "what a round shape has")
+    assert(near(volume(doc, id), polygon_area(10.0, 64) * 4.0), "64 sides")
+
+    val before = doc.describe()
+
+    doc.set_segments(id, 8).unwrap()
+    assert(near(volume(doc, id), polygon_area(10.0, 8) * 4.0), "8 sides")
+    assert(doc.undo() && doc.describe() == before, "one step")
+
+    val (turned, r) = sketched(plate(0.0, 0.0, 10.0, 20.0), Making.Revolve(360.0))
+
+    turned.set_segments(r, 6).unwrap()
+    assert(near(volume(turned, r), polygon_area(10.0, 6) * 20.0), "a hexagon")
+end segments_are_the_sides_of_the_outlines_arcs_and_of_the_turn
+
+@test
+an_outline_is_placed_clear_of_the_others_and_standing_on_the_ground()
+    for rigid in [true, false]
+        val doc = new_document(rigid = rigid)
+        val box = doc.add_shape(Primitive.Box)
+        val far = doc.add_sketch(plate(-300.0, -5.0, -280.0, 5.0), Making.Extrude(5.0, 1.0)).unwrap()
+
+        // Its outline is drawn half below the axis's origin.
+        val ring = doc.add_sketch(plate(10.0, -5.0, 20.0, 5.0), Making.Revolve(360.0)).unwrap()
+
+        assert(near(box_of(doc, ring).min.z, 0.0) && near(box_of(doc, ring).max.z, 10.0), "a turned one stands too")
+
+        for (a, b) in [(box, far), (box, ring), (far, ring)]
+            assert(!box_of(doc, a).overlaps_plan(box_of(doc, b)), s"${a} and ${b} are apart")
+end an_outline_is_placed_clear_of_the_others_and_standing_on_the_ground
+
+@test
+an_outline_that_cannot_be_made_so_is_refused_and_nothing_changes()
+    val good = plate(0.0, 0.0, 10.0, 10.0)
+    val left = plate(-1.0, 0.0, 10.0, 10.0)
+    val doc = free()
+    val up = doc.add_sketch(good, Making.Extrude(5.0, 1.0)).unwrap()
+    val round = doc.add_sketch(good, Making.Revolve(360.0)).unwrap()
+    val before = doc.describe()
+    val steps = doc.undos.len()
+    val nan = real.nan()
+    val height = "The height must be from 0.1 to 10000 mm"
+    val top = "The top must be from 0 to 10 times as big as the bottom"
+    val angle = "The angle must be from 1 to 360 degrees"
+    val axis = "The outline reaches left of the axis it turns about"
+
+    for (making, why) in [(Making.Extrude(0.0, 1.0), height), (Making.Extrude(-5.0, 1.0), height),
+                          (Making.Extrude(10001.0, 1.0), height), (Making.Extrude(nan, 1.0), height),
+                          (Making.Extrude(5.0, -0.1), top), (Making.Extrude(5.0, 10.1), top), (Making.Extrude(5.0, nan), top),
+                          (Making.Revolve(0.0), angle), (Making.Revolve(361.0), angle), (Making.Revolve(nan), angle)]
+        assert(doc.add_sketch(good, making) == Err(why), why)
+        assert(doc.set_making(up, making) == Err(why), why)
+
+    assert(doc.add_sketch(left, Making.Revolve(360.0)) == Err(axis), "added")
+    assert(doc.set_outline(round, left) == Err(axis), "redrawn")
+
+    // Two loops that are one another's opening leave nothing.
+    val nothing = outline("M 0 0 L 9 0 L 9 9 Z M 0 0 L 9 0 L 9 9 Z")
+
+    assert(doc.add_sketch(nothing, Making.Extrude(5.0, 1.0)) == Err("This outline makes no solid"), "nothing added")
+    assert(doc.set_outline(up, nothing) == Err("This outline makes no solid"), "nothing redrawn")
+    assert(doc.set_outline(round, plate(0.0, 0.0, 10.0, 0.01)).unwrap_err().starts_with("Size must be from"), "too thin to stand")
+    assert(doc.add_sketch(plate(0.0, -3000.0, 10.0, -2990.0), Making.Revolve(360.0)).unwrap_err().starts_with("Position is"), "too high")
+    assert_eq(doc.describe(), before, "the document is as it was")
+    assert_eq(doc.undos.len(), steps, "and its history")
+
+    // The rounding of a drawn point is not left of the axis.
+    assert(doc.add_sketch(plate(-1.0e-9, 0.0, 10.0, 10.0), Making.Revolve(360.0)).is_ok(), "touching it")
+end an_outline_that_cannot_be_made_so_is_refused_and_nothing_changes
+
+@test
+only_a_sketch_has_an_outline_and_it_has_no_edges_wall_or_clearance()
+    val doc = free()
+    val box = doc.add_shape(Primitive.Box)
+    val id = doc.add_sketch(plate(0.0, 0.0, 10.0, 10.0), Making.Extrude(5.0, 1.0)).unwrap()
+    val node = doc.find(id).unwrap()
+    val before = doc.describe()
+
+    assert(doc.set_outline(box, plate(0.0, 0.0, 9.0, 9.0)).is_err() && doc.set_making(box, Making.Revolve(90.0)).is_err(), "a box")
+    assert(doc.find(box).unwrap().sketch.is_none(), "has no outline")
+    assert(node.sides.is_none() && node.tube_wall.is_none() && node.edges.is_none() && !node.takes_clearance, "a sketch")
+    assert(doc.set_sides(id, 5).is_err() && doc.set_tube_wall(id, 1.0).is_err() && doc.set_edge_radius(id, 1.0).is_err() &&
+           doc.set_edge_chamfer(id, true).is_err() && doc.set_clearance(id, 0.2).is_err(), "refuses them")
+    assert_eq(doc.describe(), before, "nothing changed")
+
+    val (profile, making) = node.sketch.unwrap()
+
+    assert(*profile == *plate(0.0, 0.0, 10.0, 10.0) && making == Making.Extrude(5.0, 1.0), "what it is made from")
+end only_a_sketch_has_an_outline_and_it_has_no_edges_wall_or_clearance
+
+@test
+each_edit_is_one_step_and_no_change_is_none()
+    val (doc, id) = sketched(plate(0.0, 0.0, 10.0, 10.0), Making.Extrude(5.0, 1.0))
+
+    doc.mark_saved()
+
+    val edits: []const (&Fn() -> Result[unit, string], real) =
+        [(() -> doc.set_outline(id, plate(0.0, 0.0, 20.0, 10.0)), 1000.0),
+         (() -> doc.set_making(id, Making.Extrude(8.0, 1.0)), 1600.0),
+         (() -> doc.set_making(id, Making.Extrude(8.0, 0.0)), 1600.0 / 3.0),
+         (() -> doc.set_making(id, Making.Revolve(360.0)), polygon_area(20.0, 64) * 10.0),
+         (() -> doc.set_making(id, Making.Revolve(180.0)), polygon_area(20.0, 64) * 5.0)]
+
+    for (edit, wanted) in edits
+        val before = doc.describe()
+        val steps = doc.undos.len()
+
+        edit().unwrap()
+        assert(near(volume(doc, id), wanted), s"${volume(doc, id)}, not ${wanted}")
+        assert(doc.is_dirty(), "unsaved")
+
+        val after = doc.describe()
+
+        assert_eq(doc.undos.len(), steps + 1, "one step")
+        edit().unwrap()
+        assert_eq(doc.undos.len(), steps + 1, "the same again is none")
+        assert(doc.undo() && doc.describe() == before, "undone")
+        assert(doc.redo() && doc.describe() == after, "and done again")
+        assert(near(volume(doc, id), wanted), "the same solid")
+end each_edit_is_one_step_and_no_change_is_none
+
+@test
+an_edit_of_the_outline_leaves_the_rest_of_it_where_it_stood()
+    val (doc, id) = sketched(plate(0.0, 0.0, 20.0, 10.0), Making.Extrude(5.0, 1.0))
+
+    doc.set_outline(id, plate(0.0, 0.0, 30.0, 10.0)).unwrap()
+    assert(near_box(box_of(doc, id), Vec3(0.0, 0.0, 0.0), Vec3(30.0, 10.0, 5.0)), "only the right side moved")
+
+    // Reflected, the side at x = 0 stands at 30, and it is the left side that a wider outline moves.
+    doc.select(Some(id))
+    doc.mirror_selected(0).unwrap()
+    doc.resize_to(id, Vec3(60.0, 10.0, 5.0)).unwrap()
+
+    val was = box_of(doc, id)
+
+    doc.set_outline(id, plate(0.0, 0.0, 40.0, 10.0)).unwrap()
+
+    val now = box_of(doc, id)
+
+    assert(near(now.max.x, was.max.x) && near(now.min.x, was.min.x - 20.0), s"${was} became ${now}")
+    assert(near(now.min.y, was.min.y) && near(now.max.z, was.max.z), "nothing else moved")
+end an_edit_of_the_outline_leaves_the_rest_of_it_where_it_stood
+
+@test
+sketches_share_a_mesh_only_where_they_say_the_same()
+    val square = "M 0 0 L 10 0 L 10 10 L 0 10 Z"
+    val wide = "M 0 0 L 11 0 L 11 10 L 0 10 Z"
+    val at = moved_to(Vec3(0.0, 0.0, 0.0))
+    val differing = [(square, Making.Extrude(5.0, 1.0), 64), (wide, Making.Extrude(5.0, 1.0), 64),
+                     (square, Making.Extrude(6.0, 1.0), 64), (square, Making.Extrude(5.0, 0.5), 64),
+                     (square, Making.Extrude(5.0, 1.0), 32), (square, Making.Revolve(360.0), 64),
+                     (square, Making.Revolve(5.0), 64), (square, Making.Revolve(1.0), 64)]
+    var items: Buf[&Node] = buf()
+
+    for _ in 0..<2
+        for (text, making, segments) in differing
+            items.push(restored_sketch(int(items.len()) + 1, outline(text), making, at, 0, false, segments))
+
+    val doc = restored_document(shared_items(items), int(items.len()) + 1, None, 1)
+    val n = differing.len
+
+    for i in 0..<n
+        val revision = doc.mesh_of(doc.items()[i]).revision
+
+        assert_eq(doc.mesh_of(doc.items()[i + n]).revision, revision, "equal ones share")
+
+        for j in 0..<i do assert(doc.mesh_of(doc.items()[j]).revision != revision, s"${i} is not ${j}")
+end sketches_share_a_mesh_only_where_they_say_the_same
+
+@test
+a_sketch_is_hollowed_by_a_wall_that_keeps_its_thickness()
+    val (doc, id) = sketched(plate(0.0, 0.0, 20.0, 20.0), Making.Extrude(20.0, 1.0))
+
+    doc.hollow_selected(2.0, false).unwrap()
+    assert(near(volume(doc, id), 8000.0 - 16.0 * 16.0 * 16.0, 80.0), s"${volume(doc, id)}")
+    doc.resize_to(id, Vec3(40.0, 20.0, 20.0)).unwrap()
+    assert(near(volume(doc, id), 16000.0 - 36.0 * 16.0 * 16.0, 160.0), s"still 2 mm: ${volume(doc, id)}")
+    doc.set_open_top(id, true).unwrap()
+    assert(near(volume(doc, id), 16000.0 - 36.0 * 16.0 * 18.0, 160.0), s"open: ${volume(doc, id)}")
+    assert(doc.problem().is_none(), "sound")
+end a_sketch_is_hollowed_by_a_wall_that_keeps_its_thickness
+
+@test
+a_sketch_cuts_as_a_hole_and_groups_split_mirror_and_copy_like_any_shape()
+    val doc = free()
+    val box = doc.add_shape(Primitive.Box)
+    val slot = doc.add_sketch(plate(-5.0, -2.0, 5.0, 2.0), Making.Extrude(30.0, 1.0)).unwrap()
+
+    doc.set_hole(true).unwrap()
+    doc.move_to(slot, Vec3(0.0, 0.0, -1.0)).unwrap()
+    doc.select(Some(box))
+    doc.toggle_selected(slot)
+
+    val group = doc.group_selected().unwrap()
+
+    assert(near(volume(doc, group), 8000.0 - 800.0), s"${volume(doc, group)}")
+
+    // Tapered and drawn off its origin, split and reflected, it keeps all of its solid.
+    val (other, id) = sketched(outline("M 10 0 L 40 0 L 10 20 Z"), Making.Extrude(12.0, 0.5))
+    val whole = volume(other, id)
+    val stood = box_of(other, id)
+
+    other.mirror_selected(0).unwrap()
+    assert(near(volume(other, id), whole), "reflected")
+    assert(near_box(box_of(other, id), stood.min, stood.max), "where it stood")
+    other.duplicate_selected(100.0).unwrap()
+    assert_eq(other.items().len, 2, "copied")
+    assert(near(volume(other, other.items()[1].id), whole), "the same solid")
+    assert_eq(other.mesh_of(other.items()[1]).revision, other.mesh_of(other.items()[0]).revision, "and the same mesh")
+    other.split_selected(0).unwrap()
+    assert_eq(other.items().len, 3, "one in halves")
+    assert(near(volume(other, other.items()[1].id) + volume(other, other.items()[2].id), whole, 1.0e-3), "that make the whole")
+end a_sketch_cuts_as_a_hole_and_groups_split_mirror_and_copy_like_any_shape
+
+@test
+a_sketch_may_be_thinner_and_wider_than_a_palette_shape()
+    val (doc, id) = sketched(plate(-3000.0, -10.0, 3000.0, 10.0), Making.Extrude(MIN_HEIGHT, 1.0))
+
+    assert(doc.problem().is_none(), "it can be saved")
+    doc.resize_to(id, Vec3(6000.0, 20.0, 0.2)).unwrap()
+    assert_eq(doc.resize_to(id, Vec3(6000.0, 20.0, 0.05)), Err("Size must be from 0.1 to 20000 mm"), "but no thinner than this")
+
+    val box = doc.add_shape(Primitive.Box)
+
+    assert_eq(doc.resize_to(box, Vec3(20.0, 20.0, 0.5)), Err("Size must be from 1 to 4000 mm"), "a box as before")
+    assert(doc.set_outline(id, plate(-MAX_REACH, 0.0, MAX_REACH, 10.0)).is_ok(), "as wide as an outline reaches")
+end a_sketch_may_be_thinner_and_wider_than_a_palette_shape
+
+@test
+thin_rigid_plates_do_not_pass_through_each_other()
+    val doc = new_document()
+    val still = doc.add_sketch(plate(-10.0, -10.0, 10.0, 10.0), Making.Extrude(0.1, 1.0)).unwrap()
+    val moved = doc.add_sketch(plate(-10.0, -10.0, 10.0, 10.0), Making.Extrude(0.1, 1.0)).unwrap()
+
+    doc.move_to(moved, Vec3(30.0, 0.0, 5.0)).unwrap()
+    doc.move_to(moved, Vec3(0.0, 0.0, 5.0)).unwrap()
+
+    // Down onto it, and pressed again once it rests there.
+    for _ in 0..<2
+        doc.move_to(moved, Vec3(0.0, 0.0, -5.0)).unwrap()
+        assert(near(box_of(doc, moved).min.z, box_of(doc, still).max.z, 1.0e-3), s"${box_of(doc, moved)}")
+end thin_rigid_plates_do_not_pass_through_each_other

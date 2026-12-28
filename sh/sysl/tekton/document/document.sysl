@@ -3,6 +3,7 @@ module sh.sysl.tekton.document
 import sh.sysl.manifold.{Manifold, circle, cube, cylinder, sphere, batch, batch_hull, batch_sections, empty,
                          hull_of_points, hull_points, square, Vec2, Vec3 as KernelVec3, Op}
 import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.container.{Set, set}
@@ -25,7 +26,7 @@ import sysl.text.{replace_all, to_lower}
 // are the same triangles, and only a parent that joins them, or something asking for `solid_of`, ever makes
 // the kernel apply the transform.
 
-// The smallest and largest a side may be, and how far from the origin a shape may stand, in millimetres.
+// The smallest and largest a side of anything but a sketch may be, and how far from the origin a shape may stand, in millimetres.
 const MIN_SIZE: real = 1.0
 const MAX_SIZE: real = 4000.0
 const POSITION_LIMIT: real = 2000.0
@@ -134,10 +135,12 @@ private[document] shell_text(s: Shell) -> string =
     if s.wall == 0.0 then "" else s" wall:${s.wall}${if s.open then " open" else ""}"
 
 // What a node computes. A group's solid is its solid children joined, or with `intersect` only what all of them
-// share, with its hole children cut out.
+// share, with its hole children cut out. A sketch's is its outline pulled up or turned, `segments` being the sides of a
+// whole turn (`sketch.sysl`).
 enum Operation
     Shape(primitive: Primitive, segments: int, edges: Edges, wall: real)
     Group(intersect: bool)
+    Sketch(profile: &Profile, segments: int, making: Making)
 
 // Where a node's solid goes in its parent's space: scaled, then rotated, then moved.
 struct Transform derives Eq
@@ -350,31 +353,38 @@ struct Node
     mesh = self.derived.mesh
 
     // How many sides a round shape has around its axis, or nothing for a shape that is not round or a group. A
-    // box with rounded edges is round there, so it has them too.
+    // box with rounded edges is round there, so it has them too, and every sketch has them, for its outline's arcs.
     segments -> Option[int] =
         self.operation match
             Shape(p, n, e, _) -> if is_round(p) || (e.radius > 0.0 && !e.chamfer) then Some(n) else None
             Group(_) -> None
+            Sketch(_, n, _) -> Some(n)
+
+    // The outline a sketch is made from and how it is made, or nothing for any other shape or a group.
+    sketch -> Option[(&Profile, Making)] =
+        self.operation match
+            Sketch(profile, _, making) -> Some((profile, making))
+            _ -> None
 
     // How many sides a polygon prism has, or nothing for any other shape or a group.
     sides -> Option[int] =
         self.operation match
             Shape(p, n, _, _) -> if p == Primitive.PolygonPrism then Some(n) else None
-            Group(_) -> None
+            _ -> None
 
     // How thick a tube's own wall is, in millimetres at the palette's size, or nothing for any other shape or a
     // group. It is the tube's shape, not a shell: a hollowed tube has both.
     tube_wall -> Option[real] =
         self.operation match
             Shape(p, _, _, w) -> if p == Primitive.Tube then Some(w) else None
-            Group(_) -> None
+            _ -> None
 
     // How the edges of a box or cylinder are finished, or nothing for a shape that has no straight edges to
     // finish, or a group.
     edges -> Option[Edges] =
         self.operation match
             Shape(p, _, e, _) -> if takes_edges(p) then Some(e) else None
-            Group(_) -> None
+            _ -> None
 
     // Whether this node's own solid is built at its real size rather than at the palette's 20 mm, because its
     // rounded or chamfered edges must keep their radius, or its walls their thickness, however it is sized. Its
@@ -385,7 +395,7 @@ struct Node
     has_finished_edges -> bool =
         self.operation match
             Shape(_, _, e, _) -> e.radius > 0.0
-            Group(_) -> false
+            _ -> false
 
     // Whether this node is hollowed into a shell.
     is_hollow -> bool = self.shell.wall > 0.0
@@ -406,14 +416,15 @@ struct Node
             Group(_) -> true
             _ -> false
 
-    // Whether a clearance can grow this node: every shape but a torus, a tube and a group. A torus and a tube
+    // Whether a clearance can grow this node: every shape but a torus, a tube, a sketch and a group. A torus and a tube
     // cannot, because stretching one widens its inner opening where a clearance must narrow it, and a group
     // cannot, because stretching its box moves its parts apart instead of growing each of them. A wedge and a
-    // pyramid grow by the clearance on each side of their box, their slopes by a little less.
+    // pyramid grow by the clearance on each side of their box, their slopes by a little less. A sketch cannot, because
+    // stretching its box moves each side of its outline by a different distance, and narrows no opening in it.
     takes_clearance -> bool =
         self.operation match
             Shape(p, _, _, _) -> p != Primitive.Torus && p != Primitive.Tube
-            Group(_) -> false
+            _ -> false
 
     // This node somewhere else: the same triangles, unless they were built at a size `t` changes.
     private with_transform(&self, t: Transform) -> &Node =
@@ -442,19 +453,20 @@ struct Node
     private with_segments(&self, segments: int) -> &Node =
         self.operation match
             Shape(p, _, e, w) -> self.with_operation(Operation.Shape(p, segments, e, w))
+            Sketch(profile, _, making) -> self.with_operation(Operation.Sketch(profile, segments, making))
             Group(_) -> self
 
     // This tube with another wall of its own, so nothing derived from the old one holds.
     private with_tube_wall(&self, wall: real) -> &Node =
         self.operation match
             Shape(p, n, e, _) -> self.with_operation(Operation.Shape(p, n, e, wall))
-            Group(_) -> self
+            _ -> self
 
     // This shape with its edges finished otherwise, so nothing derived from the old ones holds.
     private with_edges(&self, edges: Edges) -> &Node =
         self.operation match
             Shape(p, n, _, w) -> self.with_operation(Operation.Shape(p, n, edges, w))
-            Group(_) -> self
+            _ -> self
 
     private with_operation(&self, operation: Operation) -> &Node =
         Node(self.id, operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
@@ -497,6 +509,7 @@ struct Node
         val name = self.operation match
             Shape(p, n, e, w) -> s"${primitive_name(p)}/${n}${edges_text(e)}${if p == Primitive.Tube then s"/${w}" else ""}"
             Group(i) -> if i then "Intersection" else "Group"
+            Sketch(profile, n, making) -> sketch_text(profile, n, making)
         var parts = ""
 
         for child in self.children.view() do parts = s"${parts}${child.model()}"
@@ -617,6 +630,21 @@ struct Document
             if s.axis(i) < MIN_SCALE || s.axis(i) > MAX_SCALE
                 return Some((node.id, s"Scale must be from ${MIN_SCALE} to ${MAX_SCALE.round()}"))
 
+        node.operation match
+            Sketch(profile, _, making) ->
+                making_problem(profile, making) match
+                    Some(why) -> return Some((node.id, why))
+                    None -> ()
+
+                val made = self.local_of(node)
+
+                made.status() match
+                    NoError -> ()
+                    _ -> return Some((node.id, "The kernel could not make this outline into a solid"))
+
+                if made.is_empty() then return Some((node.id, "This outline makes no solid"))
+            _ -> ()
+
         if node.is_group
             if depth >= MAX_NESTING then return Some((node.id, s"Groups may nest only ${MAX_NESTING} deep"))
 
@@ -643,10 +671,11 @@ struct Document
             if joined.is_empty() then return Some((node.id, "The holes in this group cut away all of its solid"))
         elif depth == 0
             val size = self.size_of(node)
+            val (least, most) = size_limits(node)
 
             for i in 0..<3
-                if size.axis(i) < MIN_SIZE * (1.0 - SIZE_TOLERANCE) || size.axis(i) > MAX_SIZE * (1.0 + SIZE_TOLERANCE)
-                    return Some((node.id, s"Size must be from ${MIN_SIZE.round()} to ${MAX_SIZE.round()} mm"))
+                if size.axis(i) < least * (1.0 - SIZE_TOLERANCE) || size.axis(i) > most * (1.0 + SIZE_TOLERANCE)
+                    return Some((node.id, size_refusal(node)))
 
         None
     end node_problem
@@ -798,23 +827,69 @@ struct Document
     // The command behind the palette: a new shape on the ground, clear of what is already there, selected.
     add_shape(&self, p: Primitive) -> int
         val at = self.next_place(bounds_of_solid(primitive_solid(p, default_segments(p), TUBE_WALL)))
-        val id = self.next_id
+        val made = self.new_node(Operation.Shape(p, default_segments(p), SHARP_EDGES, TUBE_WALL), moved_to(at))
+
+        self.add_item(if self.rigid then made.with_transform(landed(self, made, made.transform)) else made)
+        made.id
+    end add_shape
+
+    // The command behind a finished sketch: this outline made into a solid on the ground, clear of what is already
+    // there, selected. Refused, leaving the document as it was, where the outline cannot be made this way or the solid
+    // could not stand there.
+    add_sketch(&self, profile: &Profile, making: Making) -> Result[int, string]
+        val made = self.new_node(Operation.Sketch(profile, ROUND_SEGMENTS, making), identity_transform())
+
+        self.checked_item(made)?
+
+        val box = self.local_bounds(made)
+        val at = self.next_place(box)
+        val stood = made.with_transform(moved_to(Vec3(at.x, at.y, 0.0 - box.min.z)))
+        val placed = if self.rigid then stood.with_transform(landed(self, stood, stood.transform)) else stood
+
+        self.checked_item(placed)?
+        self.add_item(placed)
+        Ok(made.id)
+    end add_sketch
+
+    // A solid no other node is, with the id and the colour the next one gets.
+    private new_node(&self, operation: Operation, t: Transform) -> &Node =
+        Node(self.next_id, operation, t, NO_MIRROR, self.next_id - 1, false, 0.0, NO_SHELL, buf().freeze(),
+             Derived(None, None), None, None)
+
+    // The command every added node goes through: it stands on the ground after what is there, and is selected.
+    private add_item(&self, node: &Node)
         var items: Buf[&Node] = buf()
 
         self.record()
 
         for item in self.items() do items.push(item)
 
-        val made: &Node = Node(id, Operation.Shape(p, default_segments(p), SHARP_EDGES, TUBE_WALL), moved_to(at), NO_MIRROR,
-                               id - 1, false, 0.0, NO_SHELL, buf().freeze(), Derived(None, None), None, None)
-
-        items.push(if self.rigid then made.with_transform(landed(self, made, made.transform)) else made)
+        items.push(node)
         self.put_items(items)
-        self.next_id += 1
-        self.last_placed = Some(id)
-        self.select(Some(id))
-        id
-    end add_shape
+        self.next_id = node.id + 1
+        self.last_placed = Some(node.id)
+        self.select(Some(node.id))
+    end add_item
+
+    // Whether this node could stand on the ground, or why not.
+    private checked_item(&self, node: &Node) -> Result[unit, string] =
+        self.node_problem(node, 0) match
+            Some((_, why)) -> Err(why)
+            None -> Ok(())
+
+    // Whether this sketch could take the place of the node with its id, or why not: one on the ground is held to the
+    // sizes a thing there may have, and one in a group is not. Any other node could.
+    private checked_sketch(&self, node: &Node) -> Result[unit, string]
+        if node.sketch.is_none() then return Ok(())
+
+        var depth = 1
+
+        for item in self.items() do if item.id == node.id then depth = 0
+
+        self.node_problem(node, depth) match
+            Some((_, why)) -> Err(why)
+            None -> Ok(())
+    end checked_sketch
 
     // The command that changes where a node is, and every other edit of a transform comes through it. Only
     // the path to the root is computed again, and only when something asks. A transform nothing could draw
@@ -840,10 +915,61 @@ struct Document
 
         if wanted == now then return Ok(())
 
+        val changed = node.with_segments(wanted)
+
+        self.checked_sketch(changed)?
         self.record()
-        self.put_node(node.with_segments(wanted))
+        self.put_node(changed)
         Ok(())
     end set_segments
+
+    // The command behind redrawing a sketch: another outline, made the same way. Refused, leaving the document as it
+    // was, where it cannot be made so, and an outline equal to the one it has is not a step.
+    //
+    // **What the two outlines share stays where it stands.** A reflection is through the middle of the solid's own box,
+    // which a new outline can move, so a reflected sketch is moved back by as much.
+    set_outline(&self, id: int, profile: &Profile) -> Result[unit, string]
+        val node = self.find(id).ok_or("Nothing is selected")?
+        val (now, making) = node.sketch.ok_or("Only a sketched shape has an outline")?
+
+        if *profile == *now then return Ok(())
+
+        val redrawn = node.with_operation(Operation.Sketch(profile, node.segments.unwrap(), making))
+
+        self.checked_sketch(redrawn)?
+
+        var changed = redrawn
+
+        if node.mirror.any
+            val t = node.transform
+            var back = (self.local_bounds(node).center() - self.local_bounds(redrawn).center()) * 2.0
+
+            for axis in 0..<3 do if !node.mirror.on(axis) then back = back.with_axis(axis, 0.0)
+
+            changed = redrawn.with_transform(Transform(t.translation + t.turned(back.times(t.scale)), t.rotation, t.scale))
+            self.checked_sketch(changed)?
+
+        self.record()
+        self.put_node(changed)
+        Ok(())
+    end set_outline
+
+    // The command behind a sketch's height, top and angle: the same outline made into a solid this way instead. Refused,
+    // leaving the document as it was, where a number is out of range or the outline cannot be made so, and a making
+    // equal to the one it has is not a step.
+    set_making(&self, id: int, making: Making) -> Result[unit, string]
+        val node = self.find(id).ok_or("Nothing is selected")?
+        val (profile, now) = node.sketch.ok_or("Only a sketched shape is made from an outline")?
+
+        if making == now then return Ok(())
+
+        val changed = node.with_operation(Operation.Sketch(profile, node.segments.unwrap(), making))
+
+        self.checked_sketch(changed)?
+        self.record()
+        self.put_node(changed)
+        Ok(())
+    end set_making
 
     // The command behind the sides field: how many sides a polygon prism has, held to what the shape may have. Any
     // other shape is refused, and a number that changes nothing is not a step.
@@ -1736,12 +1862,12 @@ struct Document
     // its own origin. With Rigid on, a solid grows or shrinks only as far as it can toward it.
     resize_to(&self, id: int, size: Vec3) -> Result[unit, string]
         val node = self.find(id).ok_or("nothing selected")?
+        val (least, most) = size_limits(node)
 
         for i in 0..<3
             val side = size.axis(i)
 
-            if !side.is_finite() || side < MIN_SIZE || side > MAX_SIZE
-                return Err(s"Size must be from ${MIN_SIZE.round()} to ${MAX_SIZE.round()} mm")
+            if !side.is_finite() || side < least || side > most then return Err(size_refusal(node))
 
         val t = node.transform
 
@@ -1845,6 +1971,10 @@ struct Document
                 val combined = if holes.len() == 0 then solids else solids.difference(batch(holes.view(), Op.Add))
 
                 if node.is_hollow then hollowed(combined, node.shell, node.transform.scale) else combined
+            Sketch(profile, segments, making) ->
+                val solid = sketch_solid(profile, segments, making)
+
+                if node.is_hollow then hollowed(solid, node.shell, node.transform.scale) else solid
 
         val own = if node.mirror.any then mirrored(made, node.mirror) else made
 
@@ -2032,6 +2162,22 @@ restored_shape(id: int, p: Primitive, t: Transform, tint: int, hole: bool, segme
 restored_group(id: int, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
                intersect: bool = false, shell: Shell = NO_SHELL) -> &Node =
     Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, parts.freeze(), Derived(None, None), None, None)
+
+// A sketch as a file says it.
+restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: int, hole: bool,
+                segments: int = ROUND_SEGMENTS, mirror: Mirror = NO_MIRROR, shell: Shell = NO_SHELL) -> &Node =
+    Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, buf().freeze(),
+         Derived(None, None), None, None)
+
+// The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
+// pulled up and as wide as one reaches.
+size_limits(node: &Node) -> (real, real) =
+    if node.sketch.is_some() then (MIN_SKETCH_SIZE, MAX_SKETCH_SIZE) else (MIN_SIZE, MAX_SIZE)
+
+private size_refusal(node: &Node) -> string
+    val (least, most) = size_limits(node)
+
+    s"Size must be from ${least} to ${most.round()} mm"
 
 // What makes a tree what it is, as text.
 private model_text(node: &Node) -> string = node.model()

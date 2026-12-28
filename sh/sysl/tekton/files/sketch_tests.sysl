@@ -1,0 +1,151 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.tekton.document.{Document, Making, Primitive, new_document}
+import sh.sysl.tekton.profile.read_profile
+import sysl.text.replace_all
+
+// Shapes made from an outline in a file: what they say, the format they need, and what is refused.
+
+// One node of this kind, its own keys on the lines from 11 on.
+private file(kind: string, keys: string) -> string =
+    s"tekton = 5\nnext = 2\nnodes = [\n  {\n    id = 1\n    kind = ${kind}\n    tint = 2\n    hole = false\n    at = [0.0, 0.0, 0.0]\n    turn = [1.0, 0.0, 0.0, 0.0]\n    ${keys}\n    scale = [1.0, 1.0, 1.0]\n  }\n]\n"
+
+private refused(kind: string, keys: string) -> string =
+    document_from_text(file(kind, keys)) match
+        Ok(_) -> "nothing"
+        Err(why) -> why
+
+private const SQUARE: string = "outline = \"M 0 0 L 10 0 L 10 10 L 0 10 Z\""
+
+// Numbers no short decimal says, a hole, a hollow one, a reflected one, one in a group and one turned part way.
+private sketches() -> &Document
+    val doc = new_document(rigid = false)
+    val bumpy = read_profile(s"M 0 0 L ${100.0 / 3.0} 0 A 10.1 10.1 0 0 1 20 15 C 15 ${0.1 + 0.2} 5 -4 0 10 Z M 5 2 L 5 3 L 6 3 Z").unwrap()
+    val ring = read_profile("M 10 0 L 14 0 L 14 6 L 10 6 Z").unwrap()
+    val a = doc.add_sketch(bumpy, Making.Extrude(1.0 / 3.0 * 10.0, 1.0)).unwrap()
+
+    doc.mirror_selected(0).unwrap()
+
+    val b = doc.add_sketch(bumpy, Making.Extrude(7.0, 0.7)).unwrap()
+
+    doc.set_segments(b, 24).unwrap()
+    doc.toggle_selected(a)
+    doc.group_selected().unwrap()
+    doc.add_sketch(ring, Making.Revolve(360.0)).unwrap()
+    doc.set_hole(true).unwrap()
+    doc.add_sketch(ring, Making.Revolve(200.0 / 3.0)).unwrap()
+
+    val block = doc.add_sketch(read_profile("M 0 0 L 20 0 L 20 20 L 0 20 Z").unwrap(), Making.Extrude(20.0, 1.0)).unwrap()
+
+    doc.set_wall(block, 2.0).unwrap()
+    doc
+end sketches
+
+@test
+sketches_come_back_bit_for_bit()
+    val doc = sketches()
+    val text = document_text(doc)
+
+    assert(text.starts_with("tekton = 5\n"), "format 5, which an older reader refuses as too new")
+
+    val opened = document_from_text(text).unwrap()
+
+    assert_eq(document_text(opened), text, "the same text")
+    assert_eq(opened.items().len, doc.items().len, "everything")
+
+    for i in 0..<doc.items().len do assert_same_node(doc.items()[i], opened.items()[i])
+
+    assert(!opened.is_dirty(), "nothing unsaved")
+    assert_eq(opened.final_solid().unwrap().volume(), doc.final_solid().unwrap().volume(), "the same solid")
+end sketches_come_back_bit_for_bit
+
+@test
+a_sketch_says_only_what_is_not_as_expected()
+    for (kind, keys, absent) in [("extrude", "height = 5.0", "top"), ("extrude", "height = 5.0\n    top = 0.5", "angle"),
+                                 ("extrude", "height = 5.0\n    top = 0.0", "angle"),
+                                 ("revolve", "segments = 64", "angle"), ("revolve", "angle = 90.0", "height")]
+        val out = document_text(document_from_text(file(kind, s"${SQUARE}\n    ${keys}")).unwrap())
+
+        assert(out.contains(s"kind = ${kind}\n") && out.contains(s"    ${SQUARE}\n") && out.contains(s"    ${keys}\n"), out)
+        assert(out.contains("    segments = 64\n") && !out.contains(s"${absent} ="), out)
+
+    // What is said though it need not be reads the same.
+    val said = document_from_text(file("revolve", s"${SQUARE}\n    angle = 360")).unwrap()
+
+    assert(said.items()[0].sketch.unwrap().1 == Making.Revolve(360.0), "a whole turn")
+end a_sketch_says_only_what_is_not_as_expected
+
+@test
+only_a_document_with_a_sketch_needs_format_5()
+    val doc = new_document(rigid = false)
+
+    doc.add_shape(Primitive.Box)
+
+    val before = document_text(doc)
+
+    assert(before.starts_with("tekton = 3\n"), "as an older Tekton writes it")
+
+    val id = doc.add_sketch(read_profile("M 0 0 L 10 0 L 10 10 Z").unwrap(), Making.Extrude(5.0, 1.0)).unwrap()
+
+    doc.select(Some(id))
+    doc.toggle_selected(doc.items()[0].id)
+    doc.group_selected().unwrap()
+    assert(document_text(doc).starts_with("tekton = 5\n"), "one in a group needs it too")
+    assert(doc.undo() && doc.undo(), "without it")
+    assert_eq(document_text(doc), before, "the same bytes as before")
+
+    val colored = replace_all(replace_all(file("box", "segments = 8\n    edge_radius = 1.0"), "tekton = 5", "tekton = 4"), "tint = 2", "color = \"9298a0\"")
+
+    assert(document_text(document_from_text(colored).unwrap()).starts_with("tekton = 4\n"), "format 4 opens and stays")
+end only_a_document_with_a_sketch_needs_format_5
+
+@test
+a_bad_sketch_is_refused_on_its_line()
+    val up = s"${SQUARE}\n    height = 5"
+
+    assert_eq(refused("extrude", up), "nothing", "a good one")
+
+    for (kind, keys, why) in [
+        ("extrude", "height = 5", "line 4: this node has no `outline`"),
+        ("extrude", SQUARE, "line 4: this node has no `height`"),
+        ("extrude", "height = 5\n    outline = 7", "line 12: `outline` at 1: an outline starts with M"),
+        ("extrude", "height = 5\n    outline = [7]", "line 12: `outline` must be a path in quotes"),
+        ("extrude", "height = 5\n    outline = \"M 0 0 L 9 0 L 9 9\"", "line 12: `outline` at 18: a loop must end with Z"),
+        ("extrude", s"${SQUARE}\n    height = tall", "line 12: `height` must be a number"),
+        ("extrude", s"${SQUARE}\n    height = 0", "line 12: `height` must be from 0.1 to 10000 mm"),
+        ("extrude", s"${up}\n    top = 11", "line 13: `top` must be from 0 to 10"),
+        ("extrude", s"${up}\n    top = -1", "line 13: `top` must be from 0 to 10"),
+        ("extrude", s"${up}\n    segments = 2", "line 13: `segments` must be from 3 to 512"),
+        ("extrude", s"${up}\n    angle = 90", "line 13: an extrude has no `angle`"),
+        ("extrude", s"${up}\n    clearance = 0.2", "line 13: an extrude has no `clearance`"),
+        ("extrude", s"${up}\n    sides = 5", "line 13: an extrude has no `sides`"),
+        ("extrude", s"${up}\n    tube_wall = 2", "line 13: an extrude has no `tube_wall`"),
+        ("extrude", s"${up}\n    edge_radius = 2", "line 13: an extrude has no `edge_radius`"),
+        ("extrude", s"${up}\n    edge_style = round", "line 13: an extrude has no `edge_style`"),
+        ("extrude", s"${up}\n    mode = union", "line 13: an extrude has no `mode`"),
+        ("extrude", s"${up}\n    parts = []", "line 13: an extrude has no `parts`"),
+        ("extrude", s"${up}\n    wall = 90", "line 13: `wall` must be from 0.4 to 20 mm"),
+        ("revolve", up, "line 12: a revolve has no `height`"),
+        ("revolve", s"${SQUARE}\n    top = 1", "line 12: a revolve has no `top`"),
+        ("revolve", s"${SQUARE}\n    angle = 0", "line 12: `angle` must be from 1 to 360 degrees"),
+        ("revolve", s"${SQUARE}\n    angle = 361", "line 12: `angle` must be from 1 to 360 degrees"),
+        ("revolve", "outline = \"M -1 0 L 9 0 L 9 9 Z\"", "line 4: The outline reaches left of the axis it turns about"),
+        ("extrude", "height = 5\n    outline = \"M 0 0 L 9 0 L 9 9 Z M 0 0 L 9 0 L 9 9 Z\"", "line 4: This outline makes no solid"),
+        ("box", SQUARE, "line 11: a box has no `outline`"), ("box", "height = 5", "line 11: a box has no `height`"),
+        ("box", "top = 1", "line 11: a box has no `top`"), ("box", "angle = 9", "line 11: a box has no `angle`"),
+        ("group", s"parts = []\n    ${SQUARE}", "line 12: a group has no `outline`")]
+        assert_eq(refused(kind, keys), why, s"${kind} ${keys}")
+end a_bad_sketch_is_refused_on_its_line
+
+@test
+an_outline_of_many_edges_is_one_line_of_a_file()
+    var text = "M 0 0"
+
+    for i in 0..<3000 do text = text + s" L ${real(i) + 0.25} ${if i % 2 == 0 then 20 else 21}.125"
+
+    val doc = document_from_text(file("extrude", s"outline = \"${text} L 3000 0 Z\"\n    height = 5")).unwrap()
+    val out = document_text(doc)
+
+    assert_eq(document_text(document_from_text(out).unwrap()), out, "it comes back")
+end an_outline_of_many_edges_is_one_line_of_a_file

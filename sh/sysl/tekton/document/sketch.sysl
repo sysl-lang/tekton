@@ -1,0 +1,116 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.{FillRule, Manifold, Vec2, cross_section, empty}
+import sh.sysl.tekton.profile.{MAX_REACH, Profile}
+import sysl.buf.{Buf, buf}
+import sysl.math.max
+
+// Solids made from an outline.
+//
+// **A sketch is built at its outline's own millimetres**, not in the palette's 20 mm box, and where the outline has its
+// origin the node has its own. So an edit of the outline leaves whatever it did not change where it was, and a sketch
+// need be neither centred on its node's axis nor standing on its node's ground.
+
+// How an outline is made into a solid.
+enum Making derives Eq
+    // Pulled up from z = 0 to `height` millimetres, the outline's x and y being the solid's. `top` is how big the top is
+    // compared to the bottom: 1 is straight, 0 a point, above 1 flared. It shrinks and grows about the middle of the
+    // outline's box, wherever the outline was drawn.
+    Extrude(height: real, top: real)
+
+    // Turned about the outline's y axis by `angle` degrees, counter-clockwise from x as seen from above. That axis is
+    // the solid's z, and the outline's x is how far from it.
+    Revolve(angle: real)
+
+// The least and the greatest height an outline is pulled up, in millimetres.
+const MIN_HEIGHT: real = 0.1
+const MAX_HEIGHT: real = 10000.0
+
+// How many times as big as its bottom an extrusion's top may be.
+const MAX_TOP: real = 10.0
+
+// The smallest turn an outline makes, and a whole one, in degrees.
+const MIN_ANGLE: real = 1.0
+const FULL_TURN: real = 360.0
+
+// The smallest and largest a side of a sketch standing on the ground may be, in millimetres: as thin as it may be
+// pulled up, and as wide as an outline may reach.
+const MIN_SKETCH_SIZE: real = MIN_HEIGHT
+const MAX_SKETCH_SIZE: real = 2.0 * MAX_REACH
+
+// How far left of the axis an outline may reach and still be taken to touch it, in millimetres.
+const AXIS_TOLERANCE: real = 1.0e-6
+
+// What a sketch is called where a palette shape's name is shown.
+making_name(m: Making) -> string =
+    m match
+        Extrude(_, _) -> "Extrusion"
+        Revolve(_) -> "Revolved shape"
+
+// What a file and a driver call it.
+making_key(m: Making) -> string =
+    m match
+        Extrude(_, _) -> "extrude"
+        Revolve(_) -> "revolve"
+
+// Everything a sketch's solid is made from, as text, every number exact.
+private[document] sketch_text(profile: &Profile, segments: int, making: Making) -> string
+    val how = making match
+        Extrude(height, top) -> s"${height}/${top}"
+        Revolve(angle) -> s"${angle}"
+
+    s"${making_name(making)}/${segments}/${how}/${profile.text()}"
+end sketch_text
+
+// Why this outline cannot be made into a solid this way, if it cannot. What only the kernel can say is not among it.
+private[document] making_problem(profile: &Profile, making: Making) -> Option[string] =
+    making match
+        Extrude(height, top) ->
+            if !(height >= MIN_HEIGHT && height <= MAX_HEIGHT)
+                Some(s"The height must be from ${MIN_HEIGHT} to ${MAX_HEIGHT.round()} mm")
+            elif !(top >= 0.0 && top <= MAX_TOP)
+                Some(s"The top must be from 0 to ${MAX_TOP.round()} times as big as the bottom")
+            else
+                None
+        Revolve(angle) ->
+            if !(angle >= MIN_ANGLE && angle <= FULL_TURN)
+                Some(s"The angle must be from ${MIN_ANGLE.round()} to ${FULL_TURN.round()} degrees")
+            elif profile.bounds().min.x < -AXIS_TOLERANCE
+                Some("The outline reaches left of the axis it turns about")
+            else
+                None
+
+// The solid an outline makes, `segments` being the sides of a whole turn: of the outline's own arcs, and of a revolve.
+// Part of a turn has its share of them, rounded up, and at least three. Empty where the outline encloses nothing.
+sketch_solid(profile: &Profile, segments: int, making: Making) -> &Manifold
+    var loops: Buf[Buf[Vec2]] = buf()
+
+    for points in profile.polygons(segments).view()
+        var corners: Buf[Vec2] = buf()
+
+        for p in points.view() do corners.push(Vec2(p.x, p.y))
+
+        loops.push(corners)
+
+    var contours: Buf[[]const Vec2] = buf()
+
+    for corners in loops.view() do contours.push(corners.view())
+
+    val section = cross_section(contours.view(), FillRule.EvenOdd)
+
+    // The kernel calls making nothing into a solid a mistake.
+    if section.is_empty() then return empty()
+
+    making match
+        Extrude(height, top) ->
+            if top == 1.0 then return section.extrude(height)
+
+            // The kernel scales about the origin, so the middle goes there and back.
+            val box = profile.bounds()
+            val middle = (box.min + box.max) * 0.5
+
+            section.translate(-middle.x, -middle.y).extrude(height, scale_x = top, scale_y = top)
+                .translate(middle.x, middle.y, 0.0)
+        Revolve(angle) ->
+            section.revolve(max(3, int((real(segments) * angle / FULL_TURN).ceil())), angle)
+end sketch_solid
