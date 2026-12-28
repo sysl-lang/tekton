@@ -122,8 +122,9 @@ private[document] edges_text(e: Edges) -> string =
     s"${if e.radius == 0.0 then "" else s" edge:${e.radius}"}${if e.chamfer then " chamfer" else ""}"
 
 // How a solid is hollowed: into a shell whose walls are `wall` millimetres thick, every point of the solid within that
-// distance of its surface, and with `open` the cavity carried straight up through its own top. A wall of nothing
-// leaves it solid.
+// distance of its surface, and with `open` the cavity open through its own top. The whole cavity is carried straight up,
+// except in a sketched shape: there only what the cavity is at its own top is, so a neck narrower than the body below it
+// keeps its wall. A wall of nothing leaves it solid.
 struct Shell derives Eq
     wall: real
     open: bool
@@ -1970,11 +1971,11 @@ struct Document
                 val solids = self.solids_combined(node, intersect)
                 val combined = if holes.len() == 0 then solids else solids.difference(batch(holes.view(), Op.Add))
 
-                if node.is_hollow then hollowed(combined, node.shell, node.transform.scale) else combined
+                if node.is_hollow then hollowed(combined, node.shell, node.transform.scale, Opening.Whole) else combined
             Sketch(profile, segments, making) ->
                 val solid = sketch_solid(profile, segments, making)
 
-                if node.is_hollow then hollowed(solid, node.shell, node.transform.scale) else solid
+                if node.is_hollow then hollowed(solid, node.shell, node.transform.scale, Opening.Top) else solid
 
         val own = if node.mirror.any then mirrored(made, node.mirror) else made
 
@@ -2346,7 +2347,8 @@ clamped_wall(w: real) -> real = MAX_WALL.min(w).max(MIN_WALL)
 hollow_shape(p: Primitive, segments: int, e: Edges, wall: real, shell: Shell, scale: Vec3) -> &Manifold
     val size = scale.times(Vec3(PALETTE_SIDE, PALETTE_SIDE, PALETTE_SIDE))
     val outer = real_sized(p, segments, e, wall, size)
-    val cavity = if has_built_cavity(p) then shape_cavity(p, segments, e, shell, size) else eroded(outer, shell)
+    val cavity = if has_built_cavity(p) then shape_cavity(p, segments, e, shell, size)
+                 else eroded(outer, shell, Opening.Whole)
     val made = cavity match
         Some(c) -> outer.difference(c)
         None -> outer
@@ -2354,11 +2356,16 @@ hollow_shape(p: Primitive, segments: int, e: Edges, wall: real, shell: Shell, sc
     made.scale(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z)
 end hollow_shape
 
+// What of a cavity an open shell carries up through the solid's top: all of it, or only what it is at its own top.
+enum Opening
+    Whole
+    Top
+
 // Any solid hollowed into a shell, built at the size `scale` gives it, and brought back.
-hollowed(m: &Manifold, shell: Shell, scale: Vec3) -> &Manifold
+hollowed(m: &Manifold, shell: Shell, scale: Vec3, opening: Opening) -> &Manifold
     val outer = m.scale(scale.x, scale.y, scale.z)
 
-    eroded(outer, shell) match
+    eroded(outer, shell, opening) match
         Some(c) -> outer.difference(c).scale(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z)
         None -> m
 end hollowed
@@ -2441,12 +2448,13 @@ end cone_cavity
 const BALL_SEGMENTS: int = 16
 
 // The cavity of any solid: what is left of it after a ball of the wall's radius is rolled around inside its surface,
-// carried straight up through its top where the shell is open; or nothing where no room is left.
+// carried straight up through its top where the shell is open, all of it or only its own top; or nothing where no room
+// is left.
 //
 // **The ball is grown until its facets reach the wall's radius**, so the wall is nowhere thinner than asked; it is
 // thicker by at most the ball's facets, about 2% of the wall. Carrying a cavity up is a Minkowski sum with an upright
 // segment, which the kernel takes as a box a micrometre across.
-private eroded(m: &Manifold, shell: Shell) -> Option[&Manifold]
+private eroded(m: &Manifold, shell: Shell, opening: Opening) -> Option[&Manifold]
     val ball = sphere(shell.wall / (real.pi() / real(BALL_SEGMENTS)).cos(), BALL_SEGMENTS)
     val inner = m.minkowski_difference(ball)
 
@@ -2454,10 +2462,34 @@ private eroded(m: &Manifold, shell: Shell) -> Option[&Manifold]
     if !shell.open then return Some(inner)
 
     val b = m.bounding_box()
+
+    if opening == Opening.Top then return Some(opened_at_top(inner, b.max().z + shell.wall))
+
     val height = b.max().z - b.min().z
 
     Some(inner.minkowski_sum(cube(0.001, 0.001, height).translate(-0.0005, -0.0005, 0.0)))
 end eroded
+
+// How far below a cavity's highest point its opening is measured, in millimetres.
+const OPENING_DEPTH: real = 0.05
+
+// This cavity with its opening: its cross-section `OPENING_DEPTH` below its highest point, carried straight up to `top`.
+//
+// **A flat top opens whole**, since a cavity under one ends in a flat face, whose section is the same that little below.
+// Where the solid widens toward its top the opening is that section too, narrower than the solid's own top by the wall
+// and by what the solid widens over the wall and the depth. A cavity ending in an edge or a point has no section there,
+// and opens by what it is at the depth: under a dome of radius 10 mm with a 2 mm wall a hole 1.8 mm across, under a
+// point only a pinhole. Of several tops the highest opens, and any that reach within the depth of it.
+private opened_at_top(cavity: &Manifold, top: real) -> &Manifold
+    val b = cavity.bounding_box()
+    val at = b.max().z - OPENING_DEPTH.min((b.max().z - b.min().z) / 2.0)
+    val section = cavity.slice(at)
+
+    // The kernel calls making nothing into a solid a mistake.
+    if section.is_empty() then return cavity
+
+    cavity.union(section.extrude(top - at).translate(0.0, 0.0, at))
+end opened_at_top
 
 // A box of these sides centred on the z axis and standing on the ground, every edge rounded or chamfered by `r`.
 private edged_box(size: Vec3, r: real, chamfer: bool, segments: int) -> &Manifold
