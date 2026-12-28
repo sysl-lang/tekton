@@ -51,15 +51,16 @@ group a hole cuts at any depth, grown by its clearance.
 
 ## Files
 
-A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (or `3` when it holds an intersection, a hollow shell or Rigid off), the format
-version, read by itself before anything else, so a newer format is told "too new" whatever else it holds. It
-holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed beside). Meshes are
-derived, and the selection and the history belong to a session. Every number is written as the shortest text
-that reads back as the same value, so a saved document comes back bit for bit. A round shape writes its
-`segments`; format 2 added them, and a format 1 file still opens, its round shapes at the default 64. A shape
-with a hole clearance writes `clearance` in millimetres, and one without says nothing. A box or cylinder with
-finished edges writes `edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with Rigid
-off writes `rigid = false`; format 3 added it, and a file that does not say opens with Rigid on.
+A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
+an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape),
+the format version, read by itself before anything else, so a newer format is told "too new" whatever else it holds.
+It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed beside). Meshes are
+derived, and the selection and the history belong to a session. Every number is written as the shortest text that
+reads back as the same value, so a saved document comes back bit for bit. A round shape writes its `segments`; format
+2 added them, and a format 1 file still opens, its round shapes at the default 64. A shape with a hole clearance
+writes `clearance` in millimetres, and one without says nothing. A box or cylinder with finished edges writes
+`edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with Rigid off writes `rigid =
+false`; format 3 added it, and a file that does not say opens with Rigid on.
 
 A bad file is refused with its line and the problem, and whatever is open stays as it was. That covers more than
 syntax: an id used twice, a transform no edit could make, groups nested past 128, a group the kernel cannot
@@ -87,8 +88,9 @@ question are given the window `syslui-sdl` opened (`window()`), so they belong t
 
 ## Sketched shapes
 
-What is decided. The outline exists, as `sh.sysl.tekton.profile`; the shapes made from it, their place in a file and
-the way to draw one do not yet.
+The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of the document like any other
+(`Operation.Sketch`, `document/sketch.sysl`), saved in its file. There is no way to draw one in the window yet: one comes
+from a file.
 
 **An outline is one or more closed loops in millimetres, x right and y up**, made of straight lines, circular arcs and
 cubic curves. A loop inside another is an opening (the even-odd rule), so which way a loop winds does not matter. It
@@ -102,12 +104,22 @@ problem. An outline reaches at most 10 000 mm from the origin and has at most 10
 
 **A sketched shape is made from an outline in one of two ways**:
 
-- **Extrude**: a height, and how big the top is compared to the bottom: 1 is straight, 0 is a point.
-- **Revolve**: turned about the outline's y axis by an angle. x is the radius, so an outline reaching left of the axis
-  is refused.
+- **Extrude**: a height from 0.1 to 10 000 mm, and how big the top is compared to the bottom, up to 10 times: 1 is
+  straight, 0 is a point. The top shrinks about the middle of the outline's box, wherever the outline was drawn.
+- **Revolve**: turned about the outline's y axis by 1 to 360 degrees. x is the radius, so an outline reaching left of
+  the axis is refused.
 
 Its size is the outline's real millimetres, not the palette's 20 mm box, and the shape keeps its outline, so it can be
-edited again.
+edited again (`set_outline`, `set_making`). The outline's origin is the node's, so an edit leaves what it did not change
+where it was. `segments` are the sides of a whole turn, both for the outline's arcs and for a revolve. An outline that
+makes no solid is refused and never enters the document.
+
+It moves, resizes, groups, cuts, splits, mirrors and hollows like any shape, with two differences: a side may be from
+0.1 to 20 000 mm, where another shape's is from 1 to 4000; and it takes no hole clearance, since stretching its box
+would not grow it evenly.
+
+**In a file** it is `kind = extrude`, with `outline`, `height` and, unless it is 1, `top`; or `kind = revolve`, with
+`outline` and, unless it is a whole turn, `angle`.
 
 ## A file changed by another program
 
