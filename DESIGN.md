@@ -110,6 +110,16 @@ circular only; and every loop ends with `Z`. It is written one way only, as abso
 numbers that read back the same, so an outline comes back bit for bit. A bad text is refused with the position and the
 problem. An outline reaches at most 10 000 mm from the origin and has at most 10 000 edges.
 
+**The rules of drawing and editing an outline with a mouse are in `sh.sysl.tekton.draft`**, which knows of no window; the
+window does not offer drawing yet. A draft may be unfinished or wrong for the moment, and says why it is not an outline.
+Moving a corner takes its edges along: a curve's handle there moves with it, and an arc keeps its angle, so it looks the
+same at another size. Handles in line across a corner stay in line. An arc is bent by its middle, and is a line when
+pulled within a hundredth of a millimetre of straight. A corner put into an edge does not change the shape, and one
+taken out leaves a curve between two curves, an arc between two arcs of one circle, and otherwise a line; a loop left
+enclosing nothing goes. A point goes to the grid, or, more strongly, in line with another corner. A whole drag is one
+undo step. For an outline that will be turned, nothing can be taken left of the axis: points are held at it, and an arc
+is held to where it touches.
+
 **A sketched shape is made from an outline in one of two ways**:
 
 - **Extrude**: a height from 0.1 to 10 000 mm, and how big the top is compared to the bottom, up to 10 times: 1 is
