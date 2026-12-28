@@ -1,6 +1,7 @@
 module sh.sysl.tekton.draft
 
-import sh.sysl.tekton.profile.{Edge, Loop, MAX_REACH, Profile, Turn, curve_at, edge_bounds, encloses, flattened, from_loops, turn_of}
+import sh.sysl.tekton.profile.{AXIS_TOLERANCE, Edge, Extent, Loop, MAX_REACH, Profile, Turn, curve_at, edge_bounds, encloses, flattened, from_loops,
+                                turn_of}
 import sh.sysl.tekton.space.Vec2
 import sysl.buf.{Buf, buf, Frozen}
 
@@ -19,7 +20,8 @@ import sysl.buf.{Buf, buf, Frozen}
 //
 // **With the axis on**, for an outline that will be turned about x = 0, no edit takes a corner, a handle or an arc left of
 // it. A point asked for there is held at 0, and an arc that would bulge across is held to where it touches. A curve
-// stays right of it because its ends and handles do. What was already left of the axis stays until it is moved.
+// stays right of it because its ends and handles do. What was already left of the axis stays until it is moved, and the
+// draft is no outline until then.
 //
 // **What is selected** after an edit: one that adds or removes a corner or a loop selects what it made, which is the new
 // corner, the edge left where a corner was deleted, or the new loop; deleting a loop selects nothing. Any other edit
@@ -66,6 +68,14 @@ struct Snapped derives Eq
     at: Vec2
     same_x: Option[Vec2]
     same_y: Option[Vec2]
+
+// What the next point of the open loop would add: an edge from the last point, and whether it closes the loop.
+struct Next derives Eq
+    from: Vec2
+    edge: Edge
+    closes: bool
+
+    length(self) -> real = edge_length(self.from, self.edge)
 
 // ---- the outline as it stands
 
@@ -198,6 +208,10 @@ private enum Action
     // Pulls a handle out of a point being added, once the pointer is further than `reach` from it.
     Place(at: Vec2, reach: real)
 
+    // Draws a rectangle from this corner to the pointer, or a circle about this centre as far as the pointer.
+    Box(corner: Vec2)
+    Round(center: Vec2)
+
 // A drag, always worked out from the state it began at, so nothing gathers up on the way.
 private struct Drag
     base: State
@@ -220,7 +234,26 @@ struct Draft
         if self.now.open.is_some() then return Err("the loop being drawn is not closed yet")
         if self.now.loops.len() == 0 then return Err("nothing is drawn yet")
 
-        from_loops(self.now.loops.view())
+        val made = from_loops(self.now.loops.view())?
+
+        if self.left_of_axis() then Err("part of it is left of the axis") else Ok(made)
+    end profile
+
+    // Whether the axis is on and any of what is drawn is left of it, the open loop's edges and last handle too.
+    left_of_axis(&self) -> bool
+        if !self.axis then return false
+        if self.now.pull is Some(h) && h.x < -AXIS_TOLERANCE then return true
+
+        for l in 0..<self.now.count()
+            val path = self.now.path(l).unwrap()
+
+            if path.start.x < -AXIS_TOLERANCE then return true
+
+            for e in 0..<path.edges.len()
+                if edge_bounds(path.corner(e), path.edges[e]).min.x < -AXIS_TOLERANCE then return true
+
+        false
+    end left_of_axis
 
     // ---- what a picture draws
 
@@ -397,14 +430,16 @@ struct Draft
                 if !self.now.holds(side) then return None
 
                 val path = self.now.path(l).unwrap()
-                val from = path.corner(e)
 
-                path.edges[e] match
-                    Line(to) -> Some((to - from).length())
-                    Arc(to, radius, large, ccw) -> Some(radius * turn_of(from, to, radius, large, ccw).turn.abs())
-                    Curve(c1, c2, to) -> Some(curve_length(from, c1, c2, to, 14))
+                Some(edge_length(path.corner(e), path.edges[e]))
             else None
     end length
+
+    // How wide and how high a loop is that is an upright rectangle: four lines, across and up by turns.
+    size(&self, part: Part) -> Option[Vec2]
+        if !(part is Whole(_)) || !self.now.holds(part) then return None
+
+        box_of(self.now.path(loop_of(part)).unwrap()).map(box -> box.max - box.min)
 
     // The radius of an edge that is an arc, or of a loop that is a circle.
     radius(&self, part: Part) -> Option[real]
@@ -554,8 +589,16 @@ struct Draft
                         val pull = if (to - at).length() <= reach then None else Some(to)
 
                         if placed(d.base.drawing, at, reach, pull, self.axis) is Some(next) then self.now = next
+                    Box(from) -> self.try_loop(d.base, Some(rectangle_loop(from, to, self.axis)))
+                    Round(center) -> self.try_loop(d.base, circle_loop(center, (to - center).length(), self.axis))
                 true
     end drag_to
+
+    // What a drag that draws a loop began with, and this loop where it encloses something, selected.
+    private try_loop(&self, base: State, made: Option[Loop])
+        self.restore(base)
+
+        if made is Some(m) && encloses(m) then self.restore(State(base.drawing.with_loop(m), Part.Whole(base.drawing.loops.len())))
 
     // Lets go, making the whole drag one step, and answers whether it was one. A drag that ended where it began is none,
     // and neither is a point that would close a loop around nothing, which is taken back.
@@ -778,41 +821,107 @@ struct Draft
         self.commit(self.now.with_path(l, path), self.selection)
     end set_radius
 
+    // Sets how wide or how high a loop is that `size` measures. Its lower left corner stays, and the sides across from it
+    // go as far as there is room.
+    set_width(&self, part: Part, width: real) -> bool = self.set_size(part, Some(width), None)
+    set_height(&self, part: Part, height: real) -> bool = self.set_size(part, None, Some(height))
+
+    private set_size(&self, part: Part, width: Option[real], height: Option[real]) -> bool
+        self.end_drag()
+
+        val was = self.size(part) match
+            Some(v) -> v
+            None -> return false
+        val wide = width.unwrap_or(was.x)
+        val high = height.unwrap_or(was.y)
+
+        if !(wide > 0.0) || !(high > 0.0) then return false
+
+        val l = loop_of(part)
+        var path = self.now.path(l).unwrap()
+        val box = box_of(path).unwrap()
+        val far = held(Vec2(if width.is_some() then box.min.x + wide else box.max.x,
+                            if height.is_some() then box.min.y + high else box.max.y), self.axis)
+
+        if !(far.x - box.min.x > SAME_POINT && far.y - box.min.y > SAME_POINT) then return false
+
+        val onto = (p: Vec2) -> Vec2(if p.x == box.min.x then p.x else far.x, if p.y == box.min.y then p.y else far.y)
+
+        path.start = onto(path.start)
+
+        for e in 0..<path.edges.len() do path.edges[e] = Edge.Line(onto(path.edges[e].end_point()))
+
+        self.commit(self.now.with_path(l, path), self.selection)
+    end set_size
+
     // ---- whole loops
 
     // Adds a rectangle by two opposite corners.
     add_rectangle(&self, a: Vec2, b: Vec2) -> bool
-        if !sound(a) || !sound(b) then return false
-
-        val p = held(a, self.axis)
-        val q = held(b, self.axis)
-        val low = Vec2(p.x.min(q.x), p.y.min(q.y))
-        val high = Vec2(p.x.max(q.x), p.y.max(q.y))
-        var edges: Buf[Edge] = buf()
-
-        for to in [Vec2(high.x, low.y), high, Vec2(low.x, high.y), low] do edges.push(Edge.Line(to))
-
-        self.add_loop(Loop(low, edges.freeze()))
-    end add_rectangle
+        sound(a) && sound(b) && self.add_loop(rectangle_loop(a, b, self.axis))
 
     // Adds a circle, its radius no more than there is room for around its centre.
     add_circle(&self, center: Vec2, radius: real) -> bool
-        if !sound(center) || !(radius > 0.0) then return false
+        if !sound(center) then return false
 
-        val c = held(center, self.axis)
-        val r = radius.min(room_around(c, self.axis))
-
-        if !(r > SAME_POINT) then return false
-
-        val right = c + Vec2(r, 0.0)
-        val left = c - Vec2(r, 0.0)
-        val half = (right - left).length() * 0.5
-        var edges: Buf[Edge] = buf()
-
-        edges.push(Edge.Arc(left, half, false, true))
-        edges.push(Edge.Arc(right, half, false, true))
-        self.add_loop(Loop(right, edges.freeze()))
+        circle_loop(center, radius, self.axis) match
+            Some(made) -> self.add_loop(made)
+            None -> false
     end add_circle
+
+    // Presses the pointer down on a rectangle's first corner or on a circle's centre. It is a drag: `drag_to` draws the
+    // loop as far as the pointer, as `add_rectangle` and `add_circle` do, and selects it, and `end_drag` or
+    // `cancel_drag` lets go. While it encloses nothing there is no loop, and letting go then is no step.
+    begin_rectangle(&self, corner: Vec2) -> bool = self.begin_loop(corner, p -> Action.Box(p))
+    begin_circle(&self, center: Vec2) -> bool = self.begin_loop(center, p -> Action.Round(p))
+
+    private begin_loop(&self, at: Vec2, action: Vec2 -> Action) -> bool
+        self.end_drag()
+
+        if !sound(at) then return false
+
+        self.drag = Some(Drag(self.state(), action(held(at, self.axis))))
+        true
+    end begin_loop
+
+    // The corner across from this one of the square a pointer at `to` asks for: as far as the pointer along the side it
+    // is further along, or as far as there is room for a square.
+    square_corner(&self, from: Vec2, to: Vec2) -> Vec2
+        val a = held(from, self.axis)
+        val by = to - a
+        val right = by.x >= 0.0
+        val up = by.y >= 0.0
+        val side = by.x.abs().max(by.y.abs()).min(if right then MAX_REACH - a.x else a.x - least_x(self.axis))
+            .min(if up then MAX_REACH - a.y else a.y + MAX_REACH)
+
+        held(Vec2(a.x + (if right then side else -side), a.y + (if up then side else -side)), self.axis)
+    end square_corner
+
+    // Where a circle about this centre goes that a pointer at `wanted` asks for: through a corner within `reach`, which
+    // `same_x` and `same_y` say then, or else out to the nearest whole `step` of radius on the pointer's side. `off` leaves
+    // out both.
+    snap_radius(&self, center: Vec2, wanted: Vec2, step: real, reach: real, off: bool = false) -> Snapped
+        val near = self.snap(wanted, 0.0, reach, self.drawn_loop(), None, off)
+
+        if near.same_x.is_some() && near.same_x == near.same_y then return near
+
+        val out = wanted - center
+        val far = out.length()
+
+        if off || !(far > 0.0) then return Snapped(wanted, None, None)
+
+        Snapped(center + out * (to_step(far, step) / far), None, None)
+    end snap_radius
+
+    // The loop the drag under way has drawn, if it is one that draws a loop.
+    drawn_loop(&self) -> Part =
+        self.drag match
+            Some(d) ->
+                if !(d.action is Place(_, _)) && self.now.loops.len() > d.base.drawing.loops.len()
+                    Part.Whole(self.now.loops.len() - 1)
+                else
+                    Part.Nothing
+            None -> Part.Nothing
 
     private add_loop(&self, made: Loop) -> bool
         self.end_drag()
@@ -843,6 +952,20 @@ struct Draft
                     else Part.Whole(next.loops.len() - 1)
                 true
     end begin_point
+
+    // What `add_point` would add to the open loop there, or nothing where none is open or nothing would be added.
+    next(&self, at: Vec2, reach: real = 0.0) -> Option[Next]
+        val o = self.now.open?
+
+        if !sound(at) then return None
+
+        val last = path_of(o, false).corner(o.edges.len())
+        val after = placed(self.now, held(at, self.axis), reach, None, self.axis)?
+        val closes = after.open.is_none()
+        val made = if closes then after.loops[after.loops.len() - 1] else after.open.unwrap()
+
+        if made.edges.len() == o.edges.len() || closes && !encloses(made) then None else Some(Next(last, made.edges[o.edges.len()], closes))
+    end next
 
     // Adds a point with a line to it, or a curve where the last point was pulled. Near the start it closes the loop.
     add_point(&self, at: Vec2, reach: real = 0.0) -> bool = self.begin_point(at, reach) && self.end_drag()
@@ -963,6 +1086,58 @@ private lined(corner: Option[Vec2], still: Vec2 -> bool) -> Option[Vec2] =
     corner match
         Some(c) -> if still(c) then corner else None
         None -> None
+
+// The rectangle with these two corners, held to where there is room.
+private rectangle_loop(a: Vec2, b: Vec2, axis: bool) -> Loop
+    val p = held(a, axis)
+    val q = held(b, axis)
+    val low = Vec2(p.x.min(q.x), p.y.min(q.y))
+    val high = Vec2(p.x.max(q.x), p.y.max(q.y))
+    var edges: Buf[Edge] = buf()
+
+    for to in [Vec2(high.x, low.y), high, Vec2(low.x, high.y), low] do edges.push(Edge.Line(to))
+
+    Loop(low, edges.freeze())
+end rectangle_loop
+
+// The circle about this centre, no larger than there is room for, if there is any.
+private circle_loop(center: Vec2, radius: real, axis: bool) -> Option[Loop]
+    val c = held(center, axis)
+    val r = radius.min(room_around(c, axis))
+
+    if !(r > SAME_POINT) then return None
+
+    val right = c + Vec2(r, 0.0)
+    val left = c - Vec2(r, 0.0)
+    val half = (right - left).length() * 0.5
+    var edges: Buf[Edge] = buf()
+
+    edges.push(Edge.Arc(left, half, false, true))
+    edges.push(Edge.Arc(right, half, false, true))
+    Some(Loop(right, edges.freeze()))
+end circle_loop
+
+// The box of a closed path that is an upright rectangle: four lines, across and up by turns.
+private box_of(path: Path) -> Option[Extent]
+    if !path.closed || path.edges.len() != 4 || !path.edges.view().all(e -> e is Line(_)) then return None
+
+    val a = path.start
+    val b = path.corner(1)
+    val c = path.corner(2)
+    val d = path.corner(3)
+    val across = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x
+    val up = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y
+
+    if !(across || up) || a.x == c.x || a.y == c.y then return None
+
+    Some(Extent(Vec2(a.x.min(c.x), a.y.min(c.y)), Vec2(a.x.max(c.x), a.y.max(c.y))))
+end box_of
+
+private edge_length(from: Vec2, edge: Edge) -> real =
+    edge match
+        Line(to) -> (to - from).length()
+        Arc(to, radius, large, ccw) -> radius * turn_of(from, to, radius, large, ccw).turn.abs()
+        Curve(c1, c2, to) -> curve_length(from, c1, c2, to, 14)
 
 // ---- edges
 

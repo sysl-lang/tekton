@@ -1,0 +1,235 @@
+module sh.sysl.tekton.draft
+@tests
+
+import sh.sysl.tekton.profile.{Edge, MAX_REACH, read_profile}
+import sh.sysl.tekton.space.Vec2
+
+// Loops drawn with a press and a drag, what the pen's next point would add, and a rectangle's width and height.
+
+private at(x: real, y: real) -> Vec2 = Vec2(x, y)
+
+private near(a: real, b: real) -> bool = (a - b).abs() <= 0.000001
+
+private said(d: &Draft) -> string = d.profile().map(p -> p.text()).unwrap_or("none")
+
+private const PLATE: string = "M 0 0 L 40 0 L 40 30 L 0 30 Z"
+
+private plate(axis: bool = false) -> &Draft = draft_of(read_profile(PLATE).unwrap(), axis)
+
+// ---- rectangles and circles with a drag
+
+@test
+a_rectangle_is_drawn_with_a_drag_which_is_one_step()
+    val d = plate()
+
+    assert(d.begin_rectangle(at(20.0, 20.0)))
+    assert_eq(said(d), PLATE, "a press alone draws nothing")
+    d.drag_to(at(25.0, 10.0))
+    d.drag_to(at(10.0, 5.0))
+    assert_eq(said(d), PLATE + " M 10 5 L 20 5 L 20 20 L 10 20 Z", "from any corner to the one across")
+    assert(d.selection == Part.Whole(1) && d.drawn_loop() == Part.Whole(1), "selected")
+    assert(d.end_drag() && d.drawn_loop() == Part.Nothing)
+    assert(d.undo())
+    assert_eq(said(d), PLATE, "one step")
+    assert(!d.can_undo && d.redo())
+end a_rectangle_is_drawn_with_a_drag_which_is_one_step
+
+@test
+a_circle_is_drawn_from_its_centre()
+    val d = plate()
+
+    assert(d.begin_circle(at(20.0, 15.0)))
+    d.drag_to(at(23.0, 19.0))
+    assert_eq(d.radius(Part.Whole(1)), Some(5.0), "as far as the pointer")
+    assert(d.selection == Part.Whole(1) && d.end_drag())
+    assert(d.undo() && !d.can_undo, "one step")
+end a_circle_is_drawn_from_its_centre
+
+@test
+a_drag_that_draws_nothing_or_is_given_up_is_no_step()
+    val d = plate()
+
+    d.select(Part.Corner(0, 1))
+
+    for round in [false, true]
+        val begin = () -> if round then d.begin_circle(at(5.0, 5.0)) else d.begin_rectangle(at(5.0, 5.0))
+
+        begin()
+        d.drag_to(at(9.0, 9.0))
+        d.drag_to(at(5.0, 5.0))
+        assert(d.selection == Part.Corner(0, 1), "back where it began, what was selected is again")
+        assert(!d.end_drag() && !d.can_undo, "no step")
+
+        begin()
+        d.drag_to(at(9.0, 9.0))
+        d.cancel_drag()
+        assert(said(d) == PLATE && !d.can_undo && d.selection == Part.Corner(0, 1), "given up")
+
+    val flat = empty_draft()
+
+    flat.begin_rectangle(at(0.0, 0.0))
+    flat.drag_to(at(9.0, 0.0))
+    assert(!flat.end_drag() && flat.loops().len() == 0, "no height, no rectangle")
+    assert(!flat.begin_circle(at(real.infinity - real.infinity, 0.0)), "not a point")
+end a_drag_that_draws_nothing_or_is_given_up_is_no_step
+
+@test
+what_is_drawn_is_held_at_the_axis()
+    val d = empty_draft(true)
+
+    d.begin_rectangle(at(5.0, 0.0))
+    d.drag_to(at(-10.0, 8.0))
+    d.end_drag()
+    assert_eq(said(d), "M 0 0 L 5 0 L 5 8 L 0 8 Z")
+    d.begin_circle(at(4.0, 20.0))
+    d.drag_to(at(14.0, 20.0))
+    d.end_drag()
+    assert_eq(d.radius(Part.Whole(1)), Some(4.0))
+end what_is_drawn_is_held_at_the_axis
+
+@test
+a_square_goes_as_far_as_the_pointer_where_there_is_room()
+    val d = empty_draft()
+
+    assert(d.square_corner(at(1.0, 2.0), at(11.0, 5.0)) == at(11.0, 12.0), "the longer side")
+    assert(d.square_corner(at(1.0, 2.0), at(-3.0, -10.0)) == at(-11.0, -10.0), "either way")
+    assert(d.square_corner(at(9990.0, 0.0), at(9999.0, 400.0)) == at(MAX_REACH, 10.0), "room enough for a square")
+    assert(empty_draft(true).square_corner(at(6.0, 0.0), at(-20.0, 5.0)) == at(0.0, 6.0), "right of the axis")
+end a_square_goes_as_far_as_the_pointer_where_there_is_room
+
+@test
+a_radius_goes_to_the_step_or_through_a_corner()
+    val d = plate()
+    val c = at(20.0, 15.0)
+    val even = d.snap_radius(c, at(23.4, 19.5), 1.0, 1.0)
+
+    assert(near((even.at - c).length(), 6.0) && even.same_x.is_none(), "5.64 is 6 on the way the pointer is")
+    assert(near((even.at.y - 15.0) / (even.at.x - 20.0), 4.5 / 3.4), "on the pointer's side")
+
+    val through = d.snap_radius(c, at(39.5, 29.6), 1.0, 1.0)
+
+    assert(through.at == at(40.0, 30.0) && through.same_x == Some(at(40.0, 30.0)), "through a corner")
+    assert(d.snap_radius(c, at(39.5, 20.2), 1.0, 1.0).same_x.is_none(), "but not for one coordinate of it")
+    assert(d.snap_radius(c, at(39.5, 29.6), 1.0, 1.0, true).at == at(39.5, 29.6), "off")
+    assert(d.snap_radius(c, c, 1.0, 1.0).at == c, "no radius yet")
+
+    d.begin_circle(c)
+    d.drag_to(at(26.0, 15.0))
+    assert(near((d.snap_radius(c, at(26.3, 15.2), 5.0, 1.0).at - c).length(), 5.0), "its own corners are not lined up with")
+end a_radius_goes_to_the_step_or_through_a_corner
+
+// ---- the next point
+
+@test
+the_next_point_is_known_before_it_is_added()
+    val d = empty_draft()
+
+    assert(d.next(at(1.0, 1.0)).is_none(), "nothing is open")
+    d.add_point(at(0.0, 0.0), 1.0)
+    assert(d.next(at(10.0, 0.0), 1.0) == Some(Next(at(0.0, 0.0), Edge.Line(at(10.0, 0.0)), false)))
+    assert(d.next(at(0.5, 0.0), 1.0).is_none(), "the last point again")
+
+    d.add_point(at(10.0, 0.0), 1.0)
+    d.begin_point(at(10.0, 10.0), 1.0)
+    d.drag_to(at(5.0, 15.0))
+    d.end_drag()
+
+    val steps = d.open_loop().unwrap().edges.len()
+    val closing = d.next(at(0.4, 0.3), 1.0).unwrap()
+
+    assert(closing.closes && closing.from == at(10.0, 10.0) && closing.edge.end_point() == at(0.0, 0.0), "to the start itself")
+    assert(closing.edge is Curve(_, _, _), "a curve out of a point that was pulled")
+    assert(!d.next(at(2.0, 2.0), 1.0).unwrap().closes)
+    assert_eq(d.open_loop().unwrap().edges.len(), steps, "and nothing was added")
+
+    d.add_point(at(0.4, 0.3), 1.0)
+    assert(d.loops()[0].edges[2] == closing.edge, "what is added is what was said")
+
+    val turned = empty_draft(true)
+
+    turned.add_point(at(5.0, 0.0))
+    assert(turned.next(at(-5.0, 3.0)).unwrap().edge.end_point() == at(0.0, 3.0), "held at the axis")
+end the_next_point_is_known_before_it_is_added
+
+// ---- the size of a rectangle
+
+@test
+a_rectangle_is_measured_and_set_about_its_lower_left_corner()
+    val d = plate()
+    val whole = Part.Whole(0)
+
+    d.select(whole)
+    assert(d.size(whole) == Some(at(40.0, 30.0)))
+    assert(d.set_width(whole, 55.0))
+    assert_eq(said(d), "M 0 0 L 55 0 L 55 30 L 0 30 Z")
+    assert(d.set_height(whole, 12.5) && d.selection == whole)
+    assert_eq(said(d), "M 0 0 L 55 0 L 55 12.5 L 0 12.5 Z")
+    assert(!d.set_height(whole, 12.5), "the same again is no step")
+    assert(d.undo() && d.undo() && !d.can_undo, "one step each")
+    assert_eq(said(d), PLATE)
+
+    // Whichever corner it starts at and whichever way it goes round.
+    val other = draft_of(read_profile("M 10 20 L 10 5 L -5 5 L -5 20 Z").unwrap())
+
+    assert(other.size(whole) == Some(at(15.0, 15.0)) && other.set_width(whole, 20.0) && other.set_height(whole, 1.0))
+    assert_eq(said(other), "M 15 6 L 15 5 L -5 5 L -5 6 Z")
+end a_rectangle_is_measured_and_set_about_its_lower_left_corner
+
+@test
+a_size_is_held_to_where_there_is_room()
+    val whole = Part.Whole(0)
+    val d = draft_of(read_profile("M 9000 0 L 9100 0 L 9100 50 L 9000 50 Z").unwrap())
+
+    assert(d.set_width(whole, 5000.0) && d.size(whole) == Some(at(1000.0, 50.0)), "as far as an outline reaches")
+
+    for bad in [0.0, -3.0, real.infinity - real.infinity]
+        assert(!d.set_width(whole, bad) && !d.set_height(whole, bad), s"${bad}")
+
+    // Drawn across the axis before there was one: its left side stays until it is moved, and its right side comes no
+    // further than the axis.
+    val across = draft_of(read_profile("M -10 0 L 10 0 L 10 5 L -10 5 Z").unwrap(), true)
+
+    assert(across.set_width(whole, 4.0) && across.size(whole) == Some(at(10.0, 5.0)))
+end a_size_is_held_to_where_there_is_room
+
+@test
+only_an_upright_rectangle_has_a_size()
+    for text in ["M 0 0 L 40 0 L 40 30 Z", "M 0 0 L 40 1 L 40 30 L 0 30 Z", "M 0 0 L 9 0 A 20 20 0 0 1 9 9 L 0 9 Z",
+                 "M 0 0 L 20 0 L 40 0 L 40 30 L 0 30 Z", "M 10 0 A 10 10 0 0 1 -10 0 A 10 10 0 0 1 10 0 Z"]
+        val d = draft_of(read_profile(text).unwrap())
+
+        assert(d.size(Part.Whole(0)).is_none() && !d.set_width(Part.Whole(0), 5.0) && !d.can_undo, text)
+
+    val d = plate()
+
+    assert(d.size(Part.Side(0, 0)).is_none() && d.size(Part.Whole(3)).is_none(), "nor has an edge, or what is not there")
+end only_an_upright_rectangle_has_a_size
+
+// ---- left of the axis
+
+@test
+what_is_left_of_the_axis_is_no_outline_until_it_is_moved()
+    val d = draft_of(read_profile("M -4 0 L 10 0 L 10 5 L -4 5 Z").unwrap())
+
+    assert(!d.left_of_axis() && d.profile().is_ok(), "no axis, no matter")
+    d.set_axis(true)
+    assert(d.left_of_axis())
+    assert_eq(d.profile().err().unwrap(), "part of it is left of the axis")
+    assert(!d.can_undo && d.position(Part.Corner(0, 0)) == Some(at(-4.0, 0.0)), "nothing was moved")
+    d.set_axis(false)
+    assert(d.profile().is_ok(), "and back")
+
+    d.set_axis(true)
+    d.set_x(Part.Corner(0, 0), 0.0)
+    d.set_x(Part.Corner(0, 3), 0.0)
+    assert(!d.left_of_axis() && d.profile().is_ok(), "moved")
+
+    // An arc that bulges across, and a loop still open.
+    assert(draft_of(read_profile("M 0 0 L 9 0 L 9 20 L 0 20 A 10 10 0 0 1 0 0 Z").unwrap(), true).left_of_axis(), "an arc")
+
+    val open = empty_draft()
+
+    open.add_point(at(-3.0, 0.0))
+    open.set_axis(true)
+    assert(open.left_of_axis(), "one point of a loop")
+end what_is_left_of_the_axis_is_no_outline_until_it_is_moved

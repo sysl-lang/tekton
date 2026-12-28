@@ -1,6 +1,6 @@
 module sh.sysl.tekton.board
 
-import sh.sysl.tekton.draft.{Draft, Hit, Part, Snapped, area_of, draft_of, surrounds}
+import sh.sysl.tekton.draft.{Draft, Hit, Next, Part, Snapped, area_of, draft_of, empty_draft, surrounds}
 import sh.sysl.tekton.profile.{Edge, Loop, MAX_REACH, Profile, curve_at, edge_bounds, flattened, turn_of}
 import sh.sysl.tekton.space.Vec2
 import sh.sysl.ui.{Paint, Path, path}
@@ -28,6 +28,11 @@ private const ZOOM_RATE: real = 0.002
 // The room left around an outline when it is framed, and the least span framed, in points and in millimetres.
 private const MARGIN: real = 70.0
 private const LEAST_SPAN: real = 0.1
+
+// How many millimetres of an empty sheet are across the board, and how far the axis is from its left side then, where
+// there is one.
+private const BLANK_SPAN: real = 60.0
+private const BLANK_LEFT: real = 9.0
 
 // The least distance between two grid lines, in points.
 private const GRID_ROOM: real = 9.0
@@ -103,6 +108,30 @@ grid_at(scale: real) -> (real, int)
         unit *= 10.0
 end grid_at
 
+// ---- the tools
+
+// What a press does: with `Select` it takes hold of what is there, and with each other it draws a new loop.
+enum Tool
+    Select
+    Pen
+    Rectangle
+    Circle
+
+// What a driver calls it.
+tool_key(t: Tool) -> string =
+    t match
+        Select -> "select"
+        Pen -> "pen"
+        Rectangle -> "rectangle"
+        Circle -> "circle"
+
+// What the board says of something that did not do what was asked.
+const DRAG_RECTANGLE: string = "Hold the button down and drag from one corner to the opposite one"
+const DRAG_CIRCLE: string = "Hold the button down and drag from the middle outwards"
+const TOO_FEW_POINTS: string = "This would go round nothing: place another point first"
+const TOO_NEAR: string = "This is too near the last point: zoom in to place one here"
+const KEEP_OR_CANCEL: string = "Press Cancel to leave without keeping the changes"
+
 // ---- what a picture is drawn in
 
 // The colours of the board, each 0xRRGGBB: the sheet, its grid and the stronger lines of it, what lies beyond the axis,
@@ -120,12 +149,12 @@ struct Inks derives Eq
     chosen: u32
 end Inks
 
-// The measure of an edge, its length and an arc's radius too, with the middle of the edge on the screen and which way
-// from there, as a step of one point, the label goes.
+// A measure, of an edge its length and an arc's radius too, with the point of the screen it belongs to and which way from
+// there, as a step of one point, the label goes.
 struct Label
     at: Vec2
     away: Vec2
-    length: real
+    length: Option[real]
     radius: Option[real]
 
 // ---- the board
@@ -139,10 +168,24 @@ private struct Hold
     corner: Option[Part]
 end Hold
 
+// Where a press of a drawing tool would put a point, and with the pen what that would add to the open loop.
+struct Aim derives Eq
+    to: Snapped
+    next: Option[Next]
+
+    closes(self) -> bool = self.next.map(n -> n.closes).unwrap_or(false)
+
 struct Board
-    // The shape of the document whose outline this is.
-    id: int
+    // The shape of the document whose outline this is, or none where a new one is drawn, and that outline.
+    id: Option[int]
+    private original: Option[&Profile]
     draft: &Draft
+
+    // What a press does. Change it with `choose`.
+    tool: Tool
+
+    // What there is to say of the last thing asked for, or nothing. The next press, key or command ends it.
+    said: string
     paper: Paper
 
     // The board's size in points, and whether the outline has been put in the middle of it.
@@ -155,16 +198,25 @@ struct Board
     lined: Option[Snapped]
     private hold: Option[Hold]
 
+    // Where the drag that draws a loop or a pen's point began, and where a press would now put a point.
+    private stroke: Option[Vec2]
+    aim: Option[Aim]
+
     // Where the drag last took it, so a pointer held still changes nothing.
     private aimed: Option[Vec2]
 
     // Whether the press under way has had its say, so moving on does nothing until the button is let go.
     private spent: bool
 
-    // The loops last looked at, whether they are an outline, and which of them are openings.
+    // The loops last looked at, with the open one and whether they are held to an axis. Whether they are an outline, whether
+    // any of it is left of the axis, which are openings and whether any cross.
     private seen: Option[&Frozen[Loop]]
+    private seen_open: Option[Loop]
+    private seen_axis: bool
     private found: Result[&Profile, string]
+    private astray: bool
     private openings: Buf[bool]
+    private crossed: bool
 
     // ---- the outline
 
@@ -174,14 +226,46 @@ struct Board
         self.found
     end outline
 
-    private look(&self)
+    // Whether any of it is left of the axis it is to be turned about.
+    left_of_axis(&self) -> bool
+        self.look()
+        self.astray
+    end left_of_axis
+
+    is_empty = self.draft.loops().len() == 0 && self.draft.open_loop().is_none()
+
+    // Whether anything would be lost with the drawing: it is not the outline it began as, or a loop is open.
+    has_changes(&self) -> bool
         val loops = self.draft.loops()
 
-        if self.seen is Some(s) && s === loops then return
+        self.draft.open_loop().is_some() ||
+            (self.original match
+                Some(p) -> !(loops === p.loops) && loops != p.loops
+                None -> loops.len() > 0)
+    end has_changes
+
+    private look(&self)
+        val loops = self.draft.loops()
+        val open = self.draft.open_loop()
+        val same = self.seen match
+            Some(s) -> s === loops
+            None -> false
+
+        if same && open == self.seen_open && self.draft.axis == self.seen_axis then return
 
         self.seen = Some(loops)
+        self.seen_open = open
+        self.seen_axis = self.draft.axis
         self.found = self.draft.profile()
-        self.openings = openings_of(loops)
+        self.astray = self.draft.left_of_axis()
+
+        if !same
+            val shapes: Buf[Buf[Vec2]] = buf()
+
+            for l in loops.view() do shapes.push(flattened(l))
+
+            self.openings = openings_of(shapes)
+            self.crossed = crossing(shapes, self.openings)
 
         // What was under the pointer may have gone.
         val there = self.hover match
@@ -202,7 +286,91 @@ struct Board
     can_curve = self.edge.is_some() && !(self.edge is Some(Curve(_, _, _)))
     can_smooth = self.on_corner && !self.draft.is_smooth(self.draft.selection)
     can_sharpen = self.on_corner && self.draft.is_smooth(self.draft.selection)
-    can_delete = self.on_corner || self.draft.selection is Whole(_)
+    can_delete = if self.tool == Tool.Pen then self.draft.open_loop().is_some() else self.on_corner || self.draft.selection is Whole(_)
+
+    private loop_at(&self, l: usize) -> Loop = numbered(self.draft, l)
+
+    private is_open(&self, l: usize) -> bool = l == self.draft.loops().len()
+
+    // The last point of the open loop.
+    private last_point(&self) -> Option[Part] =
+        self.draft.open_loop().map(o -> Part.Corner(self.draft.loops().len(), o.edges.len()))
+
+    // ---- the tools
+
+    // Take up a tool. A drawing tool lets go of what is selected, and the pen goes on with a loop that is open.
+    choose(&self, tool: Tool) -> bool
+        if self.dragging then return false
+
+        self.said = ""
+        self.tool = tool
+        self.leave()
+
+        if tool == Tool.Pen then self.draft.select(self.last_point().unwrap_or(Part.Nothing))
+        elif tool != Tool.Select then self.draft.select(Part.Nothing)
+
+        true
+    end choose
+
+    // Hold to the axis or not, for an outline that will be turned or pulled up. Nothing drawn is moved. An empty sheet
+    // is framed again, since an axis leaves only one side of it to draw on.
+    spin(&self, on: bool) -> bool
+        self.said = ""
+        self.draft.set_axis(on)
+
+        if self.is_empty then self.frame()
+
+        true
+    end spin
+
+    // Close the open loop, if there is one that goes round something.
+    close_loop(&self) -> bool
+        self.said = ""
+
+        if self.draft.open_loop().is_none() then return false
+
+        if !self.draft.close_loop()
+            self.said = TOO_FEW_POINTS
+            return false
+
+        self.choose_after_drawing()
+        true
+    end close_loop
+
+    // The new loop is selected, so its numbers can be set.
+    private choose_after_drawing(&self)
+        self.tool = Tool.Select
+        self.leave()
+
+    // Take away what is selected, or with the pen the last point of the open loop.
+    delete(&self) -> bool
+        self.said = ""
+
+        if self.tool == Tool.Pen then self.draft.drop_last() else self.draft.delete(self.draft.selection)
+    end delete
+
+    // Back and forward one step. Where that opens a loop again the pen goes on with it, and where it closes one the pen is
+    // done.
+    undo(&self) -> bool = self.stepped(() -> self.draft.undo())
+    redo(&self) -> bool = self.stepped(() -> self.draft.redo())
+
+    private stepped(&self, step: &Fn() -> bool) -> bool
+        val open = self.draft.open_loop().is_some()
+        val loops = self.draft.loops().len()
+
+        self.said = ""
+
+        if !step() then return false
+
+        val opened = !open && self.draft.open_loop().is_some()
+        val closed = open && self.draft.open_loop().is_none() && self.draft.loops().len() > loops
+
+        if opened then self.tool = Tool.Pen
+        if closed then self.tool = Tool.Select
+
+        self.leave()
+        true
+    end stepped
 
     // ---- where the sheet is
 
@@ -216,14 +384,26 @@ struct Board
             self.frame()
     end fit
 
-    // The whole outline in the middle, and with it the axis it is turned about.
+    // The whole outline in the middle, and with it the axis it is turned about. An empty sheet has its origin in the
+    // middle, or its axis near the left.
     frame(&self)
+        if self.is_empty
+            val middle = Vec2(if self.draft.axis then BLANK_SPAN * 0.5 - BLANK_LEFT else 0.0, 0.0)
+
+            self.paper = Paper(middle, (self.width / BLANK_SPAN).max(LEAST_SCALE).min(MOST_SCALE))
+            return
+
         var low = Vec2(0.0, 0.0)
         var high = low
         var first = !self.draft.axis
 
-        for path in self.draft.loops().view()
+        for path in self.all_loops().view()
             var from = path.start
+
+            if path.edges.len() == 0
+                low = if first then from else Vec2(low.x.min(from.x), low.y.min(from.y))
+                high = if first then from else Vec2(high.x.max(from.x), high.y.max(from.y))
+                first = false
 
             for edge in path.edges.view()
                 val box = edge_bounds(from, edge)
@@ -235,6 +415,17 @@ struct Board
 
         self.paper = framing(low, high, self.width, self.height)
     end frame
+
+    // The closed loops and the open one.
+    private all_loops(&self) -> Buf[Loop]
+        val all: Buf[Loop] = buf()
+
+        all.extend(self.draft.loops().view())
+
+        if self.draft.open_loop() is Some(o) then all.push(o)
+
+        all
+    end all_loops
 
     zoom(&self, amount: real, x: real, y: real) =
         if !self.dragging then self.paper = self.paper.zoomed(amount, x, y, self.width, self.height)
@@ -255,14 +446,64 @@ struct Board
         if hit.part != Part.Nothing then hit else Hit(self.draft.around(at), at)
     end under
 
-    // The pointer is here, with nothing pressed, or outside the board.
-    point(&self, x: real, y: real) = self.hover = self.under(x, y).part
+    // Where a press of a drawing tool here puts its point: at the nearest `step`, or in line with a corner. With `shift` the
+    // pen's point is straight across or straight up from the last, and a circle's centre is where the pointer is. Near the
+    // start of a loop that can be closed, the pen's point is the start.
+    private aim_at(&self, x: real, y: real, step: real, shift: bool) -> Aim
+        val want = self.on_sheet(x, y)
+        val reach = TOUCH / self.paper.scale
 
-    leave(&self) = self.hover = Part.Nothing
+        if self.tool != Tool.Pen
+            return Aim(self.draft.snap(want, step, LINE_UP / self.paper.scale, off = shift && self.tool == Tool.Circle), None)
+
+        val last = if shift then self.last_point().and_then(part -> self.draft.position(part)) else None
+        val to = self.draft.snap(want, step, LINE_UP / self.paper.scale, straight_from = last)
+
+        // The start is as easy to touch as any corner, wherever the point would go otherwise.
+        if self.draft.open_loop() is Some(o)
+            val near = if (want - o.start).length() <= reach then o.start else to.at
+            val next = self.draft.next(near, reach)
+
+            if next is Some(n) && n.closes then return Aim(Snapped(o.start, None, None), next)
+
+        Aim(to, self.draft.next(to.at, reach))
+    end aim_at
+
+    // Whether a press where the pointer is would close the open loop.
+    closing(&self) -> bool = self.aim.map(a -> a.closes()).unwrap_or(false)
+
+    // The pointer is here, with nothing pressed, or outside the board. A drawing tool shows where its point would go, by
+    // the same `step` and `shift` as a press.
+    point(&self, x: real, y: real, step: real = 0.0, shift: bool = false)
+        self.leave()
+
+        if self.tool == Tool.Select then self.hover = self.under(x, y).part else self.aim = Some(self.aim_at(x, y, step, shift))
+    end point
+
+    leave(&self)
+        self.hover = Part.Nothing
+        self.aim = None
 
     // A click, the last of so many in a run. It selects what is under it, or nothing. The second of a double click on an
-    // edge, or one that `splits`, puts a corner there instead.
-    click(&self, x: real, y: real, presses: int = 1, splits: bool = false)
+    // edge, or one that `splits`, puts a corner there instead. With the pen it adds a point, and the other tools need a
+    // drag.
+    click(&self, x: real, y: real, presses: int = 1, splits: bool = false, step: real = 0.0, shift: bool = false)
+        self.said = ""
+
+        self.tool match
+            Select -> ()
+            Pen ->
+                if self.press_pen(x, y, step, shift) then self.finish_stroke()
+                elif presses == 1 then self.said = TOO_NEAR
+
+                return
+            Rectangle ->
+                self.said = DRAG_RECTANGLE
+                return
+            Circle ->
+                self.said = DRAG_CIRCLE
+                return
+
         val hit = self.under(x, y)
 
         if splits || presses == 2
@@ -281,15 +522,59 @@ struct Board
     end click
 
     // Whether something is being dragged.
-    dragging = self.hold.is_some()
+    dragging = self.hold.is_some() || self.stroke.is_some()
+
+    // Press the pen down. Refused where the last point is.
+    private press_pen(&self, x: real, y: real, step: real, shift: bool) -> bool
+        val to = self.aim_at(x, y, step, shift).to.at
+
+        if !self.draft.begin_point(to, TOUCH / self.paper.scale) then return false
+
+        self.stroke = Some(to)
+        true
+    end press_pen
+
+    // Let go of a drag that draws. Once a loop is drawn, it is selected and the tool is `Select`.
+    private finish_stroke(&self)
+        val kept = self.draft.end_drag()
+
+        self.stroke = None
+        self.lined = None
+
+        if self.tool == Tool.Pen
+            if !kept then self.said = TOO_FEW_POINTS
+            elif self.draft.open_loop().is_none() then self.choose_after_drawing()
+        elif kept
+            self.choose_after_drawing()
+        else
+            self.said = if self.tool == Tool.Rectangle then DRAG_RECTANGLE else DRAG_CIRCLE
+
+        self.aim = None
+    end finish_stroke
 
     // A drag begins where the button went down. **What it takes hold of is what was under it**: a corner, a handle or the
     // middle of an arc moves by itself. An arc taken anywhere bends, unless it is part of a circle, and any other edge
     // takes its loop along, as does the inside of a loop. On empty paper there is nothing to take hold of.
-    begin(&self, x: real, y: real)
+    //
+    // A drawing tool draws from there: the pen pulls a handle out of a new point, and the others draw their loop.
+    begin(&self, x: real, y: real, step: real = 0.0, shift: bool = false)
         if self.spent || self.dragging then return
 
         self.spent = true
+        self.said = ""
+        self.aimed = None
+
+        if self.tool == Tool.Pen
+            self.press_pen(x, y, step, shift)
+            return
+
+        if self.tool != Tool.Select
+            val from = self.aim_at(x, y, step, shift).to.at
+            val begun = if self.tool == Tool.Rectangle then self.draft.begin_rectangle(from) else self.draft.begin_circle(from)
+
+            if begun then self.stroke = Some(from)
+
+            return
 
         val pressed = self.on_sheet(x, y)
         val hit = self.under(x, y)
@@ -305,17 +590,16 @@ struct Board
 
         if self.draft.begin_drag(part, from) 
             self.hold = Some(Hold(part, pressed, from, corner))
-            self.aimed = None
     end begin
 
     private bends(&self, l: usize, e: usize) -> bool =
-        self.draft.loops()[l].edges[e] is Arc(_, _, _, _) && self.draft.radius(Part.Whole(l)).is_none()
+        self.loop_at(l).edges[e] is Arc(_, _, _, _) && self.draft.radius(Part.Whole(l)).is_none()
 
     private nearest_corner(&self, l: usize, at: Vec2) -> Part
         var best = Part.Corner(l, 0)
         var least = real.infinity
 
-        for i in 0..<self.draft.loops()[l].edges.len()
+        for i in 0..<self.loop_at(l).edges.len() + (if self.is_open(l) then 1 else 0)
             val away = (self.draft.position(Part.Corner(l, i)).unwrap() - at).length()
 
             if away < least
@@ -326,14 +610,17 @@ struct Board
     end nearest_corner
 
     // The pointer has come this far with the button held. What it drags goes to the nearest `step`, or in line with a
-    // corner, unless it is `free`.
-    drag(&self, x: real, y: real, step: real, free: bool)
+    // corner, unless `shift` frees it. Drawing, `shift` keeps the pen's handle straight across or straight up, makes a
+    // rectangle a square, and frees a circle's radius.
+    drag(&self, x: real, y: real, step: real, shift: bool)
+        if self.stroke is Some(from) then return self.draw_to(from, x, y, step, shift)
+
         val h = self.hold match
             Some(held) -> held
             None -> return
 
         val want = h.from + (self.on_sheet(x, y) - h.pressed)
-        val to = self.draft.snap(want, step, LINE_UP / self.paper.scale, h.part, None, free)
+        val to = self.draft.snap(want, step, LINE_UP / self.paper.scale, h.part, None, shift)
 
         if self.aimed == Some(to.at) then return
 
@@ -349,9 +636,29 @@ struct Board
         self.lined = if there && (to.same_x.is_some() || to.same_y.is_some()) then Some(to) else None
     end drag
 
+    private draw_to(&self, from: Vec2, x: real, y: real, step: real, shift: bool)
+        val want = self.on_sheet(x, y)
+        val reach = LINE_UP / self.paper.scale
+        val to = self.tool match
+            Pen -> self.draft.snap(want, step, reach, straight_from = if shift then Some(from) else None)
+            Circle -> self.draft.snap_radius(from, want, step, reach, shift)
+            else
+                val far = self.draft.snap(want, step, reach, self.draft.drawn_loop())
+
+                if shift then moved_to(far, self.draft.square_corner(from, far.at)) else far
+
+        if self.aimed == Some(to.at) then return
+
+        self.aimed = Some(to.at)
+        self.draft.drag_to(to.at)
+        self.lined = if to.same_x.is_some() || to.same_y.is_some() then Some(to) else None
+    end draw_to
+
     // The button is let go, which makes the whole drag one step.
     release(&self)
         self.spent = false
+
+        if self.stroke.is_some() then self.finish_stroke()
 
         if self.hold.take().is_some()
             self.lined = None
@@ -361,25 +668,37 @@ struct Board
     // Give the drag up, leaving everything as it was. The rest of the press does nothing.
     cancel_drag(&self)
         self.hold = None
+        self.stroke = None
+        self.aim = None
         self.lined = None
         self.draft.cancel_drag()
 
     // ---- the keys
 
-    // Leave what is under way: a drag, or else the selection. Says whether there was either.
+    // Leave the innermost thing under way: a drag, or else with the pen the open loop, or else the tool, or else the
+    // selection. With none of them it stays with a drawing that has changes, and says how to leave. Answers whether the
+    // board is to stay.
     back_out(&self) -> bool
+        self.said = ""
+
         if self.dragging
             self.cancel_drag()
-            return true
+        elif self.tool != Tool.Select
+            if self.tool != Tool.Pen || !self.draft.give_up() then self.choose(Tool.Select)
+        elif self.draft.selection != Part.Nothing
+            self.draft.select(Part.Nothing)
+        elif self.has_changes()
+            self.said = KEEP_OR_CANCEL
+        else
+            return false
 
-        if self.draft.selection == Part.Nothing then return false
-
-        self.draft.select(Part.Nothing)
         true
     end back_out
 
     // Move the selected corner or loop by this many millimetres.
     nudge(&self, by: Vec2) -> bool
+        self.said = ""
+
         val part = self.draft.selection
         val from = part match
             Corner(_, _) -> self.draft.position(part)
@@ -403,9 +722,7 @@ struct Board
         val shapes: Buf[Buf[Vec2]] = buf()
 
         for l in 0..<loops.len()
-            val points = self.traced(loops[l])
-
-            shapes.push(clipped(points, self.width, self.height))
+            shapes.push(clipped(self.traced(loops[l]), self.width, self.height))
 
         val middle = self.on_screen(Vec2(0.0, 0.0))
 
@@ -418,24 +735,62 @@ struct Board
         // Each opening goes round the other way from the loop it is in, so the inside is what is left.
         var inside = path()
 
-        for l in 0..<shapes.len() do add_loop(&inside, shapes[l], self.openings[l])
+        if self.crossed
+            for ring in enclosed(shapes).view() do add_loop(&inside, ring, area_of(ring) < 0.0)
+        else
+            for l in 0..<shapes.len() do add_loop(&inside, shapes[l], self.openings[l])
 
         out.push(filled(inside, inks.inside))
         self.add_axes(out, inks)
 
         // The mark of a loop that is selected hides its own line.
-        if self.draft.selection is Whole(l) then shapes[l] = buf()
+        if self.draft.selection is Whole(l) && !self.is_open(l) then shapes[l] = buf()
+        if self.draft.open_loop() is Some(o) then shapes.push(clipped(there_and_back(self.traced(o)), self.width, self.height))
 
         add_outlines(out, shapes, 2.0, inks.edge)
 
         if self.hover != self.draft.selection then self.add_mark(out, self.hover, 3.0, inks.near)
 
         self.add_mark(out, self.draft.selection, 3.0, inks.chosen)
+        self.add_next(out, inks)
         self.add_guides(out, inks)
         self.add_dots(out, inks)
         self.add_grips(out, inks)
+        self.add_aim(out, inks)
         out
     end picture
+
+    // The edge the pen would add, where it is not pressed.
+    private add_next(&self, out: Buf[Path], inks: Inks)
+        val n = self.next_edge() match
+            Some(next) -> next
+            None -> return
+
+        var points: Buf[Vec2] = buf()
+        val shapes: Buf[Buf[Vec2]] = buf()
+
+        points.push(self.on_screen(n.from))
+        self.trace(n.from, n.edge, &points)
+        shapes.push(clipped(there_and_back(points), self.width, self.height))
+        add_outlines(out, shapes, 1.5, inks.near)
+    end add_next
+
+    private next_edge(&self) -> Option[Next] = if self.dragging then None else self.aim.and_then(a -> a.next)
+
+    // The point a press would add, or the start of the loop marked as what a press would close.
+    private add_aim(&self, out: Buf[Path], inks: Inks)
+        val a = self.aim match
+            Some(on) -> on
+            None -> return
+
+        if self.dragging then return
+
+        if a.closes()
+            add_dot(out, self.on_screen(a.to.at), 9.0, inks.sheet, inks.chosen)
+            add_dot(out, self.on_screen(a.to.at), 5.0, inks.chosen, inks.chosen)
+        else
+            add_dot(out, self.on_screen(a.to.at), 3.5, inks.near, inks.near)
+    end add_aim
 
     // A loop's points on the screen, near enough to its arcs and curves to look round at this zoom.
     private traced(&self, l: Loop) -> Buf[Vec2]
@@ -448,7 +803,7 @@ struct Board
             self.trace(from, edge, &points)
             from = edge.end_point()
 
-        // The end of a closed loop is its start, which is there already.
+        // A loop that ends at its start has it there already.
         if points.len() > 1 && (points[points.len() - 1] - points[0]).length() < SAME_SPOT then points.pop()
 
         points
@@ -509,7 +864,6 @@ struct Board
 
     // An edge, a corner's dot or a whole loop, drawn over the outline to mark it.
     private add_mark(&self, out: Buf[Path], part: Part, width: real, ink: u32)
-        val loops = self.draft.loops()
         val shapes: Buf[Buf[Vec2]] = buf()
 
         part match
@@ -518,21 +872,20 @@ struct Board
                 val from = self.draft.position(Part.Corner(l, e)).unwrap()
 
                 points.push(self.on_screen(from))
-                self.trace(from, loops[l].edges[e], &points)
+                self.trace(from, self.loop_at(l).edges[e], &points)
+                shapes.push(clipped(there_and_back(points), self.width, self.height))
+            Whole(l) ->
+                val points = self.traced(self.loop_at(l))
 
-                // There and back, so that cutting it off at the board's sides leaves one line.
-                for i in 1..<points.len() - 1 do points.push(points[points.len() - 2 * i])
-
-                shapes.push(clipped(points, self.width, self.height))
-            Whole(l) -> shapes.push(clipped(self.traced(loops[l]), self.width, self.height))
+                shapes.push(clipped(if self.is_open(l) then there_and_back(points) else points, self.width, self.height))
             else ()
 
         add_outlines(out, shapes, width, ink)
     end add_mark
 
-    // Thin lines from what is dragged to the corners it lines up with.
+    // Thin lines from what is dragged, or from where a press would put a point, to the corners it lines up with.
     private add_guides(&self, out: Buf[Path], inks: Inks)
-        val to = self.lined match
+        val to = (if self.dragging then self.lined else self.aim.map(a -> a.to)) match
             Some(s) -> s
             None -> return
 
@@ -557,9 +910,10 @@ struct Board
 
         for _ in 0..<across * down do taken.push(false)
 
-        for path in self.draft.loops().view()
-            for edge in path.edges.view()
-                val p = self.on_screen(edge.end_point())
+        for path in self.all_loops().view()
+            // A closed loop comes back to its start, and the open one does not.
+            for i in 0..path.edges.len()
+                val p = self.on_screen(if i == 0 then path.start else path.edges[i - 1].end_point())
 
                 if !self.in_sight(p) then continue
 
@@ -585,7 +939,20 @@ struct Board
         var lines = path()
         val dots: Buf[Path] = buf()
 
-        for grip in self.draft.grips(self.draft.selection).view()
+        // A press of the pen that closes the loop pulls its handles out of the start.
+        val held = self.draft.selection match
+            Whole(l) -> if self.stroke.is_some() && self.tool == Tool.Pen then Part.Corner(l, 0) else self.draft.selection
+            else self.draft.selection
+
+        // The handle the pen's next edge will start along.
+        if self.draft.open_handle() is Some(h)
+            val from = self.on_screen(self.draft.position(self.last_point().unwrap()).unwrap())
+            val p = self.on_screen(h)
+
+            add_line(&lines, from.x, from.y, p.x, p.y)
+            add_dot(dots, p, 3.5, inks.sheet, inks.chosen)
+
+        for grip in self.draft.grips(held).view()
             val p = self.on_screen(self.draft.position(grip).unwrap())
             val big = grip == self.hover
 
@@ -593,8 +960,9 @@ struct Board
 
             grip match
                 Handle(l, e, second) ->
-                    val n = self.draft.loops()[l].edges.len()
-                    val from = self.on_screen(self.draft.position(Part.Corner(l, if second then (e + 1) % n else e)).unwrap())
+                    val n = self.loop_at(l).edges.len()
+                    val end_at = if e + 1 == n && !self.is_open(l) then 0 else e + 1
+                    val from = self.on_screen(self.draft.position(Part.Corner(l, if second then end_at else e)).unwrap())
 
                     add_line(&lines, from.x, from.y, p.x, p.y)
                     add_dot(dots, p, if big then 5.0 else 3.5, inks.sheet, inks.chosen)
@@ -619,7 +987,7 @@ struct Board
             Side(l, e) ->
                 val side = self.draft.selection
                 val from = self.draft.position(Part.Corner(l, e))?
-                val edge = self.draft.loops()[l].edges[e]
+                val edge = self.loop_at(l).edges[e]
                 val middle = self.on_screen(self.draft.position(side)?)
                 val along = edge match
                     Curve(c1, c2, to) -> curve_at(from, c1, c2, to, 0.51) - curve_at(from, c1, c2, to, 0.49)
@@ -629,30 +997,75 @@ struct Board
 
                 // To the right of the way the edge goes is outside a loop that goes round counter-clockwise.
                 val way = along * (1.0 / along.length())
-                val out = if area_of(flattened(self.draft.loops()[l], 16, 3)) >= 0.0 then 1.0 else -1.0
+                val out = if area_of(flattened(self.loop_at(l), 16, 3)) >= 0.0 then 1.0 else -1.0
 
-                Some(Label(middle, Vec2(way.y, way.x) * out, self.draft.length(side)?, self.draft.radius(side)))
+                Some(Label(middle, Vec2(way.y, way.x) * out, self.draft.length(side), self.draft.radius(side)))
             else None
     end label
+
+    // Every measure there is to show: the selected edge's, that of the edge the pen would add, and of a rectangle or a circle
+    // being drawn its width and height or its radius.
+    labels(&self) -> Buf[Label]
+        val out: Buf[Label] = buf()
+
+        if self.tool == Tool.Select && self.label() is Some(l) then out.push(l)
+
+        if self.next_edge() is Some(n)
+            val path = [self.on_screen(n.from), self.on_screen(n.edge.end_point())]
+            val along = path[1] - path[0]
+            val middle = n.edge match
+                Curve(c1, c2, to) -> self.on_screen(curve_at(n.from, c1, c2, to, 0.5))
+                else (path[0] + path[1]) * 0.5
+
+            if along.length() > 0.0 && self.in_sight(middle)
+                val way = along * (1.0 / along.length())
+
+                // Above a level edge, and beside an upright one.
+                val up = if way.x < 0.0 then -1.0 else 1.0
+
+                out.push(Label(middle, Vec2(way.y, -way.x) * up, Some(n.length()), None))
+
+        val made = self.draft.drawn_loop()
+
+        if self.draft.size(made) is Some(size)
+            val low = self.draft.position(Part.Corner(self.draft.loops().len() - 1, 0)).unwrap()
+
+            out.push(Label(self.on_screen(low + Vec2(size.x * 0.5, 0.0)), Vec2(0.0, 1.0), Some(size.x), None))
+            out.push(Label(self.on_screen(low + Vec2(size.x, size.y * 0.5)), Vec2(1.0, 0.0), Some(size.y), None))
+
+        if self.stroke is Some(center) && self.draft.radius(made) is Some(r)
+            out.push(Label(self.on_screen(center + Vec2(r, 0.0)), Vec2(1.0, 0.0), None, Some(r)))
+
+        out
+    end labels
 end Board
 
 // A board with this shape's outline on it, turned about its y axis or not, with nothing selected. The outline is framed
 // once the board has a size.
 new_board(id: int, profile: &Profile, axis: bool) -> &Board =
-    Board(id, draft_of(profile, axis), Paper(Vec2(0.0, 0.0), 1.0), 0.0, 0.0, false, Part.Nothing, None, None, None, false, None,
-          Ok(profile), buf())
+    board_with(Some(id), Some(profile), draft_of(profile, axis), Tool.Select)
+
+// An empty board to draw a new outline on, the pen taken up.
+blank_board() -> &Board = board_with(None, None, empty_draft(), Tool.Pen)
+
+private board_with(id: Option[int], original: Option[&Profile], draft: &Draft, tool: Tool) -> &Board =
+    Board(id, original, draft, tool, "", Paper(Vec2(0.0, 0.0), 1.0), 0.0, 0.0, false, Part.Nothing, None, None, None, None,
+          None, false, None, None, false, Err(""), false, buf(), false)
+
+// A loop by its number, the open one being after all the others.
+private numbered(draft: &Draft, l: usize) -> Loop =
+    if l == draft.loops().len() then draft.open_loop().unwrap() else draft.loops()[l]
 
 private selected_edge(draft: &Draft) -> Option[Edge] =
     draft.selection match
-        Side(l, e) -> Some(draft.loops()[l].edges[e])
+        Side(l, e) -> Some(numbered(draft, l).edges[e])
         else None
 
-// Which loops are openings: those inside an odd number of others.
-private openings_of(loops: &Frozen[Loop]) -> Buf[bool]
+// Which of these loops are openings: those inside an odd number of others.
+private openings_of(loops: Buf[Buf[Vec2]]) -> Buf[bool]
     val shapes: Buf[(Buf[Vec2], Vec2, Vec2)] = buf()
 
-    for l in loops.view()
-        val points = flattened(l)
+    for points in loops.view()
         var low = points[0]
         var high = low
 
@@ -709,6 +1122,19 @@ private add_dot(out: Buf[Path], at: Vec2, r: real, inside: u32, edge: u32)
         p.circle(at.x, at.y, size)
         out.push(filled(p, ink))
 end add_dot
+
+// Points along an open line, and back along it, so that cutting it off at the board's sides leaves one line.
+private there_and_back(points: Buf[Vec2]) -> Buf[Vec2]
+    val out = points.copy()
+
+    for i in 1..<points.len() - 1 do out.push(points[points.len() - 1 - i])
+
+    out
+end there_and_back
+
+// A snapped point somewhere else, in line with what it still is.
+private moved_to(s: Snapped, at: Vec2) -> Snapped =
+    Snapped(at, if at.x == s.at.x then s.same_x else None, if at.y == s.at.y then s.same_y else None)
 
 private push_apart(out: *Buf[Vec2], p: Vec2)
     if out.len() == 0 || (p - out[out.len() - 1]).length() >= SAME_SPOT then out.push(p)

@@ -1,0 +1,488 @@
+module sh.sysl.tekton.board
+@tests
+
+import sh.sysl.tekton.draft.{Part, area_of}
+import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.space.Vec2
+import sh.sysl.ui.{Paint, Path}
+import sysl.buf.{Buf, buf}
+
+// New loops drawn on the board: each tool's presses, drags and clicks, and what is to be seen meanwhile.
+
+private const SQUARE: string = "M 0 0 L 20 0 L 20 20 L 0 20 Z"
+
+private const WIDE: real = 800.0
+private const TALL: real = 600.0
+
+private val INKS: Inks = Inks(1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 10u32, 9u32)
+
+// An empty board 800 by 600 with ten points to a millimetre and the sheet's (10, 10) in the middle.
+private blank(tool: Tool = Tool.Pen, axis: bool = false) -> &Board
+    val b = blank_board()
+
+    b.spin(axis)
+    b.fit(WIDE, TALL)
+    b.paper = Paper(Vec2(10.0, 10.0), 10.0)
+    b.choose(tool)
+    b
+end blank
+
+private with_square(tool: Tool = Tool.Select) -> &Board
+    val b = new_board(1, read_profile(SQUARE).unwrap(), false)
+
+    b.fit(WIDE, TALL)
+    b.paper = Paper(Vec2(10.0, 10.0), 10.0)
+    b.choose(tool)
+    b
+end with_square
+
+private at(x: real, y: real) -> Vec2 = Vec2(x, y)
+
+private near(a: Vec2, b: Vec2, within: real = 0.000001) -> bool = (a - b).length() <= within
+
+private click(b: &Board, x: real, y: real, shift: bool = false, presses: int = 1)
+    val p = b.on_screen(at(x, y))
+
+    b.click(p.x, p.y, presses, step = 1.0, shift = shift)
+
+private point(b: &Board, x: real, y: real, shift: bool = false)
+    val p = b.on_screen(at(x, y))
+
+    b.point(p.x, p.y, 1.0, shift)
+
+private hold(b: &Board, from: Vec2, to: Vec2, shift: bool = false)
+    val p = b.on_screen(from)
+    val q = b.on_screen((from + to) * 0.5)
+    val r = b.on_screen(to)
+
+    b.begin(p.x, p.y, 1.0, shift)
+    b.drag(q.x, q.y, 1.0, shift)
+    b.drag(r.x, r.y, 1.0, shift)
+end hold
+
+private drag(b: &Board, from: Vec2, to: Vec2, shift: bool = false)
+    hold(b, from, to, shift)
+    b.release()
+
+private text(b: &Board) -> string = b.outline().map(p -> p.text()).unwrap_or("none")
+
+private points(b: &Board) -> usize = b.draft.open_loop().map(o -> o.edges.len() + 1).unwrap_or(0)
+
+private lines_of(b: &Board, ink: u32) -> usize = b.picture(INKS).view().filter(p -> p.outline == Paint.Solid(ink)).len
+
+private discs_of(b: &Board, ink: u32) -> usize = b.picture(INKS).view().filter(p -> p.inside == Paint.Solid(ink)).len
+
+// ---- an empty board
+
+@test
+an_empty_board_shows_sixty_millimetres_about_the_origin()
+    val b = blank_board()
+
+    b.fit(WIDE, TALL)
+    assert(b.is_empty && b.tool == Tool.Pen && b.id.is_none(), "with the pen")
+    assert(near(b.on_screen(at(0.0, 0.0)), at(400.0, 300.0)), "the origin in the middle")
+    assert(near(b.on_screen(at(30.0, 0.0)), at(800.0, 300.0), 0.001), "and 30 mm to either side")
+
+    b.spin(true)
+    assert(near(b.on_screen(at(0.0, 0.0)), at(120.0, 300.0)), "the axis near the left")
+    assert(b.draft.axis && near(b.on_screen(at(51.0, 0.0)), at(800.0, 300.0), 0.001), "with room to its right")
+
+    b.spin(false)
+    assert(!b.draft.axis && near(b.on_screen(at(0.0, 0.0)), at(400.0, 300.0)), "and back")
+
+    click(b, 3.0, 3.0)
+
+    val paper = b.paper
+
+    b.spin(true)
+    assert(b.paper == paper, "the sheet holds still once something is drawn")
+    assert(!b.outline().is_ok() && !b.left_of_axis())
+end an_empty_board_shows_sixty_millimetres_about_the_origin
+
+// ---- the pen
+
+@test
+clicks_place_corners_and_the_first_one_again_closes_the_loop()
+    val b = blank()
+
+    for (x, y) in [(0.2, -0.3), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)] do click(b, x, y)
+
+    assert_eq(points(b), 4)
+    assert_eq(b.outline().err().unwrap(), "the loop being drawn is not closed yet")
+    click(b, 0.3, 0.2)
+    assert_eq(text(b), "M 0 0 L 20 0 L 20 10 L 0 10 Z", "to the step, and closed")
+    assert(b.tool == Tool.Select && b.draft.selection == Part.Whole(0), "selected, and the pen put down")
+    assert(b.said == "" && !b.dragging)
+end clicks_place_corners_and_the_first_one_again_closes_the_loop
+
+@test
+a_line_runs_to_the_pointer_and_closing_is_marked()
+    val b = blank()
+
+    point(b, 3.2, 4.1)
+    assert(b.aim.unwrap().to.at == at(3.0, 4.0) && b.aim.unwrap().next.is_none(), "where the first point would go")
+    assert_eq(b.labels().len(), 0)
+
+    click(b, 0.0, 0.0)
+    point(b, 12.2, 0.0)
+
+    val next = b.aim.unwrap().next.unwrap()
+
+    assert(next.from == at(0.0, 0.0) && next.edge.end_point() == at(12.0, 0.0) && !next.closes)
+    assert_eq(lines_of(b, 10u32), 1, "drawn")
+
+    val l = b.labels()[0]
+
+    assert(l.length == Some(12.0) && near(l.at, b.on_screen(at(6.0, 0.0))) && l.away == at(0.0, -1.0), "with its length above")
+
+    click(b, 12.0, 0.0)
+    point(b, 0.3, 0.3)
+    assert(!b.aim.unwrap().closes(), "there and back is no loop")
+    click(b, 12.0, 9.0)
+    point(b, 0.4, 0.5)
+
+    val closing = b.aim.unwrap()
+
+    assert(closing.closes() && closing.to.at == at(0.0, 0.0), "the start")
+    assert(discs_of(b, 9u32) > 0, "marked")
+    point(b, 5.0, 5.0)
+    assert(!b.aim.unwrap().closes(), "and not elsewhere")
+
+    b.leave()
+    assert(b.aim.is_none() && lines_of(b, 10u32) == 0, "nothing while the pointer is away")
+end a_line_runs_to_the_pointer_and_closing_is_marked
+
+@test
+the_start_closes_the_loop_off_the_grid_too()
+    val b = blank()
+
+    b.draft.add_point(at(0.37, 0.41))
+    click(b, 20.0, 0.0)
+    click(b, 20.0, 10.0)
+    point(b, 0.9, 0.8)
+    assert(b.aim.unwrap().closes() && b.aim.unwrap().to.at == at(0.37, 0.41), "though (1, 1) is a step")
+    click(b, 0.9, 0.8)
+    assert_eq(b.draft.loops().len(), 1)
+end the_start_closes_the_loop_off_the_grid_too
+
+@test
+a_drag_of_the_pen_pulls_a_curve()
+    val b = blank()
+
+    click(b, 0.0, 0.0)
+    hold(b, at(10.0, 0.0), at(15.0, 5.2))
+    assert(b.dragging && b.draft.open_handle() == Some(at(15.0, 5.0)), "a handle where the pointer is, to the step")
+    assert(b.draft.open_loop().unwrap().edges[0] is Curve(_, _, _), "and the edge curves")
+    assert_eq(discs_of(b, 9u32), 4, "both handles, and the point they come out of")
+    b.release()
+    assert_eq(points(b), 2)
+
+    // The next edge starts along it.
+    point(b, 20.0, 0.0)
+    assert(b.aim.unwrap().next.unwrap().edge is Curve(_, _, _))
+    assert(b.draft.undo() && points(b) == 1, "one step")
+end a_drag_of_the_pen_pulls_a_curve
+
+@test
+a_drag_from_the_start_closes_smoothly()
+    val b = blank()
+
+    drag(b, at(0.0, 0.0), at(0.0, 5.0))
+    click(b, 20.0, 0.0)
+    click(b, 10.0, -10.0)
+    hold(b, at(0.0, 0.0), at(0.0, 6.0))
+    b.picture(INKS)
+    assert(b.draft.open_loop().is_none() && b.dragging, "closed while held")
+    b.release()
+    assert(b.draft.is_smooth(Part.Corner(0, 0)) && b.tool == Tool.Select, "with one line through the start")
+end a_drag_from_the_start_closes_smoothly
+
+@test
+shift_keeps_the_pen_straight()
+    val b = blank()
+
+    click(b, 2.0, 3.0)
+    point(b, 14.3, 6.4, true)
+    assert(b.aim.unwrap().to.at == at(14.0, 3.0), "straight across")
+    click(b, 14.3, 6.4, true)
+    click(b, 11.0, 13.2, true)
+    assert(b.draft.position(Part.Corner(0, 2)) == Some(at(14.0, 13.0)), "straight up from the last")
+
+    // The start is still the start.
+    click(b, 2.2, 3.2, true)
+    assert_eq(text(b), "M 2 3 L 14 3 L 14 13 Z")
+
+    val first = blank()
+
+    click(first, 2.3, 3.4, true)
+    assert(first.draft.position(Part.Corner(0, 0)) == Some(at(2.0, 3.0)), "and the first point goes to the step")
+
+    val pulled = blank()
+
+    drag(pulled, at(0.0, 0.0), at(7.0, 2.0), true)
+    assert(pulled.draft.open_handle() == Some(at(7.0, 0.0)), "a handle too")
+end shift_keeps_the_pen_straight
+
+@test
+the_pen_lines_up_with_the_corners_there_are()
+    val b = with_square(Tool.Pen)
+
+    b.paper = Paper(Vec2(10.0, 10.0), 4.0)
+
+    val p = b.on_screen(at(21.2, 33.0))
+
+    b.point(p.x, p.y, 5.0)
+
+    val to = b.aim.unwrap().to
+
+    assert(to.at == at(20.0, 35.0) && to.same_x == Some(at(20.0, 20.0)), "above the right side")
+    assert(lines_of(b, 9u32) > 0, "with a line to say so")
+end the_pen_lines_up_with_the_corners_there_are
+
+@test
+what_closes_nothing_or_is_too_near_is_said()
+    val b = blank()
+
+    assert(!b.close_loop() && b.said == "", "nothing to close")
+    click(b, 0.0, 0.0)
+    click(b, 0.0, 0.0, presses = 2)
+    assert(points(b) == 1 && b.said == "", "the second of a double click is no point")
+    click(b, 0.2, 0.0)
+    assert_eq(b.said, TOO_NEAR)
+    click(b, 9.0, 0.0)
+    assert_eq(b.said, "", "until the next press")
+    click(b, 0.0, 0.0)
+    assert(points(b) == 2 && b.said == TOO_FEW_POINTS)
+    assert(!b.close_loop() && b.said == TOO_FEW_POINTS)
+    click(b, 9.0, 9.0)
+    assert(b.close_loop() && b.said == "" && b.tool == Tool.Select)
+end what_closes_nothing_or_is_too_near_is_said
+
+@test
+the_last_point_is_taken_back_and_undo_goes_point_by_point()
+    val b = blank()
+
+    click(b, 0.0, 0.0)
+    click(b, 9.0, 0.0)
+    click(b, 9.0, 9.0)
+    assert(b.can_delete && b.delete() && points(b) == 2, "the last")
+    assert(b.undo() && points(b) == 3, "which is a step itself")
+    b.close_loop()
+    assert(b.tool == Tool.Select)
+    assert(b.undo() && points(b) == 3 && b.tool == Tool.Pen, "opened again, the pen goes on")
+    assert(b.redo() && b.draft.loops().len() == 1 && b.tool == Tool.Select, "and is done when it closes")
+
+    // The three points, the one taken back, its return and the loop.
+    b.undo()
+    for left in [2usize, 1, 0] do assert(b.undo() && points(b) == left && b.tool == Tool.Pen, s"${left}")
+    assert(!b.undo() && b.is_empty && !b.can_delete)
+end the_last_point_is_taken_back_and_undo_goes_point_by_point
+
+@test
+nothing_is_drawn_left_of_the_axis()
+    val b = blank(axis = true)
+
+    point(b, -4.0, 5.0)
+    assert(b.aim.unwrap().to.at == at(0.0, 5.0))
+    click(b, -4.0, 5.0)
+    click(b, 9.0, 5.0)
+    point(b, -4.0, 9.0)
+    assert(b.aim.unwrap().next.unwrap().edge.end_point() == at(0.0, 9.0))
+    click(b, -4.0, 9.0)
+    b.close_loop()
+    assert_eq(text(b), "M 0 5 L 9 5 L 0 9 Z")
+
+    b.choose(Tool.Rectangle)
+    drag(b, at(5.0, 12.0), at(-6.0, 20.0))
+    assert_eq(text(b), "M 0 5 L 9 5 L 0 9 Z M 0 12 L 5 12 L 5 20 L 0 20 Z")
+
+    b.choose(Tool.Circle)
+    drag(b, at(6.0, -10.0), at(16.0, -10.0))
+    assert_eq(b.draft.radius(Part.Whole(2)), Some(6.0), "as large as there is room for")
+end nothing_is_drawn_left_of_the_axis
+
+// ---- the rectangle and the circle
+
+@test
+a_rectangle_is_dragged_from_corner_to_corner()
+    val b = blank(Tool.Rectangle)
+
+    point(b, 2.2, 3.1)
+    assert(b.aim.unwrap().to.at == at(2.0, 3.0), "where a press would begin")
+    hold(b, at(2.0, 3.0), at(17.3, 12.8))
+
+    val sizes = b.labels()
+
+    assert_eq(sizes.len(), 2)
+    assert(sizes[0].length == Some(15.0) && near(sizes[0].at, b.on_screen(at(9.5, 3.0))) && sizes[0].away == at(0.0, 1.0), "its width under it")
+    assert(sizes[1].length == Some(10.0) && near(sizes[1].at, b.on_screen(at(17.0, 8.0))) && sizes[1].away == at(1.0, 0.0), "its height beside it")
+    b.release()
+    assert_eq(text(b), "M 2 3 L 17 3 L 17 13 L 2 13 Z")
+    assert(b.tool == Tool.Select && b.draft.selection == Part.Whole(0) && b.labels().len() == 0)
+    assert(b.undo() && b.is_empty, "one step")
+end a_rectangle_is_dragged_from_corner_to_corner
+
+@test
+shift_makes_a_square()
+    val b = blank(Tool.Rectangle)
+
+    drag(b, at(2.0, 3.0), at(-6.2, 5.0), true)
+    assert_eq(text(b), "M -6 3 L 2 3 L 2 11 L -6 11 Z")
+end shift_makes_a_square
+
+@test
+a_circle_is_dragged_from_its_middle()
+    val b = blank(Tool.Circle)
+
+    hold(b, at(5.0, 5.0), at(8.1, 9.2))
+
+    val l = b.labels()
+
+    assert(l.len() == 1 && l[0].length.is_none() && (l[0].radius.unwrap() - 5.0).abs() < 0.000001, "its radius, to the step")
+    b.release()
+    assert(b.tool == Tool.Select && b.draft.selection == Part.Whole(0))
+
+    val free = blank(Tool.Circle)
+
+    drag(free, at(5.0, 5.0), at(8.25, 5.0), true)
+    assert((free.draft.radius(Part.Whole(0)).unwrap() - 3.25).abs() < 0.000001, "free with Shift")
+end a_circle_is_dragged_from_its_middle
+
+@test
+a_click_with_a_tool_that_drags_says_so()
+    for (tool, words) in [(Tool.Rectangle, DRAG_RECTANGLE), (Tool.Circle, DRAG_CIRCLE)]
+        val b = with_square(tool)
+
+        click(b, 5.0, 5.0)
+        assert(b.said == words && b.tool == tool && text(b) == SQUARE && !b.draft.can_undo)
+        drag(b, at(5.0, 5.0), at(5.3, 5.2))
+        assert(b.said == words && b.tool == tool && text(b) == SQUARE, "nor does a drag of no size")
+        drag(b, at(5.0, 5.0), at(9.0, 9.0))
+        assert(b.said == "" && b.draft.loops().len() == 2)
+end a_click_with_a_tool_that_drags_says_so
+
+@test
+a_drawing_drag_given_up_leaves_nothing()
+    for tool in [Tool.Pen, Tool.Rectangle, Tool.Circle]
+        val b = with_square(tool)
+
+        hold(b, at(5.0, 5.0), at(9.0, 9.0))
+        assert(b.dragging && !b.choose(Tool.Select), "no other tool meanwhile")
+        assert(b.back_out() && !b.dragging && b.tool == tool)
+        b.drag(0.0, 0.0, 1.0, false)
+        b.release()
+        assert(text(b) == SQUARE && !b.draft.can_undo, tool_key(tool))
+end a_drawing_drag_given_up_leaves_nothing
+
+// ---- the tools
+
+@test
+a_loop_stays_open_while_another_tool_is_used()
+    val b = blank()
+
+    click(b, 0.0, 0.0)
+    click(b, 9.0, 0.0)
+    click(b, 9.0, 9.0)
+    b.choose(Tool.Rectangle)
+    assert(points(b) == 3 && b.draft.selection == Part.Nothing, "kept")
+    drag(b, at(-15.0, -5.0), at(-5.0, 5.0))
+    assert(points(b) == 3 && b.draft.loops().len() == 1 && b.outline().is_err(), "and beside a new one")
+
+    // With Select the open loop is edited as any other, and drawn whatever is selected.
+    drag(b, at(9.0, 9.0), at(9.0, 12.0))
+    assert(b.draft.position(Part.Corner(1, 2)) == Some(at(9.0, 12.0)))
+    drag(b, at(4.0, 0.0), at(5.0, 0.0))
+    assert(b.draft.position(Part.Corner(1, 0)) == Some(at(1.0, 0.0)), "taken along whole")
+
+    for part in [Part.Side(1, 0), Part.Whole(1), Part.Corner(1, 0), Part.Corner(1, 2), Part.Whole(0)]
+        b.draft.select(part)
+        point(b, 6.0, 0.0)
+        b.picture(INKS)
+        b.labels()
+
+    b.choose(Tool.Pen)
+    assert(b.draft.selection == Part.Corner(1, 2), "the pen goes on from the last point")
+    assert(b.close_loop() && b.outline().is_ok())
+end a_loop_stays_open_while_another_tool_is_used
+
+@test
+backing_out_goes_step_by_step_and_stays_with_changes()
+    val b = blank()
+
+    click(b, 0.0, 0.0)
+    click(b, 9.0, 0.0)
+    assert(b.has_changes() && b.back_out() && b.is_empty && b.tool == Tool.Pen, "the open loop")
+    assert(b.undo() && points(b) == 2 && b.back_out(), "which undo brings back")
+    assert(b.back_out() && b.tool == Tool.Select, "then the tool")
+    assert(!b.has_changes() && !b.back_out(), "and with nothing drawn the board")
+
+    b.choose(Tool.Rectangle)
+    drag(b, at(0.0, 0.0), at(5.0, 5.0))
+    assert(b.back_out() && b.draft.selection == Part.Nothing && b.said == "")
+    assert(b.back_out() && b.said == KEEP_OR_CANCEL, "it stays with what is drawn")
+
+    val open = blank()
+
+    click(open, 0.0, 0.0)
+    open.choose(Tool.Select)
+    assert(open.back_out() && open.draft.selection == Part.Nothing)
+    assert(open.back_out() && open.said == KEEP_OR_CANCEL && points(open) == 1, "and with a loop that is open")
+
+    val old = with_square()
+
+    assert(!old.has_changes() && !old.back_out())
+    old.draft.move(Part.Corner(0, 2), at(25.0, 25.0))
+    assert(old.has_changes() && old.back_out() && old.said == KEEP_OR_CANCEL)
+    old.draft.move(Part.Corner(0, 2), at(20.0, 20.0))
+    assert(!old.has_changes() && !old.back_out(), "the same again is no change")
+end backing_out_goes_step_by_step_and_stays_with_changes
+
+@test
+a_drawing_left_of_the_axis_is_told()
+    val b = with_square()
+
+    b.draft.move(Part.Whole(0), at(-5.0, 0.0))
+    assert(b.outline().is_ok())
+    b.spin(true)
+    assert(b.left_of_axis() && b.outline().is_err() && b.draft.position(Part.Corner(0, 0)) == Some(at(-5.0, 0.0)))
+    b.spin(false)
+    assert(!b.left_of_axis() && b.outline().is_ok())
+end a_drawing_left_of_the_axis_is_told
+
+// ---- what will be solid
+
+// How much of the screen the inside covers, in square millimetres: a path is filled where its loops go round, so what one
+// goes round the other way is taken off.
+private inside_of(b: &Board) -> real
+    val steps = b.picture(INKS).view().filter(p -> p.inside == Paint.Solid(8u32))[0].steps
+    var points: Buf[Vec2] = buf()
+    var sum = 0.0
+
+    for s in steps.view()
+        s match
+            Move(x, y) ->
+                points = buf()
+                points.push(at(x, y))
+            Line(x, y) -> points.push(at(x, y))
+            else sum += area_of(points)
+
+    sum.abs() / 100.0
+end inside_of
+
+@test
+loops_that_cross_show_what_will_be_solid()
+    val b = with_square(Tool.Rectangle)
+
+    drag(b, at(10.0, 10.0), at(30.0, 25.0))
+    assert((inside_of(b) - (400.0 + 300.0 - 2.0 * 100.0)).abs() < 0.01, s"what both have is left out: ${inside_of(b)}")
+
+    b.undo()
+    b.choose(Tool.Rectangle)
+    drag(b, at(5.0, 5.0), at(10.0, 10.0))
+    assert((inside_of(b) - 375.0).abs() < 0.01, "an opening")
+
+    b.undo()
+    b.choose(Tool.Rectangle)
+    drag(b, at(25.0, 0.0), at(35.0, 10.0))
+    assert((inside_of(b) - 500.0).abs() < 0.01, "two pieces")
+end loops_that_cross_show_what_will_be_solid
