@@ -45,6 +45,10 @@ sysl build . && ./tekton
   name ends in `.3mf`, and exits. `--demo` or `--holes` in place of the file exports that scene. A failure is one
   line on standard error and exit status 1: a name that ends in neither `.stl` nor `.3mf`, a file that cannot be
   read, or nothing solid to export.
+- `./tekton --views sheet.png part.tekton` opens no window: it writes six views to one picture,
+  angled, front, right and top, and the part sliced both ways. `--size` sets the picture's size (1800x1200 unless given).
+- `./tekton --report part.tekton` prints the part's measurements as JSON: size, volume, separate pieces and the gaps
+  between them, holes that go through, and the thinnest wall. `--export`, `--views` and `--report` go together in one run.
 
 ## Tests
 
@@ -69,4 +73,6 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `renderer` | draws a document and a handle layout into any targets it is handed | SDL_GPU |
 | `interface` | the palette, viewport, selection panel and number fields, the pointer and the shortcuts | syslUI, syslui-sdl |
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
-| `batch` | `--export`: the document the command line names, written for a slicer with no window | |
+| `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
+| `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
+| `batch` | `--export`, `--views` and `--report`: the document the command line names, written, drawn or measured with no window | |

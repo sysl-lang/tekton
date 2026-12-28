@@ -1,0 +1,245 @@
+module sh.sysl.tekton.facts
+
+// What can be said about the solid a document makes without looking at it: how big it is, how many separate pieces it
+// is in, which holes go through, how thin its thinnest wall is, and how far apart its pieces stand.
+//
+// **Everything is measured on the one solid a printer is sent** (`Document.final_solid`), so parts that touch are one
+// piece, a grouped hole has cut and a loose one has not. Millimetres throughout.
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.printer.Printer
+import sh.sysl.tekton.space.{Aabb, Ray, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.math.{max, min}
+
+// How far off the bed the lowest point may be and still stand on it: a micron, as the printer's volume allows.
+const ON_BED: real = 0.001
+
+// How nearly two faces must look away from each other to be the two sides of a wall, as the cosine between one's
+// normal and the other's: about 30 degrees off parallel. A corner where two faces meet is not a thin wall.
+const FACING: real = -0.85
+
+// How far inside its own face a ray sets out, in millimetres, so that it does not meet that face.
+const INSET: real = 1.0e-6
+
+// How finely a face is measured across: a piece of it is no longer than this part of the solid's diagonal, and a
+// triangle is cut into no more than this many along each edge.
+const SAMPLE_STEP: real = 0.025
+const MAX_CUTS: int = 8
+
+// The most places a solid's walls are measured from. A solid with more triangles is measured from every so many.
+const MAX_SAMPLES: int = 40000
+
+// The most pieces whose distances from each other are measured.
+const MAX_NEIGHBOURS: usize = 200
+
+// The thinnest place found: how thick, and the points on its two sides.
+struct Wall
+    thickness: real
+    from: Vec3
+    to: Vec3
+
+// One connected piece. `through_holes` counts the ways through it: a ring has one, a box none.
+struct Piece
+    box: Aabb
+    volume: real
+    through_holes: int
+
+    // The piece nearest to it and the distance between their surfaces, where there is another.
+    nearest: Option[(int, real)]
+
+struct Facts
+    box: Aabb
+    volume: real
+    area: real
+    pieces: Buf[Piece]
+
+    // Closed hollows inside the solid that nothing outside can reach.
+    cavities: int
+    wall: Option[Wall]
+    fits_printer: bool
+
+    // Holes standing loose on the ground, which cut nothing.
+    loose_holes: int
+
+    on_bed(&self) -> bool = self.box.min.z.abs() <= ON_BED
+end Facts
+
+// Measure a document, or say why there is nothing to measure.
+facts_of(doc: &Document, printer: Printer) -> Result[&Facts, string]
+    val solid = doc.final_solid()?
+    val box = box_of(solid)
+    var loose = 0
+
+    for item in doc.items() do if item.hole then loose += 1
+
+    // The kernel's connected surfaces: a piece's own, and one facing inward for each hollow closed inside it.
+    var parts: Buf[&Manifold] = buf()
+    var cavities = 0
+
+    for part in solid.decompose().view()
+        if part.volume() > 0.0 then parts.push(part) else cavities += 1
+
+    var pieces: Buf[Piece] = buf()
+
+    var boxes: Buf[Aabb] = buf()
+
+    for part in parts.view() do boxes.push(box_of(part))
+
+    for i in 0..<parts.len()
+        pieces.push(Piece(boxes[i], parts[i].volume(), parts[i].genus(), nearest(parts.view(), boxes.view(), i)))
+
+    val wall = thinnest(tree_of(doc.final_mesh()?), box.size().length())
+
+    Ok(Facts(box, solid.volume(), solid.surface_area(), pieces, cavities, wall, printer.holds(box), loose))
+end facts_of
+
+private box_of(solid: &Manifold) -> Aabb
+    val b = solid.bounding_box()
+    val low = b.min()
+    val high = b.max()
+
+    Aabb(Vec3(low.x, low.y, low.z), Vec3(high.x, high.y, high.z))
+
+// The piece nearest to one of them and the gap between the two. The kernel is asked only about pieces whose boxes are
+// nearer than the nearest found so far, which on a crowded bed is a few of them.
+private nearest(parts: []const &Manifold, boxes: []const Aabb, of: usize) -> Option[(int, real)]
+    if parts.len > MAX_NEIGHBOURS then return None
+
+    // The one with the nearest box first, since it is likely to rule out the rest.
+    var first: Option[usize] = None
+
+    for i in 0..<parts.len
+        if i != of && (first.is_none() || apart(boxes[of], boxes[i]) < apart(boxes[of], boxes[first.unwrap()]))
+            first = Some(i)
+
+    val start = first?
+    var gap = gap_between(parts[of], parts[start], apart(boxes[of], boxes[start]))
+    var best = start
+
+    for i in 0..<parts.len
+        if i != of && i != start && apart(boxes[of], boxes[i]) < gap
+            val g = parts[of].min_gap(parts[i], gap)
+
+            if g < gap
+                gap = g
+                best = i
+
+    Some((int(best), gap))
+end nearest
+
+// The gap between two solids whose boxes are `least` apart. The kernel's work grows with how far it is told to look, and
+// it answers that distance where it finds nothing nearer, so it is sent a little way first and further each time.
+private gap_between(a: &Manifold, b: &Manifold, least: real) -> real
+    var reach = least * 1.1 + 0.5
+
+    loop
+        val gap = a.min_gap(b, reach)
+
+        if gap < reach then return gap
+
+        reach *= 2.0
+end gap_between
+
+// How far apart two boxes are at their nearest, or 0 where they meet.
+private apart(a: Aabb, b: Aabb) -> real
+    var sum = 0.0
+
+    for i in 0..<3
+        val d = (b.min.axis(i) - a.max.axis(i)).max(a.min.axis(i) - b.max.axis(i)).max(0.0)
+
+        sum += d * d
+
+    sum.sqrt()
+end apart
+
+// The thinnest wall, from rays sent straight in from points spread over every face to the face behind it.
+//
+// **Exact where the two sides are parallel**, since every ray between them is as long; between slanted sides it is
+// the least of the places measured.
+private thinnest(tree: &Tree, across: real) -> Option[Wall]
+    val step = across * SAMPLE_STEP
+    var wanted = 0
+
+    for t in tree.triangles.view()
+        val n = cuts(t, step)
+
+        wanted += n * n
+
+    val every = wanted / MAX_SAMPLES + 1
+    var seen = 0
+    var best: Option[Wall] = None
+
+    for t in tree.triangles.view()
+        val n = cuts(t, step)
+
+        for i in 0..<n
+            for j in 0..<n - i
+                // The middle of a small triangle standing as the whole one does, and of the one upside down beside it.
+                for (third, there) in [(1.0 / 3.0, true), (2.0 / 3.0, j < n - i - 1)]
+                    if !there then continue
+
+                    seen += 1
+
+                    if seen % every != 0 then continue
+
+                    val from = t.a + t.ab * ((real(i) + third) / real(n)) + t.ac * ((real(j) + third) / real(n))
+
+                    behind(tree, from, t.normal) match
+                        Some(w) -> if best.is_none() || w.thickness < best.unwrap().thickness then best = Some(w)
+                        None -> ()
+
+    best
+end thinnest
+
+// The wall behind a point of the surface, where the face a ray straight in leaves by is its other side.
+private behind(tree: &Tree, from: Vec3, normal: Vec3) -> Option[Wall]
+    val inward = normal * -1.0
+    val (far, other) = tree.leaves(Ray(from + inward * INSET, inward))?
+
+    if normal.dot(other) > FACING then return None
+
+    Some(Wall(far + INSET, from, from + inward * (far + INSET)))
+end behind
+
+private cuts(t: Triangle, step: real) -> int
+    val longest = t.ab.length().max(t.ac.length()).max((t.ac - t.ab).length())
+
+    int((longest / step).ceil()).clamp(1, MAX_CUTS)
+
+// -- as text --------------------------------------------------------------------------------------------------
+
+// A number to the micron, which is finer than anything printed and coarser than the rounding in a mesh.
+private number(x: real) -> string
+    if !x.is_finite() then return "null"
+
+    val r = (x * 1000.0).round() / 1000.0
+
+    if r == 0.0 then "0" else s"${r}"
+
+private vector(v: Vec3) -> string = s"[${number(v.x)},${number(v.y)},${number(v.z)}]"
+
+private box_json(b: Aabb) -> string = s"\"size\":${vector(b.size())},\"min\":${vector(b.min)},\"max\":${vector(b.max)}"
+
+private piece_json(p: Piece) -> string
+    val near = p.nearest match
+        Some((i, gap)) -> s"{\"piece\":${i},\"gap\":${number(gap)}}"
+        None -> "null"
+
+    s"{${box_json(p.box)},\"volume\":${number(p.volume)},\"through_holes\":${p.through_holes},\"nearest\":${near}}"
+
+// The facts as one line of JSON.
+facts_json(f: &Facts) -> string
+    var pieces = ""
+
+    for p in f.pieces.view() do pieces = s"${pieces}${if pieces == "" then "" else ","}${piece_json(p)}"
+
+    val wall = f.wall match
+        Some(w) -> s"{\"thickness\":${number(w.thickness)},\"from\":${vector(w.from)},\"to\":${vector(w.to)}}"
+        None -> "null"
+
+    s"{${box_json(f.box)},\"volume\":${number(f.volume)},\"area\":${number(f.area)},\"on_bed\":${f.on_bed()}," +
+    s"\"fits_printer\":${f.fits_printer},\"thinnest_wall\":${wall},\"cavities\":${f.cavities}," +
+    s"\"loose_holes\":${f.loose_holes},\"pieces\":[${pieces}]}"
+end facts_json

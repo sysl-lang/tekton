@@ -1,0 +1,235 @@
+module sh.sysl.tekton.sheet
+
+// One picture that shows a model from every side that matters: at an angle, from the front, the right and the top,
+// and cut through both ways, where the thickness of a wall and the depth of a hole can be seen.
+//
+// **It opens no window**, but it draws with the graphics device, which macOS gives only to a program inside the
+// desktop session. The straight views and the slices are orthographic and all of them are at one scale, so a length
+// is as long in one as in another.
+
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                     GPU_TEXTUREUSAGE_COLOR_TARGET, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                     GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, GpuDevice, INIT_VIDEO, gpu_device, init}
+import sh.sysl.sdl3.control.rgba_png
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.camera.{Camera, NamedView, new_camera, view_tilt, view_turn}
+import sh.sysl.tekton.document.{Document, solid_document}
+import sh.sysl.tekton.handles.Stroke
+import sh.sysl.tekton.renderer.new_renderer
+import sysl.buf.{Buf, buf}
+import sysl.fs.write_bytes_atomic
+import sysl.process
+
+const COLUMNS: int = 3
+const ROWS: int = 2
+
+// How wide and tall a sheet is unless it is asked for otherwise, and the least and most it may be, in pixels.
+const SHEET_WIDTH: int = 1800
+const SHEET_HEIGHT: int = 1200
+const LEAST_SIDE: int = 300
+const MOST_SIDE: int = 6000
+
+// Each panel is drawn this many times larger and averaged down, which is what smooths its edges.
+const OVERSAMPLE: int = 2
+
+// The cut face is a slice this thick, in millimetres, standing this far in front of the rest, so that it is drawn
+// over it in a colour of its own.
+const CAP_THICKNESS: real = 0.05
+const CAP_LIFT: real = 0.02
+
+// Which of the renderer's shape colours a sliced model and its cut face are drawn in.
+const BODY_TINT: int = 4
+const CAP_TINT: int = 1
+
+const TITLE_HEIGHT: real = 13.0
+const TITLE_MARGIN: real = 14.0
+val TITLE_INK: [4]f32 = [0.12, 0.16, 0.24, 1.0]
+val RULE: [3]u8 = [0x75, 0x82, 0x96]
+
+// What one panel shows: a document, from where, and what is written over it.
+struct Panel
+    title: string
+    doc: &Document
+    view: NamedView
+
+// The six panels of a document's sheet, in reading order, or why there is nothing to show.
+panels(doc: &Document) -> Result[Buf[Panel], string]
+    val solid = doc.final_solid()?
+    val box = doc.solid_bounds().ok_or("There is nothing solid to export")?
+    val size = box.size()
+    val at_x = cut_at(solid, 0, box.center().x)
+    val at_y = cut_at(solid, 1, box.center().y)
+    var out: Buf[Panel] = buf()
+
+    out.push(Panel("ANGLED", doc, NamedView.Home))
+    out.push(Panel(s"FRONT  X ${tenths(size.x)}  Z ${tenths(size.z)}", doc, NamedView.Front))
+    out.push(Panel(s"RIGHT  Y ${tenths(size.y)}  Z ${tenths(size.z)}", doc, NamedView.Right))
+    out.push(Panel(s"TOP  X ${tenths(size.x)}  Y ${tenths(size.y)}", doc, NamedView.Top))
+    out.push(Panel(s"SLICE AT Y ${tenths(at_y)}", sliced(solid, 1, at_y), NamedView.Front))
+    out.push(Panel(s"SLICE AT X ${tenths(at_x)}", sliced(solid, 0, at_x), NamedView.Right))
+    Ok(out)
+end panels
+
+// Where to cut square to x (0) or y (1): through `middle`, or where that passes between pieces and would cut nothing,
+// through the middle of the largest one.
+private cut_at(solid: &Manifold, axis: int, middle: real) -> real
+    if !cut_face(solid, axis, middle).is_empty() then return middle
+
+    var most = 0.0
+    var at = middle
+
+    for piece in solid.decompose().view()
+        if piece.volume() > most
+            val c = piece.bounding_box().center()
+
+            most = piece.volume()
+            at = if axis == 0 then c.x else c.y
+
+    at
+end cut_at
+
+// The half behind a cut, as it is looked at from the right (0) or the front (1).
+private half_behind(solid: &Manifold, axis: int, at: real) -> &Manifold =
+    if axis == 0 then solid.trim_by_plane(-1.0, 0.0, 0.0, -at) else solid.trim_by_plane(0.0, 1.0, 0.0, at)
+
+// The first `CAP_THICKNESS` of that half: the face the cut made.
+private cut_face(solid: &Manifold, axis: int, at: real) -> &Manifold
+    val half = half_behind(solid, axis, at)
+
+    if axis == 0 then half.trim_by_plane(1.0, 0.0, 0.0, at - CAP_THICKNESS)
+    else half.trim_by_plane(0.0, -1.0, 0.0, -at - CAP_THICKNESS)
+end cut_face
+
+// A solid cut square to x (0) or y (1), keeping the half behind the cut as it is looked at from the right or the
+// front, and its cut face as a thing of its own in another colour.
+sliced(solid: &Manifold, axis: int, at: real) -> &Document
+    val cap = cut_face(solid, axis, at)
+    val lifted = if axis == 0 then cap.translate(CAP_LIFT, 0.0, 0.0) else cap.translate(0.0, -CAP_LIFT, 0.0)
+
+    solid_document([(half_behind(solid, axis, at), BODY_TINT), (lifted, CAP_TINT)])
+end sliced
+
+// A length to a tenth of a millimetre, with no tenth where there is none.
+private[sheet] tenths(x: real) -> string
+    val n = int((x * 10.0).round())
+    val whole = s"${n.abs() / 10}${if n % 10 == 0 then "" else s".${n.abs() % 10}"}"
+
+    if n < 0 then s"-${whole}" else whole
+
+// A sheet's pixels, four bytes each from the top left, or why it could not be drawn.
+sheet_pixels(doc: &Document, width: int, height: int) -> Result[Buf[u8], string]
+    if width < LEAST_SIDE || height < LEAST_SIDE || width > MOST_SIDE || height > MOST_SIDE
+        return Err(s"A sheet of views is from ${LEAST_SIDE} to ${MOST_SIDE} pixels a side")
+
+    val chosen = doc.selection
+
+    // Nothing is outlined: a selection is the window's business.
+    doc.select(None)
+
+    val drawn = draw_panels(doc, width, height)
+
+    doc.selection = chosen
+    drawn
+end sheet_pixels
+
+private draw_panels(doc: &Document, width: int, height: int) -> Result[Buf[u8], string]
+    val shown = panels(doc)?
+
+    if !in_desktop_session() then return Err("Views need the graphics device, which only the desktop session has")
+    if !init(INIT_VIDEO) then return Err("SDL could not start")
+
+    val dev = gpu_device(GPU_SHADERFORMAT_MSL).ok().ok_or("There is no graphics device to draw views with")?
+    val w = width / COLUMNS
+    val h = height / ROWS
+    var out: Buf[u8] = buf()
+
+    out.reserve(usize(width * height * 4))
+
+    for i in 0..<width * height
+        for c in RULE do out.push(c)
+
+        out.push(255)
+
+    for i in 0..<int(shown.len())
+        val p = shown[usize(i)]
+
+        // A line's width is left between panels, showing what the sheet was filled with.
+        paste(out, width, i % COLUMNS * w, i / COLUMNS * h, w - 1, h - 1, draw_panel(dev, p, doc, w - 1, h - 1)?)
+
+    Ok(out)
+end draw_panels
+
+// Whether this is the session at the screen. Asked before SDL starts, since anywhere else its start never returns.
+private[sheet] in_desktop_session() -> bool =
+    process.capture("/bin/launchctl", ["managername"]) match
+        Ok(out) -> out.text.starts_with("Aqua")
+        Err(_) -> false
+
+// The camera a panel is seen through: every straight one framed on the same box, so all are at one scale.
+private[sheet] camera_for(view: NamedView, doc: &Document) -> &Camera
+    val c = new_camera()
+
+    c.turn = view_turn(view)
+    c.tilt = view_tilt(view)
+    c.orthographic = view != NamedView.Home
+    c.frame(doc)
+    c
+end camera_for
+
+// One panel's pixels at `OVERSAMPLE` times its size.
+private draw_panel(dev: &GpuDevice, p: Panel, whole: &Document, width: int, height: int) -> Result[Buf[u8], string]
+    val w = u32(width * OVERSAMPLE)
+    val h = u32(height * OVERSAMPLE)
+    val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, w, h).ok().ok_or("No room for a view")?
+    val depth = dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, w, h).ok().ok_or("No room for a view")?
+    val readback = dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, w * h * 4).ok().ok_or("No room for a view")?
+    val cmd = dev.command_buffer().ok_or("The graphics device took no commands")?
+    var title: Buf[Stroke] = buf()
+
+    letter(title, p.title, TITLE_MARGIN, TITLE_MARGIN, TITLE_HEIGHT, TITLE_INK)
+    new_renderer().draw(dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, p.doc,
+                        camera_for(p.view, whole), real(w), real(h), real(OVERSAMPLE), title.view(), volume = false)
+
+    val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
+
+    pass.download_texture(color, readback)
+    pass.finish()
+
+    val fence = cmd.submit_with_fence(dev).ok_or("The graphics device took no commands")?
+
+    if !fence.wait() then return Err("The graphics device did not finish a view")
+
+    val bytes: *u8 = readback.map()
+    var pixels: Buf[u8] = buf()
+
+    pixels.extend(bytes[0..<usize(w * h * 4)])
+    readback.unmap()
+    Ok(pixels)
+end draw_panel
+
+// Average a panel down into its place on the sheet.
+private paste(out: Buf[u8], across: int, x: int, y: int, width: int, height: int, from: Buf[u8])
+    val wide = width * OVERSAMPLE
+
+    for row in 0..<height
+        for col in 0..<width
+            for c in 0..<3
+                var sum = 0
+
+                for dy in 0..<OVERSAMPLE
+                    for dx in 0..<OVERSAMPLE
+                        sum += int(from[usize(((row * OVERSAMPLE + dy) * wide + col * OVERSAMPLE + dx) * 4 + c)])
+
+                out[usize(((y + row) * across + x + col) * 4 + c)] = u8(sum / (OVERSAMPLE * OVERSAMPLE))
+end paste
+
+// The sheet as a PNG.
+sheet_png(doc: &Document, width: int = SHEET_WIDTH, height: int = SHEET_HEIGHT) -> Result[Buf[u8], string] =
+    sheet_pixels(doc, width, height).and_then(p -> rgba_png(width, height, p.view()))
+
+// Write the sheet to a PNG. A failure leaves whatever was there as it was.
+write_sheet(doc: &Document, file: string, width: int, height: int) -> Result[unit, string]
+    val png = sheet_png(doc, width, height)?
+
+    write_bytes_atomic(file, png.view()).map_err(e -> s"Could not write ${file}: ${e}")
+end write_sheet

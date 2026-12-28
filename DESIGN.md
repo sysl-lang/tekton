@@ -162,15 +162,27 @@ What slate needs first, each a change in slate and not a workaround here:
 ## Modelling with an AI
 
 An AI models by writing a script, running it, looking at what it made and correcting it. The control socket and
-`--shot` (§ Driving it without a person) already show a frame and report the document. What this adds, none of it
-built yet:
+`--shot` (§ Driving it without a person) already show a frame and report the document. This adds two ways to
+judge a model, for a file on the command line and for a running application over its socket:
+
+- **Several views in one picture** (`sheet`): `--views sheet.png`, or `GET /tekton/views`. Six panels: angled, front,
+  right and top, then the solid sliced both ways, the cut face in a colour of its own. One view hides a mistake, and a
+  slice shows how thick a wall is and whether a hole goes through. The straight views and the slices are at one
+  scale, and each title gives the lengths it shows. A slice goes through the middle, or through the middle of the
+  largest piece where the middle falls between pieces. No window opens, but the graphics device needs the desktop
+  session; elsewhere it is refused with that reason.
+- **Facts as text** (`facts`): `--report`, or `GET /tekton/report`, answers one line of JSON about the solid a printer
+  would be sent: `size`, `min`, `max`, `volume`, `area`, `on_bed`, `fits_printer`, `thinnest_wall` (how thick, and the
+  two points it is between), `cavities` (hollows closed inside), `loose_holes` (which cut nothing), and `pieces`, each
+  with its box, volume, `through_holes`, and the `nearest` other piece and the `gap` to it. A picture can be misjudged
+  where a number cannot. A wall is measured by rays straight in from points over every face to a face looking the
+  other way within about 30 degrees, so it is exact between parallel sides and the least of the places measured
+  between slanted ones; an edge or a tip where faces meet is not a wall. Past 200 pieces `nearest` is `null`.
+
+A document with nothing solid is refused by both, with the export's reason. Two things are not built yet:
 
 - **Run a script from the command line**, answering a model, or slate's diagnostic with its line and a failing exit
   status.
-- **Several views in one picture**: front, side, top and angled, and a slice through the middle. One view hides a
-  mistake, and a slice shows how thick a wall is and whether a hole goes through.
-- **Facts as text**: size, volume, how many separate pieces there are, the thinnest wall, and the gaps between parts.
-  A picture can be misjudged where a number cannot.
 - **A shared model**: when a script's file changes on disk, the open window runs it again, so one side writes while the
   other watches, moves the sliders and says what is wrong. Slider values the person set are kept where the parameter
   still exists and its range still allows them.
@@ -190,7 +202,7 @@ Everything runs without a window, so a test or an agent can use the application 
   `/shot` is the real frame, the 3D viewport included. Without the flag, nothing listens.
   **A person can watch it happen.** Control runs in the real window, and the controlled pointer is drawn
   over the frame with a mark while a button is held; a drag moves at a watchable pace.
-  **Tekton's own two routes**, added through `syslui-sdl`'s `routes` (asked before the built-ins; everything
+  **Tekton's own routes**, added through `syslui-sdl`'s `routes` (asked before the built-ins; everything
   else passes on to them):
   - `GET /tekton/state` answers one line of JSON: `items` (the document's tree: each node's `id`, `kind`,
     `hole`, `position`, `size` in millimetres along its own axes, `rotation` as `[w,x,y,z]`, for a round shape
@@ -200,6 +212,8 @@ Everything runs without a window, so a test or an agent can use the application 
     in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
     `dirty` and `rigid`. A number JSON cannot spell is `null`.
+  - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
+    the reason when nothing is solid.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
     can be ended; the answer is sent, and the program exits on the next frame. A `GET` of it is refused.
     The window's own close still asks.

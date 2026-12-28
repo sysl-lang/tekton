@@ -1,0 +1,235 @@
+module sh.sysl.tekton.facts
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Primitive, Transform, new_document}
+import sysl.math.{max, min}
+import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.tekton.scenes.add_hole_scene
+import sh.sysl.tekton.space.{Ray, Vec3}
+
+private near(a: real, b: real, by: real = 1.0e-3) -> bool = (a - b).abs() <= by
+
+private measured(doc: &Document) -> &Facts = facts_of(doc, CORE_ONE).unwrap()
+
+private placed(doc: &Document, p: Primitive, at: Vec3, scale: Vec3, hole: bool = false) -> int
+    val id = doc.add_shape(p)
+
+    doc.set_transform(id, Transform(at, Quaternion.identity(), scale))
+
+    if hole
+        doc.select(Some(id))
+        doc.set_hole(true).unwrap()
+
+    id
+end placed
+
+private grouped(doc: &Document, a: int, b: int)
+    doc.select(Some(a))
+    doc.toggle_selected(b)
+    doc.group_selected().unwrap()
+
+private rigid_off() -> &Document = new_document(rigid = false)
+
+@test
+private a_box_is_one_piece_as_thick_as_its_shortest_side()
+    val doc = rigid_off()
+
+    placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 1.0, 0.1))
+
+    val f = measured(doc)
+
+    assert(near(f.box.size().x, 40.0) && near(f.box.size().y, 20.0) && near(f.box.size().z, 2.0), "its size")
+    assert(near(f.volume, 1600.0), s"volume ${f.volume}")
+    assert(near(f.area, 1840.0), s"area ${f.area}")
+    assert_eq(f.pieces.len(), 1)
+    assert_eq(f.pieces[0].through_holes, 0)
+    assert(f.pieces[0].nearest.is_none(), "nothing else to be near")
+    assert_eq(f.cavities, 0)
+    assert(near(f.wall.unwrap().thickness, 2.0), s"wall ${f.wall.unwrap().thickness}")
+    assert(f.on_bed() && f.fits_printer, "it stands on the bed and fits")
+end a_box_is_one_piece_as_thick_as_its_shortest_side
+
+@test
+private a_hole_that_goes_through_is_counted_and_one_that_stops_short_is_a_thin_floor()
+    val through = rigid_off()
+
+    grouped(through, placed(through, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 1.0)),
+            placed(through, Primitive.Cylinder, Vec3(0.0, 0.0, -5.0), Vec3(1.0, 1.0, 2.0), true))
+
+    assert_eq(measured(through).pieces[0].through_holes, 1)
+
+    val blind = rigid_off()
+
+    grouped(blind, placed(blind, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 1.0)),
+            placed(blind, Primitive.Cylinder, Vec3(0.0, 0.0, 0.4), Vec3(1.0, 1.0, 2.0), true))
+
+    val f = measured(blind)
+    val wall = f.wall.unwrap()
+
+    assert_eq(f.pieces[0].through_holes, 0)
+    assert(near(wall.thickness, 0.4), s"the floor left under it: ${wall.thickness}")
+    assert(near(wall.from.z.min(wall.to.z), 0.0) && near(wall.from.z.max(wall.to.z), 0.4), "and where it is")
+end a_hole_that_goes_through_is_counted_and_one_that_stops_short_is_a_thin_floor
+
+@test
+private a_hole_near_a_side_leaves_a_wall_as_thin_as_what_is_between_them()
+    val doc = rigid_off()
+
+    // The box's side is at x = 20 and the hole reaches x = 19.
+    grouped(doc, placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 1.0)),
+            placed(doc, Primitive.Box, Vec3(9.0, 0.0, -5.0), Vec3(1.0, 1.0, 2.0), true))
+
+    assert(near(measured(doc).wall.unwrap().thickness, 1.0), "one millimetre")
+end a_hole_near_a_side_leaves_a_wall_as_thin_as_what_is_between_them
+
+@test
+private a_sphere_is_as_thick_as_it_is_across_and_a_corner_is_not_a_thin_wall()
+    val ball = rigid_off()
+
+    placed(ball, Primitive.Sphere, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    assert(near(measured(ball).wall.unwrap().thickness, 20.0, 0.1), "the sphere's width")
+
+    val cone = rigid_off()
+
+    placed(cone, Primitive.Cone, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 1.0))
+    assert(measured(cone).wall.is_none(), "a square tip has no two sides facing apart")
+end a_sphere_is_as_thick_as_it_is_across_and_a_corner_is_not_a_thin_wall
+
+@test
+private pieces_apart_are_counted_with_the_distance_to_the_nearest()
+    val doc = rigid_off()
+
+    placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    placed(doc, Primitive.Box, Vec3(20.3, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    placed(doc, Primitive.Box, Vec3(60.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+
+    val f = measured(doc)
+
+    assert_eq(f.pieces.len(), 3)
+
+    for p in f.pieces.view()
+        val (other, gap) = p.nearest.unwrap()
+        val wanted = if p.box.min.x > 40.0 then 19.7 else 0.3
+
+        assert(near(gap, wanted), s"gap ${gap}, wanted ${wanted}")
+
+        // The far box's nearest is the middle one, and the first two are each other's.
+        val x = f.pieces[usize(other)].box.min.x
+
+        assert(if p.box.min.x > 0.0 && p.box.min.x < 40.0 then x < 0.0 else x > 0.0 && x < 40.0, "which piece")
+end pieces_apart_are_counted_with_the_distance_to_the_nearest
+
+// The nearest box is not always the nearest surface: a ball's box reaches further than the ball does.
+@test
+private the_nearest_piece_is_by_its_surface_and_not_its_box()
+    val doc = rigid_off()
+
+    placed(doc, Primitive.Sphere, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+
+    // The ball's box and this one's are 1 mm apart each way; the box straight along x is 2 mm from the ball.
+    placed(doc, Primitive.Box, Vec3(21.0, 21.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    placed(doc, Primitive.Box, Vec3(-22.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+
+    val f = measured(doc)
+
+    for p in f.pieces.view()
+        if p.box.min.x > -11.0 && p.box.min.x < 0.0
+            val (other, gap) = p.nearest.unwrap()
+
+            assert(near(gap, 2.0, 0.02), s"gap ${gap}")
+            assert(f.pieces[usize(other)].box.min.x < -20.0, "the one along x")
+end the_nearest_piece_is_by_its_surface_and_not_its_box
+
+// The tree must answer what asking every triangle would.
+@test
+private the_tree_finds_the_same_way_out_as_asking_every_triangle()
+    val doc = rigid_off()
+    val id = placed(doc, Primitive.Torus, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 1.0, 1.5))
+
+    doc.set_transform(id, Transform(Vec3(3.0, 1.0, 0.0), Quaternion.from_axis_angle([0.6, 0.0, 0.8], 0.7), Vec3(2.0, 1.0, 1.5)))
+
+    val tree = tree_of(doc.final_mesh().unwrap())
+    var met = 0
+
+    for i in 0..<tree.triangles.len()
+        val t = tree.triangles[i]
+        val inward = t.normal * -1.0
+        val r = Ray(t.a + (t.ab + t.ac) * 0.3 + inward * INSET, inward)
+        var nearest = real.infinity()
+
+        for o in tree.triangles.view()
+            if o.normal.dot(r.direction) > 0.0 then o.met(r).map(at -> if at < nearest then nearest = at)
+
+        val (at, _) = tree.leaves(r).unwrap()
+
+        assert(at == nearest, s"${at} for ${nearest}")
+        met += 1
+
+    assert(met > 1000, s"${met} rays")
+    assert(tree.asked < met * 60, s"${tree.asked} triangles asked about ${met} rays")
+end the_tree_finds_the_same_way_out_as_asking_every_triangle
+
+@test
+private parts_that_touch_are_one_piece()
+    val doc = rigid_off()
+
+    placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    placed(doc, Primitive.Box, Vec3(20.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    assert_eq(measured(doc).pieces.len(), 1)
+
+@test
+private a_closed_hollow_is_a_cavity_and_not_a_piece()
+    val doc = rigid_off()
+
+    grouped(doc, placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 2.0)),
+            placed(doc, Primitive.Box, Vec3(0.0, 0.0, 10.0), Vec3(1.0, 1.0, 1.0), true))
+
+    val f = measured(doc)
+
+    assert_eq(f.pieces.len(), 1)
+    assert_eq(f.cavities, 1)
+    assert(near(f.volume, 56000.0), "the hollow is not counted as material")
+    assert(near(f.wall.unwrap().thickness, 10.0), "the walls around it")
+end a_closed_hollow_is_a_cavity_and_not_a_piece
+
+@test
+private a_part_off_the_bed_or_past_the_volume_says_so()
+    val doc = rigid_off()
+    val id = placed(doc, Primitive.Box, Vec3(0.0, 0.0, 3.0), Vec3(1.0, 1.0, 1.0))
+
+    assert(!measured(doc).on_bed(), "it floats")
+    doc.move_to(id, Vec3(120.0, 0.0, 0.0)).unwrap()
+    assert(!measured(doc).fits_printer, "it hangs over the bed's edge")
+end a_part_off_the_bed_or_past_the_volume_says_so
+
+@test
+private loose_holes_are_reported_and_cut_nothing()
+    val doc = new_document()
+
+    add_hole_scene(doc)
+
+    val f = measured(doc)
+
+    assert_eq(f.loose_holes, 1)
+    assert_eq(f.pieces.len(), 2)
+
+@test
+private nothing_solid_is_refused_with_the_exports_reason() =
+    facts_of(new_document(), CORE_ONE) match
+        Ok(_) -> panic("an empty document has no facts")
+        Err(why) -> assert_eq(why, "There is nothing solid to export")
+
+@test
+private the_text_is_json_rounded_to_a_micron()
+    val doc = rigid_off()
+
+    placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 0.1))
+
+    val text = facts_json(measured(doc))
+
+    assert(text.starts_with("{\"size\":[20"), text)
+    assert(text.contains("\"on_bed\":true,\"fits_printer\":true,\"thinnest_wall\":{\"thickness\":2"), text)
+    assert(text.contains("\"cavities\":0,\"loose_holes\":0,\"pieces\":[{\"size\":["), text)
+    assert(text.ends_with("\"through_holes\":0,\"nearest\":null}]}"), text)
+end the_text_is_json_rounded_to_a_micron

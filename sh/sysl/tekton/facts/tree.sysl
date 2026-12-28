@@ -1,0 +1,184 @@
+module sh.sysl.tekton.facts
+
+import sh.sysl.tekton.document.Mesh
+import sh.sysl.tekton.space.{Aabb, Ray, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.math.{max, min}
+
+// A mesh's triangles in a tree of boxes, so that a ray asks only about the triangles near it. Measuring walls sends
+// tens of thousands of rays, and asking every triangle about each would take minutes on a smooth model.
+
+// The most triangles a box holds before it is split.
+const LEAF: int = 4
+
+struct Triangle
+    a: Vec3
+    ab: Vec3
+    ac: Vec3
+    normal: Vec3
+
+    private middle(self) -> Vec3 = self.a + (self.ab + self.ac) * (1.0 / 3.0)
+
+    // How far along a ray it is met, if it is.
+    private[facts] met(self, r: Ray) -> Option[real]
+        val p = r.direction.cross(self.ac)
+        val det = self.ab.dot(p)
+
+        if det == 0.0 then return None
+
+        val s = r.origin - self.a
+        val u = s.dot(p) / det
+        val q = s.cross(self.ab)
+        val v = r.direction.dot(q) / det
+        val t = self.ac.dot(q) / det
+
+        // A ray through an edge two triangles share must not slip between them.
+        if u < -EDGE_SLACK || v < -EDGE_SLACK || u + v > 1.0 + EDGE_SLACK || t < 0.0 then None else Some(t)
+    end met
+end Triangle
+
+const EDGE_SLACK: real = 1.0e-9
+
+// A box over `count` triangles from `first`, or over the two boxes `left` and `right` when `count` is 0.
+private struct Branch
+    box: Aabb
+    first: int
+    count: int
+    left: int
+    right: int
+
+struct Tree
+    triangles: Buf[Triangle]
+    private branches: Buf[Branch]
+
+    // How many triangles have been asked about a ray, so a test can see the tree sparing most of them.
+    asked: int
+
+    // Where a ray inside the solid leaves it: the distance, and the normal of the face it leaves through. A face
+    // turned toward the ray is one it would enter by, so it is passed over.
+    leaves(&self, r: Ray) -> Option[(real, Vec3)]
+        if self.branches.len() == 0 then return None
+
+        var best: Option[(real, Vec3)] = None
+        var nearest = real.infinity()
+        var waiting: Buf[int] = buf()
+
+        if entry(self.branches[0].box, r) < real.infinity() then waiting.push(0)
+
+        while waiting.len() > 0
+            val b = self.branches[usize(waiting.pop().unwrap())]
+
+            if entry(b.box, r) > nearest then continue
+
+            if b.count == 0
+                // The nearer box is taken first, since what is found in it can rule out the other; a box the ray
+                // misses is not taken at all.
+                val left = entry(self.branches[usize(b.left)].box, r)
+                val right = entry(self.branches[usize(b.right)].box, r)
+                val order = if left < right then [(right, b.right), (left, b.left)] else [(left, b.left), (right, b.right)]
+
+                for (at, branch) in order do if at < real.infinity() then waiting.push(branch)
+            else
+                for i in b.first..<b.first + b.count
+                    val t = self.triangles[usize(i)]
+
+                    self.asked += 1
+
+                    if t.normal.dot(r.direction) > 0.0
+                        t.met(r) match
+                            Some(at) ->
+                                if at < nearest
+                                    nearest = at
+                                    best = Some((at, t.normal))
+                            None -> ()
+
+        best
+    end leaves
+
+    private split(&self, first: int, count: int) -> int
+        var box = box_over(self.triangles[usize(first)])
+        val m = self.triangles[usize(first)].middle()
+        var middles = Aabb(m, m)
+
+        for i in first + 1..<first + count
+            val c = self.triangles[usize(i)].middle()
+
+            box = box.joined(box_over(self.triangles[usize(i)]))
+            middles = middles.joined(Aabb(c, c))
+
+        val at = int(self.branches.len())
+
+        self.branches.push(Branch(box, first, count, 0, 0))
+
+        if count <= LEAF then return at
+
+        // Halved across the longest side; where every middle is in one place, by number.
+        val size = middles.size()
+        val axis = if size.x >= size.y && size.x >= size.z then 0 elif size.y >= size.z then 1 else 2
+        val half = middles.center().axis(axis)
+        var low = first
+
+        for i in first..<first + count
+            val t = self.triangles[usize(i)]
+
+            if t.middle().axis(axis) < half
+                self.triangles[usize(i)] = self.triangles[usize(low)]
+                self.triangles[usize(low)] = t
+                low += 1
+
+        if low == first || low == first + count then low = first + count / 2
+
+        val left = self.split(first, low - first)
+        val right = self.split(low, first + count - low)
+
+        self.branches[usize(at)] = Branch(box, first, 0, left, right)
+        at
+    end split
+end Tree
+
+// How far along a ray a box begins, or infinity where the ray misses it.
+private entry(b: Aabb, r: Ray) -> real
+    var near = 0.0
+    var far = real.infinity()
+
+    for i in 0..<3
+        val d = r.direction.axis(i)
+        val o = r.origin.axis(i)
+
+        if d == 0.0
+            if o < b.min.axis(i) || o > b.max.axis(i) then return real.infinity()
+        else
+            val p = (b.min.axis(i) - o) / d
+            val q = (b.max.axis(i) - o) / d
+
+            near = near.max(p.min(q))
+            far = far.min(p.max(q))
+
+    if near <= far then near else real.infinity()
+end entry
+
+private box_over(t: Triangle) -> Aabb
+    val b = t.a + t.ab
+    val c = t.a + t.ac
+
+    Aabb(t.a, t.a).joined(Aabb(b, b)).joined(Aabb(c, c))
+
+// A mesh's triangles, those of no area left out.
+tree_of(mesh: &Mesh) -> &Tree
+    val out: &Tree = Tree(buf(), buf(), 0)
+    var i = 0usize
+
+    while i < mesh.indices.len()
+        val a = mesh.position(mesh.indices[i])
+        val ab = mesh.position(mesh.indices[i + 1]) - a
+        val ac = mesh.position(mesh.indices[i + 2]) - a
+        val normal = ab.cross(ac).unit()
+
+        if normal.length() > 0.0 then out.triangles.push(Triangle(a, ab, ac, normal))
+
+        i += 3
+
+    if out.triangles.len() > 0 then out.split(0, int(out.triangles.len()))
+
+    out
+end tree_of

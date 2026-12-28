@@ -1,0 +1,179 @@
+module sh.sysl.tekton.sheet
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Primitive, Transform, new_document}
+import sh.sysl.tekton.camera.NamedView
+import sh.sysl.tekton.handles.Stroke
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, read_bytes, remove_dir_all}
+
+const SIDE_W: int = 600
+const SIDE_H: int = 400
+
+private placed(doc: &Document, p: Primitive, at: Vec3, scale: Vec3, hole: bool = false) -> int
+    val id = doc.add_shape(p)
+
+    doc.set_transform(id, Transform(at, Quaternion.identity(), scale))
+
+    if hole
+        doc.select(Some(id))
+        doc.set_hole(true).unwrap()
+
+    id
+end placed
+
+// A 40 by 40 by 20 box with a 20 mm square hole down its middle, stopping 5 mm short of the bottom.
+private blind_hole() -> &Document
+    val doc = new_document(rigid = false)
+    val a = placed(doc, Primitive.Box, Vec3(0.0, 0.0, 0.0), Vec3(2.0, 2.0, 1.0))
+    val b = placed(doc, Primitive.Box, Vec3(0.0, 0.0, 5.0), Vec3(1.0, 1.0, 1.0), true)
+
+    doc.select(Some(a))
+    doc.toggle_selected(b)
+    doc.group_selected().unwrap()
+    doc
+end blind_hole
+
+private titles(doc: &Document) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for p in panels(doc).unwrap().view() do out.push(p.title)
+
+    out
+end titles
+
+@test
+private a_sheet_names_its_six_views_and_the_sizes_each_shows()
+    val t = titles(blind_hole())
+
+    assert_eq(t.len(), 6)
+    assert_eq(t[0], "ANGLED")
+    assert_eq(t[1], "FRONT  X 40  Z 20")
+    assert_eq(t[2], "RIGHT  Y 40  Z 20")
+    assert_eq(t[3], "TOP  X 40  Y 40")
+    assert_eq(t[4], "SLICE AT Y 0")
+    assert_eq(t[5], "SLICE AT X 0")
+end a_sheet_names_its_six_views_and_the_sizes_each_shows
+
+@test
+private lengths_are_written_to_a_tenth()
+    assert_eq(tenths(40.0), "40")
+    assert_eq(tenths(12.34), "12.3")
+    assert_eq(tenths(-0.5), "-0.5")
+    assert_eq(tenths(-0.04), "0")
+    assert_eq(tenths(-12.96), "-13")
+
+@test
+private every_title_can_be_lettered()
+    for t in titles(blind_hole()).view() do assert(can_letter(t), t)
+
+    assert(can_letter("0123456789.-"), "figures")
+    assert(!can_letter("ANGLED?"), "one there is no drawing of is noticed")
+
+    var out: Buf[Stroke] = buf()
+
+    letter(out, "T.", 10.0, 20.0, 12.0, TITLE_INK)
+    assert_eq(out.len(), 3, "two strokes and a dot")
+    assert(out[0].ax == 10.0 && out[0].ay == 20.0 && out[0].bx == 18.0 && out[0].by == 20.0, "the bar of the T")
+end every_title_can_be_lettered
+
+@test
+private a_slice_keeps_the_half_behind_it_and_marks_the_cut_face()
+    val solid = blind_hole().final_solid().unwrap()
+
+    for axis in [0, 1]
+        val doc = sliced(solid, axis, 0.0)
+        val half = doc.bounds_of(doc.items()[0])
+        val cap = doc.bounds_of(doc.items()[1])
+
+        // From the right the half behind is toward -x; from the front it is toward +y.
+        assert(if axis == 0 then half.max.x.abs() < 1.0e-6 && half.min.x < -19.9 else half.min.y.abs() < 1.0e-6 && half.max.y > 19.9, "the half")
+        assert(if axis == 0 then cap.max.x > half.max.x else cap.min.y < half.min.y, "the cut face stands in front")
+        assert(doc.items()[0].tint != doc.items()[1].tint, "in a colour of its own")
+
+        // 40 by 20 of box less 20 by 15 of hole.
+        val face = doc.solid_of(doc.items()[1]).volume() / CAP_THICKNESS
+
+        assert((face - 500.0).abs() < 0.01, s"cut face ${face}")
+end a_slice_keeps_the_half_behind_it_and_marks_the_cut_face
+
+@test
+private a_slice_that_would_pass_between_pieces_goes_through_the_largest()
+    val doc = new_document(rigid = false)
+
+    placed(doc, Primitive.Box, Vec3(-40.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+    placed(doc, Primitive.Box, Vec3(35.0, 0.0, 0.0), Vec3(1.5, 1.0, 1.0))
+
+    val t = titles(doc)
+
+    assert_eq(t[5], "SLICE AT X 35")
+    assert_eq(t[4], "SLICE AT Y 0", "the other way still cuts through the middle")
+end a_slice_that_would_pass_between_pieces_goes_through_the_largest
+
+@test
+private nothing_solid_and_an_unusable_size_are_refused()
+    assert_eq(sheet_pixels(new_document(), SIDE_W, SIDE_H).unwrap_err(), "There is nothing solid to export")
+    assert_eq(sheet_pixels(blind_hole(), 299, 400).unwrap_err(), "A sheet of views is from 300 to 6000 pixels a side")
+    assert_eq(sheet_pixels(blind_hole(), 600, 6001).unwrap_err(), "A sheet of views is from 300 to 6000 pixels a side")
+
+// -- real pixels, only inside the desktop session ----------------------------------------------------------------
+
+private can_draw(test: string) -> bool
+    val here = in_desktop_session()
+
+    if !here then println(s"skipped outside the desktop session: ${test}")
+    here
+
+// Whether a pixel of the sheet is more yellow, as a cut face is, than the teal of what stands behind it.
+private is_cut(p: Buf[u8], x: int, y: int) -> bool
+    val at = usize((y * SIDE_W + x) * 4)
+
+    int(p[at]) > int(p[at + 2]) + 40
+
+@test
+private the_slices_show_the_walls_the_floor_and_the_open_hole()
+    if !can_draw("the_slices_show_the_walls") then return
+
+    val doc = blind_hole()
+
+    doc.select(Some(doc.items()[0].id))
+
+    val p = sheet_pixels(doc, SIDE_W, SIDE_H).unwrap()
+
+    assert_eq(p.len(), usize(SIDE_W * SIDE_H * 4))
+    assert_eq(doc.selection.len(), 1, "the selection is as it was")
+
+    // Panels are 200 square; the camera looks at the solid's middle, 10 mm up, at so many pixels a millimetre.
+    val c = camera_for(NamedView.Front, doc)
+
+    for column in [1, 2]
+        for (across, up, cut, what) in [(-15.0, 10.0, true, "a wall"), (15.0, 10.0, true, "the other wall"),
+                                       (0.0, 2.0, true, "the floor"), (0.0, 14.0, false, "the hole")]
+            val at = if column == 1 then Vec3(across, 0.0, up) else Vec3(0.0, across, up)
+            val (x, y) = (if column == 1 then c else camera_for(NamedView.Right, doc)).project(at, 199.0, 199.0).unwrap()
+
+            assert(is_cut(p, column * 200 + int(x), 200 + int(y)) == cut, s"${what} in column ${column}")
+end the_slices_show_the_walls_the_floor_and_the_open_hole
+
+@test
+private a_sheet_is_written_as_a_png_and_a_failure_writes_nothing()
+    if !can_draw("a_sheet_is_written_as_a_png") then return
+
+    val dir = make_temp_dir("tekton-sheet").unwrap()
+    val file = s"${dir}/sheet.png"
+
+    write_sheet(blind_hole(), file, SIDE_W, SIDE_H).unwrap()
+
+    val png = read_bytes(file).unwrap()
+
+    // The signature, then the header's width and height, most significant byte first.
+    assert(png[1] == 'P' && png[2] == 'N' && png[3] == 'G', "a PNG")
+    assert_eq(int(png[18]) * 256 + int(png[19]), SIDE_W)
+    assert_eq(int(png[22]) * 256 + int(png[23]), SIDE_H)
+
+    assert(write_sheet(new_document(), s"${dir}/none.png", SIDE_W, SIDE_H).is_err(), "nothing to draw")
+    assert(!exists(s"${dir}/none.png"), "and no file")
+    remove_dir_all(dir).unwrap()
+end a_sheet_is_written_as_a_png_and_a_failure_writes_nothing
