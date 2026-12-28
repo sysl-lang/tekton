@@ -38,8 +38,7 @@ private const DRAWN_WITHIN: real = 0.1
 // What is outside the board by more than this many points is cut away before it is drawn.
 private const OVERLAP: real = 24.0
 
-// How far a label stands from the edge it measures, and how near two corners' dots may be before one is left out.
-private const LABEL_AWAY: real = 20.0
+// How near two corners' dots may be before one is left out, in points.
 private const DOT_ROOM: real = 8.0
 
 // ---- the sheet
@@ -96,7 +95,7 @@ end grid_at
 // ---- what a picture is drawn in
 
 // The colours of the board, each 0xRRGGBB: the sheet, its grid and the stronger lines of it, what lies beyond the axis,
-// the two axes, an outline's edges and its inside, and what is selected.
+// the two axes, an outline's edges and its inside, what is under the pointer, and what is selected.
 struct Inks derives Eq
     sheet: u32
     fine: u32
@@ -106,12 +105,15 @@ struct Inks derives Eq
     axis_y: u32
     edge: u32
     inside: u32
+    near: u32
     chosen: u32
 end Inks
 
-// The measure of an edge and the middle of where it is written: its length, and an arc's radius too.
+// The measure of an edge, its length and an arc's radius too, with the middle of the edge on the screen and which way
+// from there, as a step of one point, the label goes.
 struct Label
     at: Vec2
+    away: Vec2
     length: real
     radius: Option[real]
 
@@ -402,13 +404,16 @@ struct Board
             box(&beyond, 0.0, 0.0, middle.x.min(self.width), self.height)
             out.push(filled(beyond, inks.beyond))
 
+        // The fine lines are under the outline, which is quiet inside then, and the others over it.
+        self.add_grid(out, inks)
+
         // Each opening goes round the other way from the loop it is in, so the inside is what is left.
         var inside = path()
 
         for l in 0..<shapes.len() do add_loop(&inside, shapes[l], self.openings[l])
 
         out.push(filled(inside, inks.inside))
-        self.add_grid(out, inks)
+        self.add_axes(out, inks)
 
         var edges = path()
 
@@ -416,7 +421,7 @@ struct Board
 
         out.push(lined_in(edges, 2.0, inks.edge))
 
-        if self.hover != self.draft.selection then self.add_mark(out, self.hover, 2.0, inks.chosen)
+        if self.hover != self.draft.selection then self.add_mark(out, self.hover, 3.0, inks.near)
 
         self.add_mark(out, self.draft.selection, 3.0, inks.chosen)
         self.add_guides(out, inks)
@@ -456,23 +461,9 @@ struct Board
         into.push(self.on_screen(edge.end_point()))
     end trace
 
-    private add_grid(&self, out: Buf[Path], inks: Inks)
-        val (step, every) = grid_at(self.paper.scale)
-        val low = self.on_sheet(0.0, self.height)
-        val high = self.on_sheet(self.width, 0.0)
-        var fine = path()
-        var coarse = path()
+    private add_grid(&self, out: Buf[Path], inks: Inks) = out.push(lined_in(self.grid_lines(false), 1.0, inks.fine))
 
-        for k in int((low.x / step).ceil())..int((high.x / step).floor())
-            val x = crisp(self.on_screen(Vec2(real(k) * step, 0.0)).x)
-
-            if k % every == 0 then add_line(&coarse, x, 0.0, x, self.height) else add_line(&fine, x, 0.0, x, self.height)
-
-        for k in int((low.y / step).ceil())..int((high.y / step).floor())
-            val y = crisp(self.on_screen(Vec2(0.0, real(k) * step)).y)
-
-            if k % every == 0 then add_line(&coarse, 0.0, y, self.width, y) else add_line(&fine, 0.0, y, self.width, y)
-
+    private add_axes(&self, out: Buf[Path], inks: Inks)
         val middle = self.on_screen(Vec2(0.0, 0.0))
         var across = path()
         var up = path()
@@ -483,11 +474,30 @@ struct Board
         if middle.x >= 0.0 && middle.x <= self.width
             add_line(&up, crisp(middle.x), 0.0, crisp(middle.x), self.height)
 
-        out.push(lined_in(fine, 1.0, inks.fine))
-        out.push(lined_in(coarse, 1.0, inks.coarse))
+        out.push(lined_in(self.grid_lines(true), 1.0, inks.coarse))
         out.push(lined_in(across, 1.0, inks.axis_x))
         out.push(lined_in(up, if self.draft.axis then 3.0 else 1.0, inks.axis_y))
-    end add_grid
+    end add_axes
+
+    // The grid's stronger lines, or the others.
+    private grid_lines(&self, strong: bool) -> Path
+        val (step, every) = grid_at(self.paper.scale)
+        val low = self.on_sheet(0.0, self.height)
+        val high = self.on_sheet(self.width, 0.0)
+        var lines = path()
+
+        for k in int((low.x / step).ceil())..int((high.x / step).floor())
+            val x = crisp(self.on_screen(Vec2(real(k) * step, 0.0)).x)
+
+            if (k % every == 0) == strong then add_line(&lines, x, 0.0, x, self.height)
+
+        for k in int((low.y / step).ceil())..int((high.y / step).floor())
+            val y = crisp(self.on_screen(Vec2(0.0, real(k) * step)).y)
+
+            if (k % every == 0) == strong then add_line(&lines, 0.0, y, self.width, y)
+
+        lines
+    end grid_lines
 
     // An edge, a corner's dot or a whole loop, drawn over the outline to mark it.
     private add_mark(&self, out: Buf[Path], part: Part, width: real, ink: u32)
@@ -617,9 +627,8 @@ struct Board
                 // To the right of the way the edge goes is outside a loop that goes round counter-clockwise.
                 val way = along * (1.0 / along.length())
                 val out = if area_of(flattened(self.draft.loops()[l], 16, 3)) >= 0.0 then 1.0 else -1.0
-                val at = middle + Vec2(way.y, way.x) * (LABEL_AWAY * out)
 
-                Some(Label(at, self.draft.length(side)?, self.draft.radius(side)))
+                Some(Label(middle, Vec2(way.y, way.x) * out, self.draft.length(side)?, self.draft.radius(side)))
             else None
     end label
 end Board
