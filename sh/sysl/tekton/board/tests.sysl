@@ -1,0 +1,486 @@
+module sh.sysl.tekton.board
+@tests
+
+import sh.sysl.tekton.draft.Part
+import sh.sysl.tekton.profile.{Edge, read_profile}
+import sh.sysl.tekton.space.Vec2
+import sh.sysl.ui.{Paint, Path, PathStep}
+import sysl.buf.Buf
+
+private const SQUARE: string = "M 0 0 L 20 0 L 20 20 L 0 20 Z"
+private const FRAMED: string = "M 0 0 L 40 0 L 40 40 L 0 40 Z M 10 10 L 30 10 L 30 30 L 10 30 Z"
+
+// An arc on its top edge, which is edge 2.
+private const DOME: string = "M 0 0 L 20 0 L 20 20 A 10 10 0 0 1 0 20 Z"
+private const ROUND: string = "M 10 0 A 10 10 0 0 1 -10 0 A 10 10 0 0 1 10 0 Z"
+
+private const WIDE: real = 800.0
+private const TALL: real = 600.0
+
+private val INKS: Inks = Inks(1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32)
+
+// A board 800 by 600 with ten points to a millimetre and the sheet's (10, 10) in the middle.
+private board_of(text: string, axis: bool = false) -> &Board
+    val b = new_board(1, read_profile(text).unwrap(), axis)
+
+    b.fit(WIDE, TALL)
+    b.paper = Paper(Vec2(10.0, 10.0), 10.0)
+    b
+end board_of
+
+private near(a: Vec2, b: Vec2, within: real = 0.000001) -> bool = (a - b).length() <= within
+
+// Drag from one point of the sheet to another through a point in between.
+private drag(b: &Board, from: Vec2, to: Vec2, step: real = 1.0, free: bool = false)
+    hold(b, from, to, step, free)
+    b.release()
+
+private hold(b: &Board, from: Vec2, to: Vec2, step: real = 1.0, free: bool = false)
+    val p = b.on_screen(from)
+    val q = b.on_screen((from + to) * 0.5)
+    val r = b.on_screen(to)
+
+    b.begin(p.x, p.y)
+    b.drag(q.x, q.y, step, free)
+    b.drag(r.x, r.y, step, free)
+end hold
+
+private click(b: &Board, at: Vec2, presses: int = 1, splits: bool = false)
+    val p = b.on_screen(at)
+
+    b.click(p.x, p.y, presses, splits)
+
+private corner(b: &Board, i: usize, l: usize = 0) -> Vec2 = b.draft.position(Part.Corner(l, i)).unwrap()
+
+private text(b: &Board) -> string = b.outline().unwrap().text()
+
+// ---- the sheet
+
+@test
+a_point_goes_to_the_screen_and_back()
+    val p = Paper(Vec2(3.0, -7.0), 4.0)
+
+    for at in [Vec2(0.0, 0.0), Vec2(-12.5, 80.25), Vec2(3.0, -7.0)]
+        val s = p.on_screen(at, WIDE, TALL)
+
+        assert(near(p.on_sheet(s.x, s.y, WIDE, TALL), at), s"${at}")
+
+    assert(p.on_screen(p.center, WIDE, TALL) == Vec2(400.0, 300.0), "the middle")
+    assert(p.on_screen(Vec2(4.0, -6.0), WIDE, TALL) == Vec2(404.0, 296.0), "x to the right and y up")
+end a_point_goes_to_the_screen_and_back
+
+@test
+zooming_keeps_what_is_under_the_pointer_and_stops_at_its_limits()
+    val p = Paper(Vec2(3.0, -7.0), 4.0)
+    val under = p.on_sheet(120.0, 500.0, WIDE, TALL)
+
+    for amount in [100.0, -250.0]
+        val z = p.zoomed(amount, 120.0, 500.0, WIDE, TALL)
+
+        assert((z.scale > p.scale) == (amount > 0.0), "toward for a positive turn")
+        assert(near(z.on_sheet(120.0, 500.0, WIDE, TALL), under), "the same point under the pointer")
+
+    assert_eq(p.zoomed(1.0e5, 0.0, 0.0, WIDE, TALL).scale, MOST_SCALE)
+    assert_eq(p.zoomed(-1.0e5, 0.0, 0.0, WIDE, TALL).scale, LEAST_SCALE)
+end zooming_keeps_what_is_under_the_pointer_and_stops_at_its_limits
+
+@test
+panning_takes_the_sheet_along_with_the_pointer()
+    val p = Paper(Vec2(3.0, -7.0), 4.0)
+    val moved = p.panned(40.0, 20.0)
+    val was = p.on_sheet(100.0, 100.0, WIDE, TALL)
+
+    assert(near(moved.on_sheet(140.0, 120.0, WIDE, TALL), was), "still under it")
+end panning_takes_the_sheet_along_with_the_pointer
+
+@test
+an_outline_is_framed_with_room_around_it()
+    val b = new_board(1, read_profile("M 100 100 L 160 100 L 160 120 L 100 120 Z").unwrap(), false)
+
+    b.fit(0.0, 0.0)
+    b.fit(WIDE, TALL)
+    assert(near(b.paper.center, Vec2(130.0, 110.0)), "in the middle")
+
+    val low = b.on_screen(Vec2(100.0, 100.0))
+    val high = b.on_screen(Vec2(160.0, 120.0))
+
+    assert(low.x >= 60.0 && high.x <= WIDE - 60.0 && low.x < 90.0, "as wide as there is room for")
+    assert(high.y >= 60.0 && low.y <= TALL - 60.0, "and all of it")
+
+    val placed = b.paper
+
+    b.fit(500.0, 500.0)
+    assert(b.paper == placed, "only once")
+
+    // A shape that is turned is framed with its axis.
+    val turned = new_board(1, read_profile("M 100 0 L 120 0 L 120 30 Z").unwrap(), true)
+
+    turned.fit(WIDE, TALL)
+    assert(turned.on_screen(Vec2(0.0, 0.0)).x >= 60.0, "the axis in sight")
+end an_outline_is_framed_with_room_around_it
+
+@test
+an_arc_that_reaches_past_its_corners_is_framed_whole()
+    val b = new_board(1, read_profile(ROUND).unwrap(), false)
+
+    b.fit(WIDE, TALL)
+    assert(near(b.paper.center, Vec2(0.0, 0.0)), "the middle of the circle")
+    assert(b.on_screen(Vec2(0.0, 10.0)).y >= 60.0 && b.on_screen(Vec2(0.0, -10.0)).y <= TALL - 60.0, "top and bottom")
+
+@test
+grid_lines_go_1_2_5_and_stay_apart()
+    for (scale, step, every) in [(10.0, 1.0, 10), (5.0, 2.0, 5), (2.0, 5.0, 10), (1.0, 10.0, 10), (100.0, 0.1, 10)]
+        val (got, strong) = grid_at(scale)
+
+        assert((got - step).abs() < 0.0000001, s"at ${scale}: ${got}")
+        assert_eq(strong, every)
+
+    var scale = LEAST_SCALE
+
+    while scale <= MOST_SCALE
+        val (step, _) = grid_at(scale)
+
+        assert(step * scale >= 9.0 && step * scale < 25.0, s"at ${scale}: ${step * scale} points apart")
+        scale *= 1.37
+end grid_lines_go_1_2_5_and_stay_apart
+
+// ---- the picture
+
+private of_ink(paths: Buf[Path], ink: u32) -> []Path = paths.view().filter(p -> p.outline == Paint.Solid(ink))
+
+private circles(p: Path) -> int
+    var n = 0
+
+    for s in p.steps.view()
+        if s is Arc(_, _, _, _, _, _) then n += 1
+
+    n
+
+@test
+a_picture_has_the_outline_its_corners_and_what_is_selected()
+    val b = board_of(SQUARE)
+    val plain = b.picture(INKS)
+
+    assert_eq(of_ink(plain, 9u32).len, 0, "nothing in the selection's colour")
+    assert_eq(circles(of_ink(plain, 7u32)[1]), 4, "a dot for each corner")
+    assert_eq(plain.view().filter(p -> p.inside == Paint.Solid(8u32)).len, 1, "filled")
+    assert_eq(plain.view().filter(p -> p.inside == Paint.Solid(4u32)).len, 0, "nothing out of bounds")
+
+    b.draft.select(Part.Side(0, 1))
+
+    val side = of_ink(b.picture(INKS), 9u32)
+
+    assert_eq(side.len, 1, "the edge")
+    assert(side[0].steps[0] == PathStep.Move(500.0, 400.0) && side[0].steps[1] == PathStep.Line(500.0, 200.0), "where it is")
+
+    b.draft.select(Part.Corner(0, 2))
+    assert_eq(circles(of_ink(b.picture(INKS), 9u32)[0]), 1, "one dot")
+end a_picture_has_the_outline_its_corners_and_what_is_selected
+
+@test
+an_arc_shows_its_middle_and_a_curve_its_handles()
+    val b = board_of(DOME)
+
+    b.draft.select(Part.Side(0, 2))
+    assert_eq(of_ink(b.picture(INKS), 9u32).len, 2, "the arc and its middle")
+    b.draft.make_curve(Part.Side(0, 2))
+
+    val marks = of_ink(b.picture(INKS), 9u32)
+
+    assert_eq(marks.len, 3, "the curve, the lines and the handles")
+    assert_eq(circles(marks[2]), 2)
+end an_arc_shows_its_middle_and_a_curve_its_handles
+
+@test
+an_opening_goes_round_the_other_way()
+    val b = board_of(FRAMED)
+    val steps = b.picture(INKS).view().filter(p -> p.inside == Paint.Solid(8u32))[0].steps
+    var spans: Buf[real] = sysl.buf.buf()
+    var points: Buf[Vec2] = sysl.buf.buf()
+
+    for s in steps.view()
+        s match
+            Move(x, y) -> points = sysl.buf.buf()
+            else ()
+
+        s match
+            Move(x, y) -> points.push(Vec2(x, y))
+            Line(x, y) -> points.push(Vec2(x, y))
+            else spans.push(sh.sysl.tekton.draft.area_of(points))
+
+    assert_eq(spans.len(), 2)
+    assert(spans[0] * spans[1] < 0.0, s"${spans[0]} and ${spans[1]}")
+end an_opening_goes_round_the_other_way
+
+@test
+an_axis_is_heavier_and_what_is_left_of_it_shaded()
+    val b = board_of(DOME, true)
+    val all = b.picture(INKS)
+
+    assert_eq(all.view().filter(p -> p.inside == Paint.Solid(4u32)).len, 1, "shaded")
+    assert_eq(of_ink(all, 6u32)[0].width, 3.0)
+    assert_eq(of_ink(board_of(DOME).picture(INKS), 6u32)[0].width, 1.0)
+
+@test
+far_out_of_sight_is_cut_away()
+    val b = board_of(SQUARE)
+
+    b.paper = Paper(Vec2(0.0, 10.0), MOST_SCALE)
+
+    for p in b.picture(INKS).view()
+        for s in p.steps.view()
+            s match
+                Line(x, y) -> assert(x.abs() < 900.0 && y.abs() < 900.0, s"${x}, ${y}")
+                else ()
+
+    // The one side in sight still crosses the board from top to bottom.
+    val edges = of_ink(b.picture(INKS), 7u32)[0].steps
+
+    assert(edges.view().any(s -> s is Line(400.0, _)), "the left side")
+end far_out_of_sight_is_cut_away
+
+@test
+the_selected_edge_is_measured_outside_its_loop()
+    val b = board_of(DOME)
+
+    assert(b.label().is_none(), "nothing selected")
+    b.draft.select(Part.Side(0, 1))
+
+    val line = b.label().unwrap()
+
+    assert(line.at.x > b.on_screen(Vec2(20.0, 0.0)).x && line.length == 20.0 && line.radius.is_none(), "right of the right side")
+    b.draft.select(Part.Side(0, 2))
+
+    val arc = b.label().unwrap()
+
+    assert(arc.at.y < b.on_screen(Vec2(0.0, 30.0)).y && arc.radius == Some(10.0), "over the top")
+    assert((arc.length - 10.0 * real.pi()).abs() < 0.000001, "half a turn")
+
+    val hole = board_of(FRAMED)
+
+    hole.draft.select(Part.Side(1, 1))
+    assert(hole.label().unwrap().at.x > hole.on_screen(Vec2(30.0, 0.0)).x, "off the opening")
+end the_selected_edge_is_measured_outside_its_loop
+
+// ---- the pointer
+
+@test
+a_click_selects_what_is_under_it()
+    val b = board_of(FRAMED)
+
+    for (at, part) in [(Vec2(0.3, 0.3), Part.Corner(0, 0)), (Vec2(20.0, 0.4), Part.Side(0, 0)), (Vec2(5.0, 5.0), Part.Whole(0)),
+                       (Vec2(20.0, 20.0), Part.Whole(1)), (Vec2(-5.0, 5.0), Part.Nothing)]
+        click(b, at)
+        assert(b.draft.selection == part, s"at ${at}")
+
+    assert(!b.draft.can_undo, "none of it a step")
+end a_click_selects_what_is_under_it
+
+@test
+a_click_on_a_grip_keeps_the_selection()
+    val b = board_of(DOME)
+
+    b.draft.select(Part.Corner(0, 2))
+    click(b, Vec2(10.0, 30.0))
+    assert(b.draft.selection == Part.Corner(0, 2), "the arc's middle is one of the corner's grips")
+
+@test
+a_second_press_or_a_split_puts_a_corner_on_an_edge()
+    for (at, edge) in [(Vec2(7.0, 0.2), 0usize), (Vec2(10.0, 30.0), 2usize)]
+        for (presses, splits) in [(2, false), (1, true)]
+            val b = board_of(DOME)
+
+            click(b, at)
+            click(b, at, presses, splits)
+            assert(b.draft.selection == Part.Corner(0, edge + 1), "the new corner is selected")
+            assert_eq(b.draft.loops()[0].edges.len(), 5)
+
+    val b = board_of(DOME)
+
+    click(b, Vec2(0.0, 0.0), 2)
+    click(b, Vec2(10.0, 10.0), 2)
+    click(b, Vec2(-10.0, 10.0), 2)
+    click(b, Vec2(7.0, 0.0), 3)
+    assert(!b.draft.can_undo, "nowhere else, and not a third")
+end a_second_press_or_a_split_puts_a_corner_on_an_edge
+
+@test
+a_corner_is_dragged_to_the_step_and_free_with_shift()
+    val b = board_of(SQUARE)
+
+    drag(b, Vec2(20.2, 20.1), Vec2(26.6, 24.3))
+    assert(corner(b, 2) == Vec2(26.0, 24.0), s"${corner(b, 2)}")
+    assert(b.draft.selection == Part.Corner(0, 2) && b.lined.is_none())
+    b.draft.undo()
+    assert(corner(b, 2) == Vec2(20.0, 20.0) && !b.draft.can_undo, "one step")
+
+    drag(b, Vec2(20.2, 20.1), Vec2(26.6, 24.3), 1.0, true)
+    assert(near(corner(b, 2), Vec2(26.4, 24.2)), s"${corner(b, 2)}")
+end a_corner_is_dragged_to_the_step_and_free_with_shift
+
+@test
+a_dragged_corner_lines_up_with_another()
+    val b = board_of("M 0 0 L 20.3 0 L 25 20 L 0 20 Z")
+
+    hold(b, Vec2(25.0, 20.0), Vec2(20.6, 26.0))
+    assert(corner(b, 2) == Vec2(20.3, 26.0), s"${corner(b, 2)}")
+    assert(b.lined.unwrap().same_x == Some(Vec2(20.3, 0.0)), "with a guide")
+    assert_eq(circles(of_ink(b.picture(INKS), 9u32)[0]), 1, "drawn")
+    b.release()
+    assert(b.lined.is_none(), "and gone")
+
+    hold(b, Vec2(20.3, 26.0), Vec2(20.6, 30.4), 1.0, true)
+    assert(b.lined.is_none() && near(corner(b, 2), Vec2(20.6, 30.4)), "not when free")
+end a_dragged_corner_lines_up_with_another
+
+@test
+an_arc_bends_wherever_it_is_taken()
+    val b = board_of(DOME)
+    val on = Vec2(10.0 + 10.0 * (0.5).sqrt(), 20.0 + 10.0 * (0.5).sqrt())
+
+    drag(b, on, Vec2(17.0, 23.0))
+    assert(b.edge.is_some() && b.draft.selection == Part.Side(0, 2))
+    assert(near(b.draft.hit(Vec2(17.0, 23.0), 0.01, Part.Nothing).at, Vec2(17.0, 23.0), 0.001), "through the pointer's point")
+    assert(corner(b, 2) == Vec2(20.0, 20.0) && corner(b, 3) == Vec2(0.0, 20.0), "between the same ends")
+end an_arc_bends_wherever_it_is_taken
+
+@test
+an_edge_a_circle_and_an_inside_take_the_loop_along()
+    for (outline, from) in [(SQUARE, Vec2(9.0, 0.0)), (ROUND, Vec2(0.0, 10.0)), (SQUARE, Vec2(9.0, 7.0))]
+        val b = board_of(outline)
+        val was = corner(b, 0)
+        val other = corner(b, 1)
+
+        drag(b, from, from + Vec2(4.0, -3.0))
+        assert(near(corner(b, 0), was + Vec2(4.0, -3.0)) && near(corner(b, 1), other + Vec2(4.0, -3.0)), "all of it")
+        assert(b.draft.selection == Part.Whole(0))
+end an_edge_a_circle_and_an_inside_take_the_loop_along
+
+@test
+a_loop_snaps_by_the_corner_nearest_the_pointer()
+    val b = board_of("M 0.4 0.4 L 20.7 0.4 L 20.7 20.7 L 0.4 20.7 Z")
+
+    drag(b, Vec2(18.0, 18.0), Vec2(20.0, 21.0))
+    assert(near(corner(b, 2), Vec2(23.0, 24.0)), s"${corner(b, 2)}")
+
+@test
+a_handle_is_dragged()
+    val b = board_of("M 0 0 C 0 5 5 10 10 10 C 14 10 20 5 20 0 Z")
+
+    b.draft.select(Part.Side(0, 0))
+    drag(b, Vec2(0.0, 5.0), Vec2(-3.0, 7.0))
+    assert(b.draft.position(Part.Handle(0, 0, false)) == Some(Vec2(-3.0, 7.0)))
+
+@test
+a_drag_on_empty_paper_takes_nothing_even_across_a_corner()
+    val b = board_of(SQUARE)
+
+    hold(b, Vec2(-5.0, -5.0), Vec2(3.0, 3.0))
+    assert(!b.dragging, "nothing held")
+
+    val p = b.on_screen(Vec2(0.0, 0.0))
+
+    b.begin(p.x, p.y)
+    assert(!b.dragging, "not until the button is let go")
+    b.release()
+    b.begin(p.x, p.y)
+    assert(b.dragging)
+end a_drag_on_empty_paper_takes_nothing_even_across_a_corner
+
+@test
+a_cancelled_drag_puts_everything_back_and_ends_the_press()
+    val b = board_of(SQUARE)
+    val was = text(b)
+
+    hold(b, Vec2(20.0, 20.0), Vec2(30.0, 27.0))
+    assert(text(b) != was)
+    assert(b.back_out(), "a drag to leave")
+    assert_eq(text(b), was)
+    assert(!b.dragging && !b.draft.can_undo)
+
+    val p = b.on_screen(Vec2(20.0, 20.0))
+
+    b.begin(p.x, p.y)
+    assert(!b.dragging, "the button is still down")
+end a_cancelled_drag_puts_everything_back_and_ends_the_press
+
+@test
+backing_out_leaves_the_drag_then_the_selection_then_nothing()
+    val b = board_of(SQUARE)
+
+    b.draft.select(Part.Corner(0, 1))
+    hold(b, Vec2(20.0, 20.0), Vec2(30.0, 27.0))
+    assert(b.back_out() && b.draft.selection == Part.Corner(0, 2), "the drag, what it had hold of still selected")
+    assert(b.back_out() && b.draft.selection == Part.Nothing, "the selection")
+    assert(!b.back_out(), "nothing left")
+end backing_out_leaves_the_drag_then_the_selection_then_nothing
+
+@test
+the_sheet_holds_still_during_a_drag()
+    val b = board_of(SQUARE)
+
+    hold(b, Vec2(20.0, 20.0), Vec2(30.0, 27.0))
+
+    val was = b.paper
+
+    b.zoom(100.0, 5.0, 5.0)
+    b.pan(10.0, 10.0)
+    assert(b.paper == was)
+    b.release()
+    b.zoom(100.0, 5.0, 5.0)
+    assert(b.paper != was)
+end the_sheet_holds_still_during_a_drag
+
+@test
+a_corner_of_a_turned_shape_stops_at_the_axis()
+    val b = board_of("M 5 0 L 20 0 L 20 20 L 5 20 Z", true)
+
+    drag(b, Vec2(5.0, 0.0), Vec2(-8.0, 3.0), 1.0, true)
+    assert(near(corner(b, 0), Vec2(0.0, 3.0)), s"${corner(b, 0)}")
+
+@test
+a_corner_and_a_loop_are_nudged_and_an_edge_is_not()
+    val b = board_of(SQUARE)
+
+    b.draft.select(Part.Corner(0, 2))
+    assert(b.nudge(Vec2(0.0, 5.0)) && corner(b, 2) == Vec2(20.0, 25.0))
+    b.draft.select(Part.Whole(0))
+    assert(b.nudge(Vec2(-5.0, 0.0)) && corner(b, 2) == Vec2(15.0, 25.0) && corner(b, 0) == Vec2(-5.0, 0.0))
+    b.draft.select(Part.Side(0, 0))
+    assert(!b.nudge(Vec2(1.0, 0.0)))
+end a_corner_and_a_loop_are_nudged_and_an_edge_is_not
+
+@test
+what_can_be_done_follows_the_selection()
+    val b = board_of(DOME)
+
+    assert(!b.can_line && !b.can_arc && !b.can_curve && !b.can_smooth && !b.can_sharpen && !b.can_delete, "nothing")
+    b.draft.select(Part.Side(0, 0))
+    assert(!b.can_line && b.can_arc && b.can_curve && !b.can_delete, "a line")
+    b.draft.select(Part.Side(0, 2))
+    assert(b.can_line && !b.can_arc && b.can_curve, "an arc")
+    b.draft.select(Part.Corner(0, 0))
+    assert(!b.can_line && b.can_smooth && !b.can_sharpen && b.can_delete, "a corner")
+    b.draft.make_smooth(b.draft.selection)
+    assert(!b.can_smooth && b.can_sharpen, "a smooth one")
+    b.draft.select(Part.Side(0, 0))
+    assert(b.can_line && b.can_arc && !b.can_curve, "a curve")
+end what_can_be_done_follows_the_selection
+
+@test
+what_was_under_the_pointer_and_has_gone_is_not_drawn()
+    val b = board_of(SQUARE)
+    val p = b.on_screen(Vec2(0.0, 20.0))
+
+    b.point(p.x, p.y)
+    assert(b.hover == Part.Corner(0, 3))
+    b.draft.delete(Part.Corner(0, 0))
+    b.picture(INKS)
+    assert(b.hover == Part.Nothing)
+    b.hover = Part.Whole(0)
+    b.draft.delete(Part.Whole(0))
+    b.picture(INKS)
+    assert(b.outline() == Err("nothing is drawn yet"), "and an empty sheet is no outline")
+    assert(b.label().is_none())
+    b.frame()
+end what_was_under_the_pointer_and_has_gone_is_not_drawn

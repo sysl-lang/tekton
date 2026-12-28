@@ -1,0 +1,742 @@
+module sh.sysl.tekton.board
+
+import sh.sysl.tekton.draft.{Draft, Hit, Part, Snapped, area_of, draft_of, surrounds}
+import sh.sysl.tekton.profile.{Edge, Loop, MAX_REACH, Profile, curve_at, edge_bounds, flattened, turn_of}
+import sh.sysl.tekton.space.Vec2
+import sh.sysl.ui.{Paint, Path, path}
+import sysl.buf.{Buf, buf, Frozen}
+
+// The drawing board: a flat sheet with an outline on it, seen straight on, and what the pointer does there.
+//
+// It stands between the pointer and a `Draft`, which holds every rule of what an edit does. The board says where a
+// millimetre is on the screen, what is under the pointer, which part a drag takes hold of, and what there is to see, as
+// plain paths. It paints nothing itself and knows of no window, so all of it can be tested without one.
+//
+// **Two kinds of point are used.** On the sheet they are millimetres with y up. On the screen they are points from the
+// top left corner of the board with y down, and every member that is told where the pointer is takes those.
+
+// How far from a corner, a grip or an edge the pointer still touches it, and how near a dragged point must come to being
+// in line with a corner to go there, in points.
+const TOUCH: real = 7.0
+const LINE_UP: real = 6.0
+
+// How far the sheet zooms, in points for each millimetre, and how much for each point the wheel turns, as in the 3D view.
+const LEAST_SCALE: real = 0.02
+const MOST_SCALE: real = 1000.0
+private const ZOOM_RATE: real = 0.002
+
+// The room left around an outline when it is framed, and the least span framed, in points and in millimetres.
+private const MARGIN: real = 70.0
+private const LEAST_SPAN: real = 0.1
+
+// The least distance between two grid lines, in points.
+private const GRID_ROOM: real = 9.0
+
+// How far an arc or a curve is drawn from where it is, in points.
+private const DRAWN_WITHIN: real = 0.1
+
+// What is outside the board by more than this many points is cut away before it is drawn.
+private const OVERLAP: real = 24.0
+
+// How far a label stands from the edge it measures, and how near two corners' dots may be before one is left out.
+private const LABEL_AWAY: real = 20.0
+private const DOT_ROOM: real = 8.0
+
+// ---- the sheet
+
+// Where the sheet is: the point of it in the middle of the board, and how many points a millimetre takes.
+struct Paper derives Eq
+    center: Vec2
+    scale: real
+
+    // Where a point of the sheet is on a board of this size, and the other way round.
+    on_screen(self, p: Vec2, width: real, height: real) -> Vec2 =
+        Vec2(width * 0.5 + (p.x - self.center.x) * self.scale, height * 0.5 - (p.y - self.center.y) * self.scale)
+
+    on_sheet(self, x: real, y: real, width: real, height: real) -> Vec2 =
+        Vec2(self.center.x + (x - width * 0.5) / self.scale, self.center.y - (y - height * 0.5) / self.scale)
+
+    // Nearer by a turn of the wheel in points, or further where it is negative. What is under the pointer stays there.
+    zoomed(self, amount: real, x: real, y: real, width: real, height: real) -> Paper
+        val scale = (self.scale * (amount * ZOOM_RATE).exp()).max(LEAST_SCALE).min(MOST_SCALE)
+        val held = self.on_sheet(x, y, width, height)
+
+        Paper(kept(Vec2(held.x - (x - width * 0.5) / scale, held.y + (y - height * 0.5) / scale)), scale)
+    end zoomed
+
+    // Slid along with the pointer by this many points.
+    panned(self, dx: real, dy: real) -> Paper =
+        Paper(kept(Vec2(self.center.x - dx / self.scale, self.center.y + dy / self.scale)), self.scale)
+end Paper
+
+// The middle of the board is kept where an outline can reach.
+private kept(p: Vec2) -> Vec2 =
+    Vec2(p.x.max(-MAX_REACH).min(MAX_REACH), p.y.max(-MAX_REACH).min(MAX_REACH))
+
+// The sheet with this box of it in the middle of the board and room around it.
+framing(low: Vec2, high: Vec2, width: real, height: real) -> Paper
+    val across = (width - 2.0 * MARGIN).max(width * 0.5) / (high.x - low.x).max(LEAST_SPAN)
+    val up = (height - 2.0 * MARGIN).max(height * 0.5) / (high.y - low.y).max(LEAST_SPAN)
+
+    Paper(kept((low + high) * 0.5), across.min(up).max(LEAST_SCALE).min(MOST_SCALE))
+end framing
+
+// The grid at a scale: the millimetres between two lines, which go 1, 2, 5, 10, 20, 50 and so on, and how many of them
+// there are from one stronger line to the next.
+grid_at(scale: real) -> (real, int)
+    var unit = 0.001
+
+    loop
+        for (step, every) in [(1.0, 10), (2.0, 5), (5.0, 10)]
+            if unit * step * scale >= GRID_ROOM then return (unit * step, every)
+
+        unit *= 10.0
+end grid_at
+
+// ---- what a picture is drawn in
+
+// The colours of the board, each 0xRRGGBB: the sheet, its grid and the stronger lines of it, what lies beyond the axis,
+// the two axes, an outline's edges and its inside, and what is selected.
+struct Inks derives Eq
+    sheet: u32
+    fine: u32
+    coarse: u32
+    beyond: u32
+    axis_x: u32
+    axis_y: u32
+    edge: u32
+    inside: u32
+    chosen: u32
+end Inks
+
+// The measure of an edge and the middle of where it is written: its length, and an arc's radius too.
+struct Label
+    at: Vec2
+    length: real
+    radius: Option[real]
+
+// ---- the board
+
+// What a drag under way has hold of: the part, where on the sheet the pointer took it, and the point that is snapped, as
+// it was then. A loop is snapped by its corner nearest the pointer.
+private struct Hold
+    part: Part
+    pressed: Vec2
+    from: Vec2
+    corner: Option[Part]
+end Hold
+
+struct Board
+    // The shape of the document whose outline this is.
+    id: int
+    draft: &Draft
+    paper: Paper
+
+    // The board's size in points, and whether the outline has been put in the middle of it.
+    width: real
+    height: real
+    private framed: bool
+
+    // What is under the pointer, and what the drag under way has lined up with.
+    hover: Part
+    lined: Option[Snapped]
+    private hold: Option[Hold]
+
+    // Whether the press under way has had its say, so moving on does nothing until the button is let go.
+    private spent: bool
+
+    // The loops last looked at, whether they are an outline, and which of them are openings.
+    private seen: Option[&Frozen[Loop]]
+    private found: Result[&Profile, string]
+    private openings: Buf[bool]
+
+    // ---- the outline
+
+    // The outline as it stands, or why it is not one now.
+    outline(&self) -> Result[&Profile, string]
+        self.look()
+        self.found
+    end outline
+
+    private look(&self)
+        val loops = self.draft.loops()
+
+        if self.seen is Some(s) && s === loops then return
+
+        self.seen = Some(loops)
+        self.found = self.draft.profile()
+        self.openings = openings_of(loops)
+
+        // What was under the pointer may have gone.
+        val there = self.hover match
+            Whole(l) -> l < loops.len()
+            else self.draft.position(self.hover).is_some()
+
+        if !there then self.hover = Part.Nothing
+    end look
+
+    // The edge that is selected, if one is, and whether the selection is a corner.
+    edge = selected_edge(self.draft)
+
+    on_corner = self.draft.selection is Corner(_, _)
+
+    // What the selection can be made into, and whether it can be taken away.
+    can_line = self.edge.is_some() && !(self.edge is Some(Line(_)))
+    can_arc = self.edge.is_some() && !(self.edge is Some(Arc(_, _, _, _)))
+    can_curve = self.edge.is_some() && !(self.edge is Some(Curve(_, _, _)))
+    can_smooth = self.on_corner && !self.draft.is_smooth(self.draft.selection)
+    can_sharpen = self.on_corner && self.draft.is_smooth(self.draft.selection)
+    can_delete = self.on_corner || self.draft.selection is Whole(_)
+
+    // ---- where the sheet is
+
+    // The board is this big now. The first time it has a size, the outline is framed.
+    fit(&self, width: real, height: real)
+        self.width = width
+        self.height = height
+
+        if !self.framed && width > 0.0 && height > 0.0
+            self.framed = true
+            self.frame()
+    end fit
+
+    // The whole outline in the middle, and with it the axis it is turned about.
+    frame(&self)
+        var low = Vec2(0.0, 0.0)
+        var high = low
+        var first = !self.draft.axis
+
+        for path in self.draft.loops().view()
+            var from = path.start
+
+            for edge in path.edges.view()
+                val box = edge_bounds(from, edge)
+
+                low = if first then box.min else Vec2(low.x.min(box.min.x), low.y.min(box.min.y))
+                high = if first then box.max else Vec2(high.x.max(box.max.x), high.y.max(box.max.y))
+                first = false
+                from = edge.end_point()
+
+        self.paper = framing(low, high, self.width, self.height)
+    end frame
+
+    zoom(&self, amount: real, x: real, y: real) =
+        if !self.dragging then self.paper = self.paper.zoomed(amount, x, y, self.width, self.height)
+
+    pan(&self, dx: real, dy: real) = if !self.dragging then self.paper = self.paper.panned(dx, dy)
+
+    on_screen(&self, p: Vec2) -> Vec2 = self.paper.on_screen(p, self.width, self.height)
+
+    on_sheet(&self, x: real, y: real) -> Vec2 = self.paper.on_sheet(x, y, self.width, self.height)
+
+    // ---- the pointer
+
+    // What is under the pointer: a corner, a grip of the selection or an edge within reach, or else the loop it is in.
+    under(&self, x: real, y: real) -> Hit
+        val at = self.on_sheet(x, y)
+        val hit = self.draft.hit(at, TOUCH / self.paper.scale, self.draft.selection)
+
+        if hit.part != Part.Nothing then hit else Hit(self.draft.around(at), at)
+    end under
+
+    // The pointer is here, with nothing pressed, or outside the board.
+    point(&self, x: real, y: real) = self.hover = self.under(x, y).part
+
+    leave(&self) = self.hover = Part.Nothing
+
+    // A click, the last of so many in a run. It selects what is under it, or nothing. The second of a double click on an
+    // edge, or one that `splits`, puts a corner there instead.
+    click(&self, x: real, y: real, presses: int = 1, splits: bool = false)
+        val hit = self.under(x, y)
+
+        if splits || presses == 2
+            val side = hit.part match
+                Side(_, _) -> hit.part
+                Middle(l, e) -> Part.Side(l, e)
+                else Part.Nothing
+
+            if self.draft.insert_corner(side, hit.at) then return
+
+        // A grip belongs to what is selected already.
+        hit.part match
+            Handle(_, _, _) -> ()
+            Middle(_, _) -> ()
+            else self.draft.select(hit.part)
+    end click
+
+    // Whether something is being dragged.
+    dragging = self.hold.is_some()
+
+    // A drag begins where the button went down. **What it takes hold of is what was under it**: a corner, a handle or the
+    // middle of an arc moves by itself. An arc taken anywhere bends, unless it is part of a circle, and any other edge
+    // takes its loop along, as does the inside of a loop. On empty paper there is nothing to take hold of.
+    begin(&self, x: real, y: real)
+        if self.spent || self.dragging then return
+
+        self.spent = true
+
+        val pressed = self.on_sheet(x, y)
+        val hit = self.under(x, y)
+        val part = hit.part match
+            Side(l, e) -> if self.bends(l, e) then Part.Middle(l, e) else Part.Whole(l)
+            else hit.part
+
+        // An arc bends by whichever point of it was taken, and a loop goes by its nearest corner.
+        val corner = if part is Whole(l) then Some(self.nearest_corner(l, pressed)) else None
+        val from = corner match
+            Some(c) -> self.draft.position(c).unwrap()
+            None -> hit.at
+
+        if self.draft.begin_drag(part, from) then self.hold = Some(Hold(part, pressed, from, corner))
+    end begin
+
+    private bends(&self, l: usize, e: usize) -> bool =
+        self.draft.loops()[l].edges[e] is Arc(_, _, _, _) && self.draft.radius(Part.Whole(l)).is_none()
+
+    private nearest_corner(&self, l: usize, at: Vec2) -> Part
+        var best = Part.Corner(l, 0)
+        var least = real.infinity
+
+        for i in 0..<self.draft.loops()[l].edges.len()
+            val away = (self.draft.position(Part.Corner(l, i)).unwrap() - at).length()
+
+            if away < least
+                best = Part.Corner(l, i)
+                least = away
+
+        best
+    end nearest_corner
+
+    // The pointer has come this far with the button held. What it drags goes to the nearest `step`, or in line with a
+    // corner, unless it is `free`.
+    drag(&self, x: real, y: real, step: real, free: bool)
+        val h = self.hold match
+            Some(held) -> held
+            None -> return
+
+        val want = h.from + (self.on_sheet(x, y) - h.pressed)
+        val to = self.draft.snap(want, step, LINE_UP / self.paper.scale, h.part, None, free)
+
+        self.draft.drag_to(to.at)
+        self.hover = h.part
+
+        // A loop that had no room to go all the way is not in line with what it was going to.
+        val there = h.corner match
+            Some(c) -> (self.draft.position(c).unwrap() - to.at).length() * self.paper.scale < 0.5
+            None -> true
+
+        self.lined = if there && (to.same_x.is_some() || to.same_y.is_some()) then Some(to) else None
+    end drag
+
+    // The button is let go, which makes the whole drag one step.
+    release(&self)
+        self.spent = false
+
+        if self.hold.take().is_some()
+            self.lined = None
+            self.draft.end_drag()
+    end release
+
+    // Give the drag up, leaving everything as it was. The rest of the press does nothing.
+    cancel_drag(&self)
+        self.hold = None
+        self.lined = None
+        self.draft.cancel_drag()
+
+    // ---- the keys
+
+    // Leave what is under way: a drag, or else the selection. Says whether there was either.
+    back_out(&self) -> bool
+        if self.dragging
+            self.cancel_drag()
+            return true
+
+        if self.draft.selection == Part.Nothing then return false
+
+        self.draft.select(Part.Nothing)
+        true
+    end back_out
+
+    // Move the selected corner or loop by this many millimetres.
+    nudge(&self, by: Vec2) -> bool
+        val part = self.draft.selection
+        val from = part match
+            Corner(_, _) -> self.draft.position(part)
+            Whole(l) -> self.draft.position(Part.Corner(l, 0))
+            else None
+
+        from match
+            Some(p) -> self.draft.move(part, p + by)
+            None -> false
+    end nudge
+
+    // ---- the picture
+
+    // Everything on the sheet, the first at the back: the grid, the outline, and the marks of what is selected and what
+    // is under the pointer. The sheet's own colour is left to whoever paints this.
+    picture(&self, inks: Inks) -> Buf[Path]
+        self.look()
+
+        val out: Buf[Path] = buf()
+        val loops = self.draft.loops()
+        val shapes: Buf[Buf[Vec2]] = buf()
+
+        for l in 0..<loops.len()
+            val points = self.traced(loops[l])
+
+            shapes.push(clipped(points, self.width, self.height))
+
+        val middle = self.on_screen(Vec2(0.0, 0.0))
+
+        if self.draft.axis && middle.x > 0.0
+            var beyond = path()
+
+            box(&beyond, 0.0, 0.0, middle.x.min(self.width), self.height)
+            out.push(filled(beyond, inks.beyond))
+
+        // Each opening goes round the other way from the loop it is in, so the inside is what is left.
+        var inside = path()
+
+        for l in 0..<shapes.len() do add_loop(&inside, shapes[l], self.openings[l])
+
+        out.push(filled(inside, inks.inside))
+        self.add_grid(out, inks)
+
+        var edges = path()
+
+        for shape in shapes.view() do add_loop(&edges, shape, false)
+
+        out.push(lined_in(edges, 2.0, inks.edge))
+
+        if self.hover != self.draft.selection then self.add_mark(out, self.hover, 2.0, inks.chosen)
+
+        self.add_mark(out, self.draft.selection, 3.0, inks.chosen)
+        self.add_guides(out, inks)
+        self.add_dots(out, inks)
+        self.add_grips(out, inks)
+        out
+    end picture
+
+    // A loop's points on the screen, near enough to its arcs and curves to look round at this zoom.
+    private traced(&self, l: Loop) -> Buf[Vec2]
+        var points: Buf[Vec2] = buf()
+        var from = l.start
+
+        points.push(self.on_screen(from))
+
+        for edge in l.edges.view()
+            self.trace(from, edge, &points)
+            from = edge.end_point()
+
+        points
+    end traced
+
+    private trace(&self, from: Vec2, edge: Edge, into: *Buf[Vec2])
+        edge match
+            Line(_) -> ()
+            Arc(to, radius, large, ccw) ->
+                val arc = turn_of(from, to, radius, large, ccw)
+                val n = pieces(arc.turn.abs() * (radius * self.paper.scale / (8.0 * DRAWN_WITHIN)).sqrt())
+
+                for i in 1..<n do into.push(self.on_screen(arc.at(real(i) / real(n))))
+            Curve(c1, c2, to) ->
+                val bend = (from - c1 * 2.0 + c2).length().max((c1 - c2 * 2.0 + to).length()) * self.paper.scale
+                val n = pieces((bend * 0.75 / DRAWN_WITHIN).sqrt())
+
+                for i in 1..<n do into.push(self.on_screen(curve_at(from, c1, c2, to, real(i) / real(n))))
+
+        into.push(self.on_screen(edge.end_point()))
+    end trace
+
+    private add_grid(&self, out: Buf[Path], inks: Inks)
+        val (step, every) = grid_at(self.paper.scale)
+        val low = self.on_sheet(0.0, self.height)
+        val high = self.on_sheet(self.width, 0.0)
+        var fine = path()
+        var coarse = path()
+
+        for k in int((low.x / step).ceil())..int((high.x / step).floor())
+            val x = crisp(self.on_screen(Vec2(real(k) * step, 0.0)).x)
+
+            if k % every == 0 then add_line(&coarse, x, 0.0, x, self.height) else add_line(&fine, x, 0.0, x, self.height)
+
+        for k in int((low.y / step).ceil())..int((high.y / step).floor())
+            val y = crisp(self.on_screen(Vec2(0.0, real(k) * step)).y)
+
+            if k % every == 0 then add_line(&coarse, 0.0, y, self.width, y) else add_line(&fine, 0.0, y, self.width, y)
+
+        val middle = self.on_screen(Vec2(0.0, 0.0))
+        var across = path()
+        var up = path()
+
+        if middle.y >= 0.0 && middle.y <= self.height
+            add_line(&across, 0.0, crisp(middle.y), self.width, crisp(middle.y))
+
+        if middle.x >= 0.0 && middle.x <= self.width
+            add_line(&up, crisp(middle.x), 0.0, crisp(middle.x), self.height)
+
+        out.push(lined_in(fine, 1.0, inks.fine))
+        out.push(lined_in(coarse, 1.0, inks.coarse))
+        out.push(lined_in(across, 1.0, inks.axis_x))
+        out.push(lined_in(up, if self.draft.axis then 3.0 else 1.0, inks.axis_y))
+    end add_grid
+
+    // An edge, a corner's dot or a whole loop, drawn over the outline to mark it.
+    private add_mark(&self, out: Buf[Path], part: Part, width: real, ink: u32)
+        val loops = self.draft.loops()
+        var mark = path()
+
+        part match
+            Side(l, e) ->
+                var points: Buf[Vec2] = buf()
+                val from = self.draft.position(Part.Corner(l, e)).unwrap()
+
+                points.push(self.on_screen(from))
+                self.trace(from, loops[l].edges[e], &points)
+
+                // There and back, so that cutting it off at the board's sides leaves one line.
+                for i in 1..<points.len() - 1 do points.push(points[points.len() - 2 * i])
+
+                add_loop(&mark, clipped(points, self.width, self.height), false)
+            Whole(l) -> add_loop(&mark, clipped(self.traced(loops[l]), self.width, self.height), false)
+            else ()
+
+        if mark.steps.len() > 0 then out.push(lined_in(mark, width, ink))
+    end add_mark
+
+    // Thin lines from what is dragged to the corners it lines up with.
+    private add_guides(&self, out: Buf[Path], inks: Inks)
+        val to = self.lined match
+            Some(s) -> s
+            None -> return
+
+        val at = self.on_screen(to.at)
+        var guides = path()
+
+        for corner in [to.same_x, to.same_y]
+            if corner is Some(c)
+                val p = self.on_screen(c)
+
+                add_line(&guides, p.x, p.y, at.x, at.y)
+                guides.circle(p.x, p.y, 6.0)
+
+        out.push(lined_in(guides, 1.0, inks.chosen))
+    end add_guides
+
+    // A dot on every corner in sight, leaving out those that would run into the one before.
+    private add_dots(&self, out: Buf[Path], inks: Inks)
+        val loops = self.draft.loops()
+        var dots = path()
+
+        for l in 0..<loops.len()
+            var last: Option[Vec2] = None
+
+            for i in 0..<loops[l].edges.len()
+                val sheet = if i == 0 then loops[l].start else loops[l].edges[i - 1].end_point()
+                val p = self.on_screen(sheet)
+                val room = last match
+                    Some(q) -> (p - q).length() >= DOT_ROOM
+                    None -> true
+
+                if room && self.in_sight(p)
+                    dots.circle(p.x, p.y, 3.5)
+                    last = Some(p)
+
+        dots.fill(Paint.Solid(inks.sheet))
+        dots.stroke(1.5, Paint.Solid(inks.edge))
+
+        if dots.steps.len() > 0 then out.push(dots)
+    end add_dots
+
+    private in_sight(&self, p: Vec2) -> bool =
+        p.x > -OVERLAP && p.y > -OVERLAP && p.x < self.width + OVERLAP && p.y < self.height + OVERLAP
+
+    // What can be taken hold of: the selection's handles, each on a line from its corner, the middles of its arcs, the
+    // selected corner, and larger what the pointer is on.
+    private add_grips(&self, out: Buf[Path], inks: Inks)
+        var lines = path()
+        var dots = path()
+
+        for grip in self.draft.grips(self.draft.selection).view()
+            val p = self.on_screen(self.draft.position(grip).unwrap())
+            val big = grip == self.hover
+
+            if !self.in_sight(p) then continue
+
+            grip match
+                Handle(l, e, second) ->
+                    val n = self.draft.loops()[l].edges.len()
+                    val from = self.on_screen(self.draft.position(Part.Corner(l, if second then (e + 1) % n else e)).unwrap())
+
+                    add_line(&lines, from.x, from.y, p.x, p.y)
+                    dots.circle(p.x, p.y, if big then 5.0 else 3.5)
+                Middle(_, _) -> add_diamond(&dots, p, if big then 7.0 else 5.5)
+                else ()
+
+        if lines.steps.len() > 0 then out.push(lined_in(lines, 1.0, inks.chosen))
+
+        dots.fill(Paint.Solid(inks.sheet))
+        dots.stroke(1.5, Paint.Solid(inks.chosen))
+
+        if dots.steps.len() > 0 then out.push(dots)
+
+        for (part, size) in [(self.hover, 5.0), (self.draft.selection, 4.5)]
+            if part is Corner(_, _)
+                val p = self.on_screen(self.draft.position(part).unwrap())
+                var dot = path()
+
+                dot.circle(p.x, p.y, size)
+                dot.fill(Paint.Solid(if part == self.draft.selection then inks.chosen else inks.sheet))
+                dot.stroke(1.5, Paint.Solid(inks.chosen))
+
+                if self.in_sight(p) then out.push(dot)
+    end add_grips
+
+    // The measure of the selected edge, beside its middle and outside its loop, where that is in sight.
+    label(&self) -> Option[Label]
+        self.draft.selection match
+            Side(l, e) ->
+                val side = self.draft.selection
+                val from = self.draft.position(Part.Corner(l, e))?
+                val edge = self.draft.loops()[l].edges[e]
+                val middle = self.on_screen(self.draft.position(side)?)
+                val along = edge match
+                    Curve(c1, c2, to) -> curve_at(from, c1, c2, to, 0.51) - curve_at(from, c1, c2, to, 0.49)
+                    else edge.end_point() - from
+
+                if !self.in_sight(middle) || along.length() == 0.0 then return None
+
+                // To the right of the way the edge goes is outside a loop that goes round counter-clockwise.
+                val way = along * (1.0 / along.length())
+                val out = if area_of(flattened(self.draft.loops()[l], 16, 3)) >= 0.0 then 1.0 else -1.0
+                val at = middle + Vec2(way.y, way.x) * (LABEL_AWAY * out)
+
+                Some(Label(at, self.draft.length(side)?, self.draft.radius(side)))
+            else None
+    end label
+end Board
+
+// A board with this shape's outline on it, turned about its y axis or not, with nothing selected. The outline is framed
+// once the board has a size.
+new_board(id: int, profile: &Profile, axis: bool) -> &Board =
+    Board(id, draft_of(profile, axis), Paper(Vec2(0.0, 0.0), 1.0), 0.0, 0.0, false, Part.Nothing, None, None, false, None,
+          Ok(profile), buf())
+
+private selected_edge(draft: &Draft) -> Option[Edge] =
+    draft.selection match
+        Side(l, e) -> Some(draft.loops()[l].edges[e])
+        else None
+
+// Which loops are openings: those inside an odd number of others.
+private openings_of(loops: &Frozen[Loop]) -> Buf[bool]
+    val shapes: Buf[(Buf[Vec2], Vec2, Vec2)] = buf()
+
+    for l in loops.view()
+        val points = flattened(l)
+        var low = points[0]
+        var high = low
+
+        for p in points.view()
+            low = Vec2(low.x.min(p.x), low.y.min(p.y))
+            high = Vec2(high.x.max(p.x), high.y.max(p.y))
+
+        shapes.push((points, low, high))
+
+    val out: Buf[bool] = buf()
+
+    for i in 0..<shapes.len()
+        val p = shapes[i].0[0]
+        var odd = false
+
+        for j in 0..<shapes.len()
+            val (points, low, high) = shapes[j]
+
+            if i != j && p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y && surrounds(points, p)
+                odd = !odd
+
+        out.push(odd)
+
+    out
+end openings_of
+
+// ---- drawing
+
+private pieces(wanted: real) -> int = int(wanted.ceil().max(1.0).min(4000.0))
+
+// The middle of the point a thin upright or level line fills, so its sides are sharp.
+private crisp(v: real) -> real = v.floor() + 0.5
+
+private filled(p: Path, ink: u32) -> Path
+    var q = p
+
+    q.fill(Paint.Solid(ink))
+    q.no_stroke()
+    q
+end filled
+
+private lined_in(p: Path, width: real, ink: u32) -> Path
+    var q = p
+
+    q.stroke(width, Paint.Solid(ink))
+    q
+end lined_in
+
+private add_line(p: *Path, ax: real, ay: real, bx: real, by: real)
+    p.move_to(ax, ay)
+    p.line_to(bx, by)
+
+private box(p: *Path, left: real, top: real, right: real, bottom: real)
+    p.move_to(left, top)
+    p.line_to(right, top)
+    p.line_to(right, bottom)
+    p.line_to(left, bottom)
+    p.close()
+
+private add_diamond(p: *Path, at: Vec2, r: real)
+    p.move_to(at.x, at.y - r)
+    p.line_to(at.x + r, at.y)
+    p.line_to(at.x, at.y + r)
+    p.line_to(at.x - r, at.y)
+    p.close()
+
+// A closed loop through these points, going round one way on the screen, or the other for an `opening`.
+private add_loop(p: *Path, points: Buf[Vec2], opening: bool)
+    if points.len() < 2 then return
+
+    val n = points.len()
+    val turned = (area_of(points) < 0.0) != opening
+
+    p.move_to(points[0].x, points[0].y)
+
+    for i in 1..<n
+        val q = points[if turned then n - i else i]
+
+        p.line_to(q.x, q.y)
+
+    p.close()
+end add_loop
+
+// What of a polygon is on a board of this size, or little outside it. Its new sides lie outside the board, so there the
+// polygon looks as it did.
+private clipped(points: Buf[Vec2], width: real, height: real) -> Buf[Vec2] =
+    cut(cut(cut(cut(points, p -> p.x + OVERLAP), p -> width + OVERLAP - p.x), p -> p.y + OVERLAP), p -> height + OVERLAP - p.y)
+
+// A polygon without what of it has less than no `room`.
+private cut(points: Buf[Vec2], room: Vec2 -> real) -> Buf[Vec2]
+    if points.view().all(p -> room(p) >= 0.0) then return points
+
+    val out: Buf[Vec2] = buf()
+    var from = points[points.len() - 1]
+    var before = room(from)
+
+    for to in points.view()
+        val now = room(to)
+
+        if (before >= 0.0) != (now >= 0.0) then out.push(from + (to - from) * (before / (before - now)))
+        if now >= 0.0 then out.push(to)
+
+        from = to
+        before = now
+
+    out
+end cut
