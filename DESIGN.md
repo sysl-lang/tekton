@@ -126,6 +126,11 @@ It moves, resizes, groups, cuts, splits, mirrors and hollows like any shape, wit
 0.1 to 20 000 mm, where another shape's is from 1 to 4000; and it takes no hole clearance, since stretching its box
 would not grow it evenly.
 
+**Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: its topmost
+section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome, a ridge or a point
+has no section at its very top and opens by the one a tenth of the wall lower, a small hole. Of several necks only the
+highest opens.
+
 **In a file** it is `kind = extrude`, with `outline`, `height` and, unless it is 1, `top`; or `kind = revolve`, with
 `outline` and, unless it is a whole turn, `angle`.
 
@@ -387,9 +392,10 @@ their own tests, so most changes never need the whole application linked or a wi
      cavity exactly (moved in by the wall, rounds and chamfers with it, a cone's slope parallel); a torus, wedge,
      pyramid, tube, half sphere, polygon prism or group is eroded by a ball (Minkowski difference; about a second for
      a torus); a tube's shell is made inside its own wall, which stays the tube's. Open carries the cavity straight up
-     through the node's own top. A wall that leaves no room is refused. Each command is one undo step; the file
-     says `mode = intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports
-     `mode`, `wall` and `open_top`.
+     through the node's own top (a sketched shape's only by its topmost section: see
+     Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file says `mode =
+     intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports `mode`, `wall` and
+     `open_top`.
    - **Shapes**: wedge, pyramid, tube (its own wall thickness: "Tube wall, mm", `tube_wall` in the file and in
      `/tekton/state`, apart from a shell's `wall`), half sphere, polygon prism (3–64 sides), each with the
      fields its shape needs, and text (a line of characters, font size, depth) once its kerning is settled.
