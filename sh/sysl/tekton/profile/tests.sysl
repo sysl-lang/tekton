@@ -1,0 +1,395 @@
+module sh.sysl.tekton.profile
+@tests
+
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// What the text of an outline reads as, what it is refused for, and the polygon and the box it comes to.
+
+private near(a: real, b: real, within: real = 0.000000001) -> bool = (a - b).abs() <= within
+
+private near_point(a: Vec2, b: Vec2, within: real = 0.000000001) -> bool = (a - b).length() <= within
+
+private canonical(text: string) -> string = read_profile(text).unwrap().text()
+
+// Both texts read, and as the same profile.
+private same(a: string, b: string)
+    assert_eq(canonical(a), canonical(b), a)
+    assert(read_profile(a).unwrap() == read_profile(b).unwrap(), a)
+
+private refused(text: string, message: string)
+    read_profile(text) match
+        Ok(p) -> assert(false, s"${text} was read as ${p.text()}")
+        Err(e) -> assert_eq(e, message, text)
+
+// The area of a polygon, above zero where it is counter-clockwise.
+private area(points: Buf[Vec2]) -> real
+    var sum = 0.0
+
+    for i in 0..<points.len() do sum += points[i].cross(points[(i + 1) % points.len()])
+
+    sum * 0.5
+
+private box_is(text: string, low: Vec2, high: Vec2)
+    val box = read_profile(text).unwrap().bounds()
+
+    assert(near_point(box.min, low), s"${text}: least ${box.min}")
+    assert(near_point(box.max, high), s"${text}: greatest ${box.max}")
+
+@test
+lines_read_absolute_and_relative()
+    val square = "M 10 20 L 30 20 L 30 40 L 10 40 Z"
+
+    assert_eq(canonical(square), square, "already canonical")
+    same("m 10 20 l 20 0 l 0 20 l -20 0 z", square)
+    same("M 10 20 H 30 V 40 H 10 Z", square)
+    same("m 10 20 h 20 v 20 h -20 z", square)
+    same("M 10 20 L 30 20 L 30 40 L 10 40 L 10 20 Z", square)
+end lines_read_absolute_and_relative
+
+@test
+curves_read_absolute_and_relative()
+    val hill = "M 10 0 C 10 5 20 5 20 0 Z"
+
+    assert_eq(canonical(hill), hill, "already canonical")
+    same("m 10 0 c 0 5 10 5 10 0 z", hill)
+    same("M 10 0 Q 16 9 22 0 Z", "M 10 0 C 14 6 18 6 22 0 Z")
+    same("m 10 0 q 6 9 12 0 z", "M 10 0 C 14 6 18 6 22 0 Z")
+end curves_read_absolute_and_relative
+
+@test
+arcs_read_absolute_and_relative()
+    val bowl = "M 10 0 A 10 10 0 0 1 0 10 Z"
+
+    assert_eq(canonical(bowl), bowl, "already canonical")
+    same("m 10 0 a 10 10 0 0 1 -10 10 z", bowl)
+    same("M 10 0 A -10 10 45 0 1 0 10 Z", bowl)
+
+@test
+a_smooth_curve_reflects_the_control_point_before_it()
+    val wave = "M 0 0 C 0 5 4 6 5 0 C 6 -6 10 -5 10 0 Z"
+
+    same("M 0 0 C 0 5 4 6 5 0 S 10 -5 10 0 Z", wave)
+    same("m 0 0 c 0 5 4 6 5 0 s 5 -5 5 0 z", wave)
+    same("M 0 0 C 0 5 4 6 5 0 S 10 -5 10 0 S 14 7 15 0 Z",
+         "M 0 0 C 0 5 4 6 5 0 C 6 -6 10 -5 10 0 C 10 5 14 7 15 0 Z")
+
+    // After anything but a cubic curve there is nothing to reflect, and the control point is where the pen is.
+    same("M 0 0 S 5 5 9 0 Z", "M 0 0 C 0 0 5 5 9 0 Z")
+    same("M 0 0 Q 3 3 6 0 S 9 9 12 0 Z", "M 0 0 Q 3 3 6 0 C 6 0 9 9 12 0 Z")
+    same("M 0 0 C 0 5 4 6 5 0 Z S 5 5 9 0 Z", "M 0 0 C 0 5 4 6 5 0 Z M 0 0 C 0 0 5 5 9 0 Z")
+end a_smooth_curve_reflects_the_control_point_before_it
+
+@test
+a_smooth_quadratic_curve_reflects_the_control_point_before_it()
+    val wave = "M 0 0 Q 3 6 6 0 Q 9 -6 12 0 Q 15 6 18 0 Z"
+
+    same("M 0 0 Q 3 6 6 0 T 12 0 T 18 0 Z", wave)
+    same("m 0 0 q 3 6 6 0 t 6 0 6 0 z", wave)
+    same("M 0 0 C 0 5 4 6 6 0 T 12 6 Z", "M 0 0 C 0 5 4 6 6 0 Q 6 0 12 6 Z")
+
+@test
+numbers_are_written_as_svg_allows()
+    val square = "M 1 -2 L 0.5 0.5 L -3 0.25 Z"
+
+    same("M1-2L.5.5-.3.25Z", "M 1 -2 L 0.5 0.5 L -0.3 0.25 Z")
+    same("M1,-2,.5,.5,-3,.25z", square)
+    same("\t M 1 , -2\n.5\r.5 , -3 .25 z ", square)
+    same("M+1-2 5e-1 5.E-1-30e-1+2.5E-1Z", square)
+    same("M 0 0 10 0 10 10 Z", "M 0 0 L 10 0 L 10 10 Z")
+    same("m 5 5 10 0 0 10 z", "M 5 5 L 15 5 L 15 15 Z")
+    same("M10 0A10 10 0 010 10Z", "M 10 0 A 10 10 0 0 1 0 10 Z")
+    same("M10 0a10 10 0 01-10 10 10 10 0 01-10-10z", "M 10 0 A 10 10 0 0 1 0 10 A 10 10 0 0 1 -10 0 Z")
+    same("M 0 0 H 5 10 V 5 10 Z", "M 0 0 L 5 0 L 10 0 L 10 5 L 10 10 Z")
+end numbers_are_written_as_svg_allows
+
+@test
+negative_zero_is_zero()
+    assert_eq(canonical("M -0 -0.0 L 10 -0 L 10 10 Z"), "M 0 0 L 10 0 L 10 10 Z")
+
+@test
+an_edge_that_goes_nowhere_is_dropped()
+    val corner = "M 0 0 L 10 0 L 10 10 Z"
+
+    same("M 0 0 L 0 0 L 10 0 H 10 L 10 10 Z", corner)
+    same("M 0 0 L 10 0 A 5 5 0 1 1 10 0 L 10 10 Z", corner)
+    same("M 0 0 L 10 0 C 10 0 10 0 10 0 L 10 10 Z", corner)
+
+    // A curve that comes back to where it began is a loop of its own.
+    assert_eq(canonical("M 0 0 C 10 10 -10 10 0 0 Z"), "M 0 0 C 10 10 -10 10 0 0 Z")
+end an_edge_that_goes_nowhere_is_dropped
+
+@test
+an_arc_too_small_grows_and_one_of_no_radius_is_a_line()
+    assert_eq(canonical("M 0 0 A 1 1 0 0 1 10 0 Z"), "M 0 0 A 5 5 0 0 1 10 0 Z")
+    same("M 0 0 A 0 5 0 0 1 10 0 L 10 10 Z", "M 0 0 L 10 0 L 10 10 Z")
+    same("M 0 0 A 5 0 0 0 1 10 0 L 10 10 Z", "M 0 0 L 10 0 L 10 10 Z")
+
+@test
+a_loop_after_z_goes_on_from_the_last_start()
+    same("M 5 5 h 10 v 10 z l -10 0 l 0 -10 z", "M 5 5 L 15 5 L 15 15 Z M 5 5 L -5 5 L -5 -5 Z")
+    same("M 5 5 h 10 v 10 z m 20 0 h 10 v 10 z", "M 5 5 L 15 5 L 15 15 Z M 25 5 L 35 5 L 35 15 Z")
+
+@test
+a_problem_is_named_with_its_place()
+    refused("", "at 1: an outline needs at least one loop")
+    refused("L 1 2", "at 1: an outline starts with M")
+    refused("  0 0", "at 3: an outline starts with M")
+    refused("M 0", "at 4: a move needs 2 numbers")
+    refused("M , 0 0", "at 3: a move needs 2 numbers")
+    refused("M 0 0 L 10 Z", "at 12: a line needs 2 numbers")
+    refused("M 0 0 L - 1", "at 9: a line needs 2 numbers")
+    refused("M 0 0 H Z", "at 9: a horizontal line needs 1 number")
+    refused("M 0 0 V", "at 8: a vertical line needs 1 number")
+    refused("M 0 0 C 1 2 3 4 5 Z", "at 19: a curve needs 6 numbers")
+    refused("M 0 0 S 1 2 3 Z", "at 15: a smooth curve needs 4 numbers")
+    refused("M 0 0 Q 1 2 3 Z", "at 15: a quadratic curve needs 4 numbers")
+    refused("M 0 0 T 1 Z", "at 11: a smooth quadratic curve needs 2 numbers")
+    refused("M 0 0 A 5 5 0 0 1 10 Z", "at 22: an arc needs 7 numbers")
+    refused("M 0 0 A 5 5 0 Z", "at 15: an arc needs 7 numbers")
+    refused("M 0 0 A 5 5 0 2 1 10 0 Z", "at 15: an arc's large and sweep flags are each 0 or 1")
+    refused("M 0 0 A 5 5 0 0 -1 10 0 Z", "at 17: an arc's large and sweep flags are each 0 or 1")
+    refused("M 0 0 A 5 6 0 0 1 10 0 Z", "at 9: an arc must be circular, its two radii the same")
+    refused("M 0 0 L 10 0, Z", "at 15: a number should follow the comma")
+    refused("M 0 0 L 10 0 X", "at 14: a command letter should be here: M L H V C S Q T A or Z")
+    refused("M 0 0 L 10 0 é", "at 14: a command letter should be here: M L H V C S Q T A or Z")
+    refused("M 0 0 L 10 0 L 10 10 Z 5", "at 24: a command letter should be here: M L H V C S Q T A or Z")
+end a_problem_is_named_with_its_place
+
+@test
+every_loop_must_be_closed()
+    refused("M 0 0 L 10 0 L 10 10", "at 21: a loop must end with Z")
+    refused("M 0 0 L 10 0 L 10 10 L 0 0", "at 27: a loop must end with Z")
+    refused("M 0 0 L 9 0 L 9 9 M 1 1", "at 19: a loop must end with Z before the next one starts")
+    refused("M 0 0 L 9 0 L 9 9 Z Z", "at 21: there is no loop here to close")
+
+@test
+a_number_past_the_limit_is_refused()
+    val far = "a point may be at most 10000 mm from the origin along x or y"
+
+    refused("M 0 0 L 1e999 0 Z", "at 9: this number is too large")
+    refused("M 0 0 L 1 -1e999 Z", "at 11: this number is too large")
+    refused("M 0 0 L 10000.1 0 Z", s"at 9: ${far}")
+    refused("M 0 0 l 0 9000 0 9000 Z", s"at 16: ${far}")
+    refused("M 0 0 C 1 1 20000 1 5 0 Z", s"at 9: ${far}")
+    refused("M 0 0 A 10001 10001 0 0 1 10 0 Z", "at 9: an arc's radius may be at most 10000 mm")
+    refused("M -9000 -9000 A 1 1 0 0 1 9000 9000 Z", "at 17: an arc's radius may be at most 10000 mm")
+    refused("M 0 0 L nan 0 Z", "at 9: a line needs 2 numbers")
+    assert(read_profile("M -10000 -10000 H 10000 V 10000 Z").is_ok(), "the limit itself")
+end a_number_past_the_limit_is_refused
+
+@test
+a_loop_that_encloses_nothing_is_refused()
+    val nothing = "at 1: this loop encloses no area"
+
+    refused("M 0 0 Z", nothing)
+    refused("M 0 0 L 10 0 Z", nothing)
+    refused("M 0 0 L 10 0 L 5 0 Z", nothing)
+    refused("M 0 0 L 10 7 L 20 14 Z", nothing)
+    refused("M 0 0 L 10 0 L 10 10 L 10 0 Z", nothing)
+    refused("M 0 0 C 0 5 5 5 9 0 C 5 5 0 5 0 0 Z", nothing)
+
+    // Twice round is outside again by the even-odd rule.
+    refused("M 0 0 H 9 V 9 L 0 0 H 9 V 9 Z", nothing)
+    refused("M 0 0 H 9 V 9 Z M 1 1 H 3 Z", "at 17: this loop encloses no area")
+
+    // A crossed loop whose halves wind opposite ways encloses both of them.
+    assert(read_profile("M 0 0 L 10 10 L 10 0 L 0 10 Z").is_ok(), "a bow tie")
+end a_loop_that_encloses_nothing_is_refused
+
+// A comb of `n` edges and the line that closes it.
+private comb(n: int) -> string
+    var b = str_builder()
+
+    b.push("M 0 0")
+
+    for i in 1..n do b.push(s" L ${real(i) * 0.5} ${1 + i % 2}")
+
+    b.push(" Z")
+    b.finish()
+
+@test
+the_edges_are_counted()
+    assert_eq(read_profile(comb(9999)).unwrap().loops[0].edges.len(), MAX_EDGES, "as many as there may be")
+
+    read_profile(comb(10000)) match
+        Ok(_) -> assert(false, "one too many")
+        Err(e) -> assert(e.ends_with(": an outline may have at most 10000 edges"), e)
+
+@test
+writing_and_reading_again_changes_nothing()
+    for text in ["M 0.30000000000000004 1e-7 L 1234.56789 0.1 L 3.3333333333333335 9999.999999999998 Z",
+                 "M 1e-300 0 L 10 5e-324 L 10 10 Z",
+                 "M 0.1 0.2 A 0.7 0.7 0 1 0 1.1 0.3 A 0.1 0.1 0 0 1 3.7 0.9 Z",
+                 "M 0.1 0.2 Q 0.7 0.9 1.3 0.1 T 5.1 0.3 S 1.7 9.9 0.3 4.4 Z",
+                 "M 0 0 H 30 V 30 H 0 Z M 10 10 H 20 V 20 H 10 Z",
+                 "M 5 5 A 9 9 0 1 1 5.000000001 5 Z"]
+        val once = read_profile(text).unwrap()
+        val again = read_profile(once.text()).unwrap()
+
+        assert(again == once, s"equal: ${text}")
+        assert_eq(again.text(), once.text(), "the same text")
+end writing_and_reading_again_changes_nothing
+
+// Every character of a text that uses everything, replaced in turn by ones that mean something else: each reads or is
+// refused, and what reads comes back the same.
+@test
+a_damaged_text_reads_or_is_refused()
+    val whole = "M1-2C0 5,4 6 5 0S9-5 9 0Q12 6 14 0T19 1A5 5 0 0129 1a.5.5 0 10 1e0-1H3V-9l-1 2z"
+
+    assert(read_profile(whole).is_ok(), "undamaged")
+
+    for i in 0..<whole.len
+        for c in ["", "0", "9", "-", ".", "e", ",", " ", "M", "z", "a", "T", "~"]
+            read_profile(whole[0..<i] + c + whole[i + 1..<whole.len]) match
+                Ok(p) ->
+                    assert(read_profile(p.text()).unwrap() == p, p.text())
+                    assert(p.polygons(3).len() == p.loops.len(), "a polygon for each loop")
+                Err(e) -> assert(e.starts_with("at "), e)
+end a_damaged_text_reads_or_is_refused
+
+@test
+a_slice_of_a_longer_text_ends_where_it_ends()
+    val long = "xx M 0 0 L 10 0 L 10 105 Z"
+
+    refused(long[3..<23], "at 21: a loop must end with Z")
+    assert_eq(canonical(long[3..<23] + " Z"), "M 0 0 L 10 0 L 10 10 Z", "the 5 after it is not read")
+    refused(long[3..<8], "at 6: a loop must end with Z")
+
+// The four arcs of radius 10 from (10, 0) to (0, 10): two circles, one about the origin and one about (10, 10).
+@test
+the_flags_pick_one_of_four_arcs()
+    val r = 10.0
+    val d = r * 0.5.sqrt()
+    val cases = [("0 1", Vec2(d, d), Vec2(0.0, 0.0), Vec2(r, r)),
+                 ("0 0", Vec2(r - d, r - d), Vec2(0.0, 0.0), Vec2(r, r)),
+                 ("1 1", Vec2(r + d, r + d), Vec2(0.0, 0.0), Vec2(20.0, 20.0)),
+                 ("1 0", Vec2(-d, -d), Vec2(-r, -r), Vec2(r, r))]
+
+    for (flags, middle, low, high) in cases
+        val text = s"M 10 0 A 10 10 0 ${flags} 0 10 Z"
+        val points = read_profile(text).unwrap().polygons(64)[0]
+        val pieces = points.len() - 1
+
+        assert_eq(pieces, if flags[0..<1] == "1" then 48 else 16, s"${flags}: its share of 64")
+        assert(near_point(points[pieces / 2], middle), s"${flags}: half way is ${points[pieces / 2]}")
+        assert_eq(points[pieces], Vec2(0.0, 10.0), "ends exactly at its end")
+        box_is(text, low, high)
+end the_flags_pick_one_of_four_arcs
+
+@test
+a_circle_is_flattened_onto_itself()
+    val c = circle(Vec2(3.0, -4.0), 10.0).unwrap()
+    val points = c.polygons()[0]
+
+    assert_eq(points.len(), 64, "the default")
+    assert_eq(c.text(), "M 13 -4 A 10 10 0 0 1 -7 -4 A 10 10 0 0 1 13 -4 Z")
+
+    for p in points.view() do assert(near((p - Vec2(3.0, -4.0)).length(), 10.0), s"${p} is on it")
+
+    val exact = real.pi() * 100.0
+    var off = exact
+
+    for sides in [8, 32, 128, 512]
+        val now = exact - area(c.polygons(sides)[0])
+
+        assert(now > 0.0 && now < off * 0.1 || sides == 8, s"${sides} sides are off by ${now}")
+        off = now
+
+    assert(off < 0.01, s"${off} off at the most sides")
+    assert_eq(c.polygons(100000)[0].len(), 512, "held to the most")
+    assert_eq(c.polygons(-1)[0].len(), 4, "held to the fewest, each half turn rounded up")
+end a_circle_is_flattened_onto_itself
+
+@test
+a_curve_is_divided_as_an_arc_that_turns_as_far()
+    // The usual cubic for a quarter of a circle.
+    val quarter = read_profile("M 10 0 C 10 5.522847498 5.522847498 10 0 10 L 0 0 Z").unwrap()
+
+    for (sides, pieces) in [(64, 16), (32, 8), (512, 128)]
+        val points = quarter.polygons(sides)[0]
+
+        assert_eq(points.len(), usize(pieces + 2), s"${sides} sides")
+
+        for i in 0..pieces do assert(near(points[i].length(), 10.0, 0.003), s"${points[i]} is on the circle")
+
+    assert(near_point(quarter.polygons(64)[0][8], Vec2(50.0.sqrt(), 50.0.sqrt()), 0.000001), "half way")
+
+    val straight = read_profile("M 0 0 C 1 0 2 0 9 0 L 9 9 Z").unwrap()
+
+    assert_eq(straight.polygons(512)[0].len(), 3, "one that does not turn is one piece")
+end a_curve_is_divided_as_an_arc_that_turns_as_far
+
+@test
+a_coarse_loop_keeps_some_of_itself()
+    for text in ["M 0 0 A 6 6 0 0 1 10 0 A 6 6 0 0 1 0 0 Z", "M 0 0 C 10 10 -10 10 0 0 Z",
+                 "M 0 0 C 10 9 20 -9 30 0 Z", "M 0 0 A 10000 10000 0 0 1 10 0 Z"]
+        val points = read_profile(text).unwrap().polygons(3)[0]
+
+        assert(points.len() >= 3, text)
+
+        for i in 0..<points.len() do assert_ne(points[i], points[(i + 1) % points.len()], text)
+
+@test
+the_box_reaches_the_extremes()
+    box_is("M 10 0 A 10 10 0 0 1 -6 8 Z", Vec2(-6.0, 0.0), Vec2(10.0, 10.0))
+    box_is("M -6 8 A 10 10 0 0 0 10 0 Z", Vec2(-6.0, 0.0), Vec2(10.0, 10.0))
+    box_is("M 0 0 C 0 10 10 10 10 0 Z", Vec2(0.0, 0.0), Vec2(10.0, 7.5))
+    box_is("M 0 0 C 10 0 10 10 0 10 Z", Vec2(0.0, 0.0), Vec2(7.5, 10.0))
+
+    val swing = 1.5 * 3.0.sqrt()
+
+    box_is("M 0 0 C 10 9 20 -9 30 0 Z", Vec2(0.0, -swing), Vec2(30.0, swing))
+    assert_eq(circle(Vec2(3.0, -4.0), 10.0).unwrap().bounds(), Extent(Vec2(-7.0, -14.0), Vec2(13.0, 6.0)), "a circle")
+    assert_eq(read_profile("M 1 2 H 9 V 5 Z M 20 -3 h 1 v 1 z").unwrap().bounds().size(), Vec2(20.0, 8.0), "every loop")
+end the_box_reaches_the_extremes
+
+@test
+a_loop_inside_another_is_kept()
+    val text = "M 0 0 L 30 0 L 30 30 L 0 30 Z M 20 15 A 5 5 0 0 1 10 15 A 5 5 0 0 1 20 15 Z"
+    val p = read_profile(text).unwrap()
+
+    assert_eq(p.loops.len(), 2, "both")
+    assert_eq(p.text(), text, "in their order")
+    assert_eq(p.polygons()[0].len(), 4, "the outside")
+    assert_eq(p.polygons()[1].len(), 64, "the opening")
+end a_loop_inside_another_is_kept
+
+@test
+profiles_compare_by_value()
+    assert(circle(Vec2(0.0, 0.0), 5.0).unwrap() == circle(Vec2(0.0, 0.0), 5.0).unwrap(), "made apart, equal")
+    assert(circle(Vec2(0.0, 0.0), 5.0).unwrap() != circle(Vec2(0.0, 0.0), 6.0).unwrap(), "another radius")
+
+@test
+the_makers_make_what_they_say()
+    val r = rectangle(Vec2(5.0, 5.0), 20.0, 10.0).unwrap()
+
+    assert_eq(r.text(), "M -5 0 L 15 0 L 15 10 L -5 10 Z")
+    assert_eq(area(r.polygons()[0]), 200.0, "its area")
+
+    val hexagon = regular_polygon(Vec2(0.0, 0.0), 10.0, 6).unwrap().polygons()[0]
+
+    assert_eq(hexagon.len(), 6, "six corners")
+    assert_eq(hexagon[0], Vec2(10.0, 0.0), "the first to the right")
+    assert(near(area(hexagon), 150.0 * 3.0.sqrt()), "its area")
+
+    val open = [Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 3.0)]
+    val shut = [Vec2(0.0, 0.0), Vec2(4.0, 0.0), Vec2(4.0, 3.0), Vec2(0.0, 0.0)]
+
+    assert_eq(polyline(open).unwrap().text(), "M 0 0 L 4 0 L 4 3 Z")
+    assert(polyline(open).unwrap() == polyline(shut).unwrap(), "the first point again or not")
+end the_makers_make_what_they_say
+
+@test
+the_makers_refuse_what_is_no_outline()
+    val o = Vec2(0.0, 0.0)
+
+    assert_eq(rectangle(o, 0.0, 5.0).unwrap_err(), "a rectangle needs a width and a height above 0")
+    assert_eq(rectangle(o, 5.0, real.nan).unwrap_err(), "a rectangle needs a width and a height above 0")
+    assert_eq(circle(o, -1.0).unwrap_err(), "a circle needs a radius above 0")
+    assert_eq(circle(o, real.infinity).unwrap_err(), "a point may be at most 10000 mm from the origin along x or y")
+    assert_eq(regular_polygon(o, 5.0, 2).unwrap_err(), "a polygon needs 3 to 512 sides")
+    assert_eq(polyline([]).unwrap_err(), "an outline needs at least one loop")
+    assert_eq(polyline([o, Vec2(1.0, 1.0)]).unwrap_err(), "this loop encloses no area")
+end the_makers_refuse_what_is_no_outline

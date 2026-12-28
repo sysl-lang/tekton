@@ -85,6 +85,30 @@ File dialogs are SDL's. What an answer means is a pure function (`open_answer`, 
 is up nothing behind it takes input, because what it answers was asked about this document. The dialogs and the
 question are given the window `syslui-sdl` opened (`window()`), so they belong to it.
 
+## Sketched shapes
+
+What is decided. The outline exists, as `sh.sysl.tekton.profile`; the shapes made from it, their place in a file and
+the way to draw one do not yet.
+
+**An outline is one or more closed loops in millimetres, x right and y up**, made of straight lines, circular arcs and
+cubic curves. A loop inside another is an opening (the even-odd rule), so which way a loop winds does not matter. It
+is a value: it cannot be changed, only replaced, and two are equal when they hold the same numbers.
+
+**Its text is a subset of an SVG path**, because every drawing tool and every AI knows that. Every path command reads,
+absolute or relative, and three things differ: y is up, so an arc's sweep flag 1 is counter-clockwise as seen; arcs are
+circular only; and every loop ends with `Z`. It is written one way only, as absolute `M L C A Z` with the shortest
+numbers that read back the same, so an outline comes back bit for bit. A bad text is refused with the position and the
+problem. An outline reaches at most 10 000 mm from the origin and has at most 10 000 edges.
+
+**A sketched shape is made from an outline in one of two ways**:
+
+- **Extrude**: a height, and how big the top is compared to the bottom: 1 is straight, 0 is a point.
+- **Revolve**: turned about the outline's y axis by an angle. x is the radius, so an outline reaching left of the axis
+  is refused.
+
+Its size is the outline's real millimetres, not the palette's 20 mm box, and the shape keeps its outline, so it can be
+edited again.
+
 ## A file changed by another program
 
 The window looks at its document's file once a second (`look_at_file`), and takes what another program wrote there: a

@@ -1,0 +1,758 @@
+module sh.sysl.tekton.profile
+
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf, Frozen, byte_sink}
+import sysl.math.{max, min}
+import sysl.slices.sort_by
+import sysl.text.{StrBuilder, from_utf8, parse_real, str_builder}
+
+// The closed outline a sketched shape is made from.
+//
+// A profile is one or more closed loops in millimetres, x to the right and **y up**. What is inside is decided by the
+// even-odd rule, so a loop within another is an opening, and which way a loop winds does not matter.
+//
+// Its text is a subset of the SVG path language:
+//
+//     M 0 0 L 20 0 L 20 10 A 10 10 0 0 1 10 20 L 0 20 Z
+//
+// Every path command reads, absolute and relative, with SVG's own rules for numbers, repeats, reflected control
+// points and arcs too small for their ends. What differs from SVG:
+//
+// - **y is up**, so an arc's sweep flag 1, an increasing angle, is counter-clockwise as seen. The numbers mean what
+//   SVG's formulas say; only the picture is the other way up.
+// - An arc is circular: its two radii are the same.
+// - Every loop ends with Z.
+//
+// It is written in one form only: absolute M, L, C, A and Z, the line that Z draws left out, and each number as the
+// shortest text that reads back as the same value. So a profile read from its own text is equal to it, bit for bit.
+//
+// **`read_profile` and the makers here are what build a `Profile`**, and one they built holds this: every number is
+// finite, no zero is negative, no coordinate or radius is past `MAX_REACH`, every loop ends exactly where
+// it started and encloses an area, no edge is of no length, and an arc's radius reaches both of its ends.
+
+// How far from the origin an outline's points may be along either axis, and the largest radius, in millimetres.
+const MAX_REACH: real = 10000.0
+
+// The most edges a profile may have, all its loops together, counting the lines that close them.
+const MAX_EDGES: usize = 10000
+
+// How many sides a full turn is flattened to: when nothing says, and the fewest and most. They are a round shape's own.
+const DEFAULT_SEGMENTS: int = 64
+private const FEWEST_SEGMENTS: int = 3
+private const MOST_SEGMENTS: int = 512
+
+// The least area a loop may enclose, in square millimetres: a thousandth of a millimetre squared, which is above the
+// rounding of a path that goes out and comes back along itself.
+private const MIN_AREA: real = 0.000001
+
+// The ends of an arc nearer than this, in millimetres, do not say which way its circle lies, so it is a line.
+private const MIN_CHORD: real = 0.000000000001
+
+// One edge of a loop, from where the edge before it ended.
+enum Edge derives Eq
+    Line(to: Vec2)
+
+    // Part of a circle. Of the four arcs of one radius between two points, `large` picks a longer one, and `ccw` one
+    // that turns counter-clockwise from its start to its end.
+    Arc(to: Vec2, radius: real, large: bool, ccw: bool)
+
+    // A cubic Bezier curve and its two control points.
+    Curve(c1: Vec2, c2: Vec2, to: Vec2)
+
+    end_point(self) -> Vec2 =
+        self match
+            Line(to) -> to
+            Arc(to, _, _, _) -> to
+            Curve(_, _, to) -> to
+end Edge
+
+// A closed run of edges. The last one ends at `start`.
+struct Loop derives Eq
+    start: Vec2
+    edges: &Frozen[Edge]
+
+// The least and the greatest corner of an outline's box.
+struct Extent derives Eq
+    min: Vec2
+    max: Vec2
+
+    size(self) -> Vec2 = self.max - self.min
+
+    private[profile] with_point(self, p: Vec2) -> Extent =
+        Extent(Vec2(self.min.x.min(p.x), self.min.y.min(p.y)), Vec2(self.max.x.max(p.x), self.max.y.max(p.y)))
+
+struct Profile derives Eq
+    loops: &Frozen[Loop]
+
+    // The one text this profile is written as.
+    text(self) -> string
+        var b = str_builder()
+
+        for loop_ in self.loops.view() do write_loop(b, loop_)
+
+        b.finish()
+
+    // Each loop as the corners of a polygon, a full turn taking `segments` sides, held to 3 to 512.
+    //
+    // An arc takes its share of the turn, rounded up, its points on its circle. A curve takes as many pieces as an arc
+    // that turns as far as its control points do, at equal steps of its parameter, which puts the points closest
+    // together where the curve is slowest, and that is where it bends most. Its control points never turn more than
+    // once round, so it has at most `segments` pieces. Each edge ends exactly at its own end point.
+    //
+    // No corner is the same as the next, nor the last the same as the first. A loop so coarse that nothing would be
+    // left of it has its arcs and curves in three pieces at least.
+    polygons(self, segments: int = DEFAULT_SEGMENTS) -> Buf[Buf[Vec2]]
+        val sides = max(FEWEST_SEGMENTS, min(MOST_SEGMENTS, segments))
+        var out: Buf[Buf[Vec2]] = buf()
+
+        for loop_ in self.loops.view()
+            val points = flattened(loop_, sides, 1)
+
+            out.push(if encloses_area(points) then points else flattened(loop_, sides, 3))
+
+        out
+    end polygons
+
+    // The box of the true outline: arcs and curves reach their own extremes, whether an edge ends there or not.
+    bounds(self) -> Extent
+        val first = self.loops[0].start
+        var box = Extent(first, first)
+
+        for loop_ in self.loops.view()
+            var from = loop_.start
+
+            for edge in loop_.edges.view()
+                box = widened(box, from, edge)
+                from = edge.end_point()
+
+        box
+    end bounds
+end Profile
+
+// ---- arcs and curves
+
+// An arc as an angle turned about a centre: counter-clockwise from `from` where `turn` is above zero.
+private struct Turn
+    center: Vec2
+    radius: real
+    from: real
+    turn: real
+
+    at(self, t: real) -> Vec2
+        val angle = self.from + self.turn * t
+
+        self.center + Vec2(angle.cos(), angle.sin()) * self.radius
+
+    // Whether the arc passes an angle strictly between its ends. An end that is an extreme itself is already exact.
+    passes(self, angle: real) -> bool
+        val whole = 2.0 * real.pi()
+        val ahead = if self.turn > 0.0 then angle - self.from else self.from - angle
+        val offset = ahead - (ahead / whole).floor() * whole
+
+        offset > 0.000000001 && offset < self.turn.abs() - 0.000000001
+end Turn
+
+// The centre is on the perpendicular through the middle of the chord: to the left of the way from start to end for a
+// short counter-clockwise arc or a long clockwise one, to the right for the other two.
+private turn_of(from: Vec2, to: Vec2, radius: real, large: bool, ccw: bool) -> Turn
+    val chord = to - from
+    val length = chord.length()
+    val half = length * 0.5
+    val away = ((radius - half) * (radius + half)).max(0.0).sqrt()
+    val left = Vec2(-chord.y / length, chord.x / length)
+    val center = from + chord * 0.5 + left * (if ccw != large then away else -away)
+    val short = 2.0 * half.atan2(away)
+    val angle = if large then 2.0 * real.pi() - short else short
+    val out = from - center
+
+    Turn(center, radius, out.y.atan2(out.x), if ccw then angle else -angle)
+end turn_of
+
+private curve_at(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2, t: real) -> Vec2
+    val u = 1.0 - t
+
+    from * (u * u * u) + c1 * (3.0 * u * u * t) + c2 * (3.0 * u * t * t) + to * (t * t * t)
+
+// How far the way through a curve's control points turns, left and right both counted: at least as far as the curve
+// itself does, and at most one whole turn. A leg of no length has no direction and is passed over.
+private curve_turn(from: Vec2, c1: Vec2, c2: Vec2, to: Vec2) -> real
+    var before: Option[Vec2] = None
+    var sum = 0.0
+
+    for leg in [c1 - from, c2 - c1, to - c2]
+        if leg.x == 0.0 && leg.y == 0.0 then continue
+
+        before match
+            Some(b) -> sum += b.cross(leg).atan2(b.dot(leg)).abs()
+            None -> ()
+
+        before = Some(leg)
+
+    sum
+end curve_turn
+
+// A share of a full turn's sides, rounded up. The hair taken off keeps a quarter of 64 at 16 whatever the last bit of
+// the angle is.
+private pieces_of(turn: real, sides: int, least: int) -> int =
+    max(least, min(sides, int((real(sides) * turn.abs() / (2.0 * real.pi()) - 0.000001).ceil())))
+
+private flattened(loop_: Loop, sides: int, least: int) -> Buf[Vec2]
+    var out: Buf[Vec2] = buf()
+    var from = loop_.start
+
+    out.push(from)
+
+    for edge in loop_.edges.view()
+        edge match
+            Line(_) -> ()
+            Arc(to, radius, large, ccw) ->
+                val arc = turn_of(from, to, radius, large, ccw)
+                val n = pieces_of(arc.turn, sides, least)
+
+                for i in 1..<n do push_new(&out, arc.at(real(i) / real(n)))
+            Curve(c1, c2, to) ->
+                val n = pieces_of(curve_turn(from, c1, c2, to), sides, least)
+
+                for i in 1..<n do push_new(&out, curve_at(from, c1, c2, to, real(i) / real(n)))
+
+        from = edge.end_point()
+        push_new(&out, from)
+    end for
+
+    while out.len() > 1 && out[out.len() - 1] == out[0] do out.pop()
+
+    out
+end flattened
+
+private push_new(out: *Buf[Vec2], p: Vec2)
+    if out[out.len() - 1] != p then out.push(p)
+
+// Whether a polygon encloses anything by the even-odd rule.
+//
+// Its corners cut the plane into level bands, and a line across a band meets the edges at the ends of what is inside.
+// The tallest bands are asked first and the first that holds enough settles it, so a real outline is answered by one
+// or two; at most 64 are asked, so a path that only retraces itself costs little more.
+private encloses_area(points: Buf[Vec2]) -> bool
+    if points.len() < 3 then return false
+
+    var ys: Buf[real] = buf()
+
+    for p in points.view() do ys.push(p.y)
+
+    sort_by(ys.view_mut(), (a, b) -> a < b)
+
+    var bands: Buf[(real, real)] = buf()
+
+    for i in 1..<ys.len()
+        if ys[i] > ys[i - 1] then bands.push((ys[i] - ys[i - 1], ys[i - 1]))
+
+    sort_by(bands.view_mut(), (a, b) -> a.0 > b.0)
+
+    var area = 0.0
+
+    for i in 0..<min(bands.len(), 64)
+        val band = bands[i]
+
+        // Off the middle, where the two halves of a symmetric crossing would meet.
+        area += width_inside(points, band.1 + band.0 * 0.382) * band.0
+
+        if area > MIN_AREA then return true
+
+    false
+end encloses_area
+
+// How much of the level line at `y` is inside a polygon.
+private width_inside(points: Buf[Vec2], y: real) -> real
+    var xs: Buf[real] = buf()
+
+    for i in 0..<points.len()
+        val a = points[i]
+        val b = points[if i + 1 == points.len() then 0 else i + 1]
+        val low = if a.y < b.y then a else b
+        val high = if a.y < b.y then b else a
+
+        if low.y <= y && y < high.y then xs.push(low.x + (high.x - low.x) * ((y - low.y) / (high.y - low.y)))
+
+    sort_by(xs.view_mut(), (a, b) -> a < b)
+
+    var sum = 0.0
+    var i: usize = 0
+
+    while i + 1 < xs.len()
+        sum += xs[i + 1] - xs[i]
+        i += 2
+
+    sum
+end width_inside
+
+private widened(box: Extent, from: Vec2, edge: Edge) -> Extent
+    var out = box.with_point(edge.end_point())
+
+    edge match
+        Line(_) -> ()
+        Arc(to, radius, large, ccw) ->
+            val arc = turn_of(from, to, radius, large, ccw)
+            val c = arc.center
+
+            if arc.passes(0.0) then out = out.with_point(Vec2(c.x + radius, from.y))
+            if arc.passes(real.pi() * 0.5) then out = out.with_point(Vec2(from.x, c.y + radius))
+            if arc.passes(real.pi()) then out = out.with_point(Vec2(c.x - radius, from.y))
+            if arc.passes(real.pi() * 1.5) then out = out.with_point(Vec2(from.x, c.y - radius))
+        Curve(c1, c2, to) ->
+            for t in still_at(from.x, c1.x, c2.x, to.x)
+                if t > 0.0 && t < 1.0 then out = out.with_point(Vec2(curve_at(from, c1, c2, to, t).x, from.y))
+
+            for t in still_at(from.y, c1.y, c2.y, to.y)
+                if t > 0.0 && t < 1.0 then out = out.with_point(Vec2(from.x, curve_at(from, c1, c2, to, t).y))
+
+    out
+end widened
+
+// Where one coordinate of a curve stops growing or shrinking: the two roots of its derivative. One that does not exist
+// is not a number, or is infinite, so it is between no two others.
+private still_at(p0: real, p1: real, p2: real, p3: real) -> [2]real
+    val c = p1 - p0
+    val b = p2 - p1 - c
+    val a = p3 - p2 - (p2 - p1) - b
+    val q = -(b + (b * b - a * c).sqrt().copysign(b))
+
+    [q / a, c / q]
+
+// ---- building
+
+// What draws a profile, holding it to everything a `Profile` promises. A refusal is a plain sentence with no position.
+private struct Pen
+    loops: Buf[Loop]
+    edges: Buf[Edge]
+    start: Vec2
+    at: Vec2
+
+    // Whether a loop is begun and not yet closed.
+    open: bool
+    count: usize
+
+    move_to(*self, p: Vec2) -> Result[unit, string]
+        if self.open then return Err("a loop must end with Z before the next one starts")
+
+        self.start = checked(p)?
+        self.at = self.start
+        self.edges = buf()
+        self.open = true
+        Ok(())
+    end move_to
+
+    line_to(*self, p: Vec2) -> Result[unit, string]
+        val to = checked(p)?
+
+        if to == self.at then return Ok(())
+
+        self.add(Edge.Line(to))
+
+    // An arc of no radius is a line, one that ends where it starts is nothing, and a radius too small to reach is
+    // grown until it does.
+    arc_to(*self, p: Vec2, radius: real, large: bool, ccw: bool) -> Result[unit, string]
+        val to = checked(p)?
+        val chord = (to - self.at).length()
+
+        if to == self.at then return Ok(())
+        if radius == 0.0 || chord < MIN_CHORD then return self.line_to(to)
+
+        val reaching = radius.abs().max(chord * 0.5)
+
+        if !(reaching <= MAX_REACH) then return Err(s"an arc's radius may be at most ${MAX_REACH} mm")
+
+        self.add(Edge.Arc(to, reaching, large, ccw))
+    end arc_to
+
+    curve_to(*self, p1: Vec2, p2: Vec2, p: Vec2) -> Result[unit, string]
+        val c1 = checked(p1)?
+        val c2 = checked(p2)?
+        val to = checked(p)?
+
+        if c1 == self.at && c2 == self.at && to == self.at then return Ok(())
+
+        self.add(Edge.Curve(c1, c2, to))
+    end curve_to
+
+    private add(*self, edge: Edge) -> Result[unit, string]
+        if self.count == MAX_EDGES then return Err(s"an outline may have at most ${MAX_EDGES} edges")
+
+        self.count += 1
+        self.edges.push(edge)
+        self.at = edge.end_point()
+        Ok(())
+
+    // Closes the loop with a line where it has not come back to its start. The pen is left at that start.
+    close(*self) -> Result[unit, string]
+        self.line_to(self.start)?
+
+        val made = Loop(self.start, self.edges.freeze())
+
+        self.edges = buf()
+        self.open = false
+
+        if !encloses_area(flattened(made, 16, 3)) then return Err("this loop encloses no area")
+
+        self.loops.push(made)
+        Ok(())
+    end close
+
+    finish(*self) -> Result[&Profile, string]
+        if self.open then return Err("a loop must end with Z")
+        if self.loops.len() == 0 then return Err("an outline needs at least one loop")
+
+        val made: &Profile = Profile(self.loops.freeze())
+
+        Ok(made)
+    end finish
+end Pen
+
+private new_pen() -> Pen = Pen(buf(), buf(), Vec2(0.0, 0.0), Vec2(0.0, 0.0), false, 0)
+
+// A point within reach, its zeros not negative.
+private checked(p: Vec2) -> Result[Vec2, string]
+    if !(p.x.abs() <= MAX_REACH && p.y.abs() <= MAX_REACH) then
+        return Err(s"a point may be at most ${MAX_REACH} mm from the origin along x or y")
+
+    Ok(Vec2(if p.x == 0.0 then 0.0 else p.x, if p.y == 0.0 then 0.0 else p.y))
+
+// ---- makers
+
+rectangle(center: Vec2, width: real, height: real) -> Result[&Profile, string]
+    if !(width > 0.0 && height > 0.0) then return Err("a rectangle needs a width and a height above 0")
+
+    val x = width * 0.5
+    val y = height * 0.5
+
+    polyline([center + Vec2(-x, -y), center + Vec2(x, -y), center + Vec2(x, y), center + Vec2(-x, y)])
+end rectangle
+
+// A circle as two half turns, from its right to its left and back.
+circle(center: Vec2, radius: real) -> Result[&Profile, string]
+    if !(radius > 0.0) then return Err("a circle needs a radius above 0")
+
+    val right = center + Vec2(radius, 0.0)
+    var pen = new_pen()
+
+    pen.move_to(right)?
+    pen.arc_to(center - Vec2(radius, 0.0), radius, false, true)?
+    pen.arc_to(right, radius, false, true)?
+    pen.close()?
+    pen.finish()
+end circle
+
+// A polygon of equal sides, its corners `radius` from the centre and the first of them to the right of it.
+regular_polygon(center: Vec2, radius: real, sides: int) -> Result[&Profile, string]
+    if !(radius > 0.0) then return Err("a polygon needs a radius above 0")
+    if sides < FEWEST_SEGMENTS || sides > MOST_SEGMENTS then
+        return Err(s"a polygon needs ${FEWEST_SEGMENTS} to ${MOST_SEGMENTS} sides")
+
+    var points: Buf[Vec2] = buf()
+
+    for i in 0..<sides
+        val angle = 2.0 * real.pi() * real(i) / real(sides)
+
+        points.push(center + Vec2(angle.cos(), angle.sin()) * radius)
+
+    polyline(points.view())
+end regular_polygon
+
+// Straight lines through these points and back to the first, which may be said again at the end or not.
+polyline(points: []const Vec2) -> Result[&Profile, string]
+    if points.len == 0 then return Err("an outline needs at least one loop")
+
+    var pen = new_pen()
+
+    pen.move_to(points[0])?
+
+    for p in points[1..<points.len] do pen.line_to(p)?
+
+    pen.close()?
+    pen.finish()
+end polyline
+
+// ---- writing
+
+private write_loop(b: &StrBuilder, loop_: Loop)
+    if b.len > 0 then b.push(" ")
+
+    b.push("M")
+    write_point(b, loop_.start)
+
+    for i in 0..<loop_.edges.len()
+        loop_.edges[i] match
+            Line(to) ->
+                // The line that Z draws.
+                if i + 1 < loop_.edges.len()
+                    b.push(" L")
+                    write_point(b, to)
+            Arc(to, radius, large, ccw) ->
+                val r = number_text(radius)
+
+                b.push(s" A ${r} ${r} 0 ${if large then 1 else 0} ${if ccw then 1 else 0}")
+                write_point(b, to)
+            Curve(c1, c2, to) ->
+                b.push(" C")
+                write_point(b, c1)
+                write_point(b, c2)
+                write_point(b, to)
+
+    b.push(" Z")
+end write_loop
+
+private write_point(b: &StrBuilder, p: Vec2)
+    b.push(s" ${number_text(p.x)} ${number_text(p.y)}")
+
+// The shortest text that reads back as the same value.
+private number_text(x: real) -> string
+    var sink = byte_sink()
+
+    display_real_shortest(x, &sink, FormatSpec(0, -1, false))
+    from_utf8(sink.text()).unwrap()
+
+// ---- reading
+
+private struct Reader
+    text: []const u8
+    at: usize
+
+    // The numbers of the command being read, a flag among them 0 or 1.
+    args: [7]real
+
+    // The byte here, or 0 past the end.
+    here(self) -> u8 = if self.at < self.text.len then self.text[self.at] else 0
+
+    skip_space(*self)
+        while is_space(self.here()) do self.at += 1
+
+    // Passes what may stand between two numbers, and says whether a comma was in it.
+    skip_comma(*self) -> bool
+        self.skip_space()
+
+        if self.here() != u8(',') then return false
+
+        self.at += 1
+        self.skip_space()
+        true
+
+    starts_number(self) -> bool
+        val c = self.here()
+
+        is_digit(c) || c == u8('.') || c == u8('-') || c == u8('+')
+
+    private skip_digits(*self) -> usize
+        val from = self.at
+
+        while is_digit(self.here()) do self.at += 1
+
+        self.at - from
+
+    // The longest number here, or nothing, and then nothing is passed. A second point or sign starts the next number,
+    // and an `e` with no digits after it is not an exponent.
+    number(*self) -> Option[real]
+        val from = self.at
+
+        if self.here() == u8('-') || self.here() == u8('+') then self.at += 1
+
+        var digits = self.skip_digits()
+
+        if self.here() == u8('.')
+            self.at += 1
+            digits += self.skip_digits()
+
+        if digits == 0
+            self.at = from
+            return None
+
+        val whole = self.at
+
+        if self.here() == u8('e') || self.here() == u8('E')
+            self.at += 1
+
+            if self.here() == u8('-') || self.here() == u8('+') then self.at += 1
+            if self.skip_digits() == 0 then self.at = whole
+
+        parse_real(self.text[from..<self.at]).ok()
+    end number
+
+    // Reads one set of a command's numbers into `args`.
+    numbers(*self, c: Command) -> Result[unit, string]
+        for i in 0..<c.count
+            if i > 0 then self.skip_comma() else self.skip_space()
+
+            val from = self.at
+
+            if c.letter == u8('A') && (i == 3 || i == 4)
+                if !self.starts_number() then return Err(placed(from, c.needs))
+
+                val flag = self.here()
+
+                if flag != u8('0') && flag != u8('1') then
+                    return Err(placed(from, "an arc's large and sweep flags are each 0 or 1"))
+
+                self.at += 1
+                self.args[i] = real(flag - u8('0'))
+            else
+                val x = self.number().ok_or(placed(from, c.needs))?
+
+                if !x.is_finite() then return Err(placed(from, "this number is too large"))
+
+                self.args[i] = x
+        end for
+
+        Ok(())
+    end numbers
+end Reader
+
+private is_space(c: u8) -> bool = c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+
+private is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+// A problem and where it is, counting characters from 1. Nothing but ASCII is ever passed, so a byte is a character.
+private placed(at: usize, problem: string) -> string = s"at ${at + 1}: ${problem}"
+
+// A command that takes numbers: its capital letter, how many it takes, and what is said when they are not there.
+private struct Command
+    letter: u8
+    count: int
+    needs: string
+
+private command_of(letter: u8) -> Option[Command] =
+    letter match
+        'M' -> Some(Command(letter, 2, "a move needs 2 numbers"))
+        'L' -> Some(Command(letter, 2, "a line needs 2 numbers"))
+        'H' -> Some(Command(letter, 1, "a horizontal line needs 1 number"))
+        'V' -> Some(Command(letter, 1, "a vertical line needs 1 number"))
+        'C' -> Some(Command(letter, 6, "a curve needs 6 numbers"))
+        'S' -> Some(Command(letter, 4, "a smooth curve needs 4 numbers"))
+        'Q' -> Some(Command(letter, 4, "a quadratic curve needs 4 numbers"))
+        'T' -> Some(Command(letter, 2, "a smooth quadratic curve needs 2 numbers"))
+        'A' -> Some(Command(letter, 7, "an arc needs 7 numbers"))
+        _ -> None
+
+// The control point a smooth curve reflects, and which kind of curve left it.
+private enum Handle
+    Neither = 0
+    Cubic(at: Vec2)
+    Quadratic(at: Vec2)
+
+// The profile a text says, or the first thing wrong with it and where: "at 14: an arc needs 7 numbers".
+read_profile(text: string) -> Result[&Profile, string]
+    var r = Reader(text.bytes, 0, [0.0; 7])
+    var pen = new_pen()
+    var handle: Handle = Neither
+    var moved = false
+    var loop_at: usize = 0
+
+    loop
+        r.skip_space()
+
+        if r.at == r.text.len then break
+
+        val at = r.at
+        val c = r.here()
+        val relative = c >= u8('a') && c <= u8('z')
+        val letter = if relative then c - 32 else c
+
+        if !moved && letter != u8('M') then return Err(placed(at, "an outline starts with M"))
+
+        if letter == u8('Z')
+            if !pen.open then return Err(placed(at, "there is no loop here to close"))
+
+            r.at += 1
+            handle = Neither
+            pen.line_to(pen.start).map_err(e -> placed(at, e))?
+            pen.close().map_err(e -> placed(loop_at, e))?
+            continue
+
+        val command = command_of(letter).ok_or(placed(at, "a command letter should be here: M L H V C S Q T A or Z"))?
+
+        r.at += 1
+
+        if letter == u8('M')
+            if pen.open then return Err(placed(at, "a loop must end with Z before the next one starts"))
+
+            loop_at = at
+        elif !pen.open
+            // After Z the next loop may go on from where the last one closed.
+            loop_at = at
+            pen.move_to(pen.at)?
+
+        var first = true
+
+        loop
+            r.skip_space()
+
+            val from = r.at
+
+            r.numbers(command)?
+
+            // More pairs after a move are lines.
+            val doing = if letter == u8('M') && !first then u8('L') else letter
+
+            handle = drawn(&pen, doing, r.args, if relative then pen.at else Vec2(0.0, 0.0), handle)
+                .map_err(e -> placed(from, e))?
+            moved = true
+            first = false
+
+            val comma = r.skip_comma()
+
+            if !r.starts_number()
+                if comma then return Err(placed(r.at, "a number should follow the comma"))
+
+                break
+        end loop
+    end loop
+
+    pen.finish().map_err(e -> placed(r.at, e))
+end read_profile
+
+// Draws one command with its numbers measured from `base`, and answers the handle it leaves for a smooth curve.
+private drawn(pen: *Pen, letter: u8, n: [7]real, base: Vec2, handle: Handle) -> Result[Handle, string]
+    val at = pen.at
+
+    letter match
+        'M' -> pen.move_to(base + Vec2(n[0], n[1]))?
+        'L' -> pen.line_to(base + Vec2(n[0], n[1]))?
+        'H' -> pen.line_to(Vec2(base.x + n[0], at.y))?
+        'V' -> pen.line_to(Vec2(at.x, base.y + n[0]))?
+        'C' ->
+            val c2 = base + Vec2(n[2], n[3])
+
+            pen.curve_to(base + Vec2(n[0], n[1]), c2, base + Vec2(n[4], n[5]))?
+            return Ok(Cubic(c2))
+        'S' ->
+            val c1 = handle match
+                Cubic(h) -> at * 2.0 - h
+                _ -> at
+            val c2 = base + Vec2(n[0], n[1])
+
+            pen.curve_to(c1, c2, base + Vec2(n[2], n[3]))?
+            return Ok(Cubic(c2))
+        'Q' ->
+            val q = base + Vec2(n[0], n[1])
+
+            quadratic(pen, q, base + Vec2(n[2], n[3]))?
+            return Ok(Quadratic(q))
+        'T' ->
+            val q = handle match
+                Quadratic(h) -> at * 2.0 - h
+                _ -> at
+
+            quadratic(pen, q, base + Vec2(n[0], n[1]))?
+            return Ok(Quadratic(q))
+        _ ->
+            if n[0].abs() != n[1].abs() && n[0] != 0.0 && n[1] != 0.0 then
+                return Err("an arc must be circular, its two radii the same")
+
+            pen.arc_to(base + Vec2(n[5], n[6]), if n[1] == 0.0 then 0.0 else n[0], n[3] == 1.0, n[4] == 1.0)?
+
+    Ok(Neither)
+end drawn
+
+// A quadratic curve as the cubic that is the same curve.
+private quadratic(pen: *Pen, q: Vec2, to: Vec2) -> Result[unit, string]
+    val from = checked(pen.at)?
+    val control = checked(q)?
+
+    pen.curve_to(from + (control - from) * (2.0 / 3.0), to + (control - to) * (2.0 / 3.0), to)
