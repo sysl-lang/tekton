@@ -1,0 +1,457 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.sdl3.{KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT}
+import sh.sysl.tekton.board.{Board, DRAG_RECTANGLE, KEEP_OR_CANCEL, Paper, Tool}
+import sh.sysl.tekton.document.Making
+import sh.sysl.tekton.draft.Part
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.space.{Vec2, Vec3}
+import sh.sysl.ui.*
+
+// The outline of a new shape drawn in the window, and loops added to one there is, with the pointer and the keys as a
+// person has them.
+
+private val SCREEN: Rect = Rect(0, 0, 1280, 800)
+
+private frame(w: &Workspace, c: *Recorder)
+    c.taps.reset()
+    render(w.tree(), c, SCREEN)
+
+private tap(w: &Workspace, c: *Recorder, name: string)
+    frame(w, c)
+
+    val (x, y) = snapshot(w.tree(), c, SCREEN).click_point(name).unwrap()
+
+    c.point(x, y, true)
+    frame(w, c)
+    c.release(x, y)
+    frame(w, c)
+    frame(w, c)
+end tap
+
+private entry(w: &Workspace, c: *Recorder, name: string) -> Entry
+    frame(w, c)
+    snapshot(w.tree(), c, SCREEN).find(name).unwrap()
+
+private live(w: &Workspace, c: *Recorder, name: string) -> bool = !entry(w, c, name).marks.contains("disabled")
+
+private shows(w: &Workspace, c: *Recorder, name: string) -> bool
+    frame(w, c)
+    snapshot(w.tree(), c, SCREEN).find(name).is_ok()
+
+private board(w: &Workspace) -> &Board = w.board.unwrap()
+
+// Where in the window a point of the outline is.
+private spot(w: &Workspace, x: real, y: real) -> (int, int)
+    val p = board(w).on_screen(Vec2(x, y))
+
+    (w.board_at.x + int(p.x.round()), w.board_at.y + int(p.y.round()))
+
+// A click on the sheet, the press the last of this many.
+private click(w: &Workspace, c: *Recorder, x: real, y: real, presses: int = 1)
+    val (px, py) = spot(w, x, y)
+
+    frame(w, c)
+    c.point(px, py, true)
+    c.counted(presses)
+    frame(w, c)
+    c.release(px, py)
+    frame(w, c)
+    frame(w, c)
+end click
+
+// The button down at one point of the sheet and moved to another, and still held.
+private pull(w: &Workspace, c: *Recorder, ax: real, ay: real, bx: real, by: real)
+    val (px, py) = spot(w, ax, ay)
+    val (qx, qy) = spot(w, bx, by)
+
+    frame(w, c)
+    c.point(px, py, true)
+    frame(w, c)
+    c.point((px + qx) / 2, (py + qy) / 2, true)
+    frame(w, c)
+    c.point(qx, qy, true)
+    frame(w, c)
+end pull
+
+private let_go(w: &Workspace, c: *Recorder)
+    c.release(c.px, c.py)
+    frame(w, c)
+
+private drag(w: &Workspace, c: *Recorder, ax: real, ay: real, bx: real, by: real)
+    pull(w, c, ax, ay, bx, by)
+    let_go(w, c)
+
+private strike(w: &Workspace, c: *Recorder, k: Key)
+    c.key(press(k))
+    frame(w, c)
+    frame(w, c)
+
+private write_into(w: &Workspace, c: *Recorder, at: usize, s: string, finish: Key = Key.Enter)
+    val f = w.number_fields()[BOARD_FIELDS + at]
+
+    frame(w, c)
+    c.take_focus(f.id)
+    frame(w, c)
+    f.text.set(s)
+    frame(w, c)
+    c.key(press(finish))
+    frame(w, c)
+    c.take_focus(NOBODY)
+    frame(w, c)
+    frame(w, c)
+end write_into
+
+// Pressing a letter, as the window reports it.
+private letter(w: &Workspace, c: *Recorder, key: u8, mods: u16 = 0u16) -> bool
+    val taken = w.shortcut(u32(key), mods, false)
+
+    frame(w, c)
+    taken
+end letter
+
+// A window with an empty sheet open, twelve points to a millimetre.
+private blank(c: *Recorder) -> &Workspace
+    val w = new_workspace()
+
+    tap(w, c, "palette.draw")
+    assert(w.is_drawing(), "on the board")
+    board(w).paper = Paper(Vec2(10.0, 10.0), 12.0)
+    w
+end blank
+
+// The library's bracket on the board.
+private bracket(c: *Recorder) -> &Workspace
+    val w = new_workspace()
+
+    tap(w, c, "palette.extrude")
+    tap(w, c, "panel.edit_outline")
+    board(w).paper = Paper(Vec2(0.0, 0.0), 12.0)
+    w
+end bracket
+
+private points(w: &Workspace) -> usize = board(w).draft.open_loop().map(o -> o.edges.len() + 1).unwrap_or(0)
+
+private outline_of(w: &Workspace, i: usize) -> string = w.doc.items()[i].sketch.unwrap().0.text()
+
+private const L: string = "M 0 0 L 20 0 L 20 5 L 5 5 L 5 15 L 0 15 Z"
+
+private click_l(w: &Workspace, c: *Recorder)
+    for (x, y) in [(0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (5.0, 5.0), (5.0, 15.0), (0.0, 15.0)] do click(w, c, x, y)
+
+// ---- a new shape
+
+@test
+an_l_drawn_by_clicks_is_one_shape_and_one_step()
+    var c = recorder()
+    val w = blank(&c)
+    val before = document_text(w.doc)
+    val steps = w.doc.undos.len()
+
+    assert(board(w).tool == Tool.Pen && board(w).id.is_none())
+    assert(!live(w, &c, "toolbar.done"), "nothing to add yet")
+    assert_eq(entry(w, &c, "toolbar.done").tip, "Not yet: nothing is drawn yet")
+    assert(w.status().starts_with("Click to place a corner"), w.status())
+
+    click_l(w, &c)
+    assert_eq(points(w), 6)
+    assert_eq(entry(w, &c, "toolbar.done").tip, "Not yet: the loop being drawn is not closed yet")
+    click(w, &c, 0.0, 0.0)
+    assert(board(w).tool == Tool.Select && board(w).draft.selection == Part.Whole(0), "closed and selected")
+    assert(document_text(w.doc) == before && w.doc.undos.len() == steps, "the document waits")
+
+    tap(w, &c, "toolbar.done")
+    assert(!w.is_drawing() && w.doc.items().len == 1)
+    assert_eq(outline_of(w, 0), L)
+    assert_eq(w.doc.undos.len(), steps + 1, "one step")
+
+    val node = w.doc.items()[0]
+    val box = w.doc.size_of(node)
+
+    assert((box - Vec3(20.0, 15.0, 10.0)).length() < 0.000001, s"${box}")
+    assert(node.sketch.unwrap().1 == Making.Extrude(10.0, 1.0) && w.doc.selected == Some(node.id), "10 mm high and selected")
+    w.undo()
+    assert_eq(document_text(w.doc), before)
+end an_l_drawn_by_clicks_is_one_shape_and_one_step
+
+@test
+a_spun_outline_goes_all_the_way_round()
+    var c = recorder()
+    val w = new_workspace()
+
+    tap(w, &c, "palette.draw")
+
+    val middle = board(w).paper.center.x
+
+    tap(w, &c, "panel.spin")
+    assert(board(w).paper.center.x > middle, "the axis goes to the left while nothing is drawn")
+    assert(w.new_making() == Some(Making.Revolve(360.0)))
+
+    // The corner asked for left of the axis is held at it.
+    for (x, y) in [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (-4.0, 8.0)] do click(w, &c, x, y)
+
+    strike(w, &c, Key.Enter)
+    tap(w, &c, "toolbar.done")
+    assert_eq(outline_of(w, 0), "M 0 0 L 10 0 L 10 8 L 0 8 Z")
+
+    val box = w.doc.size_of(w.doc.items()[0])
+
+    assert((box - Vec3(20.0, 20.0, 8.0)).length() < 0.000001, s"${box}")
+end a_spun_outline_goes_all_the_way_round
+
+@test
+an_outline_left_of_the_axis_cannot_be_spun_and_can_be_pulled_up()
+    var c = recorder()
+    val w = blank(&c)
+
+    tap(w, &c, "toolbar.rectangle")
+    drag(w, &c, -5.0, 0.0, 10.0, 10.0)
+    assert(live(w, &c, "toolbar.done"))
+    tap(w, &c, "panel.spin")
+    assert(!live(w, &c, "toolbar.done"), "greyed")
+    assert_eq(w.status(), "Part of the outline is left of the axis. Move it to the right, or choose Pull up")
+    w.accept_drawing()
+    assert(w.is_drawing() && board(w).draft.position(Part.Corner(0, 0)) == Some(Vec2(-5.0, 0.0)), "and nothing is moved")
+
+    tap(w, &c, "panel.pull_up")
+    assert(live(w, &c, "toolbar.done") && w.new_making() == Some(Making.Extrude(10.0, 1.0)))
+    tap(w, &c, "toolbar.done")
+    assert_eq(w.doc.items().len, 1)
+end an_outline_left_of_the_axis_cannot_be_spun_and_can_be_pulled_up
+
+@test
+cancel_leaves_the_document_untouched()
+    var c = recorder()
+    val w = new_workspace()
+
+    tap(w, &c, "palette.box")
+
+    val before = document_text(w.doc)
+    val steps = w.doc.undos.len()
+    val chosen = w.doc.selected
+
+    tap(w, &c, "palette.draw")
+    click_l(w, &c)
+    tap(w, &c, "toolbar.cancel")
+    assert(!w.is_drawing() && document_text(w.doc) == before && w.doc.undos.len() == steps && w.doc.selected == chosen)
+end cancel_leaves_the_document_untouched
+
+@test
+the_tile_has_a_tip_and_is_off_while_drawing()
+    var c = recorder()
+    val w = new_workspace()
+
+    assert_eq(entry(w, &c, "palette.draw").tip, "Draw an outline of your own")
+    assert(!shows(w, &c, "panel.spin"))
+    tap(w, &c, "palette.draw")
+    assert(!live(w, &c, "palette.draw") && shows(w, &c, "panel.pull_up") && shows(w, &c, "panel.spin"))
+
+    val b = board(w)
+
+    w.draw_outline()
+    assert(board(w) === b, "it does not begin again")
+
+    val edited = bracket(&c)
+
+    assert(!shows(edited, &c, "panel.spin") && edited.new_making().is_none(), "a shape there is keeps how it is made")
+end the_tile_has_a_tip_and_is_off_while_drawing
+
+// ---- loops added to an outline
+
+@test
+an_opening_is_added_to_the_bracket()
+    var c = recorder()
+    val w = bracket(&c)
+    val steps = w.doc.undos.len()
+
+    tap(w, &c, "toolbar.circle")
+    drag(w, &c, -10.0, -6.0, -7.0, -6.0)
+    assert(board(w).tool == Tool.Select && shows(w, &c, "panel.arc_radius"), "its radius in the panel")
+    assert_eq(w.number_fields()[BOARD_FIELDS + 3].text.read(), "3")
+    write_into(w, &c, 3, "2")
+    tap(w, &c, "toolbar.done")
+    assert_eq(w.doc.undos.len(), steps + 1)
+    assert(outline_of(w, 0).contains("M -8 -6 A 2 2 0 0 1 -12 -6"), outline_of(w, 0))
+end an_opening_is_added_to_the_bracket
+
+@test
+a_rectangle_takes_a_width_and_a_height()
+    var c = recorder()
+    val w = blank(&c)
+
+    tap(w, &c, "toolbar.rectangle")
+    drag(w, &c, 12.0, 9.0, 2.0, 3.0)
+    assert(shows(w, &c, "panel.loop_width") && shows(w, &c, "panel.loop_height"))
+    assert(w.number_fields()[BOARD_FIELDS + 4].text.read() == "10" && w.number_fields()[BOARD_FIELDS + 5].text.read() == "6")
+    write_into(w, &c, 4, "25")
+    write_into(w, &c, 5, "7.5")
+    assert_eq(board(w).outline().unwrap().text(), "M 2 3 L 27 3 L 27 10.5 L 2 10.5 Z", "its lower left corner stays")
+    write_into(w, &c, 4, "0")
+    assert_eq(w.problem.read(), "The width must be more than 0 mm")
+    write_into(w, &c, 5, "-2")
+    assert_eq(w.problem.read(), "The height must be more than 0 mm")
+
+    // A leaning side, and it is no rectangle.
+    click(w, &c, 27.0, 10.5)
+    drag(w, &c, 27.0, 10.5, 24.0, 12.0)
+    board(w).draft.select(Part.Whole(0))
+    assert(!shows(w, &c, "panel.loop_width"))
+end a_rectangle_takes_a_width_and_a_height
+
+@test
+a_click_with_the_rectangle_says_to_drag()
+    var c = recorder()
+    val w = blank(&c)
+
+    tap(w, &c, "toolbar.rectangle")
+    click(w, &c, 5.0, 5.0)
+    assert_eq(w.status(), DRAG_RECTANGLE)
+    tap(w, &c, "toolbar.circle")
+    assert(w.status().starts_with("Drag from the middle"), "until something else is done")
+end a_click_with_the_rectangle_says_to_drag
+
+// ---- the keys
+
+@test
+letters_take_up_the_tools_unless_something_is_typed()
+    var c = recorder()
+    val w = blank(&c)
+
+    for (key, tool) in [(u8('r'), Tool.Rectangle), (u8('c'), Tool.Circle), (u8('v'), Tool.Select), (u8('p'), Tool.Pen)]
+        assert(letter(w, &c, key) && board(w).tool == tool)
+
+    for mods in [KMOD_GUI, KMOD_CTRL, KMOD_ALT]
+        letter(w, &c, u8('r'), mods)
+        assert(board(w).tool == Tool.Pen, "with another key it is another command")
+
+    letter(w, &c, u8('v'))
+    c.take_focus(w.number_fields()[BOARD_FIELDS].id)
+    frame(w, &c)
+    assert(!letter(w, &c, u8('r')) && board(w).tool == Tool.Select, "a letter being typed")
+    c.take_focus(NOBODY)
+    frame(w, &c)
+    assert(letter(w, &c, u8('r')))
+
+    val model = new_workspace()
+
+    frame(model, &c)
+    assert(!letter(model, &c, u8('r')), "nor over the model")
+
+    for (name, key) in [("select", "(V)"), ("pen", "(P)"), ("rectangle", "(R)"), ("circle", "(C)")]
+        assert(entry(w, &c, s"toolbar.${name}").tip.contains(key), name)
+end letters_take_up_the_tools_unless_something_is_typed
+
+@test
+backspace_enter_and_undo_go_with_the_pen()
+    var c = recorder()
+    val w = blank(&c)
+
+    click_l(w, &c)
+    strike(w, &c, Key.Backspace)
+    assert_eq(points(w), 5, "the last point")
+    w.undo()
+    assert_eq(points(w), 6)
+    strike(w, &c, Key.Enter)
+    assert(points(w) == 0 && board(w).tool == Tool.Select && live(w, &c, "toolbar.done"), "closed")
+
+    w.undo()
+    assert(points(w) == 6 && board(w).tool == Tool.Pen, "open again")
+
+    for left in [5usize, 4, 3, 2, 1, 0]
+        w.undo()
+        assert_eq(points(w), left, "point by point")
+
+    assert(!live(w, &c, "undo") && w.is_drawing())
+end backspace_enter_and_undo_go_with_the_pen
+
+@test
+escape_never_loses_the_drawing()
+    var c = recorder()
+    val w = blank(&c)
+
+    click_l(w, &c)
+    pull(w, &c, 0.0, 20.0, 4.0, 24.0)
+    strike(w, &c, Key.Escape)
+    assert_eq(points(w), 6, "the drag")
+    let_go(w, &c)
+    strike(w, &c, Key.Enter)
+    strike(w, &c, Key.Escape)
+    strike(w, &c, Key.Escape)
+    assert(w.is_drawing(), "it stays")
+    assert_eq(w.status(), KEEP_OR_CANCEL)
+    strike(w, &c, Key.Escape)
+    assert(w.is_drawing(), "however often it is pressed")
+    tap(w, &c, "toolbar.cancel")
+    assert(!w.is_drawing() && w.doc.items().len == 0)
+
+    val open = blank(&c)
+
+    click(open, &c, 0.0, 0.0)
+    click(open, &c, 9.0, 0.0)
+    strike(open, &c, Key.Escape)
+    assert(points(open) == 0 && board(open).tool == Tool.Pen, "the open loop")
+    strike(open, &c, Key.Escape)
+    assert(open.is_drawing() && board(open).tool == Tool.Select, "then the pen")
+    strike(open, &c, Key.Escape)
+    assert(!open.is_drawing(), "and an empty sheet is left")
+
+    val edited = bracket(&c)
+
+    drag(edited, &c, 15.0, -8.0, 18.0, -8.0)
+    strike(edited, &c, Key.Escape)
+    strike(edited, &c, Key.Escape)
+    assert(edited.is_drawing() && edited.status() == KEEP_OR_CANCEL, "a shape there is, changed")
+    edited.undo()
+    strike(edited, &c, Key.Escape)
+    strike(edited, &c, Key.Escape)
+    assert(!edited.is_drawing(), "and as it was")
+end escape_never_loses_the_drawing
+
+@test
+an_open_loop_waits_for_the_pen()
+    var c = recorder()
+    val w = blank(&c)
+
+    click_l(w, &c)
+    tap(w, &c, "toolbar.select")
+    assert_eq(points(w), 6)
+    assert_eq(w.status(), "The loop being drawn is not closed yet. Choose Pen to go on with it")
+    assert(!live(w, &c, "toolbar.done"))
+    tap(w, &c, "toolbar.pen")
+    click(w, &c, 0.0, 0.0)
+    tap(w, &c, "toolbar.done")
+    assert_eq(outline_of(w, 0), L)
+end an_open_loop_waits_for_the_pen
+
+@test
+shift_draws_straight_across()
+    var c = recorder()
+    val w = blank(&c)
+
+    click(w, &c, 0.0, 0.0)
+    c.chord.keys = Modifiers(true, false, false, false)
+    click(w, &c, 15.0, 4.0)
+    assert(board(w).draft.position(Part.Corner(0, 1)) == Some(Vec2(15.0, 0.0)))
+end shift_draws_straight_across
+
+// ---- the toolbar
+
+@test
+the_toolbar_is_whole_in_the_smallest_window()
+    var c = recorder()
+    val small = Rect(0, 0, 1024, 700)
+
+    for w in [blank(&c), bracket(&c)]
+        render(w.tree(), &c, small)
+
+        val s = snapshot(w.tree(), &c, small)
+
+        for name in ["undo", "redo", "toolbar.select", "toolbar.pen", "toolbar.rectangle", "toolbar.circle", "toolbar.line",
+                     "toolbar.arc", "toolbar.curve", "toolbar.smooth", "toolbar.sharp", "toolbar.delete", "toolbar.snap",
+                     "toolbar.cancel", "toolbar.done"]
+            val e = s.find(name).unwrap()
+
+            assert(e.shown == e.rect && e.rect.x + e.rect.w <= small.w, s"${name} is whole at 1024 by 700: ${e.rect}")
+            assert(e.tip != "", s"${name} has a tip")
+end the_toolbar_is_whole_in_the_smallest_window
