@@ -1,0 +1,197 @@
+module sh.sysl.tekton.loft
+
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by
+
+// Whether an outline, or the sides of a solid, meet themselves.
+//
+// **The sides are looked at whole, not at some heights.** Between the ends every point of the sides moves straight, so
+// each section is a set of polygons whose corners are on the lines between the two ends, and it starts as an outline
+// that is clear of itself. For two triangles of the sides to meet, one of those lines has to meet a triangle it is no
+// edge of. That is one equation of the first degree in the height for each pair, and all pairs are tried whose boxes
+// meet.
+
+// Two things nearer than this, in millimetres, touch.
+private const TOUCHING: real = 1.0e-9
+
+// A line of the sides: from a point of the bottom to a point of the top, by their numbers.
+private[loft] struct Span
+    low: usize
+    high: usize
+
+// A triangle of the sides: an edge of one end, `from` to `to`, and a point of the other. `rising` is whether the edge is
+// of the bottom.
+private[loft] struct Facet
+    from: usize
+    to: usize
+    apex: usize
+    rising: bool
+
+// The box of a thing as seen from above, and the thing's number.
+private struct Shadow
+    low: Vec2
+    high: Vec2
+    item: usize
+
+private around(points: []const Vec2, item: usize) -> Shadow
+    var low = points[0]
+    var high = points[0]
+
+    for p in points
+        low = Vec2(low.x.min(p.x), low.y.min(p.y))
+        high = Vec2(high.x.max(p.x), high.y.max(p.y))
+
+    Shadow(low - Vec2(TOUCHING, TOUCHING), high + Vec2(TOUCHING, TOUCHING), item)
+end around
+
+// These from left to right by where they begin.
+private in_order(shadows: Buf[Shadow]) -> Buf[Shadow]
+    var out = shadows
+
+    sort_by(out.view_mut(), (a, b) -> a.low.x < b.low.x)
+    out
+
+// Whether two boxes are apart across y.
+@inline
+private beside(a: Shadow, b: Shadow) -> bool = a.high.y < b.low.y || b.high.y < a.low.y
+
+// An edge of an outline, and the numbers of its two points.
+private struct Stretch
+    a: Vec2
+    b: Vec2
+    from: usize
+    to: usize
+
+// Whether an outline's edges meet anywhere but where one ends and the next begins.
+private[loft] meets_itself(loops: Buf[Buf[Vec2]]) -> bool
+    val edges: Buf[Stretch] = buf()
+    val shadows: Buf[Shadow] = buf()
+    var base: usize = 0
+
+    for points in loops.view()
+        val n = points.len()
+
+        for i in 0..<n
+            val j = (i + 1) % n
+
+            shadows.push(around([points[i], points[j]], edges.len()))
+            edges.push(Stretch(points[i], points[j], base + i, base + j))
+
+        base += n
+    end for
+
+    val sorted = in_order(shadows).view()
+
+    for i in 0..<sorted.len
+        for j in i + 1..<sorted.len
+            if sorted[j].low.x > sorted[i].high.x then break
+
+            if !beside(sorted[i], sorted[j]) && meet(edges[sorted[i].item], edges[sorted[j].item]) then return true
+
+    false
+end meets_itself
+
+private meet(e: Stretch, f: Stretch) -> bool
+    // Two edges in a row meet again only where the second goes back over the first.
+    if e.to == f.from then return on_stretch(f.b, e) || on_stretch(e.a, f)
+
+    if f.to == e.from then return on_stretch(e.b, f) || on_stretch(f.a, e)
+
+    if on_stretch(e.a, f) || on_stretch(e.b, f) || on_stretch(f.a, e) || on_stretch(f.b, e) then return true
+
+    (left_of(e.a, f) != left_of(e.b, f)) && (left_of(f.a, e) != left_of(f.b, e))
+end meet
+
+private left_of(p: Vec2, e: Stretch) -> bool = (e.b - e.a).cross(p - e.a) > 0.0
+
+private on_stretch(p: Vec2, e: Stretch) -> bool
+    val along = e.b - e.a
+    val t = ((p - e.a).dot(along) / along.dot(along)).clamp(0.0, 1.0)
+
+    (p - (e.a + along * t)).length() <= TOUCHING
+end on_stretch
+
+// Whether the sides of a solid between two outlines, each clear of itself, meet anywhere but along their own edges.
+private[loft] sides_meet(bottom: Buf[Vec2], top: Buf[Vec2], spans: Buf[Span], facets: Buf[Facet]) -> bool
+    val lines: Buf[Shadow] = buf()
+    val triangles: Buf[Shadow] = buf()
+
+    for i in 0..<spans.len() do lines.push(around([bottom[spans[i].low], top[spans[i].high]], i))
+
+    for i in 0..<facets.len()
+        val f = facets[i]
+        val (base, other) = if f.rising then (bottom, top) else (top, bottom)
+
+        triangles.push(around([base[f.from], base[f.to], other[f.apex]], i))
+
+    val lines_across = in_order(lines).view()
+    val triangles_across = in_order(triangles).view()
+    val low = bottom.view()
+    val high = top.view()
+    var i: usize = 0
+    var j: usize = 0
+
+    // Whichever begins first is tried against all of the other kind that begin before it ends.
+    while i < lines_across.len && j < triangles_across.len
+        if lines_across[i].low.x <= triangles_across[j].low.x
+            val line = lines_across[i]
+
+            for triangle in triangles_across[j..]
+                if triangle.low.x > line.high.x then break
+
+                if !beside(line, triangle) && pierces(low, high, spans[line.item], facets[triangle.item]) then return true
+
+            i += 1
+        else
+            val triangle = triangles_across[j]
+
+            for line in lines_across[i..]
+                if line.low.x > triangle.high.x then break
+
+                if !beside(line, triangle) && pierces(low, high, spans[line.item], facets[triangle.item]) then return true
+
+            j += 1
+        end if
+    end while
+
+    false
+end sides_meet
+
+// Whether a line of the sides meets a triangle it is no edge of, other than at a point of an end both have.
+//
+// At `t` of the way from the triangle's edge to its apex the triangle is a stretch along `u`, the edge's own direction,
+// that has shrunk by `t`; and the line's distance from it changes evenly, from `first` to `last`.
+private pierces(bottom: []const Vec2, top: []const Vec2, span: Span, f: Facet) -> bool
+    val (base, other) = if f.rising then (bottom, top) else (top, bottom)
+    val (near, far) = if f.rising then (span.low, span.high) else (span.high, span.low)
+
+    // From the apex the line goes to a point that is not on the triangle's edge, so away from the triangle.
+    if far == f.apex then return false
+
+    val start = base[f.from]
+    val u = base[f.to] - start
+    val length = u.length()
+    val to_far = other[far] - other[f.apex]
+    val last = u.cross(to_far) / length
+    val end_along = u.dot(to_far) / length
+
+    if near == f.from then return last.abs() <= TOUCHING && end_along > 0.0
+
+    if near == f.to then return last.abs() <= TOUCHING && end_along < 0.0
+
+    val to_near = base[near] - start
+    val first = u.cross(to_near) / length
+    val start_along = u.dot(to_near) / length
+
+    if first.abs() <= TOUCHING && last.abs() <= TOUCHING
+        // In the triangle's own plane: clear of it only by staying before it or after it all the way.
+        return !((start_along < 0.0 && end_along < 0.0) || (start_along > length && end_along > 0.0))
+
+    if (first > 0.0) == (last > 0.0) then return false
+
+    val t = first / (first - last)
+    val along = start_along + (end_along - start_along) * t
+
+    along >= -TOUCHING && along <= length * (1.0 - t) + TOUCHING
+end pierces

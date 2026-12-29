@@ -1,0 +1,323 @@
+module sh.sysl.tekton.loft
+
+import sh.sysl.tekton.draft.area_of
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.{max, min}
+import sysl.slices.sort_by
+
+// Which corner of one loop goes to which of another.
+
+// Every loop starts at its farthest corner against this direction. It is no direction an outline is likely to be square
+// to, so two corners are hardly ever equally far.
+private val START: Vec2 = Vec2(0.3819660112501051, 0.9241763718304448)
+
+// How much the distance between two points counts beside the angle between two directions, for a loop that fills none of
+// its hull. It counts less the fuller the loops are, and not at all where both are convex.
+private const PULL: real = 10.0
+
+// The largest turn the wrong way, in radians, a corner of a convex loop makes: only what rounding does to a straight
+// line.
+private const STRAIGHT: real = 1.0e-9
+
+// Two ways round a pair of loops whose costs are nearer than this are equally good.
+private const SAME_COST: real = 1.0e-9
+
+// How two loops are joined: from the pair of corners `low` and `high`, each step goes on to the next corner of the
+// bottom loop where it is true and of the top loop where it is false, once round both.
+private[loft] struct Seam
+    low: usize
+    high: usize
+    steps: Buf[bool]
+
+// The loop counter-clockwise from its own first corner, so that how it was drawn is forgotten.
+private[loft] ring(points: Buf[Vec2]) -> Buf[Vec2]
+    val n = points.len()
+    var first: usize = 0
+
+    for i in 1..<n
+        if START.dot(points[i]) < START.dot(points[first]) then first = i
+
+    val forward = area_of(points) > 0.0
+    var out: Buf[Vec2] = buf()
+
+    for i in 0..<n do out.push(points[(if forward then first + i else first + n - i) % n])
+
+    out
+end ring
+
+// An edge of a loop: the middle of it, its direction as an angle, and its share of the loop's length.
+private struct Run
+    middle: Vec2
+    direction: real
+    share: real
+
+// A corner of a loop: the directions between those of its two edges are those within `spread` of `facing`.
+private struct Corner
+    at: Vec2
+    facing: real
+    spread: real
+
+private struct Side
+    runs: Buf[Run]
+    corners: Buf[Corner]
+
+// An angle brought into half a turn either way.
+private wrapped(angle: real) -> real =
+    if angle > real.pi()
+        angle - 2.0 * real.pi()
+    elif angle < -real.pi()
+        angle + 2.0 * real.pi()
+    else
+        angle
+
+private directions(loop_: Buf[Vec2]) -> Buf[real]
+    val n = loop_.len()
+    var out: Buf[real] = buf()
+
+    for i in 0..<n
+        val along = loop_[(i + 1) % n] - loop_[i]
+
+        out.push(along.y.atan2(along.x))
+
+    out
+end directions
+
+private convex(angles: Buf[real]) -> bool
+    var from = angles[angles.len() - 1]
+
+    for to in angles.view()
+        if wrapped(to - from) < -STRAIGHT then return false
+
+        from = to
+
+    true
+end convex
+
+// How much of its hull a loop leaves empty, from 0 for a convex one towards 1.
+private hollowness(loop_: Buf[Vec2]) -> real
+    var sorted: Buf[Vec2] = buf()
+
+    for p in loop_.view() do sorted.push(p)
+
+    sort_by(sorted.view_mut(), (a, b) -> a.x < b.x || (a.x == b.x && a.y < b.y))
+
+    var hull = half_hull(sorted, false)
+
+    for p in half_hull(sorted, true).view() do hull.push(p)
+
+    (1.0 - area_of(loop_) / area_of(hull)).max(0.0)
+end hollowness
+
+// The hull's corners from the first point to the last, or from the last to the first, without the one it ends at.
+private half_hull(sorted: Buf[Vec2], back: bool) -> Buf[Vec2]
+    var out: Buf[Vec2] = buf()
+
+    for i in 0..<sorted.len()
+        val p = if back then sorted[sorted.len() - 1 - i] else sorted[i]
+
+        while out.len() > 1 && (out[out.len() - 1] - out[out.len() - 2]).cross(p - out[out.len() - 2]) <= 0.0 do out.pop()
+
+        out.push(p)
+
+    out.pop()
+    out
+end half_hull
+
+// The loop about the middle of its line and at a size of one, gone round twice so that a row need not be brought back
+// to the first round.
+private side_of(loop_: Buf[Vec2], angles: Buf[real]) -> Side
+    val n = loop_.len()
+    var length = 0.0
+    var middle = Vec2(0.0, 0.0)
+
+    for i in 0..<n
+        val to = loop_[(i + 1) % n]
+        val step = (to - loop_[i]).length()
+
+        length += step
+        middle = middle + (loop_[i] + to) * (0.5 * step)
+
+    middle = middle * (1.0 / length)
+
+    var spread = 0.0
+
+    for i in 0..<n
+        val to = loop_[(i + 1) % n]
+        val away = (loop_[i] + to) * 0.5 - middle
+
+        spread += away.dot(away) * (to - loop_[i]).length()
+
+    val scale = 1.0 / (spread / length).sqrt()
+    val side = Side(buf(), buf())
+
+    for k in 0..<2 * n + 1
+        val i = k % n
+        val to = loop_[(i + 1) % n]
+        val before = angles[(i + n - 1) % n]
+        val half = wrapped(angles[i] - before) * 0.5
+
+        side.runs.push(Run(((loop_[i] + to) * 0.5 - middle) * scale, angles[i], (to - loop_[i]).length() / length))
+        side.corners.push(Corner((loop_[i] - middle) * scale, wrapped(before + half), half.abs()))
+    end for
+
+    side
+end side_of
+
+// What the triangle from an edge of one loop to a corner of the other costs.
+@inline
+private cost_of(run: Run, corner: Corner, pull: real) -> real
+    var off = (run.direction - corner.facing).abs()
+
+    if off > real.pi() then off = 2.0 * real.pi() - off
+
+    off = (off - corner.spread).max(0.0)
+
+    val apart = run.middle - corner.at
+
+    run.share * (off * off + pull * apart.dot(apart))
+end cost_of
+
+// The rows a way round takes in each column: from `low[c]` to `high[c]`, where it goes on to the next column.
+private struct Way
+    low: Buf[usize]
+    high: Buf[usize]
+    cost: real
+
+// The search for the cheapest way round two loops. A way is a path over a grid whose rows are the corners of the loop
+// with fewer of them and whose columns are the corners of the other, one step along either axis for each triangle.
+private struct Search
+    rows: []const Run
+    row_corners: []const Corner
+    columns: []const Run
+    column_corners: []const Corner
+    m: usize
+    n: usize
+    pull: real
+    costs: Buf[real]
+    came_by_row: Buf[bool]
+
+    // The cheapest way from row `start` of the first column to the same corner one round on, staying between two others.
+    cheapest(self, start: usize, floor: Buf[usize], ceiling: Buf[usize]) -> Way
+        val costs = self.costs
+        val came = self.came_by_row
+        val end_row = start + self.m
+        var offsets: Buf[usize] = buf()
+        var used: usize = 0
+
+        for r in start..end_row do costs[r] = real.infinity()
+
+        for c in 0..self.n
+            val low = max(start, floor[c])
+            val high = min(end_row, ceiling[c])
+            val corner = self.column_corners[c]
+            var below = real.infinity()
+
+            offsets.push(used)
+
+            for r in low..high
+                val across =
+                    if c > 0
+                        costs[r] + cost_of(self.columns[c - 1], self.row_corners[r], self.pull)
+                    elif r == start
+                        0.0
+                    else
+                        real.infinity()
+                val up = if r > low then below + cost_of(self.rows[r - 1], corner, self.pull) else real.infinity()
+                val by_row = up < across
+
+                below = if by_row then up else across
+                costs[r] = below
+                came[used + r - low] = by_row
+            end for
+
+            used += high + 1 - low
+        end for
+
+        val way = Way(buf_filled(self.n + 1, start), buf_filled(self.n + 1, end_row), costs[end_row])
+        var r = end_row
+        var c = self.n
+
+        loop
+            while came[offsets[c] + r - max(start, floor[c])] do r -= 1
+
+            way.low[c] = r
+
+            if c == 0 then break
+
+            c -= 1
+            way.high[c] = r
+        end loop
+
+        way
+    end cheapest
+
+    // The cheapest of the ways that start strictly between two others, or `best` where none is cheaper. The cheapest
+    // ways from two starts need never cross, so each is looked for only between its neighbours.
+    between(self, from: usize, lower: Way, to: usize, upper: Way, best: Way) -> Way
+        if to - from < 2 then return best
+
+        val middle = (from + to) / 2
+        val way = self.cheapest(middle, lower.low, upper.high)
+        val better = if way.cost < best.cost - SAME_COST then way else best
+
+        self.between(middle, way, to, upper, self.between(from, lower, middle, way, better))
+    end between
+end Search
+
+// The way two loops made by `ring` are joined.
+private[loft] matched(bottom: Buf[Vec2], top: Buf[Vec2]) -> Seam
+    val low = directions(bottom)
+    val high = directions(top)
+
+    if convex(low) && convex(high) then return merged(low, high)
+
+    val pull = PULL * hollowness(bottom).max(hollowness(top))
+    val swapped = bottom.len() > top.len()
+    val rows = if swapped then side_of(top, high) else side_of(bottom, low)
+    val columns = if swapped then side_of(bottom, low) else side_of(top, high)
+    val m = min(bottom.len(), top.len())
+    val n = max(bottom.len(), top.len())
+    val search = Search(rows.runs.view(), rows.corners.view(), columns.runs.view(), columns.corners.view(), m, n, pull,
+                        buf_filled(2 * m + 1, 0.0), buf_filled((m + 1) * (n + 1), false))
+    val first = search.cheapest(0, buf_filled(n + 1, 0), buf_filled(n + 1, m))
+    val last = Way(buf(), buf(), first.cost)
+
+    for c in 0..n
+        last.low.push(first.low[c] + m)
+        last.high.push(first.high[c] + m)
+
+    val best = search.between(0, first, m, last, first)
+    val steps: Buf[bool] = buf()
+
+    for c in 0..n
+        for _ in best.low[c]..<best.high[c] do steps.push(!swapped)
+
+        if c < n then steps.push(swapped)
+
+    val start = best.low[0] % m
+
+    Seam(if swapped then 0 else start, if swapped then start else 0, steps)
+end matched
+
+// The seam of two convex loops: their edges in order of direction, which makes the sides of the hull of the two ends.
+private merged(low: Buf[real], high: Buf[real]) -> Seam
+    val steps: Buf[bool] = buf()
+    var i: usize = 0
+    var j: usize = 0
+
+    while i < low.len() || j < high.len()
+        val of_bottom = j == high.len() || (i < low.len() && since_start(low[i]) <= since_start(high[j]))
+
+        steps.push(of_bottom)
+
+        if of_bottom then i += 1 else j += 1
+
+    Seam(0, 0, steps)
+end merged
+
+// How far a direction is, counter-clockwise, from the first an edge at a convex loop's start can have.
+private since_start(angle: real) -> real
+    val turn = angle - (START.y.atan2(START.x) - 0.5 * real.pi())
+
+    if turn < 0.0 then turn + 2.0 * real.pi() else turn

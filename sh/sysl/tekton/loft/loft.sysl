@@ -1,0 +1,367 @@
+module sh.sysl.tekton.loft
+
+import sh.sysl.manifold.{Manifold, mesh64, of_mesh64, triangulate, Vec2 as Point}
+import sh.sysl.tekton.draft.{area_of, surrounds}
+import sh.sysl.tekton.profile.Profile
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.slices.sort_by
+
+// A solid that runs from one outline at the bottom to another at the top.
+//
+// **Both ends are exactly the outlines**, their arcs and curves flattened as an extrusion's are, and every side is a
+// flat triangle with an edge on one end and a corner on the other. So every corner of an outline is a corner of the
+// solid, and no point of the sides is anywhere but on a straight line between the two ends.
+//
+// **An edge goes to the corner of the other outline where that outline faces the way the edge does**: the corner whose
+// two edges the direction lies between. Of all the ways once round a pair of loops, in order and with nothing left out,
+// the one that strays least from this is taken, over every pair of corners to start from. Each edge counts by its share
+// of its loop's length, so how finely a curve is flattened does not matter.
+//
+// - Two loops with no dents make the sides of their hull: a square and a circle give four flat triangles, one on each
+//   side of the square, and a quarter of a cone at each corner.
+// - A dent leaves edges that face the same way more than once, so there nearness counts too, the more the bigger the
+//   dent: the loops are laid over each other, middle on middle and at one size, and an edge is drawn to what is near.
+// - The same outline moved or at another size is joined corner to corner, as a tapered extrusion is.
+//
+// **What it does not depend on**: which way round a loop was drawn, or where it was started. **A small change of an
+// outline makes a small change of the solid**, but for one case: where two ways round are equally good, as when a dent
+// at the bottom is just as far from either of two at the top, the smallest change decides between them.
+//
+// **Loops are paired by what they are around and then by nearness**: outer loops with outer loops, the openings of one
+// with the openings of the other, so that the squares of the distances between their middles add up to the least. That
+// too is the same wherever the top is and whatever its size.
+//
+// **The sides never meet each other**, or the loft is refused; `crossing.sysl` says how that is known for every height.
+
+// The least and the greatest height, in millimetres.
+const MIN_HEIGHT: real = 0.1
+const MAX_HEIGHT: real = 10000.0
+
+// The most points an outline may have when its arcs and curves are flattened.
+const MAX_POINTS: usize = 5000
+
+// The solid between `bottom`, on z = 0, and `top`, on z = `height`, or why there is none, in a sentence. `segments` is
+// how many sides a whole turn of an arc has.
+lofted(bottom: &Profile, top: &Profile, height: real, segments: int) -> Result[&Manifold, string]
+    if !(height >= MIN_HEIGHT && height <= MAX_HEIGHT)
+        return Err(s"The height must be from ${MIN_HEIGHT} to ${MAX_HEIGHT.round()} mm")
+
+    val low = end_of(bottom, segments, "bottom")?
+    val high = end_of(top, segments, "top")?
+
+    alike(low, high)?
+
+    val skin = Skin(buf(), buf(), buf(), buf())
+
+    join(low, low.outers, high, high.outers, true, skin)?
+
+    if sides_meet(low.points, high.points, skin.spans, skin.facets)
+        return Err("These two outlines cannot be joined without the sides crossing")
+
+    solid(low, high, skin.facets, height)
+end lofted
+
+// One end: its loops, each made by `ring`, all their points in one row, and what is around what.
+private struct End
+    loops: Buf[Buf[Vec2]]
+    points: Buf[Vec2]
+
+    // Where each loop's points begin in `points`.
+    bases: Buf[usize]
+
+    // The loops directly inside each loop, and those inside none.
+    inside: Buf[Buf[usize]]
+    outers: Buf[usize]
+
+    // Whether each loop is an opening, not the outside of something solid.
+    opening: Buf[bool]
+
+    // How the loops inside each lie inside one another, as text: the same for two loops that can be paired.
+    shapes: Buf[string]
+
+private end_of(profile: &Profile, segments: int, name: string) -> Result[&End, string]
+    val flat = profile.polygons(segments)
+    var count: usize = 0
+
+    for points in flat.view() do count += points.len()
+
+    if count > MAX_POINTS
+        return Err(s"The ${name} outline comes to ${count} points and at most ${MAX_POINTS} can be joined: give its curves fewer sides")
+
+    val loops: Buf[Buf[Vec2]] = buf()
+    val points: Buf[Vec2] = buf()
+    val bases: Buf[usize] = buf()
+
+    for drawn in flat.view()
+        val loop_ = ring(drawn)
+
+        bases.push(points.len())
+        points.extend(loop_.view())
+        loops.push(loop_)
+
+    if meets_itself(loops) then return Err(s"The ${name} outline crosses or touches itself, so it cannot be joined to another")
+
+    val n = loops.len()
+    val around: Buf[Buf[usize]] = buf()
+
+    for i in 0..<n
+        val those: Buf[usize] = buf()
+
+        for j in 0..<n
+            if i != j && surrounds(loops[j], loops[i][0]) then those.push(j)
+
+        around.push(those)
+    end for
+
+    val inside: Buf[Buf[usize]] = buf()
+    val outers: Buf[usize] = buf()
+    val opening: Buf[bool] = buf()
+    var deepest_first: Buf[usize] = buf()
+
+    for i in 0..<n
+        inside.push(buf())
+        opening.push(around[i].len() % 2 == 1)
+        deepest_first.push(i)
+
+    // The loop directly around another is the one with one fewer around it.
+    for i in 0..<n
+        if around[i].len() == 0 then outers.push(i)
+
+        for j in around[i].view()
+            if around[j].len() + 1 == around[i].len() then inside[j].push(i)
+
+    sort_by(deepest_first.view_mut(), (a, b) -> around[a].len() > around[b].len())
+
+    val shapes = buf_filled(n, "")
+
+    for i in deepest_first.view() do shapes[i] = shape_of(inside[i], shapes)
+
+    Ok(End(loops, points, bases, inside, outers, opening, shapes))
+end end_of
+
+private shape_of(loops: Buf[usize], shapes: Buf[string]) -> string
+    var parts: Buf[string] = buf()
+
+    for i in loops.view() do parts.push(shapes[i])
+
+    sort_by(parts.view_mut(), (a, b) -> a < b)
+
+    var out = "("
+
+    for part in parts.view() do out = out + part
+
+    out + ")"
+end shape_of
+
+// Whether the loops of the two ends can be paired at all.
+private alike(low: &End, high: &End) -> Result[unit, string]
+    val (low_solid, low_open) = counts(low)
+    val (high_solid, high_open) = counts(high)
+
+    if low_solid != high_solid
+        return Err(s"The bottom outline has ${counted(low_solid, "separate shape")} and the top has ${counted(high_solid, "separate shape")}: both need the same number")
+
+    if low_open != high_open
+        return Err(s"The bottom outline has ${counted(low_open, "opening")} and the top has ${counted(high_open, "opening")}: both need the same number")
+
+    if shape_of(low.outers, low.shapes) != shape_of(high.outers, high.shapes)
+        return Err("The openings of the two outlines are not in the same shapes, so they cannot be paired")
+
+    Ok(())
+end alike
+
+private counts(end_: &End) -> (int, int)
+    var solid = 0
+    var open = 0
+
+    for is_open in end_.opening.view()
+        if is_open then open += 1 else solid += 1
+
+    (solid, open)
+end counts
+
+private counted(n: int, what: string) -> string =
+    if n == 0
+        s"no ${what}s"
+    elif n == 1
+        s"1 ${what}"
+    else
+        s"${n} ${what}s"
+
+// The sides as they are put together.
+private struct Skin
+    spans: Buf[Span]
+    facets: Buf[Facet]
+    lows: Buf[usize]
+    highs: Buf[usize]
+
+// Join these loops of the bottom to these of the top, and what is inside each to what is inside its own.
+private join(low: &End, lows: Buf[usize], high: &End, highs: Buf[usize], outer: bool, skin: Skin) -> Result[unit, string]
+    val kinds: Buf[string] = buf()
+
+    for i in lows.view()
+        var seen = false
+
+        for kind in kinds.view()
+            if kind == low.shapes[i] then seen = true
+
+        if !seen then kinds.push(low.shapes[i])
+    end for
+
+    for kind in kinds.view()
+        val from = of_kind(low, lows, kind)
+        val to = of_kind(high, highs, kind)
+        val pairs = paired(middles(low, from), middles(high, to)) match
+            Some(pairs) -> pairs
+            None ->
+                val what = if low.opening[from[0]] then "opening" else "shape"
+
+                return Err(s"It is not clear which ${what} of the bottom goes to which of the top: move one of them a little")
+
+        for i in 0..<from.len()
+            val a = from[i]
+            val b = to[pairs[i]]
+
+            stitch(low, a, high, b, outer, skin)
+            join(low, low.inside[a], high, high.inside[b], !outer, skin)?
+    end for
+
+    Ok(())
+end join
+
+private of_kind(end_: &End, loops: Buf[usize], kind: string) -> Buf[usize]
+    val out: Buf[usize] = buf()
+
+    for i in loops.view()
+        if end_.shapes[i] == kind then out.push(i)
+
+    out
+end of_kind
+
+// The middles of these loops, about the middle of them all.
+private middles(end_: &End, loops: Buf[usize]) -> Buf[Vec2]
+    val out: Buf[Vec2] = buf()
+    var sum = Vec2(0.0, 0.0)
+
+    for i in loops.view()
+        val at = middle_of(end_.loops[i])
+
+        out.push(at)
+        sum = sum + at
+
+    val middle = sum * (1.0 / real(out.len()))
+
+    for i in 0..<out.len() do out[i] = out[i] - middle
+
+    out
+end middles
+
+// The middle of what a loop encloses.
+private middle_of(points: Buf[Vec2]) -> Vec2
+    val from = points[0]
+    var sum = Vec2(0.0, 0.0)
+
+    for i in 1..<points.len() - 1
+        val a = points[i] - from
+        val b = points[i + 1] - from
+
+        sum = sum + (a + b) * a.cross(b)
+
+    from + sum * (1.0 / (6.0 * area_of(points)))
+end middle_of
+
+// The triangles between one loop of the bottom and one of the top.
+private stitch(low: &End, a: usize, high: &End, b: usize, outer: bool, skin: Skin)
+    val m = low.loops[a].len()
+    val n = high.loops[b].len()
+    val low_base = low.bases[a]
+    val high_base = high.bases[b]
+    val seam = matched(low.loops[a], high.loops[b])
+    var i = seam.low
+    var j = seam.high
+
+    for rising in seam.steps.view()
+        skin.spans.push(Span(low_base + i, high_base + j))
+
+        // An edge of the bottom goes the way of the loop and one of the top against it, so that the triangle faces out.
+        // The sides of an opening face the other way.
+        if rising
+            val next = (i + 1) % m
+
+            skin.facets.push(facet(low_base + i, low_base + next, high_base + j, true, outer))
+            i = next
+        else
+            val next = (j + 1) % n
+
+            skin.facets.push(facet(high_base + next, high_base + j, low_base + i, false, outer))
+            j = next
+        end if
+    end for
+end stitch
+
+private facet(from: usize, to: usize, apex: usize, rising: bool, outer: bool) -> Facet =
+    if outer then Facet(from, to, apex, rising) else Facet(to, from, apex, rising)
+
+// The sides closed with the two outlines, as the kernel's solid.
+private solid(low: &End, high: &End, sides: Buf[Facet], height: real) -> Result[&Manifold, string]
+    val floor = low.points.len()
+    val points: Buf[f64] = buf()
+    val corners: Buf[u64] = buf()
+
+    for p in low.points.view() do points.extend([p.x, p.y, 0.0])
+
+    for p in high.points.view() do points.extend([p.x, p.y, height])
+
+    for f in sides.view()
+        val (base, other) = if f.rising then (0, floor) else (floor, 0)
+
+        corners.extend([u64(base + f.from), u64(base + f.to), u64(other + f.apex)])
+
+    val under = cap(low)
+    val over = cap(high)
+
+    // The bottom is seen from below.
+    for k in 0..<under.len() / 3 do corners.extend([u64(under[3 * k]), u64(under[3 * k + 2]), u64(under[3 * k + 1])])
+
+    for i in over.view() do corners.push(u64(floor + i))
+
+    val made = mesh64(3, points.view(), corners.view()) match
+        Ok(mesh) -> of_mesh64(mesh)
+        Err(status) -> Err(status)
+
+    made match
+        Ok(m) -> if m.volume() > 0.0 then Ok(m) else Err("There is nothing between these two outlines")
+        Err(status) -> Err(s"These two outlines cannot be joined: ${status.describe()}")
+end solid
+
+// Triangles that fill an outline, seen from above, as the numbers of its points, three for each.
+private cap(end_: &End) -> Buf[usize]
+    val contours: Buf[Buf[Point]] = buf()
+    val numbers: Buf[usize] = buf()
+
+    for i in 0..<end_.loops.len()
+        val points = end_.loops[i]
+        val n = points.len()
+        val contour: Buf[Point] = buf()
+
+        // The kernel tells an opening by its going clockwise.
+        for k in 0..<n
+            val at = if end_.opening[i] then n - 1 - k else k
+
+            contour.push(Point(points[at].x, points[at].y))
+            numbers.push(end_.bases[i] + at)
+
+        contours.push(contour)
+    end for
+
+    val views: Buf[[]const Point] = buf()
+
+    for contour in contours.view() do views.push(contour.view())
+
+    val out: Buf[usize] = buf()
+
+    for i in triangulate(views.view()).view() do out.push(numbers[i])
+
+    out
+end cap

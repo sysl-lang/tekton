@@ -1,0 +1,111 @@
+module sh.sysl.tekton.loft
+
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf, buf_filled}
+
+// Which loop of the bottom goes to which of the top.
+
+// Pairings whose squared distances come to the same, within this share of the greatest one, are equally good.
+private const SAME_SHARE: real = 1.0e-9
+
+// For each point of the first row its partner in the second, as long, so that the squares of the distances between
+// partners add up to the least there is; or none where another pairing is as good.
+//
+// The Hungarian method. Every point has a price, no pair costs less than its two prices together, and partners cost just
+// that. Points are paired one after another, each along the cheapest chain of changes to those paired before it. Rows
+// and columns are counted from 1, and column 0 is where the point being paired waits.
+private[loft] paired(from: Buf[Vec2], to: Buf[Vec2]) -> Option[Buf[usize]]
+    val n = from.len()
+    val row_price = buf_filled(n + 1, 0.0)
+    val column_price = buf_filled(n + 1, 0.0)
+    val row_of: Buf[usize] = buf_filled(n + 1, 0)
+
+    for row in 1..n
+        val least = buf_filled(n + 1, real.infinity())
+        val came_from: Buf[usize] = buf_filled(n + 1, 0)
+        val reached = buf_filled(n + 1, false)
+        var at: usize = 0
+
+        row_of[0] = row
+
+        while row_of[at] != 0
+            val r = row_of[at]
+            var step = real.infinity()
+            var next: usize = 0
+
+            reached[at] = true
+
+            for c in 1..n
+                if reached[c] then continue
+
+                val over = squared(from[r - 1], to[c - 1]) - row_price[r] - column_price[c]
+
+                if over < least[c]
+                    least[c] = over
+                    came_from[c] = at
+
+                if least[c] < step
+                    step = least[c]
+                    next = c
+            end for
+
+            for c in 0..n
+                if reached[c]
+                    row_price[row_of[c]] += step
+                    column_price[c] -= step
+                else
+                    least[c] -= step
+
+            at = next
+        end while
+
+        while at != 0
+            row_of[at] = row_of[came_from[at]]
+            at = came_from[at]
+    end for
+
+    val partner: Buf[usize] = buf_filled(n, 0)
+    var greatest = 0.0
+
+    for c in 1..n
+        partner[row_of[c] - 1] = c - 1
+
+        for r in 1..n do greatest = greatest.max(squared(from[r - 1], to[c - 1]))
+
+    // How much more one point would cost with another's partner.
+    val over = (r: usize, other: usize) ->
+        squared(from[r], to[partner[other]]) - row_price[r + 1] - column_price[partner[other] + 1]
+
+    if has_ring(n, (r, other) -> over(r, other) <= SAME_SHARE * greatest) then None else Some(partner)
+end paired
+
+private squared(a: Vec2, b: Vec2) -> real = (a - b).dot(a - b)
+
+// Whether some of `n` things, each willing to go to the place of the next, come round to the first: then all of them can
+// change places. Those nobody left would make room for are taken away until none is left, or only rings are.
+private has_ring(n: usize, willing: (usize, usize) -> bool) -> bool
+    val openings: Buf[usize] = buf_filled(n, 0)
+    val waiting: Buf[usize] = buf()
+
+    for r in 0..<n
+        for other in 0..<n
+            if r != other && willing(r, other) then openings[r] += 1
+
+        if openings[r] == 0 then waiting.push(r)
+
+    var gone: usize = 0
+
+    while gone < waiting.len()
+        val away = waiting[gone]
+
+        gone += 1
+
+        for r in 0..<n
+            if r != away && openings[r] > 0 && willing(r, away)
+                openings[r] -= 1
+
+                if openings[r] == 0 then waiting.push(r)
+    end while
+
+    gone < n
+end has_ring
