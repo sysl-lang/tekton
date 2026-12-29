@@ -6,8 +6,8 @@ import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.cube.view_cube
 import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
-import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, making_key,
-                                making_name, new_document, primitive_key, primitive_name}
+import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, has_outline,
+                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name}
 import sh.sysl.tekton.draft.Part
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answer, save_answer, save_file}
@@ -24,6 +24,7 @@ import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJE
 import sh.sysl.tekton.sheet.write_picture
 import sh.sysl.tekton.space.{Vec2, Vec3}
 import sh.sysl.ui.*
+import sh.sysl.ui.Size as Room
 import sh.sysl.ui_sdl.{Appearance, VIEWPORT_COLOR_FORMAT, Viewport, appearance, set_title, stop, viewport, viewport_depth_format,
                        window}
 import sysl.fs.metadata
@@ -994,8 +995,9 @@ struct Workspace
     // Whether the document is to be left alone: something is being dragged, or an outline is being drawn.
     private is_busy(&self) -> bool = self.is_editing() || self.is_drawing()
 
-    // Put the selected sketched shape's outline on the drawing board, in the place of the 3D view. What is half typed
-    // into a field is sent first, as leaving the field sends it.
+    // Put the selected shape's outline on the drawing board, in the place of the 3D view: a sketched shape's own, or the
+    // one a palette shape could be drawn as, at its real size. What is half typed into a field is sent first, as leaving
+    // the field sends it.
     edit_outline(&self)
         if self.is_busy() then return
 
@@ -1003,9 +1005,9 @@ struct Workspace
 
         self.doc.selected.and_then(id -> self.doc.find(id)) match
             Some(node) ->
-                node.sketch match
-                    Some((profile, making)) -> self.board = Some(new_board(node.id, profile, making is Revolve(_)))
-                    None -> return self.answer(Err("Only a sketched shape has an outline"))
+                outline_of(node) match
+                    Ok((profile, making)) -> self.board = Some(new_board(node.id, profile, making is Revolve(_)))
+                    Err(why) -> return self.answer(Err(why))
             None -> return self.answer(Err("Nothing is selected"))
 
         self.settle_board()
@@ -1310,7 +1312,7 @@ struct Workspace
     // A click at this point of a viewport at this rectangle. On a handle it does nothing: the handle is
     // part of what is already selected. With `adding` it joins the selection or leaves it, and a click on
     // nothing changes nothing, so a slip does not lose what has been gathered. The second press of a double click on a
-    // sketched shape puts its outline on the drawing board.
+    // shape that has an outline, or could be drawn as one, puts it on the drawing board.
     click(&self, x: int, y: int, r: Rect, adding: bool = false, presses: int = 1)
         val lx = real(x - r.x)
         val ly = real(y - r.y)
@@ -1337,7 +1339,7 @@ struct Workspace
         self.problem.set("")
         self.changed()
 
-        if presses == 2 && !adding && self.doc.selected.and_then(id -> self.doc.find(id)).and_then(node -> node.sketch).is_some()
+        if presses == 2 && !adding && self.doc.selected.and_then(id -> self.doc.find(id)).map(node -> has_outline(node)).unwrap_or(false)
             self.edit_outline()
     end click
 
@@ -1826,15 +1828,18 @@ struct Workspace
                   () -> self.snap_open.set(true), true, "toolbar.snap").popover(self.snap_open, self.snap_choices())
 
     // The toolbar while an outline is drawn: undo and redo, the tools, what the selected edge or corner can be made into, how a drag
-    // snaps, and at the right the two ways out. Only the tools have words beside their glyphs, so that all of it is in sight
-    // in the smallest window.
-    private board_toolbar(&self) -> &View
+    // snaps, and at the right the two ways out. Every button has a word beside its glyph where the window has room for them all;
+    // in a narrower one only the tools have, so that all of it is in sight in the smallest.
+    private board_toolbar(&self) -> &View = Roomiest(self.board_tools(true), self.board_tools(false))
+
+    private board_tools(&self, worded: bool) -> &View
         val b = self.board.unwrap()
         val draft = b.draft
         val fresh = b.id.is_none()
         val ready = b.outline() match
             Ok(_) -> if fresh then "Add this shape to the model" else "Give the shape this outline"
             Err(why) -> s"Not yet: ${why}"
+        val word = (w: string) -> if worded then w else ""
 
         row([self.tool(undo_glyph(), "", "Undo (Cmd+Z)", () -> self.undo(), draft.can_undo, "undo"),
              self.tool(redo_glyph(), "", "Redo (Cmd+Shift+Z)", () -> self.redo(), draft.can_redo, "redo"),
@@ -1844,19 +1849,19 @@ struct Workspace
              self.board_tool(b, Tool.Rectangle, rectangle_glyph(), "Rectangle", "Draw a rectangle from corner to corner (R)"),
              self.board_tool(b, Tool.Circle, circle_glyph(), "Circle", "Draw a circle from its middle (C)"),
              rule(),
-             self.tool(line_glyph(), "", "Make the edge a straight line",
+             self.tool(line_glyph(), word("Line"), "Make the edge a straight line",
                        () -> self.on_board(() -> draft.make_line(draft.selection)), b.can_line, "toolbar.line"),
-             self.tool(arc_glyph(), "", "Make the edge part of a circle",
+             self.tool(arc_glyph(), word("Arc"), "Make the edge part of a circle",
                        () -> self.on_board(() -> draft.make_arc(draft.selection)), b.can_arc, "toolbar.arc"),
-             self.tool(curve_glyph(), "", "Make the edge a curve with two handles",
+             self.tool(curve_glyph(), word("Curve"), "Make the edge a curve with two handles",
                        () -> self.on_board(() -> draft.make_curve(draft.selection)), b.can_curve, "toolbar.curve"),
              rule(),
-             self.tool(smooth_glyph(), "", "Round the corner into a curve",
+             self.tool(smooth_glyph(), word("Smooth"), "Round the corner into a curve",
                        () -> self.on_board(() -> draft.make_smooth(draft.selection)), b.can_smooth, "toolbar.smooth"),
-             self.tool(sharp_glyph(), "", "Give the corner its point back",
+             self.tool(sharp_glyph(), word("Sharp"), "Give the corner its point back",
                        () -> self.on_board(() -> draft.make_sharp(draft.selection)), b.can_sharpen, "toolbar.sharp"),
              rule(),
-             self.tool(delete_glyph(), "", "Delete the corner or the loop (Delete)", () -> self.delete(), b.can_delete,
+             self.tool(delete_glyph(), word("Delete"), "Delete the corner or the loop (Delete)", () -> self.delete(), b.can_delete,
                        "toolbar.delete"),
              rule(),
              self.snap_tool(),
@@ -1866,7 +1871,7 @@ struct Workspace
              button("Done", () -> self.accept_drawing(), Role.Primary, Variant.Filled, enabled = b.outline().is_ok())
                  .tooltip(ready).named("toolbar.done")],
             4).pad(top = 4, right = 8, bottom = 4, left = 8).panel(0)
-    end board_toolbar
+    end board_tools
 
     // One of the drawing board's tools, filled while it is the one taken up.
     private board_tool(&self, b: &Board, tool: Tool, glyph: Buf[Path], label: string, tip: string) -> &View
@@ -2196,6 +2201,9 @@ struct Workspace
              button("Open top", () -> self.set_open_top(true), Role.Primary,
                     if open then Variant.Filled else Variant.Outline).named("panel.open_top").flex()], 6)
 
+    private edit_outline_button(&self) -> &View =
+        self.small_button("Edit outline", () -> self.edit_outline(), "panel.edit_outline", true)
+
     private selection_panel(&self) -> &View
         val count = self.doc.selection.len()
 
@@ -2236,7 +2244,7 @@ struct Workspace
                 if node.sketch.is_some()
                     // One row for both, so that the field under them is in sight in the smallest window.
                     parts.push(row([text("Outline").font_size(11.0).flex(),
-                                    self.small_button("Edit outline", () -> self.edit_outline(), "panel.edit_outline", true)], 6))
+                                    self.edit_outline_button()], 6))
                     parts.push(fields[18].view().named("panel.outline"))
 
                 if node.sides.is_some()
@@ -2268,6 +2276,9 @@ struct Workspace
 
                 if node.is_group
                     parts.push(row([self.small_button("Ungroup", () -> self.ungroup(), "panel.ungroup", true).flex(),
+                                    self.small_button("Delete", () -> self.delete(), "panel.delete", true).flex()], 6))
+                elif node.sketch.is_none() && has_outline(node)
+                    parts.push(row([self.edit_outline_button().flex(),
                                     self.small_button("Delete", () -> self.delete(), "panel.delete", true).flex()], 6))
                 else
                     parts.push(self.small_button("Delete", () -> self.delete(), "panel.delete", true))
@@ -2669,6 +2680,20 @@ private packed(c: [3]f32) -> u32
     for v in c do out = out * 256u32 + u32((real(v) * 255.0).round())
 
     out
+
+// The first of two views where all of it fits the width there is, and otherwise the second.
+private struct Roomiest
+    wide: &View
+    narrow: &View
+
+    private fitting(&self, c: *Canvas, room: Size) -> &View =
+        if self.wide.measure(c, room).w <= room.w then self.wide else self.narrow
+end Roomiest
+
+impl View for Roomiest
+    measure(&self, c: *Canvas, avail: Size) -> Size = self.fitting(c, avail).measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect) = self.fitting(c, Room(r.w, r.h)).paint(c, r)
 
 // The drawing board with the outline on it, in the place of the viewport.
 private struct BoardView
