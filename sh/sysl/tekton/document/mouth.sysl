@@ -99,11 +99,12 @@ private walled(m: &Manifold, column: Column, section: &CrossSection, wall: real,
     if tops.intersection(section).is_empty() then return column.solid
 
     val above = m.bounding_box().max().z + 3.0 * wall
+    val low = column.from - 1.1 * wall
     val kept = built match
         Turned(half, segments, angle, scale) ->
             column.solid.intersection(turned_cavity(raised(half, level / scale.z, above / scale.z), segments, angle, wall, scale))
-        BehindFaces(segments) -> column.solid.difference(beside(sides.leaning.view(), tops, column.rim, above, wall, segments))
-        Rolled -> column.solid.intersection(rolled_cavity(carried_up(m, sides.tops.view(), column.from - 1.1 * wall, above), wall))
+        BehindFaces(segments) -> column.solid.difference(beside(sides_above(m, level, low).leaning.view(), tops, column.rim, wall, segments))
+        Rolled -> column.solid.difference(rolled_over(sides_above(m, level, low).leaning.view(), wall))
 
     if column.solid.volume() - kept.volume() <= 1.0e-9 * column.solid.volume() then return column.solid
 
@@ -182,6 +183,10 @@ private sides_of(m: &Manifold, level: real, low: real) -> Sides
     Sides(tops, leaning)
 end sides_of
 
+// The sides of what of a solid stands above `low`.
+private sides_above(m: &Manifold, level: real, low: real) -> Sides =
+    sides_of(m.trim_by_plane(0.0, 0.0, 1.0, low), level, low)
+
 // ---- a solid gone on straight up from its level top
 
 // An outline to be turned with every level edge of its top from `level` up carried up to `above`.
@@ -201,38 +206,21 @@ private raised(half: &CrossSection, level: real, above: real) -> &CrossSection
     batch_sections(parts.view(), Op.Add)
 end raised
 
-// A solid from `low` up, with its level tops carried up to `above`.
-private carried_up(m: &Manifold, tops: []const Top, low: real, above: real) -> &Manifold
-    var parts: Buf[&Manifold] = buf()
-    var done: Buf[real] = buf()
-
-    parts.push(m.trim_by_plane(0.0, 0.0, 1.0, low))
-
-    for t in tops
-        if done.view().any(z -> z == t.z) then continue
-
-        var contours: Buf[[]const Vec2] = buf()
-
-        for other in tops do if other.z == t.z then contours.push(other.corners.view())
-
-        done.push(t.z)
-        parts.push(cross_section(contours.view(), FillRule.Positive).extrude(above - t.z).translate(0.0, 0.0, t.z))
-    end for
-
-    batch(parts.view(), Op.Add)
-end carried_up
+// ---- what is within the wall of the sides that lean in
 
 // How far a slab behind a leaning side reaches past the side's edges, as a part of the wall.
 private const LAP: real = 0.05
 
-// What is within the wall of the leaning sides of a solid without a dent, and of the rim where they meet its level top, up
-// to `above`.
+// What is within the wall of these leaning sides of a solid without a dent, and of the rim where they meet its level top.
 //
-// Behind each side a slab as thick as the wall, wider than the side by a lap that shuts the cleft between two sides that dent
-// the solid by as little as `cavity_behind_faces` lets pass. Along each edge of the rim over such a side the sides of a cylinder that touch the
-// circle of the wall's radius from outside, from square to the side round to level, and over the rim an upright slab.
-private beside(leaning: []const Slope, tops: &CrossSection, rim: real, above: real, wall: real, segments: int) -> &Manifold
-    var parts: Buf[&Manifold] = buf()
+// Behind each side it is a slab as thick as the wall, a lap wider than the side, which shuts the cleft between two sides that dent
+// the solid by as little as `cavity_behind_faces` lets pass. Over a side with an edge in the rim it goes on round that
+// edge by the sides of a cylinder that touch the circle of the wall's radius from outside, to a little past level.
+//
+// **Each is the hull of its slab and its cylinder's part, and nothing in it is further from the side than the wall** but for
+// the lap and what the cylinder's sides stand off the circle: how far a point is from a flat convex side has no peak between two points.
+private beside(leaning: []const Slope, tops: &CrossSection, rim: real, wall: real, segments: int) -> &Manifold
+    var parts: Buf[Buf[KernelVec3]] = buf()
 
     for side in leaning
         val u = side.out.cross(Vec3(0.0, 0.0, 1.0)).unit() * (LAP * wall)
@@ -245,59 +233,74 @@ private beside(leaning: []const Slope, tops: &CrossSection, rim: real, above: re
 
                 points.extend([KernelVec3(over.x, over.y, over.z), KernelVec3(under.x, under.y, under.z)])
 
-        parts.push(hull_points(points.view()))
+        parts.push(points)
     end for
 
     for around in tops.to_polygons().view()
         for i in 0..<around.len()
             val (a, b) = (around[i], around[(i + 1) % around.len()])
             val (from, to) = (Vec3(a.x, a.y, rim), Vec3(b.x, b.y, rim))
-            val under = under_edge(leaning, from, to)
 
-            if under is Some(out)
+            if under_edge(leaning, from, to) is Some(which)
+                val out = leaning[which].out
                 val along = (to - from).unit()
                 val outward = Vec3(along.y, -along.x, 0.0)
                 val (o, z) = (out.dot(outward), out.z)
 
-                // As seen along the edge, outward and up: up the side, and at the rim round to upright.
-                val turned = fan(Vec2(0.0, 0.0), Vec2(-z, o), -z.atan2(o), wall, segments)
-                val over: Buf[Vec2] = buf()
+                // As seen along the edge, outward and up: up the side, and at the rim round by a side more than to upright.
+                val round = fan(Vec2(0.0, 0.0), Vec2(-z, o), -z.atan2(o) - 2.0 * real.pi() / real(segments), wall, segments)
 
-                over.extend([Vec2(0.0, 0.0), Vec2(-wall, 0.0), Vec2(-wall, above - rim), Vec2(0.0, above - rim)])
+                for p in round.view()
+                    for end_at in [from - along * (LAP * wall), to + along * (LAP * wall)]
+                        val q = end_at + outward * p.x
 
-                // A hair past its ends, so that two in line leave nothing between them.
-                for shape in [turned, over]
-                    var points: Buf[KernelVec3] = buf()
-
-                    for p in shape.view()
-                        for end_at in [from - along * 1.0e-6, to + along * 1.0e-6]
-                            val q = end_at + outward * p.x
-
-                            points.push(KernelVec3(q.x, q.y, q.z + p.y))
-
-                    parts.push(hull_points(points.view()))
-                end for
+                        parts[which].push(KernelVec3(q.x, q.y, q.z + p.y))
             end if
         end for
     end for
 
-    batch(parts.view(), Op.Add)
+    var solids: Buf[&Manifold] = buf()
+
+    for points in parts.view() do solids.push(hull_points(points.view()))
+
+    batch(solids.view(), Op.Add)
 end beside
+
+// What a ball of the wall's radius covers, rolled over every one of these sides.
+private rolled_over(leaning: []const Slope, wall: real) -> &Manifold
+    val ball = level_ball(wall).to_mesh64()
+    val (at, step) = (ball.vert_properties(), ball.num_prop())
+    var parts: Buf[&Manifold] = buf()
+
+    for side in leaning
+        for i in 0..<side.corners.len() / 3
+            var points: Buf[KernelVec3] = buf()
+
+            for p in side.corners.view()[3 * i..<3 * i + 3]
+                for k in 0..<ball.num_vert()
+                    points.push(KernelVec3(p.x + at[k * step], p.y + at[k * step + 1], p.z + at[k * step + 2]))
+
+            parts.push(hull_points(points.view()))
+    end for
+
+    batch(parts.view(), Op.Add)
+end rolled_over
 
 // How near the ends of an edge of the rim are to a side that ends in it, in millimetres.
 private const ON_SIDE: real = 1.0e-5
 
-// The way out of the leaning side that ends in this edge of the rim, or nothing where the side under it does not lean in.
-private under_edge(leaning: []const Slope, a: Vec3, b: Vec3) -> Option[Vec3]
-    var found: Option[Vec3] = None
+// Which of the leaning sides ends in this edge of the rim, or nothing where the side under it does not lean in.
+private under_edge(leaning: []const Slope, a: Vec3, b: Vec3) -> Option[usize]
+    var found: Option[usize] = None
     var nearest = ON_SIDE
 
-    for side in leaning
+    for i in 0..<leaning.len
+        val side = leaning[i]
         val off = (side.out.dot(a) - side.at).abs().max((side.out.dot(b) - side.at).abs())
 
         if off < nearest
             nearest = off
-            found = Some(side.out)
+            found = Some(i)
 
     found
 end under_edge
