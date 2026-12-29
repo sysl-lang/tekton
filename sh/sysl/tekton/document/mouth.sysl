@@ -1,0 +1,303 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.{CrossSection, FillRule, Manifold, Op, Vec2, Vec3 as KernelVec3, batch, batch_sections, cross_section,
+                         hull_points, square}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The opening of a hollowed sketch: its cavity's section at the cavity's own top, carried straight up through the solid,
+// less what comes nearer the solid's sides than the wall.
+//
+// **The mouth is what the cavity would be if the solid went on straight up from its own level top.** Sky over a level top is
+// not outside, and everything beside and under the solid is. So a mouth narrows with sides that lean in over it, until
+// the rim is the wall wide; and sides that stand upright or flare leave it as it is, straight.
+//
+// It is built as the cavity is: exactly for an outline turned about its axis and for a solid without a dent, and by a ball
+// for the rest.
+
+// How a cavity was built, and so how its mouth is.
+private[document] enum Built
+    Turned(half: &CrossSection, segments: int, angle: real, scale: Vec3)
+    BehindFaces(segments: int)
+    Rolled
+
+// A cavity's section carried up: the column from `from` to above everything, the top of the cavity it stands on, and the
+// top of the solid it goes through.
+private struct Column
+    solid: &Manifold
+    from: real
+    high: real
+    rim: real
+
+// How far below its highest point the section of a flat top of a cavity cut by a ball is taken, in millimetres.
+const TOP_LAYER: real = 0.001
+
+// How far below its highest point a cavity ending in an edge or a point opens, as a part of the wall: several times what
+// the ball's facets leave the height of a level edge uneven by, so that such an edge opens along all of it.
+const OPENING_DEPTH: real = 0.1
+
+// How much a face may look up and still be taken as upright: what rounding makes of an upright one.
+private const UPRIGHT: real = 1.0e-9
+
+// The least area of a mouth at the rim, in square millimetres: less is what rounding leaves where two walls just meet.
+private const LEAST_MOUTH: real = 1.0e-6
+
+// This cavity of `m` with its opening. `reach` is the most the solid may stand over the cavity's top for it to open, and
+// `layer` how far below a flat top its section is taken.
+//
+// **Nothing that stands higher than `reach` above the cavity's top is cut away.** With such solid over the section, a
+// neck too thin to be hollow or a sharp point, the cavity is answered as it is and the shell stays closed. So it is where the
+// walls leave no way out at the rim.
+//
+// **A cavity ending in an edge or a point has next to no section there**, less than half of what it has a tenth of the
+// wall lower, and opens by that lower section: under a dome of radius 10 mm with a 2 mm wall a hole 3.6 mm across. Of
+// several tops the highest alone opens.
+private[document] opened_at_top(m: &Manifold, cavity: &Manifold, wall: real, reach: real, layer: real,
+                                built: Built) -> &Manifold
+    val b = cavity.bounding_box()
+    val (low, high) = (b.min().z, b.max().z)
+    val half = (high - low) / 2.0
+    val lower = high - half.min(OPENING_DEPTH * wall)
+    val upper = high - half.min(layer)
+    val flat = cavity.slice(upper).area() * 2.0 > cavity.slice(lower).area()
+    val at = if flat then upper else lower
+    val top = m.bounding_box().max().z + wall
+
+    // Two corners of the cavity this near are one in its section, whose walls would else have hairline steps.
+    val section = cavity.slice(at).simplify(1.0e-7)
+
+    // The kernel calls making nothing into a solid a mistake.
+    if section.is_empty() then return cavity
+
+    val column = section.extrude(top - at).translate(0.0, 0.0, at)
+    val rim = m.intersection(column).bounding_box().max().z
+
+    if rim > high + reach + TOP_LAYER then return cavity
+
+    val mouth = walled(m, Column(column, at, high, rim), section, wall, built)
+
+    if mouth.is_empty() then cavity else cavity.union(mouth)
+end opened_at_top
+
+// What of a column is a wall from the sides of the solid it goes through, and leads from the cavity out at the rim.
+//
+// The column itself, untouched, where no side leans in over it; and under a dome, which has no level top to stand a wall
+// beside: its sides are its top.
+private walled(m: &Manifold, column: Column, section: &CrossSection, wall: real, built: Built) -> &Manifold
+    // A level face is part of the top when the cavity's own top is the wall below it. One lower is a step in a side.
+    val level = column.high + wall - TOP_LAYER
+    val sides = sides_of(m, level, column.high - wall)
+
+    if sides.leaning.len() == 0 || sides.tops.len() == 0 then return column.solid
+
+    var contours: Buf[[]const Vec2] = buf()
+
+    for t in sides.tops.view() do contours.push(t.corners.view())
+
+    val tops = cross_section(contours.view(), FillRule.Positive).simplify(1.0e-7)
+
+    if tops.intersection(section).is_empty() then return column.solid
+
+    val above = m.bounding_box().max().z + 3.0 * wall
+    val kept = built match
+        Turned(half, segments, angle, scale) ->
+            column.solid.intersection(turned_cavity(raised(half, level / scale.z, above / scale.z), segments, angle, wall, scale))
+        BehindFaces(segments) -> column.solid.difference(beside(sides.leaning.view(), tops, column.rim, above, wall, segments))
+        Rolled -> column.solid.intersection(rolled_cavity(carried_up(m, sides.tops.view(), column.from - 1.1 * wall, above), wall))
+
+    if column.solid.volume() - kept.volume() <= 1.0e-9 * column.solid.volume() then return column.solid
+
+    var through: Buf[&Manifold] = buf()
+
+    for piece in kept.decompose().view()
+        val b = piece.bounding_box()
+
+        if b.min().z < column.high && b.max().z > column.rim && piece.slice(column.rim - 1.0e-6).area() > LEAST_MOUTH
+            through.push(piece)
+
+    if through.len() == 0 then sh.sysl.manifold.empty() else batch(through.view(), Op.Add)
+end walled
+
+// ---- the sides and the top of a solid
+
+// A level triangle of a solid's top, seen from above, and its height.
+private struct Top
+    corners: Buf[Vec2]
+    z: real
+
+// A flat face that looks up: its way out, how far out it is, and its triangles' corners.
+private struct Slope
+    out: Vec3
+    at: real
+    corners: Buf[Vec3]
+
+private struct Sides
+    tops: Buf[Top]
+    leaning: Buf[Slope]
+
+// The level faces of a solid from `level` up, and its other faces that look up and reach higher than `low`.
+private sides_of(m: &Manifold, level: real, low: real) -> Sides
+    val mesh = m.to_mesh64()
+    val (at, corners, step) = (mesh.vert_properties(), mesh.tri_verts(), mesh.num_prop())
+    val corner = (i: usize) -> Vec3(at[usize(corners[i]) * step], at[usize(corners[i]) * step + 1], at[usize(corners[i]) * step + 2])
+    var tops: Buf[Top] = buf()
+    var leaning: Buf[Slope] = buf()
+
+    for i in 0..<corners.len() / 3
+        val (a, b, c) = (corner(3 * i), corner(3 * i + 1), corner(3 * i + 2))
+
+        if a.z.max(b.z).max(c.z) <= low then continue
+
+        val across = (b - a).cross(c - a)
+        val longest = (b - a).length().max((c - a).length()).max((c - b).length())
+
+        if across.length() <= NARROW * longest then continue
+
+        val out = across.unit()
+
+        if out.z <= UPRIGHT then continue
+
+        if out.z > 1.0 - UPRIGHT && a.z.min(b.z).min(c.z) >= level
+            var seen: Buf[Vec2] = buf()
+
+            seen.extend([Vec2(a.x, a.y), Vec2(b.x, b.y), Vec2(c.x, c.y)])
+            tops.push(Top(seen, a.z))
+            continue
+
+        val reach = out.dot(a)
+        var known = false
+
+        for f in leaning.view()
+            if !known && f.out.dot(out) > 1.0 - 1.0e-12 && (f.at - reach).abs() < FLAT
+                f.corners.extend([a, b, c])
+                known = true
+
+        if !known
+            var points: Buf[Vec3] = buf()
+
+            points.extend([a, b, c])
+            leaning.push(Slope(out, reach, points))
+    end for
+
+    Sides(tops, leaning)
+end sides_of
+
+// ---- a solid gone on straight up from its level top
+
+// An outline to be turned with every level edge of its top from `level` up carried up to `above`.
+private raised(half: &CrossSection, level: real, above: real) -> &CrossSection
+    var parts: Buf[&CrossSection] = buf()
+
+    parts.push(half)
+
+    for around in half.to_polygons().view()
+        for i in 0..<around.len()
+            val (a, b) = (around[i], around[(i + 1) % around.len()])
+
+            // What an outline encloses is on the left of its edges, so its top runs towards the axis.
+            if (a.y - b.y).abs() < 1.0e-9 && b.x < a.x && a.y >= level
+                parts.push(square(a.x - b.x, above - a.y).translate(b.x, a.y))
+
+    batch_sections(parts.view(), Op.Add)
+end raised
+
+// A solid from `low` up, with its level tops carried up to `above`.
+private carried_up(m: &Manifold, tops: []const Top, low: real, above: real) -> &Manifold
+    var parts: Buf[&Manifold] = buf()
+    var done: Buf[real] = buf()
+
+    parts.push(m.trim_by_plane(0.0, 0.0, 1.0, low))
+
+    for t in tops
+        if done.view().any(z -> z == t.z) then continue
+
+        var contours: Buf[[]const Vec2] = buf()
+
+        for other in tops do if other.z == t.z then contours.push(other.corners.view())
+
+        done.push(t.z)
+        parts.push(cross_section(contours.view(), FillRule.Positive).extrude(above - t.z).translate(0.0, 0.0, t.z))
+    end for
+
+    batch(parts.view(), Op.Add)
+end carried_up
+
+// How far a slab behind a leaning side reaches past the side's edges, as a part of the wall.
+private const LAP: real = 0.05
+
+// What is within the wall of the leaning sides of a solid without a dent, and of the rim where they meet its level top, up
+// to `above`.
+//
+// Behind each side a slab as thick as the wall, wider than the side by a lap that shuts the cleft between two sides that dent
+// the solid by as little as `cavity_behind_faces` lets pass. Along each edge of the rim over such a side the sides of a cylinder that touch the
+// circle of the wall's radius from outside, from square to the side round to level, and over the rim an upright slab.
+private beside(leaning: []const Slope, tops: &CrossSection, rim: real, above: real, wall: real, segments: int) -> &Manifold
+    var parts: Buf[&Manifold] = buf()
+
+    for side in leaning
+        val u = side.out.cross(Vec3(0.0, 0.0, 1.0)).unit() * (LAP * wall)
+        val v = side.out.cross(u)
+        var points: Buf[KernelVec3] = buf()
+
+        for p in side.corners.view()
+            for off in [u, v, u * -1.0, v * -1.0]
+                val (over, under) = (p + off, p + off - side.out * wall)
+
+                points.extend([KernelVec3(over.x, over.y, over.z), KernelVec3(under.x, under.y, under.z)])
+
+        parts.push(hull_points(points.view()))
+    end for
+
+    for around in tops.to_polygons().view()
+        for i in 0..<around.len()
+            val (a, b) = (around[i], around[(i + 1) % around.len()])
+            val (from, to) = (Vec3(a.x, a.y, rim), Vec3(b.x, b.y, rim))
+            val under = under_edge(leaning, from, to)
+
+            if under is Some(out)
+                val along = (to - from).unit()
+                val outward = Vec3(along.y, -along.x, 0.0)
+                val (o, z) = (out.dot(outward), out.z)
+
+                // As seen along the edge, outward and up: up the side, and at the rim round to upright.
+                val turned = fan(Vec2(0.0, 0.0), Vec2(-z, o), -z.atan2(o), wall, segments)
+                val over: Buf[Vec2] = buf()
+
+                over.extend([Vec2(0.0, 0.0), Vec2(-wall, 0.0), Vec2(-wall, above - rim), Vec2(0.0, above - rim)])
+
+                // A hair past its ends, so that two in line leave nothing between them.
+                for shape in [turned, over]
+                    var points: Buf[KernelVec3] = buf()
+
+                    for p in shape.view()
+                        for end_at in [from - along * 1.0e-6, to + along * 1.0e-6]
+                            val q = end_at + outward * p.x
+
+                            points.push(KernelVec3(q.x, q.y, q.z + p.y))
+
+                    parts.push(hull_points(points.view()))
+                end for
+            end if
+        end for
+    end for
+
+    batch(parts.view(), Op.Add)
+end beside
+
+// How near the ends of an edge of the rim are to a side that ends in it, in millimetres.
+private const ON_SIDE: real = 1.0e-5
+
+// The way out of the leaning side that ends in this edge of the rim, or nothing where the side under it does not lean in.
+private under_edge(leaning: []const Slope, a: Vec3, b: Vec3) -> Option[Vec3]
+    var found: Option[Vec3] = None
+    var nearest = ON_SIDE
+
+    for side in leaning
+        val off = (side.out.dot(a) - side.at).abs().max((side.out.dot(b) - side.at).abs())
+
+        if off < nearest
+            nearest = off
+            found = Some(side.out)
+
+    found
+end under_edge
