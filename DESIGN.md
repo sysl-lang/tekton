@@ -285,39 +285,89 @@ and the 3D pass, so the interface and the viewport share a window.
 
 ## Scripting
 
-The scripting language is [slate](https://github.com/slate-language/slate), as it is: Tekton adds functions and
-classes to it, not syntax. None of this is built yet.
+The scripting language is [slate](https://github.com/slate-language/slate), as it is: Tekton adds words to it, not
+syntax. **What is built is `script/`: a function that runs a script and answers the parts it describes, or why there are
+none.** Nothing in the application calls it yet; what is not built is listed at the end of this section.
 
-**A script makes one item, not the whole document.** A scripted object is an item like any other: it is moved,
-turned, grouped, cut, arrayed and undone with the same commands. It holds its slate source and the values of its
-parameters, and its parts are ordinary nodes the script generated. Those parts are not edited by hand, since the next
-run would replace them; turning a scripted object into a plain group gives them up for editing and drops the
-script. Dragging never rewrites source.
+```slate
+// A box for screws with a lid that drops in.
+val width = param("width", 60, { min: 20, max: 200, step: 1, label: "Width" })
+val wall = 2
+val fit = 0.3
 
-**A script describes a solid, and Tekton builds it.** The shapes, transforms and combinations a script calls answer
-values describing the document's own operations, with slate's operator methods for combining: `a + b` joins, `a - b`
-cuts, `a * b` keeps what both share. No triangle passes through slate; the kernel sees only the finished tree.
+val body = box(width, 40, 30).rounded(3).hollow(wall, { open: true })
+val lid = box(width, 40, wall) + box(width - 2 * (wall + fit), 40 - 2 * (wall + fit), 4).at(0, 0, wall)
 
-**Parameters are declared by the script and shown in the panel**: a name, a default, and optionally a range, a step
-and a label, as sliders and fields. A change runs the script again, and one drag of a slider is one undo step.
-Lengths are plain numbers in millimetres and angles are in degrees, as everywhere else in Tekton; there are no
-units of measure.
+show(body.colored("#3a7bd5"))
+show(lid.at(0, 50, 0))
+```
 
-**A run rebuilds only what changed.** Generated nodes are new on every run, so `shared_items` finds a node's solid by
-its content (operation, numbers and children). That much is built, and a file read again uses it.
+`script/hook.sl` is a longer one, a wall hook with countersunk screw holes, and the tests run it.
 
-**A failed run changes nothing.** The last good parts stay, and the panel shows slate's diagnostic with its line. A
-script that prints writes to the panel too.
+**A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
+triangle passes through slate, and the kernel does not run until the script has ended. `run_script` answers the parts,
+the declared parameters and what was printed; `script_document` then puts the parts in a document of their own and has
+the kernel build them, which is where a cut that leaves nothing, or a wall with no room inside it, is refused.
 
-**Files** hold the source, the parameter values and the format version that added them. Opening a file runs its
-scripts, so a script in a file somebody sent is untrusted.
+**Every shape stands on z = 0, in the middle of x and y**, and moves, turns, scales and reflections are all about the
+origin, each after the ones before it. Lengths are millimetres and angles degrees, whole or real; there are no units of
+measure.
 
-What slate needs first, each a change in slate and not a workaround here:
+| word | what it makes |
+|---|---|
+| `box(w, d, h)`, `wedge(w, d, h)`, `pyramid(w, d, h)` | sizes along x, y and z; a wedge rises towards x |
+| `cylinder(d, h)`, `cone(d, h)`, `polygon_prism(d, h)` | `d` across; a prism's is across its corners |
+| `sphere(d)`, `half_sphere(d)` | a half sphere is round side up |
+| `torus(d)`, `torus(d, h)` | `d` across the outside; without `h` its ring is round |
+| `tube(d, h, wall)` | `d` across the outside |
+| `{ sides: n }` last | for every round shape and the prism, as in `cylinder(5, 20, { sides: 128 })` |
+| `.at(x, y)`, `.at(x, y, z)` | moved by that much |
+| `.turned(x, y, z)` | turned about x, then y, then z, as the panel shows a rotation |
+| `.scaled(f)`, `.scaled(x, y, z)` | sized from the origin |
+| `.mirrored("x")` | reflected through the plane where that axis is 0 |
+| `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
+| `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
+| `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
+| `a + b`, `a - b`, `a * b` | joined, cut, and what both share |
+| `joined(list)`, `shared(list)` | the same for a list, so a loop can make the parts |
+| `param(name, default, options)` | a parameter's value |
+| `show(solid)` | hand over a part; a script calls it at least once |
 
-- **A way to stop a run** from the embedding API, by a step limit or a cancel call, so a loop with no end cannot hang
-  the window and a slider can abandon a stale run.
-- **A restricted mode** with no files, network or processes, which is how Tekton runs every script.
-- **A build without OpenSSL and libuv**, or a decision that Tekton carries them.
+Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
+of its wall in millimetres, as one resized by hand does; inside a combination they are scaled with it. A stretch across a
+turned solid shears it, by way of a group.
+
+**Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
+and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
+for the default. A number whose default, step and range are all whole is always whole, so a count is good in a loop.
+
+**The words are host functions, the methods and operators among them**, because slate reports what is wrong with a call
+of one at the line that made it. A word written in slate would be blamed at its own line, which is no line of the
+script. The price is that their arguments cannot be named (`box(w = 3)`), so what is optional is in a record at the end.
+
+**A script is not trusted**, since one may come in a file somebody sent. Each run has an interpreter of its own, in slate's
+restricted mode, with every module and every timer taken away and `random()` seeded, so the same script and values
+always answer the same parts. A run is held to 64 MB of slate's memory, 5 million steps, 500,000 calls of a word, 2000
+nodes, combinations nested 100 deep, 256 KB of source and 64 KB of printing. Each limit ends in a sentence, and none is
+near what a real part needs: the hook takes under 2 ms, and the slowest endless loop tried was stopped within a second.
+**The limits do not bound the kernel**, which runs after the script and may be slow on a model a file could equally hold.
+
+What slate needed first it has had since 0.6.0: a way to stop a run (a step limit and a cancel), a restricted mode, and
+a build without OpenSSL. Tekton carries libuv, which slate cannot be built without.
+
+**Not built yet:**
+
+- **A scripted object.** A script makes one item, not the whole document. The item is like any other: it is moved,
+  turned, grouped, cut, arrayed and undone with the same commands. It holds its source and the values of its parameters,
+  and its parts are ordinary nodes the script generated. Those parts are not edited by hand, since the next run would
+  replace them; turning a scripted object into a plain group gives them up for editing and drops the script. Dragging
+  never rewrites source.
+- **The panel**: parameters as sliders and fields, one drag of a slider being one undo step. A failed run changes nothing:
+  the last good parts stay, and the panel shows the sentence with its line, and what the script printed.
+- **A run rebuilds only what changed.** Generated nodes are new on every run, so `shared_items` finds a node's solid by its
+  content (operation, numbers and children). `script_document` does that already for a tree it is given; what is missing
+  is the item that gives it.
+- **Files** hold the source, the parameter values and the format version that added them. Opening a file runs its scripts.
 
 ## Modelling with an AI
 
