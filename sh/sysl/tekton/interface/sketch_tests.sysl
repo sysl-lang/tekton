@@ -2,9 +2,10 @@ module sh.sysl.tekton.interface
 @tests
 
 import sh.sysl.tekton.document.{Making, PRIMITIVES, Primitive, primitive_name}
-import sh.sysl.tekton.profile.read_profile
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.profile.{circle, read_profile}
+import sh.sysl.tekton.space.{Vec2, Vec3}
 import sh.sysl.ui.*
+import sysl.buf.buf
 
 private val SCREEN: Rect = Rect(0, 0, 1280, 800)
 
@@ -56,6 +57,7 @@ private height_field(w: &Workspace) -> &NumberField = w.number_fields()[15]
 private top_field(w: &Workspace) -> &NumberField = w.number_fields()[16]
 private angle_field(w: &Workspace) -> &NumberField = w.number_fields()[17]
 private outline_field(w: &Workspace) -> &NumberField = w.number_fields()[18]
+private top_outline_field(w: &Workspace) -> &NumberField = w.number_fields()[19]
 
 private paint_field(f: &NumberField, c: *Recorder) = render(f.view(), c, Rect(0, 0, 200, 30))
 
@@ -96,7 +98,8 @@ private const SQUARE: string = "M 0 0 L 10 0 L 10 10 L 0 10 Z"
 @test
 each_outline_tile_adds_its_shape_selected_as_one_step()
     for (name, making, size) in [("palette.extrude", Making.Extrude(10.0, 1.0), Vec3(30.0, 20.0, 10.0)),
-                                 ("palette.revolve", Making.Revolve(360.0), Vec3(40.0, 40.0, 40.0))]
+                                 ("palette.revolve", Making.Revolve(360.0), Vec3(40.0, 40.0, 40.0)),
+                                 ("palette.loft", Making.Loft(20.0, circle(Vec2(0.0, 0.0), 6.0).unwrap()), Vec3(20.0, 20.0, 20.0))]
         val w = new_workspace()
         var c = recorder()
 
@@ -128,6 +131,7 @@ the_outline_tiles_say_what_they_add()
 
     assert_eq(s.find("palette.extrude").unwrap().tip, "Add an extrusion: an outline pulled straight up")
     assert_eq(s.find("palette.revolve").unwrap().tip, "Add a revolved shape: an outline turned about its axis")
+    assert_eq(s.find("palette.loft").unwrap().tip, "A shape that goes from one outline to another")
 
 @test
 the_outline_section_folds_apart_from_the_others()
@@ -152,10 +156,17 @@ the_outline_tiles_are_whole_in_a_small_window_and_the_narrowest_library()
 
     w.library_width.set(1)
 
-    for name in ["palette.extrude", "palette.revolve", "palette.box", "palette.polygon_prism"]
+    for name in ["palette.extrude", "palette.revolve", "palette.loft", "palette.draw", "palette.box", "palette.polygon_prism"]
         val e = look(w, &c, small).find(name).unwrap()
 
         assert(e.shown == e.rect, s"${name} is whole at 1024 by 700")
+
+    // Three to a row, in the order they are explained, and the empty sheet last.
+    val at = (name: string) -> look(w, &c, small).find(name).unwrap().rect
+
+    assert(at("palette.extrude").y == at("palette.revolve").y && at("palette.revolve").y == at("palette.loft").y, "one row")
+    assert(at("palette.revolve").x < at("palette.loft").x && at("palette.loft").y < at("palette.draw").y, "Draw after Loft")
+end the_outline_tiles_are_whole_in_a_small_window_and_the_narrowest_library
 
 @test
 the_library_scrolls_where_the_window_is_too_short_for_it()
@@ -184,8 +195,13 @@ end the_library_scrolls_where_the_window_is_too_short_for_it
 each_sketch_shows_its_own_fields_whole_and_in_order()
     val up = ["panel.sketch_height", "panel.sketch_top", "panel.segments", "panel.outline"]
     val turned = ["panel.sketch_angle", "panel.segments", "panel.outline"]
+    val lofted = ["panel.sketch_height", "panel.segments", "panel.outline", "panel.top_outline"]
+    val not_up = ["panel.sketch_angle", "panel.top_outline"]
+    val not_turned = ["panel.sketch_height", "panel.sketch_top", "panel.top_outline"]
+    val not_lofted = ["panel.sketch_top", "panel.sketch_angle"]
 
-    for (name, mine, others) in [("palette.extrude", up[..], turned[0..<1]), ("palette.revolve", turned[..], up[0..<2])]
+    for (name, mine, others) in [("palette.extrude", up[..], not_up[..]), ("palette.revolve", turned[..], not_turned[..]),
+                                 ("palette.loft", lofted[..], not_lofted[..])]
         val (w, _) = with_tile(name)
         var c = recorder()
         val s = look(w, &c, Rect(0, 0, 1024, 700))
@@ -205,7 +221,7 @@ end each_sketch_shows_its_own_fields_whole_and_in_order
 no_other_selection_shows_a_sketchs_fields()
     val w = new_workspace()
     var c = recorder()
-    val names = ["panel.sketch_height", "panel.sketch_top", "panel.sketch_angle", "panel.outline"]
+    val names = ["panel.sketch_height", "panel.sketch_top", "panel.sketch_angle", "panel.outline", "panel.top_outline"]
 
     for p in PRIMITIVES
         w.doc.select(Some(w.doc.add_shape(p)))
@@ -407,7 +423,7 @@ an_outline_is_written_out_once_however_often_it_is_painted()
     paint_field(f, &c)
 
     // Told apart from what the outline would be written as, so writing it again would show.
-    w.outline_text = "kept"
+    w.written_outline.text = "kept"
     paint_field(f, &c)
     assert_eq(f.text.read(), "kept", "not written again")
 
@@ -434,3 +450,113 @@ clicking_another_shape_applies_the_outline_to_the_one_it_was_typed_for()
     assert_eq(outline_of(w, other), SQUARE, "applied where it was typed")
     assert_eq(outline_of(w, up), before, "and nowhere else")
 end clicking_another_shape_applies_the_outline_to_the_one_it_was_typed_for
+
+// ## A loft
+
+// Whether this is written in the window.
+private says(w: &Workspace, c: *Recorder, words: string) -> bool
+    c.ops = buf()
+    render(w.tree(), c, SCREEN)
+
+    for op in c.ops.view() do if op.contains(words) then return true
+
+    false
+end says
+
+private top_of(w: &Workspace, id: int) -> string =
+    making_of(w, id) match
+        Loft(_, top) -> top.text()
+        _ -> "no loft"
+
+@test
+a_loft_is_named_and_shows_its_two_outlines_under_their_names()
+    val (w, id) = with_tile("palette.loft")
+    var c = recorder()
+
+    assert_eq(object_names(w.doc.items())[0], "Loft 1")
+    for words in ["Bottom outline", "Top outline"] do assert(says(w, &c, words), words)
+
+    paint_field(outline_field(w), &c)
+    paint_field(top_outline_field(w), &c)
+    assert_eq(outline_field(w).text.read(), outline_of(w, id))
+    assert_eq(top_outline_field(w).text.read(), "M 6 0 A 6 6 0 0 1 -6 0 A 6 6 0 0 1 6 0 Z")
+
+    // Another selection shows no top of the last.
+    tap(w, &c, "palette.extrude")
+    assert(says(w, &c, "Outline") && !says(w, &c, "Bottom outline") && !says(w, &c, "Top outline"), "an extrusion has one outline")
+    paint_field(top_outline_field(w), &c)
+    assert_eq(top_outline_field(w).text.read(), "")
+end a_loft_is_named_and_shows_its_two_outlines_under_their_names
+
+@test
+the_height_field_sets_a_loft_in_the_millimetres_seen()
+    val (w, id) = with_tile("palette.loft")
+    var c = recorder()
+    val f = height_field(w)
+    val top = circle(Vec2(0.0, 0.0), 6.0).unwrap()
+
+    paint_field(f, &c)
+    assert_eq(f.text.read(), "20")
+    type_into(f, &c, "35")
+    assert(making_of(w, id) == Making.Loft(35.0, top), "the height alone")
+    assert_eq(w.doc.undos.len(), 2, "one step")
+
+    for bad in ["", "tall", "0", "-5", "10001", "nan"]
+        type_into(f, &c, bad)
+        assert(making_of(w, id) == Making.Loft(35.0, top) && f.wrong && w.problem.read() != "", s"kept, for '${bad}'")
+
+    type_into(f, &c, "10001")
+    assert_eq(w.problem.read(), "The height must be from 0.1 to 10000 mm")
+    leave(f, &c)
+
+    // Stretched to twice its height.
+    type_into(w.number_fields()[5], &c, "70")
+    leave(w.number_fields()[5], &c)
+    paint_field(f, &c)
+    assert_eq(f.text.read(), "70", "it agrees with the size")
+    type_into(f, &c, "40")
+    assert(making_of(w, id) == Making.Loft(20.0, top), "half of what is seen")
+end the_height_field_sets_a_loft_in_the_millimetres_seen
+
+@test
+the_top_outline_field_takes_another_and_says_why_it_will_not()
+    val (w, id) = with_tile("palette.loft")
+    var c = recorder()
+    val f = top_outline_field(w)
+    val bottom = outline_of(w, id)
+    val first = top_of(w, id)
+
+    type_into(f, &c, first)
+    leave(f, &c)
+    assert_eq(w.doc.undos.len(), 1, "the same outline is no step")
+
+    type_into(f, &c, "m0,0 h10 v10 h-10z")
+    assert_eq(top_of(w, id), SQUARE, "any path text it reads")
+    assert_eq(f.text.read(), SQUARE, "shown as an outline is written")
+    assert_eq(outline_of(w, id), bottom, "the bottom as it was")
+    assert_eq(w.doc.undos.len(), 2, "one step")
+
+    for (bad, why) in [("M 0 0 L 10 0 A 5 5", "Top outline: at 19: an arc needs 7 numbers"),
+                       ("M 0 0 L 9 9 L 9 0 L 0 9 Z", "The top outline crosses or touches itself, so it cannot be joined to another")]
+        type_into(f, &c, bad)
+        assert_eq(top_of(w, id), SQUARE, "kept")
+        assert(f.wrong && f.text.read() == bad, "and there to mend")
+        assert_eq(w.status(), why, "with the reason")
+
+    type_into(outline_field(w), &c, "M 0 0 L 9 9 L 9 0 L 0 9 Z")
+    assert_eq(outline_of(w, id), bottom)
+    assert_eq(w.status(), "The bottom outline crosses or touches itself, so it cannot be joined to another")
+    assert_eq(w.doc.undos.len(), 2, "no step")
+    assert(w.doc.undo())
+    assert_eq(top_of(w, id), first, "one edit back")
+end the_top_outline_field_takes_another_and_says_why_it_will_not
+
+@test
+a_lofts_edit_outline_opens_its_bottom()
+    val (w, id) = with_tile("palette.loft")
+    var c = recorder()
+
+    tap(w, &c, "panel.edit_outline")
+    assert_eq(w.board.unwrap().outline().unwrap().text(), outline_of(w, id))
+    w.cancel_drawing()
+    assert(making_of(w, id) is Loft(_, _) && w.doc.undos.len() == 1, "as it was")

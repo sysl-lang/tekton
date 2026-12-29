@@ -1,0 +1,552 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.manifold.{Manifold, cylinder}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.loft.lofted
+import sh.sysl.tekton.profile.{Profile, circle, read_profile, rectangle}
+import sh.sysl.tekton.space.{Aabb, Vec2, Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+
+// A shape that runs from one outline to another, as a node of the document.
+
+private const SQUARE: string = "M -10 -10 L 10 -10 L 10 10 L -10 10 Z"
+private const ROUND: string = "M 6 0 A 6 6 0 0 1 -6 0 A 6 6 0 0 1 6 0 Z"
+
+// Dented, curved, with a half circle and an opening, and its box's middle nowhere near the origin or its own middle.
+private const PLAN: string = "M 5 2 L 45 2 A 9 9 0 0 1 45 20 L 25 20 C 20 22 18 30 12 34 L 5 30 Z M 12 8 L 12 14 L 20 14 L 20 8 Z"
+
+private const CROSSING: string = "These two outlines cannot be joined without the sides crossing"
+
+private outline(text: string) -> &Profile = read_profile(text).unwrap()
+
+private near(a: real, b: real, within: real = 1.0e-6) -> bool = (a - b).abs() <= within
+
+private free() -> &Document = new_document(rigid = false)
+
+private node(doc: &Document, id: int) -> &Node = doc.find(id).unwrap()
+
+private solid(doc: &Document, id: int) -> &Manifold = doc.solid_of(node(doc, id))
+
+private sketched(text: string, making: Making) -> (&Document, int)
+    val doc = free()
+    val id = doc.add_sketch(outline(text), making).unwrap()
+
+    (doc, id)
+
+private square_to_round() -> (&Document, int) = sketched(SQUARE, Making.Loft(20.0, outline(ROUND)))
+
+private making_of(doc: &Document, id: int) -> Making = node(doc, id).sketch.unwrap().1
+
+private about(axis: [3]real, degrees: real) -> Quaternion[real]
+    val half = degrees * real.pi() / 360.0
+    val a = vec3(axis).unit() * half.sin()
+
+    Quaternion(half.cos(), a.x, a.y, a.z)
+
+// Where it was added, and moved, turned and stretched unevenly.
+private placements() -> [3]Transform
+    val away = Vec3(37.5, -12.25, 8.0)
+
+    [identity_transform(), Transform(away, about([1.0, 2.0, 0.5], 73.0), Vec3(1.0, 1.0, 1.0)),
+     Transform(away, about([1.0, 2.0, 0.5], 73.0), Vec3(0.8, 2.3, 1.1))]
+
+// That two solids stand in one place and are one, but for this part of the first's volume.
+private assert_same(a: &Manifold, b: &Manifold, within: real, what: string)
+    val (p, q) = (a.bounding_box(), b.bounding_box())
+    val low = Vec3(p.min().x - q.min().x, p.min().y - q.min().y, p.min().z - q.min().z)
+    val high = Vec3(p.max().x - q.max().x, p.max().y - q.max().y, p.max().z - q.max().z)
+    val apart = (a.volume() + b.volume() - 2.0 * a.intersection(b).volume()) / a.volume()
+
+    assert(near(b.volume() / a.volume(), 1.0, within), s"${what}: ${a.volume()} and ${b.volume()}")
+    assert(low.length() <= within * 100.0 && high.length() <= within * 100.0, s"${what}: ${low} and ${high}")
+    assert(apart <= within + 1.0e-6, s"${what}: ${apart} apart")
+end assert_same
+
+// ---- what it is
+
+@test
+a_loft_is_the_solid_between_its_two_outlines()
+    val ring = "M 15 0 A 15 15 0 0 1 -15 0 A 15 15 0 0 1 15 0 Z M 8 0 A 8 8 0 0 1 -8 0 A 8 8 0 0 1 8 0 Z"
+    val frame = "M -8 -8 L 12 -8 L 12 12 L -8 12 Z M -3 -3 L 5 -3 L 5 5 L -3 5 Z"
+
+    for (low, high, height) in [(SQUARE, ROUND, 20.0), (ROUND, SQUARE, 0.1), (ring, frame, 35.0), (PLAN, PLAN, 7.5)]
+        for segments in [64, 12]
+            val (doc, id) = sketched(low, Making.Loft(height, outline(high)))
+
+            doc.set_segments(id, segments).unwrap()
+
+            val wanted = lofted(outline(low), outline(high), height, segments).unwrap()
+
+            assert_eq(solid(doc, id).volume(), wanted.volume(), s"${low} to ${high}")
+            assert(near(doc.bounds_of(node(doc, id)).max.z, height), "as high as asked, on the ground")
+            assert(doc.problem().is_none(), "sound")
+        end for
+end a_loft_is_the_solid_between_its_two_outlines
+
+@test
+two_lofts_are_equal_where_their_outlines_say_the_same()
+    assert(Making.Loft(5.0, outline(ROUND)) == Making.Loft(5.0, outline(ROUND)), "read twice")
+    assert(Making.Loft(5.0, outline(ROUND)) != Making.Loft(5.0, outline(SQUARE)), "another outline")
+    assert(Making.Loft(5.0, outline(ROUND)) != Making.Loft(6.0, outline(ROUND)), "another height")
+
+    // Only equal ones share what the kernel made.
+    val tops = [(ROUND, 20.0), (SQUARE, 20.0), (ROUND, 21.0), (ROUND, 20.0)]
+    var items: Buf[&Node] = buf()
+
+    for (top, height) in tops
+        items.push(restored_sketch(int(items.len()) + 1, outline(SQUARE), Making.Loft(height, outline(top)), identity_transform(), 0, false))
+
+    val doc = restored_document(shared_items(items), 5, None, 1)
+    val revision = (i: int) -> doc.mesh_of(doc.items()[i]).revision
+
+    assert_eq(revision(3), revision(0), "the same loft")
+    assert(revision(1) != revision(0) && revision(2) != revision(0) && revision(2) != revision(1), "and three others")
+end two_lofts_are_equal_where_their_outlines_say_the_same
+
+// ---- its commands
+
+@test
+each_edit_of_a_loft_is_one_step_and_no_change_is_none()
+    val (doc, id) = square_to_round()
+    val wide = "M -15 -10 L 15 -10 L 15 10 L -15 10 Z"
+
+    val edits: []const &Fn() -> Result[unit, string] =
+        [() -> doc.set_outline(id, outline(wide)), () -> doc.set_top_outline(id, outline(SQUARE)),
+         () -> doc.set_making(id, Making.Loft(30.0, outline(ROUND))), () -> doc.set_segments(id, 16)]
+    val wanted = [lofted(outline(wide), outline(ROUND), 20.0, 64), lofted(outline(SQUARE), outline(SQUARE), 20.0, 64),
+                  lofted(outline(SQUARE), outline(ROUND), 30.0, 64), lofted(outline(SQUARE), outline(ROUND), 20.0, 16)]
+
+    for i in 0..<edits.len
+        val before = doc.describe()
+        val steps = doc.undos.len()
+
+        doc.mark_saved()
+        edits[i]().unwrap()
+        assert_eq(solid(doc, id).volume(), wanted[i].unwrap().volume(), s"edit ${i}")
+        assert(doc.is_dirty() && doc.undos.len() == steps + 1, "one step")
+
+        val after = doc.describe()
+
+        edits[i]().unwrap()
+        assert_eq(doc.undos.len(), steps + 1, "the same again is none")
+        assert(doc.undo() && doc.describe() == before, "undone")
+        assert(doc.redo() && doc.describe() == after, "and done again")
+        assert(doc.undo())
+    end for
+end each_edit_of_a_loft_is_one_step_and_no_change_is_none
+
+@test
+a_loft_that_cannot_be_made_is_refused_by_what_asked_for_it_and_nothing_changes()
+    val (doc, id) = square_to_round()
+    val two = "M 0 0 L 9 0 L 9 9 L 0 9 Z M 20 0 L 29 0 L 29 9 L 20 9 Z"
+    val apart = outline(two)
+    val crossed = outline("M 0 0 L 9 9 L 9 0 L 0 9 Z")
+    val before = doc.describe()
+    val steps = doc.undos.len()
+    val kept = solid(doc, id)
+    val refusal = lofted(outline(SQUARE), apart, 20.0, 64).unwrap_err()
+    val turned_round = lofted(apart, outline(ROUND), 20.0, 64).unwrap_err()
+
+    assert_eq(doc.add_sketch(outline(SQUARE), Making.Loft(20.0, apart)).unwrap_err(), refusal, "added")
+    assert_eq(doc.set_top_outline(id, apart), Err(refusal), "its top")
+    assert_eq(doc.set_outline(id, apart), Err(turned_round), "its bottom")
+    assert_eq(doc.set_making(id, Making.Loft(20.0, apart)), Err(refusal), "remade")
+    assert_eq(doc.set_top_outline(id, crossed), Err("The top outline crosses or touches itself, so it cannot be joined to another"))
+    assert_eq(doc.set_outline(id, crossed), Err("The bottom outline crosses or touches itself, so it cannot be joined to another"))
+
+    for height in [0.0, -5.0, 0.09, 10001.0, real.nan()]
+        for done in [doc.set_making(id, Making.Loft(height, outline(ROUND))), doc.add_sketch(outline(SQUARE), Making.Loft(height, outline(ROUND))).map(i -> ())]
+            assert_eq(done, Err("The height must be from 0.1 to 10000 mm"), s"${height}")
+
+    assert_eq(doc.set_top_outline(id, outline("M 9000 0 L 9001 0 L 9001 1 Z")), Ok(()), "a top far off to the side is a shape")
+    assert(doc.undo())
+    assert_eq(doc.describe(), before, "the document is as it was")
+    assert_eq(doc.undos.len(), steps, "and its history")
+    assert(solid(doc, id) === kept, "and its solid")
+end a_loft_that_cannot_be_made_is_refused_by_what_asked_for_it_and_nothing_changes
+
+@test
+sides_that_would_cross_are_refused()
+    // A C open to the right, and one open to the left.
+    val (doc, id) = sketched("M -15 -15 L 15 -15 L 15 -7 L -7 -7 L -7 7 L 15 7 L 15 15 L -15 15 Z", Making.Extrude(10.0, 1.0))
+    val before = doc.describe()
+
+    assert_eq(doc.set_top_outline(id, outline("M 15 -15 L -15 -15 L -15 -7 L 7 -7 L 7 7 L -15 7 L -15 15 L 15 15 Z")), Err(CROSSING))
+    assert_eq(doc.describe(), before)
+
+@test
+more_segments_than_a_loft_can_join_are_refused()
+    var text = ""
+
+    // Ten circles in a row: 20 half circles, of 32 sides each at 64 segments and 256 at 512.
+    for i in 0..<10 do text = text + circle(Vec2(real(i) * 20.0, 0.0), 6.0).unwrap().text() + " "
+
+    val (doc, id) = sketched(text, Making.Loft(5.0, outline(text)))
+    val before = doc.describe()
+
+    assert(doc.set_segments(id, 512).unwrap_err().contains("5120 points"), "said")
+    assert_eq(doc.describe(), before, "and kept")
+end more_segments_than_a_loft_can_join_are_refused
+
+@test
+a_loft_in_a_group_is_refused_the_same()
+    val (doc, id) = square_to_round()
+    val box = doc.add_shape(Primitive.Box)
+
+    doc.toggle_selected(id)
+    doc.group_selected().unwrap()
+
+    val before = doc.describe()
+
+    assert(doc.set_top_outline(id, outline("M 0 0 L 9 0 L 9 9 Z M 20 0 L 29 0 L 29 9 Z")).is_err())
+    assert_eq(doc.describe(), before)
+    assert(doc.set_top_outline(id, outline("M 0 0 L 9 0 L 9 9 Z")).is_ok() && doc.find(box).is_some())
+end a_loft_in_a_group_is_refused_the_same
+
+// ---- built once
+
+@test
+a_command_joins_two_outlines_once_and_what_does_not_change_them_not_at_all()
+    val (doc, id) = square_to_round()
+    val made = (what: string, times: int, act: &Fn() -> unit) ->
+        val before = doc.outlines_made
+
+        act()
+        solid(doc, id)
+        doc.mesh_of(node(doc, id))
+        doc.problem()
+        assert_eq(doc.outlines_made - before, times, what)
+
+    assert_eq(doc.outlines_made, 1, "added")
+    made("shown", 0, () -> ())
+    made("moved and stretched", 0, () -> doc.resize_to(id, Vec3(30.0, 20.0, 25.0)).unwrap())
+    made("reflected", 0, () -> doc.mirror_selected(0).unwrap())
+    made("hollowed", 0, () -> doc.hollow_selected(1.0, false).unwrap())
+    made("opened", 0, () -> doc.set_open_top(id, true).unwrap())
+    made("hollow and stretched", 0, () -> doc.resize_to(id, Vec3(30.0, 25.0, 25.0)).unwrap())
+    made("another top, reflected and hollow", 1, () -> doc.set_top_outline(id, outline("M -4 -4 L 7 -4 L 7 7 L -4 7 Z")).unwrap())
+    made("another bottom", 1, () -> doc.set_outline(id, outline("M -12 -10 L 10 -10 L 10 10 L -12 10 Z")).unwrap())
+    made("another height", 1, () -> doc.set_making(id, Making.Loft(22.0, outline(ROUND))).unwrap())
+    made("other segments", 1, () -> doc.set_segments(id, 32).unwrap())
+    made("refused", 1, () -> assert(doc.set_top_outline(id, outline(PLAN)).is_err()))
+    made("solid again", 0, () -> doc.set_wall(id, 0.0).unwrap())
+    made("undone", 0, () -> assert(doc.undo()))
+end a_command_joins_two_outlines_once_and_what_does_not_change_them_not_at_all
+
+// ---- from an extrusion
+
+// This node with its own top outline as a loft's, no command having changed it.
+private as_loft(n: &Node) -> &Node
+    val (bottom, making) = outline_of(n).unwrap()
+
+    making match
+        Extrude(height, _) -> redrawn(n, bottom, Making.Loft(height, top_outline_of(n).unwrap()))
+        _ -> panic("not an extrusion")
+
+@test
+an_extrusion_as_a_loft_is_the_same_solid_wherever_it_stands()
+    for top in [1.0, 0.55, 1.0 / 3.0, 2.0]
+        for t in placements()
+            // Not reflected, along each axis, and along two.
+            for mirrored in [-1, 0, 1, 2, 3]
+                val (doc, id) = sketched(PLAN, Making.Extrude(12.0, top))
+
+                doc.set_transform(id, t)
+                if mirrored >= 0 then doc.mirror_selected(mirrored % 3).unwrap()
+                if mirrored == 3 then doc.mirror_selected(1).unwrap()
+
+                val n = node(doc, id)
+
+                assert_same(doc.solid_of(n), doc.solid_of(as_loft(n)), 1.0e-6, s"${top} ${mirrored} ${t.scale}")
+            end for
+end an_extrusion_as_a_loft_is_the_same_solid_wherever_it_stands
+
+@test
+an_extrusions_top_is_its_outline_at_its_size_about_the_middle_of_its_box()
+    val top_of = (text: string, top: real) -> top_outline_of(node(sketched(text, Making.Extrude(9.0, top)).0, 1)).unwrap().text()
+
+    assert_eq(top_of("M 100 0 L 130 0 L 100 30 Z", 0.5), "M 107.5 7.5 L 122.5 7.5 L 107.5 22.5 Z")
+    assert_eq(top_of(ROUND, 0.35), "M 2.1 0 A 2.1 2.1 0 0 1 -2.1 0 A 2.1 2.1 0 0 1 2.1 0 Z", "half circles stay half circles")
+    assert_eq(top_of("M 0 0 L 10 0 C 14 0 14 10 10 10 A 2 2 0 0 0 8 12 L 0 12 Z", 1.0),
+              "M 0 0 L 10 0 C 14 0 14 10 10 10 A 2 2 0 0 0 8 12 L 0 12 Z", "a straight one's is its own")
+end an_extrusions_top_is_its_outline_at_its_size_about_the_middle_of_its_box
+
+@test
+another_top_makes_an_extrusion_a_loft_in_one_step_and_the_same_top_none()
+    for top in [1.0, 0.5]
+        val (doc, id) = sketched(PLAN, Making.Extrude(12.0, top))
+
+        doc.set_hole(true).unwrap()
+        doc.set_segments(id, 40).unwrap()
+
+        val before = doc.describe()
+        val steps = doc.undos.len()
+        val was = node(doc, id)
+
+        doc.set_top_outline(id, outline(top_outline_of(was).unwrap().text())).unwrap()
+        assert_eq(doc.undos.len(), steps, "the outline its top has")
+        assert(making_of(doc, id) == Making.Extrude(12.0, top), "an extrusion still")
+
+        val other = outline("M 10 5 L 40 5 L 40 20 L 10 20 Z M 20 10 L 20 15 L 25 15 L 25 10 Z")
+
+        doc.set_top_outline(id, other).unwrap()
+
+        val now = node(doc, id)
+
+        assert(making_of(doc, id) == Making.Loft(12.0, other), "as high")
+        assert(*now.sketch.unwrap().0 == *outline(PLAN), "on the outline it stood on")
+        assert(now.hole && now.segments == Some(40) && now.tint == was.tint && now.transform == was.transform, "and all else kept")
+        assert_eq(doc.undos.len(), steps + 1, "one step")
+        assert(doc.undo() && doc.describe() == before, "and the extrusion again")
+    end for
+end another_top_makes_an_extrusion_a_loft_in_one_step_and_the_same_top_none
+
+// The outline of a node's top, its last point moved by next to nothing.
+private hair_wider(n: &Node, from: string, to: string) -> &Profile
+    val text = top_outline_of(n).unwrap().text()
+
+    assert(text.contains(from), text)
+    outline(replace_all(text, from, to))
+
+@test
+what_a_changed_top_leaves_stays_where_it_stands()
+    for t in placements()
+        for mirrored in [-1, 0, 1, 2]
+            for top in [1.0, 0.5]
+                val (doc, id) = sketched(PLAN, Making.Extrude(12.0, top))
+
+                doc.set_transform(id, t)
+                if mirrored >= 0 then doc.mirror_selected(mirrored).unwrap()
+
+                val was = node(doc, id)
+
+                // A top that reaches further in x and y, which moves the middle a reflection is through.
+                val spike = "M 5 2 L 80 2 L 80 60 L 5 60 Z M 12 8 L 12 14 L 20 14 L 20 8 Z"
+
+                doc.set_top_outline(id, outline(spike)).unwrap()
+
+                val low = (n: &Node) -> bottom_corner(n, doc)
+
+                assert((low(node(doc, id)) - low(was)).length() < 1.0e-6, s"${mirrored} ${t.scale}")
+
+                // And the top it had, with a hair's difference.
+                val hair = if top == 1.0 then hair_wider(was, "L 5 30", "L 5 30.000001") else hair_wider(was, "L 17.25 24", "L 17.25 24.000001")
+
+                doc.set_top_outline(id, hair).unwrap()
+                assert_same(doc.solid_of(was), solid(doc, id), 1.0e-6, s"${mirrored} ${top} ${t.scale}")
+            end for
+end what_a_changed_top_leaves_stays_where_it_stands
+
+// Where the bottom outline's own origin stands: the point of a reflected node that its outline's origin lands on.
+private bottom_corner(n: &Node, doc: &Document) -> Vec3
+    val b = doc.local_bounds(n)
+    var p = Vec3(0.0, 0.0, 0.0)
+
+    for axis in 0..<3 do if n.mirror.on(axis) then p = p.with_axis(axis, b.min.axis(axis) + b.max.axis(axis))
+
+    n.transform.translation + n.transform.turned(p.times(n.transform.scale))
+
+@test
+a_palette_box_or_prism_goes_the_same_way_at_its_real_size()
+    for p in [Primitive.Box, Primitive.PolygonPrism]
+        for t in placements()
+            for mirrored in [false, true]
+                val doc = free()
+                val id = doc.add_shape(p)
+
+                doc.set_transform(id, t)
+                if p == Primitive.PolygonPrism then doc.set_sides(id, 5).unwrap()
+                if mirrored then doc.mirror_selected(0).unwrap()
+
+                val was = node(doc, id)
+
+                assert_same(doc.solid_of(was), doc.solid_of(as_loft(was)), 1.0e-6, s"${primitive_name(p)} ${t.scale}")
+                doc.set_top_outline(id, top_outline_of(was).unwrap()).unwrap()
+                assert(node(doc, id).sketch.is_none(), "the outline it has leaves it a palette shape")
+                doc.set_top_outline(id, outline(ROUND)).unwrap()
+                assert(making_of(doc, id) == Making.Loft(20.0 * t.scale.z, outline(ROUND)), s"${t.scale.z}")
+                assert_eq(node(doc, id).transform.scale, Vec3(1.0, 1.0, 1.0), "at its real size")
+                assert(doc.undo() && node(doc, id).sketch.is_none(), "and undone a palette shape")
+            end for
+
+    // A box stretched to 30 by 20.
+    val doc = free()
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.resize_to(id, Vec3(30.0, 20.0, 40.0)).unwrap()
+    assert_eq(top_outline_of(node(doc, id)).unwrap().text(), "M -15 -10 L 15 -10 L 15 10 L -15 10 Z")
+end a_palette_box_or_prism_goes_the_same_way_at_its_real_size
+
+@test
+a_shape_with_no_outline_at_its_top_says_why()
+    val doc = free()
+    val pointed = doc.add_sketch(outline(SQUARE), Making.Extrude(5.0, 0.0)).unwrap()
+    val turned = doc.add_sketch(outline("M 0 0 L 9 0 L 9 9 Z"), Making.Revolve(360.0)).unwrap()
+    val edged = doc.add_shape(Primitive.Box)
+
+    doc.set_edge_radius(edged, 1.0).unwrap()
+
+    var refused: Buf[(int, string)] = buf()
+
+    refused.push((pointed, "Set Top size above 0 first: a point has no outline"))
+    refused.push((turned, NO_TOP_OUTLINE))
+    refused.push((edged, "This shape has no outline to edit"))
+    refused.push((doc.add_shape(Primitive.Pyramid), "A pyramid ends in a point, and a point has no outline"))
+
+    for p in [Primitive.Cylinder, Primitive.Sphere, Primitive.Cone, Primitive.Torus, Primitive.Wedge, Primitive.Tube, Primitive.HalfSphere]
+        refused.push((doc.add_shape(p), NO_TOP_OUTLINE))
+
+    val inside = doc.add_shape(Primitive.Box)
+
+    doc.toggle_selected(doc.add_shape(Primitive.Box))
+    doc.select_all()
+    doc.select(Some(inside))
+    doc.toggle_selected(doc.items()[doc.items().len - 1].id)
+    refused.push((doc.group_selected().unwrap(), NO_TOP_OUTLINE))
+
+    val before = doc.describe()
+
+    for (id, why) in refused.view()
+        assert_eq(top_outline_of(node(doc, id)).map(p -> ()), Err(why), s"shape ${id}")
+        assert_eq(doc.set_top_outline(id, outline(ROUND)), Err(why), s"shape ${id}")
+
+    assert_eq(doc.set_top_outline(999, outline(ROUND)), Err("Nothing is selected"))
+    assert_eq(doc.describe(), before, "nothing changed")
+
+    // A top no drawing can hold: ten times as wide, it would reach 16 250 mm from the origin.
+    val far = doc.add_sketch(rectangle(Vec2(8750.0, 0.0), 1500.0, 10.0).unwrap(), Making.Extrude(5.0, 10.0)).unwrap()
+
+    assert(top_outline_of(node(doc, far)).unwrap_err().starts_with("The top at this size is no outline: "), "too wide")
+end a_shape_with_no_outline_at_its_top_says_why
+
+@test
+in_a_stretched_group_a_changed_top_stays_where_it_is_and_cuts_what_it_cut()
+    val doc = free()
+    val block = doc.add_shape(Primitive.Box)
+
+    doc.resize_to(block, Vec3(60.0, 60.0, 20.0)).unwrap()
+
+    val hole = doc.add_sketch(outline(PLAN), Making.Extrude(30.0, 0.5)).unwrap()
+
+    doc.set_hole(true).unwrap()
+    doc.set_transform(hole, Transform(Vec3(-20.0, -15.0, -5.0), about([1.0, 0.0, 0.0], 10.0), Vec3(1.2, 0.9, 1.0)))
+    doc.mirror_selected(1).unwrap()
+    doc.toggle_selected(block)
+
+    val group = doc.group_selected().unwrap()
+
+    doc.set_transform(group, Transform(Vec3(10.0, 20.0, 5.0), about([0.0, 1.0, 1.0], 35.0), Vec3(1.0, 2.0, 0.7)))
+
+    val before = solid(doc, group)
+
+    doc.set_top_outline(hole, hair_wider(node(doc, hole), "L 17.25 24", "L 17.25 24.000001")).unwrap()
+    assert(making_of(doc, hole) is Loft(_, _) && node(doc, hole).hole, "a loft that cuts")
+    assert(node(doc, group).children[1].id == hole, "in its place in the group")
+    assert_same(before, solid(doc, group), 1.0e-6, "the group")
+end in_a_stretched_group_a_changed_top_stays_where_it_is_and_cuts_what_it_cut
+
+// ---- like any other shape
+
+@test
+a_hollow_lofts_walls_are_nowhere_thinner_than_asked()
+    for (low, high) in [(SQUARE, ROUND), (ROUND, "M -14 -10 L 14 -10 L 14 10 L -14 10 Z")]
+        for wall in [0.8, 2.0]
+            val (doc, id) = sketched(low, Making.Loft(20.0, outline(high)))
+            val (least, most) = walls(doc, id, wall)
+
+            assert(least >= wall - 1.0e-6, s"${least} for ${wall}")
+            assert(most <= wall * 1.048 + 1.0e-6, s"${most} for ${wall}")
+        end for
+end a_hollow_lofts_walls_are_nowhere_thinner_than_asked
+
+@test
+an_open_loft_opens_by_its_own_top_and_keeps_its_floor()
+    val (doc, id) = square_to_round()
+    val whole = solid(doc, id)
+
+    doc.hollow_selected(2.0, false).unwrap()
+
+    val closed = solid(doc, id)
+
+    assert_eq(closed.decompose().len(), 2, "closed, with its cavity inside")
+    doc.set_open_top(id, true).unwrap()
+
+    val open = solid(doc, id)
+    val floor = 2.0 * 1.048
+    val pin = (from: real, r: real) -> cylinder(100.0, r, r, 16).translate(0.0, 0.0, from)
+    val rim = open.slice(19.999)
+
+    assert(doc.problem().is_none() && open.decompose().len() == 1, "one sound piece")
+    assert(open.intersection(pin(floor + 0.05, 3.5)).is_empty(), "open all the way down")
+    assert(!open.intersection(pin(floor - 0.05, 3.5)).is_empty(), "to a floor")
+    assert_eq(rim.num_contour(), 2, "a round rim")
+
+    var top = 0.0
+
+    for piece in closed.decompose().view() do if piece.bounding_box().min().z > 1.0 then top = piece.bounding_box().max().z
+
+    val cavity = whole.slice(top - 0.002).area() - closed.slice(top - 0.002).area()
+
+    assert(near(whole.slice(19.999).area() - rim.area(), cavity, 0.2), "as wide as the cavity is at its top")
+    assert(open.volume() < closed.volume() && open.volume() > closed.volume() * 0.95, "only the mouth is gone")
+
+    // Its walls keep their thickness where it is sized up.
+    doc.resize_to(id, Vec3(40.0, 40.0, 40.0)).unwrap()
+    assert(solid(doc, id).intersection(pin(floor + 0.05, 7.0)).is_empty() && !solid(doc, id).intersection(pin(floor - 0.05, 7.0)).is_empty())
+end an_open_loft_opens_by_its_own_top_and_keeps_its_floor
+
+@test
+a_loft_cuts_groups_splits_mirrors_copies_and_repeats_like_any_shape()
+    val (doc, id) = sketched(PLAN, Making.Loft(12.0, outline("M 10 5 L 40 5 L 40 20 L 10 20 Z M 14 9 L 14 13 L 19 13 L 19 9 Z")))
+    val whole = solid(doc, id).volume()
+    val stood = doc.bounds_of(node(doc, id))
+
+    doc.mirror_selected(0).unwrap()
+    assert(near(solid(doc, id).volume(), whole) && near(doc.bounds_of(node(doc, id)).min.x, stood.min.x), "reflected where it stood")
+    doc.duplicate_selected(100.0).unwrap()
+    assert_eq(doc.mesh_of(doc.items()[1]).revision, doc.mesh_of(doc.items()[0]).revision, "a copy is the same mesh")
+    doc.split_selected(2).unwrap()
+    assert_eq(doc.items().len, 3, "in halves")
+    assert(near(solid(doc, doc.items()[1].id).volume() + solid(doc, doc.items()[2].id).volume(), whole, 1.0e-3), "that make the whole")
+    assert(doc.final_solid().unwrap().volume() > whole * 1.9, "and all of it is exported")
+
+    // As a hole through a block, it takes away exactly itself.
+    val (other, cut) = square_to_round()
+    val size = solid(other, cut).volume()
+
+    other.set_hole(true).unwrap()
+
+    val block = other.add_shape(Primitive.Box)
+
+    other.resize_to(block, Vec3(40.0, 40.0, 30.0)).unwrap()
+    other.move_to(block, Vec3(0.0, 0.0, -5.0)).unwrap()
+    other.toggle_selected(cut)
+
+    val group = other.group_selected().unwrap()
+
+    assert(near(solid(other, group).volume(), 48000.0 - size, 1.0e-3), s"${solid(other, group).volume()}")
+end a_loft_cuts_groups_splits_mirrors_copies_and_repeats_like_any_shape
+
+@test
+a_mirrored_loft_keeps_its_bottom_where_another_height_or_bottom_is_given()
+    val (doc, id) = square_to_round()
+
+    doc.mirror_selected(2).unwrap()
+
+    val low = doc.bounds_of(node(doc, id)).min
+
+    doc.set_making(id, Making.Loft(35.0, outline(ROUND))).unwrap()
+    assert((doc.bounds_of(node(doc, id)).min - low).length() < 1.0e-6, "it stands where it stood")
+    doc.mirror_selected(0).unwrap()
+
+    val right = doc.bounds_of(node(doc, id)).max.x
+
+    // Reflected, the side at x = -10 is on the right, and it is the left one that a wider outline moves.
+    doc.set_outline(id, outline("M -10 -10 L 18 -10 L 18 10 L -10 10 Z")).unwrap()
+
+    val now = doc.bounds_of(node(doc, id))
+
+    assert(near(now.max.x, right) && near(now.min.x, right - 28.0), s"${now}")
+end a_mirrored_loft_keeps_its_bottom_where_another_height_or_bottom_is_given

@@ -137,7 +137,11 @@ a_bad_sketch_is_refused_on_its_line()
         ("extrude", "height = 5\n    outline = \"M 0 0 L 9 0 L 9 9 Z M 0 0 L 9 0 L 9 9 Z\"", "line 4: This outline makes no solid"),
         ("box", SQUARE, "line 11: a box has no `outline`"), ("box", "height = 5", "line 11: a box has no `height`"),
         ("box", "top = 1", "line 11: a box has no `top`"), ("box", "angle = 9", "line 11: a box has no `angle`"),
-        ("group", s"parts = []\n    ${SQUARE}", "line 12: a group has no `outline`")]
+        ("group", s"parts = []\n    ${SQUARE}", "line 12: a group has no `outline`"),
+        ("extrude", s"${up}\n    top_${SQUARE}", "line 13: an extrude has no `top_outline`"),
+        ("revolve", s"${SQUARE}\n    top_${SQUARE}", "line 12: a revolve has no `top_outline`"),
+        ("box", s"top_${SQUARE}", "line 11: a box has no `top_outline`"),
+        ("group", s"parts = []\n    top_${SQUARE}", "line 12: a group has no `top_outline`")]
         assert_eq(refused(kind, keys), why, s"${kind} ${keys}")
 end a_bad_sketch_is_refused_on_its_line
 
@@ -197,3 +201,108 @@ a_shell_open_at_a_top_too_thin_to_open_comes_back_as_it_is_and_closed()
     assert_eq(made.decompose().len(), 2, "its cavity shut inside")
     assert_eq(made.volume(), doc.final_solid().unwrap().volume(), "the same solid")
 end a_shell_open_at_a_top_too_thin_to_open_comes_back_as_it_is_and_closed
+
+// ---- lofts
+
+private const TOP: string = "top_outline = \"M 8 5 A 3 3 0 0 1 2 5 A 3 3 0 0 1 8 5 Z\""
+
+@test
+lofts_come_back_bit_for_bit()
+    val doc = new_document(rigid = false)
+    val bumpy = read_profile(s"M 0 0 L ${100.0 / 3.0} 0 A 10.1 10.1 0 0 1 20 15 C 15 ${0.1 + 0.2} 5 -4 0 10 Z").unwrap()
+    val high = read_profile(s"M 0 0 L ${50.0 / 3.0} 0 L 9.1 ${0.7 + 0.1} L 0 10 Z").unwrap()
+    val a = doc.add_sketch(bumpy, Making.Loft(1.0 / 3.0 * 10.0, high)).unwrap()
+
+    doc.mirror_selected(0).unwrap()
+
+    val b = doc.add_sketch(high, Making.Loft(12.0, high)).unwrap()
+
+    doc.set_segments(b, 24).unwrap()
+    doc.toggle_selected(a)
+    doc.group_selected().unwrap()
+
+    // An extrusion whose top became another outline, open and hollow.
+    val c = doc.add_sketch(read_profile("M 0 0 L 20 0 L 20 20 L 0 20 Z").unwrap(), Making.Extrude(20.0, 0.7)).unwrap()
+
+    doc.set_top_outline(c, read_profile("M 4 4 L 15 3 L 17 17 L 3 17 Z").unwrap()).unwrap()
+    doc.hollow_selected(2.0, true).unwrap()
+
+    val text = document_text(doc)
+
+    assert(text.starts_with("tekton = 6\n"), "format 6, which an older reader refuses as too new")
+
+    val opened = document_from_text(text).unwrap()
+
+    assert_eq(document_text(opened), text, "the same text")
+    assert_eq(opened.items().len, doc.items().len, "everything")
+    for i in 0..<doc.items().len do assert_same_node(doc.items()[i], opened.items()[i])
+
+    assert(opened.find(b).unwrap().sketch.unwrap().1 == Making.Loft(12.0, high), "its height and its top")
+    assert(!opened.is_dirty(), "nothing unsaved")
+    assert_eq(opened.final_solid().unwrap().volume(), doc.final_solid().unwrap().volume(), "the same solid")
+end lofts_come_back_bit_for_bit
+
+@test
+a_loft_says_its_two_outlines_and_its_height()
+    val out = document_text(document_from_text(file("loft", s"${SQUARE}\n    height = 5\n    ${TOP}")).unwrap())
+
+    assert(out.contains("kind = loft\n"), out)
+    assert(out.contains(s"    ${SQUARE}\n    height = 5.0\n    ${TOP}\n    segments = 64\n"), out)
+
+@test
+only_a_document_with_a_loft_needs_format_6()
+    val doc = new_document(rigid = false)
+    val square = read_profile("M 0 0 L 10 0 L 10 10 Z").unwrap()
+
+    doc.add_sketch(square, Making.Extrude(5.0, 0.5)).unwrap()
+    doc.add_sketch(read_profile("M 0 0 L 10 0 L 10 10 Z").unwrap(), Making.Revolve(90.0)).unwrap()
+
+    val before = document_text(doc)
+
+    assert(before.starts_with("tekton = 5\n"), "as an older Tekton writes it")
+    doc.add_sketch(square, Making.Loft(5.0, square)).unwrap()
+    assert(document_text(doc).starts_with("tekton = 6\n"), "on the ground")
+    doc.select_all()
+    doc.group_selected().unwrap()
+    assert(document_text(doc).starts_with("tekton = 6\n"), "and in a group")
+    assert(doc.undo() && doc.undo(), "without it")
+    assert_eq(document_text(doc), before, "the same bytes as before")
+end only_a_document_with_a_loft_needs_format_6
+
+@test
+a_bad_loft_is_refused_on_its_line()
+    val both = s"${SQUARE}\n    ${TOP}"
+    val up = s"${both}\n    height = 5"
+    val height = "`height` must be from 0.1 to 10000 mm"
+
+    assert_eq(refused("loft", up), "nothing", "a good one")
+
+    for (keys, why) in [
+        (s"${TOP}\n    height = 5", "line 4: this node has no `outline`"),
+        (s"${SQUARE}\n    height = 5", "line 4: this node has no `top_outline`"),
+        (both, "line 4: this node has no `height`"),
+        (s"${SQUARE}\n    height = 5\n    top_outline = 7", "line 13: `top_outline` must be a path in quotes"),
+        (s"${SQUARE}\n    height = 5\n    top_outline = \"L 0 0\"", "line 13: `top_outline` at 1: an outline starts with M"),
+        (s"${TOP}\n    height = 5\n    outline = \"M 0 0 L 9 0 L 9 9\"", "line 13: `outline` at 18: a loop must end with Z"),
+        (s"${both}\n    height = tall", "line 13: `height` must be a number"), (s"${both}\n    height = 0", s"line 13: ${height}"),
+        (s"${both}\n    height = 10001", s"line 13: ${height}"), (s"${up}\n    top = 0.5", "line 14: a loft has no `top`"),
+        (s"${up}\n    angle = 90", "line 14: a loft has no `angle`"), (s"${up}\n    sides = 5", "line 14: a loft has no `sides`"),
+        (s"${up}\n    clearance = 0.2", "line 14: a loft has no `clearance`"),
+        (s"${up}\n    edge_radius = 2", "line 14: a loft has no `edge_radius`"),
+        (s"${up}\n    parts = []", "line 14: a loft has no `parts`"), (s"${up}\n    mode = union", "line 14: a loft has no `mode`"),
+        (s"${up}\n    segments = 2", "line 14: `segments` must be from 3 to 512"),
+        (s"${SQUARE}\n    height = 5\n    top_outline = \"M 0 0 L 9 9 L 9 0 L 0 9 Z\"",
+         "line 4: The top outline crosses or touches itself, so it cannot be joined to another")]
+        assert_eq(refused("loft", keys), why, keys)
+    end for
+
+    // Two outlines that no sides join: one piece to two, and one C to another turned round.
+    val pieces = refused("loft", s"${SQUARE}\n    height = 5\n    top_outline = \"M 0 0 L 4 0 L 4 4 Z M 6 0 L 9 0 L 9 4 Z\"")
+
+    assert(pieces.starts_with("line 4: ") && pieces.len > 20, pieces)
+
+    val c = "outline = \"M -15 -15 L 15 -15 L 15 -7 L -7 -7 L -7 7 L 15 7 L 15 15 L -15 15 Z\""
+    val turned = "top_outline = \"M 15 -15 L -15 -15 L -15 -7 L 7 -7 L 7 7 L -15 7 L -15 15 L 15 15 Z\""
+
+    assert_eq(refused("loft", s"${c}\n    height = 5\n    ${turned}"), "line 4: These two outlines cannot be joined without the sides crossing")
+end a_bad_loft_is_refused_on_its_line
