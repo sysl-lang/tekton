@@ -137,7 +137,7 @@ group. Undo gives the palette shape back.
 - A wedge, a box with finished edges and a group have no outline to edit.
 - A hole with a clearance is refused until it is 0, since a sketched shape has none. So is a shape with an open top that a
   sketched one would open less widely: a sphere, half sphere, cone, torus or pyramid, or a cylinder whose rims are rounded
-  past its wall.
+  or chamfered.
 
 The solid is the same but for the facets of a sphere (0.2% of its volume at 64 segments) and of a torus (1%, its tube
 having all the segments and not three eighths of them), and a shell's wall, which is exact where the palette's half sphere,
