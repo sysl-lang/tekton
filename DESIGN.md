@@ -140,8 +140,9 @@ group. Undo gives the palette shape back.
   past its wall.
 
 The solid is the same but for the facets of a sphere (0.2% of its volume at 64 segments) and of a torus (1%, its tube
-having all the segments and not three eighths of them), and a shell's wall, which is up to 4.8% thicker where the palette's
-is built exactly, and even all round where that is thinner between the axes of a stretched shape.
+having all the segments and not three eighths of them), and a shell's wall, which is exact where the palette's half sphere,
+pyramid, tube or polygon prism has one up to 4.8% thicker, and even all round where the palette's is thinner between the axes of a
+stretched shape or by the facets of a round one (0.1% at 64 segments).
 
 **Four tools draw and edit alike, on a new sheet and on an outline there is**, so an opening is a loop drawn inside
 another. One is always taken up, by the toolbar or by its key:
@@ -226,10 +227,18 @@ It moves, resizes, groups, cuts, splits, mirrors and hollows like any shape, wit
 0.1 to 20 000 mm, where another shape's is from 1 to 4000; and it takes no hole clearance, since stretching its box
 would not grow it evenly.
 
+**Hollowed, a sketched shape's wall is nowhere thinner than asked, and exact wherever its cavity can be built**
+(`document/cavity.sysl`). A straight extrusion's is its outline moved in by the wall, between a floor and a roof. A
+turned one's is its outline moved in and turned the same way, the wall measured between the flat sides, the axis no
+wall, and each end of a part turn a wall of its own. Any solid without a dent, such as a tapered box, a square that rises to a
+circle or a flared vase made oval, has what is behind all its faces, each moved in by the wall. These take milliseconds and
+are as smooth inside as outside. The others are eroded by a ball, their wall up to 4.8% thicker and exact at level
+faces: a tapered extrusion or a loft with a dent or an opening, and a turned shape with a dent made oval (up to two seconds).
+
 **Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: its topmost
 section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome
 has no section at its very top and opens by the one a tenth of the wall lower, a small hole. Of several necks only the
-highest opens. Nothing standing higher above the cavity's top than a level wall is thick is cut away: over a neck too
+highest opens. Nothing standing more than a twentieth higher above the cavity's top than the wall is thick is cut away: over a neck too
 thin to be hollow, a sharp point or a ridge the shell stays closed, and the commands that would open it refuse with a
 sentence (Hollow…, the wall field and Open top). A shape sized down to that, or read so from a file, keeps `open_top`
 and is built closed.
@@ -501,7 +510,9 @@ their own tests, so most changes never need the whole application linked or a wi
      Closed / Open top pair, and a resize rebuilds it keeping the wall. A box, cylinder, sphere or cone builds its
      cavity exactly (moved in by the wall, rounds and chamfers with it, a cone's slope parallel); a torus, wedge,
      pyramid, tube, half sphere, polygon prism or group is eroded by a ball (Minkowski difference; about a second for
-     a torus), whose wall is nowhere thinner than asked and at most 4.8% thicker, as it is at a level face; a tube's shell is made inside its own wall, which stays the tube's. Open carries the cavity straight up
+     a torus), whose wall is nowhere thinner than asked and at most 4.8% thicker, as it is at a level face; a sketched
+     shape's cavity is exact but for the few kinds listed under Sketched shapes; a tube's shell is made inside its own wall,
+     which stays the tube's. Open carries the cavity straight up
      through the node's own top (a sketched shape's only by its topmost section: see
      Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file says `mode =
      intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports `mode`, `wall` and

@@ -1,0 +1,273 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.manifold.{Manifold, cube}
+import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// How thick the walls of hollowed sketches are, closed and open, and what their cavities hold.
+
+private near(a: real, b: real, within: real = 1.0e-6) -> bool = (a - b).abs() <= within
+
+private solid(doc: &Document, id: int) -> &Manifold = doc.solid_of(doc.find(id).unwrap())
+
+private sketched(text: string, making: Making) -> (&Document, int)
+    val doc = new_document(rigid = false)
+
+    (doc, doc.add_sketch(read_profile(text).unwrap(), making).unwrap())
+
+private loft_to(top: string, height: real) -> Making = Making.Loft(height, read_profile(top).unwrap())
+
+private const BRACKET: string = "M 0 0 L 60 0 L 60 15 L 15 15 L 15 50 L 0 50 Z"
+private const PIERCED: string = "M -25 -25 L 25 -25 L 25 25 L -25 25 Z M 8 0 A 8 8 0 0 1 -8 0 A 8 8 0 0 1 8 0 Z"
+private const BOTTLE: string = "M 0 0 L 22 0 C 28 0 28 8 28 20 C 28 42 10 42 9 58 L 9 75 L 0 75 Z"
+private const GOBLET: string = "M 0 0 L 25 0 L 25 14 L 8 22 L 8 40 C 30 45 30 60 28 80 L 0 80 Z"
+private const VASE: string = "M 0 0 L 10 0 L 25 45 L 0 45 Z"
+private const BALL: string = "M 0 0 A 20 20 0 0 1 0 40 Z"
+private const RING: string = "M 10 0 L 30 0 L 30 20 L 10 20 Z"
+private const BLOCK: string = "M -20 -15 L 20 -15 L 20 15 L -20 15 Z"
+private const SQUARE: string = "M -10 -10 L 10 -10 L 10 10 L -10 10 Z"
+private const ROUND: string = "M 6 0 A 6 6 0 0 1 -6 0 A 6 6 0 0 1 6 0 Z"
+private const WIDE_ROUND: string = "M 18 0 A 18 18 0 0 1 -18 0 A 18 18 0 0 1 18 0 Z"
+private const STAR: string = "M 30 0 L 14 14 L 0 30 L -14 14 L -30 0 L -14 -14 L 0 -30 L 14 -14 Z"
+private const OVAL: string = "M 25 0 C 25 7 14 12 0 12 C -14 12 -25 7 -25 0 C -25 -7 -14 -12 0 -12 C 14 -12 25 -7 25 0 Z"
+
+// That a closed shell of this sketch is nowhere thinner than its wall, nor thicker than `over` times that.
+private assert_walls(text: string, making: Making, size: Option[Vec3], thicknesses: []const real, over: real, what: string)
+    val (doc, id) = sketched(text, making)
+
+    if size is Some(s) then doc.resize_to(id, s).unwrap()
+    doc.mirror_selected(0).unwrap()
+
+    for wall in thicknesses
+        doc.set_wall(id, 0.0).unwrap()
+
+        val (least, most) = walls(doc, id, wall)
+
+        assert(least >= wall - 1.0e-6, s"${what}: ${least} for ${wall}")
+        assert(most <= wall * over + 1.0e-6, s"${what}: ${most} for ${wall}")
+        assert(doc.problem().is_none(), what)
+end assert_walls
+
+// How much further out the corners of a cavity turned into 64 sides are than its sides, and more: the corners that stick
+// into it are gone round by sides as flat.
+private const CORNERS: real = 1.0025
+
+@test
+a_straight_extrusion_has_an_exact_wall_all_round()
+    for (text, what) in [(BRACKET, "a bracket"), (PIERCED, "a pierced block"), (STAR, "a star")]
+        assert_walls(text, Making.Extrude(30.0, 1.0), None, [0.8, 2.0, 5.0], CORNERS, what)
+        assert_walls(text, Making.Extrude(30.0, 1.0), Some(Vec3(95.0, 60.0, 40.0)), [0.8, 2.0, 5.0], CORNERS, s"${what} stretched")
+        assert_walls(text, Making.Extrude(30.0, 1.0), Some(Vec3(40.0, 60.0, 20.0)), [0.8, 2.0], CORNERS, s"${what} squeezed")
+end a_straight_extrusion_has_an_exact_wall_all_round
+
+@test
+a_turned_outline_has_an_exact_wall_between_its_flat_sides()
+    for (text, what) in [(BOTTLE, "a bottle"), (GOBLET, "a goblet"), (VASE, "a vase"), (BALL, "a ball"), (RING, "a ring")]
+        assert_walls(text, Making.Revolve(360.0), None, [0.8, 2.0, 5.0], CORNERS, what)
+
+    // Bigger all round and squashed, it is as round as it was.
+    assert_walls(BOTTLE, Making.Revolve(360.0), Some(Vec3(90.0, 90.0, 60.0)), [2.0], CORNERS, "a squat bottle")
+
+    // With so few sides the wall between two of them is far from what it is between their corners.
+    for sides in [3, 5, 8]
+        val (doc, id) = sketched(VASE, Making.Revolve(360.0))
+
+        doc.set_segments(id, sides).unwrap()
+
+        val (least, most) = walls(doc, id, 0.8)
+
+        assert(near(least, 0.8) && most >= 0.8 - 1.0e-6, s"a vase of ${sides} sides: ${least} to ${most}")
+end a_turned_outline_has_an_exact_wall_between_its_flat_sides
+
+@test
+part_of_a_turn_has_an_exact_wall_at_its_ends_however_far_it_turns()
+    for angle in [45.0, 100.0, 180.0, 200.0, 270.0, 350.0]
+        for (text, what) in [(BOTTLE, "a bottle"), (RING, "a ring")]
+            assert_walls(text, Making.Revolve(angle), None, [0.8, 2.0], 1.01, s"${angle} degrees of ${what}")
+end part_of_a_turn_has_an_exact_wall_at_its_ends_however_far_it_turns
+
+@test
+a_solid_without_a_dent_has_an_exact_wall_whatever_its_shape()
+    val every = [0.8, 2.0, 5.0]
+
+    for size in [None, Some(Vec3(80.0, 50.0, 45.0))]
+        assert_walls(BLOCK, Making.Extrude(30.0, 0.6), size, every, 1.0, "a tapered box")
+        assert_walls(BLOCK, Making.Extrude(30.0, 0.0), size, [0.8, 2.0], 1.0, "a pyramid")
+        assert_walls(ROUND, Making.Extrude(30.0, 3.0), size, [0.8, 2.0], 1.0, "a flared round")
+        assert_walls(SQUARE, loft_to(ROUND, 20.0), size, [0.8, 2.0], 1.0, "the default loft")
+        assert_walls(OVAL, loft_to(WIDE_ROUND, 30.0), size, every, 1.01, "an oval to a circle")
+
+    for (text, angle, what) in [(VASE, 360.0, "an oval vase"), (BALL, 360.0, "an egg"), (VASE, 90.0, "a quarter vase")]
+        assert_walls(text, Making.Revolve(angle), Some(Vec3(80.0, 50.0, 45.0)), every, 1.0, what)
+end a_solid_without_a_dent_has_an_exact_wall_whatever_its_shape
+
+@test
+a_solid_with_a_dent_has_an_even_enough_wall_and_an_exact_floor()
+    for (text, making, size, what) in [(STAR, loft_to(WIDE_ROUND, 30.0), None, "a star to a circle"),
+                                       (PIERCED, Making.Extrude(30.0, 0.8), None, "a tapered block with an opening"),
+                                       (GOBLET, Making.Revolve(360.0), Some(Vec3(80.0, 50.0, 80.0)), "an oval goblet")]
+        assert_walls(text, making, size, [2.0], 1.048, what)
+
+        val (doc, id) = sketched(text, making)
+
+        if size is Some(s) then doc.resize_to(id, s).unwrap()
+        doc.hollow_selected(2.0, false).unwrap()
+
+        val height = solid(doc, id).bounding_box().max().z
+
+        // The cavity is a piece of less than nothing.
+        for piece in solid(doc, id).decompose().view()
+            if piece.volume() < 0.0
+                val b = piece.bounding_box()
+
+                assert(near(b.min().z, 2.0) && near(b.max().z, height - 2.0), s"${what}: from ${b.min().z} to ${b.max().z}")
+    end for
+end a_solid_with_a_dent_has_an_even_enough_wall_and_an_exact_floor
+
+@test
+cavities_hold_exactly_what_they_should()
+    val tan = (real.pi() / 64.0).tan()
+    val held = (text: string, making: Making, wall: real) ->
+        val (doc, id) = sketched(text, making)
+        val whole = solid(doc, id).volume()
+
+        doc.hollow_selected(wall, false).unwrap()
+        whole - solid(doc, id).volume()
+
+    // The bracket's inner corner is gone round by 16 of the 64 sides that touch a circle of the wall's radius.
+    val elbow = 26.0 * (56.0 * 46.0 - 45.0 * 35.0 + 4.0 - 64.0 * 4.0 * tan / 4.0)
+
+    assert(near(held(BRACKET, Making.Extrude(30.0, 1.0), 2.0), elbow, 1.0e-4), "a bracket")
+
+    // Stretched to 95 by 60 by 40, its arms are 18 and 23.75 wide and its wall is still 2, round the elbow too.
+    val (doc, id) = sketched(BRACKET, Making.Extrude(30.0, 1.0))
+
+    doc.resize_to(id, Vec3(95.0, 60.0, 40.0)).unwrap()
+
+    val whole = solid(doc, id).volume()
+
+    doc.hollow_selected(2.0, false).unwrap()
+
+    val stretched = 36.0 * (91.0 * 56.0 - 71.25 * 42.0 + 4.0 - 64.0 * 4.0 * tan / 4.0)
+
+    assert(near(whole - solid(doc, id).volume(), stretched, 1.0e-4), "a stretched bracket")
+
+    // 40 by 30 narrowing to 24 by 18 over 30: each side comes in by its slope, and the wall is square to it.
+    val long = 8.0 / 30.0
+    val short = 6.0 / 30.0
+    val x = (z: real) -> 2.0 * (20.0 - long * z - 2.0 * (1.0 + long * long).sqrt())
+    val y = (z: real) -> 2.0 * (15.0 - short * z - 2.0 * (1.0 + short * short).sqrt())
+    val block = 26.0 / 6.0 * (x(2.0) * y(2.0) + 4.0 * x(15.0) * y(15.0) + x(28.0) * y(28.0))
+
+    assert(near(held(BLOCK, Making.Extrude(30.0, 0.6), 2.0), block, 1.0e-6), "a tapered box")
+
+    // A quarter of a cylinder of 16 sides: a slice of a pie, 2 in from its straight edges and from each flat side.
+    val rim = 30.0 * (real.pi() / 64.0).cos() - 2.0
+    var pie = 0.0
+
+    // What of the slice is behind its flat sides, from each strip between two heights.
+    for i in 0..<200000
+        val across = 2.0 + (rim - 2.0) * (real(i) + 0.5) / 200000.0
+        var far = rim
+
+        for side in 0..<16
+            val a = real.pi() / 64.0 * real(2 * side + 1)
+
+            far = far.min((rim - across * a.sin()) / a.cos())
+        pie += (far - 2.0).max(0.0) * (rim - 2.0) / 200000.0
+
+    val quarter = held("M 0 0 L 30 0 L 30 40 L 0 40 Z", Making.Revolve(90.0), 2.0)
+
+    assert(near(quarter, 36.0 * pie, 1.0e-3), s"a quarter of a cylinder: ${quarter} against ${36.0 * pie}")
+end cavities_hold_exactly_what_they_should
+
+@test
+the_mouth_of_a_square_that_rises_to_a_circle_is_smooth_and_near_a_circle()
+    for wall in [0.5, 1.0, 2.0]
+        val (doc, id) = sketched(SQUARE, loft_to(ROUND, 20.0))
+
+        doc.hollow_selected(wall, true).unwrap()
+
+        var (least, most, bend) = (real.infinity(), 0.0, 0.0)
+        var corners = 0
+
+        // The mouth is the inner of the rim's two outlines.
+        for around in solid(doc, id).slice(19.9).to_polygons().view()
+            val n = around.len()
+
+            for i in 0..<n
+                val (a, p, b) = (around[i], around[(i + 1) % n], around[(i + 2) % n])
+                val r = p.x.hypot(p.y)
+
+                if r < 5.8
+                    val turn = ((p.x - a.x) * (b.y - p.y) - (p.y - a.y) * (b.x - p.x))
+                        .atan2((p.x - a.x) * (b.x - p.x) + (p.y - a.y) * (b.y - p.y))
+
+                    (least, most, bend) = (least.min(r), most.max(r), bend.max(turn.abs().to_degrees()))
+                    corners += 1
+        end for
+
+        // The sides lean in more over the square's corners than over its sides, by 8.14 and 4 over the height of 20, and the
+        // wall is square to them: 0.673 and 0.820 of it across at the cavity's top.
+        assert(corners >= 40, s"${corners} corners")
+        assert(least > 6.0 - 0.821 * wall - 0.01 && most < 6.0 - 0.672 * wall + 0.01, s"${wall}: from ${least} to ${most}")
+
+        // The sides of a circle of 64 turn by 5.6 degrees at a corner.
+        assert(bend < 12.0, s"${wall}: ${bend} degrees at a corner")
+    end for
+end the_mouth_of_a_square_that_rises_to_a_circle_is_smooth_and_near_a_circle
+
+// How near the hollow of a sketch open at the top comes to what is beside it and below it, up to a hair under its rim.
+private open_wall(text: string, making: Making, wall: real) -> real
+    val (doc, id) = sketched(text, making)
+    val whole = solid(doc, id)
+
+    doc.hollow_selected(wall, true).unwrap()
+
+    val outside = cube(400.0, 400.0, 400.0, center = true).difference(whole)
+        .trim_by_plane(0.0, 0.0, -1.0, 0.0001 - whole.bounding_box().max().z)
+
+    var least = real.infinity()
+
+    // Taking the one from the other leaves films as thin as rounding makes them where both have the same face.
+    for piece in whole.difference(solid(doc, id)).decompose().view()
+        if piece.volume() > 1.0e-3 then least = least.min(outside.min_gap(piece, 4.0 * wall))
+
+    least
+end open_wall
+
+@test
+an_open_shells_wall_is_the_wall_up_to_its_rim()
+    for (text, making, what) in [(BRACKET, Making.Extrude(30.0, 1.0), "a bracket"), (PIERCED, Making.Extrude(30.0, 1.0), "a pierced block"),
+                                 (BOTTLE, Making.Revolve(360.0), "a bottle"), (VASE, Making.Revolve(360.0), "a vase"),
+                                 (BOTTLE, Making.Revolve(180.0), "half a bottle"), (RING, Making.Revolve(270.0), "part of a ring"),
+                                 (BLOCK, Making.Extrude(30.0, 1.4), "a flared block")]
+        for wall in [0.8, 2.0, 4.0]
+            val least = open_wall(text, making, wall)
+
+            assert(near(least, wall), s"${what}: ${least} for ${wall}")
+end an_open_shells_wall_is_the_wall_up_to_its_rim
+
+@test
+a_wall_is_refused_just_where_it_leaves_no_room()
+    val (bracket, b) = sketched(BRACKET, Making.Extrude(30.0, 1.0))
+
+    // Its arms are 15 wide, and the most room is in its elbow, where a ball of 15 (2 - sqrt 2) = 8.787 fits.
+    assert(bracket.set_wall(b, 8.6).is_ok(), "a little is left")
+    assert(bracket.set_wall(b, 8.79).is_err(), "nothing is")
+
+    val (low, l) = sketched(BRACKET, Making.Extrude(10.0, 1.0))
+
+    assert(low.set_wall(l, 4.9).is_ok() && low.set_wall(l, 5.0).is_err(), "a low one")
+
+    // Round, 20 across and 45 high.
+    val (post, p) = sketched("M 0 0 L 10 0 L 10 45 L 0 45 Z", Making.Revolve(360.0))
+
+    assert(post.set_wall(p, 9.9).is_ok() && post.set_wall(p, 10.0).is_err(), "a post")
+
+    val (tapered, t) = sketched(BLOCK, Making.Extrude(30.0, 0.6))
+
+    assert(tapered.set_wall(t, 9.0).is_ok() && tapered.set_wall(t, 13.0).is_err(), "a tapered box")
+end a_wall_is_refused_just_where_it_leaves_no_room
