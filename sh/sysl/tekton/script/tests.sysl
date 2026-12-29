@@ -1,8 +1,224 @@
 module sh.sysl.tekton.script
 @tests
 
+import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, repeat, split}
+
+// Running a script: what a run answers, what a failure says, what is printed, and the whole example.
+
+// The document a script's parts make, or the panic of the sentence that refused it.
+private[script] document_from(source: string, values: []const (string, Setting) = []) -> &Document =
+    script_document(run_script(source, "test.sl", values).unwrap()).unwrap()
+
+private[script] failure(source: string, values: []const (string, Setting) = []) -> Failure =
+    run_script(source, "test.sl", values) match
+        Ok(_) -> panic(s"this script ran: ${source}")
+        Err(why) -> why
+
+private[script] box_from(source: string) -> Aabb = document_from(source).solid_bounds().unwrap()
+
+private[script] volume_from(source: string) -> real
+    val doc = document_from(source)
+    var total = 0.0
+
+    for part in doc.items() do total += doc.solid_of(part).volume()
+
+    total
+end volume_from
+
+private[script] assert_near(got: real, wanted: real, tolerance: real, what: string)
+    assert((got - wanted).abs() <= tolerance, s"${what}: ${got}, not ${wanted}")
+
+private[script] assert_box(got: Aabb, min: Vec3, max: Vec3, what: string, tolerance: real = 1.0e-4)
+    for i in 0..<3
+        assert_near(got.min.axis(i), min.axis(i), tolerance, s"${what}, least along axis ${i}")
+        assert_near(got.max.axis(i), max.axis(i), tolerance, s"${what}, most along axis ${i}")
+
+private val HOOK = from_utf8(embed("hook.sl")).unwrap()
+
+// ## A run
+
 @test
-a_box_is_shown()
+a_script_answers_the_solid_it_shows()
     val run = run_script("show(box(40, 30, 10))", "part.sl").unwrap()
 
     assert_eq(run.parts.len(), 1, "one part")
+    assert_eq(run.parts[0].id, 1, "numbered from one")
+    assert_eq(run.next_id, 2, "and the next id is free")
+    assert_eq(run.parameters.len(), 0, "no parameters")
+    assert_eq(run.printed, "", "nothing printed")
+end a_script_answers_the_solid_it_shows
+
+@test
+each_show_hands_over_one_part_in_order()
+    val doc = document_from("show(box(1, 1, 1))\nval b = box(2, 2, 2) - sphere(1)\nshow(b)\nshow(b.at(9, 0, 0))")
+
+    assert_eq(doc.items().len, 3, "three parts")
+
+    for i in 0..<3 do assert_near(doc.bounds_of(doc.items()[i]).size().x, [1.0, 2.0, 2.0][i], 1.0e-6, "in the order shown")
+end each_show_hands_over_one_part_in_order
+
+@test
+no_two_nodes_of_a_run_have_one_id()
+    val run = run_script("val b = box(2, 2, 2)\nval c = b + b.at(1, 0, 0) + b\nshow(c)\nshow(c - b)\nshow(c)", "part.sl").unwrap()
+    var seen: Buf[int] = buf()
+    var waiting = run.parts
+
+    loop
+        if waiting.len() == 0 then break
+
+        var below: Buf[&Node] = buf()
+
+        for n in waiting.view()
+            assert(!seen.view().contains(n.id), s"id ${n.id} is given once")
+            assert(n.id > 0 && n.id < run.next_id, "and is below the next one")
+            seen.push(n.id)
+            below.extend(n.children.view())
+
+        waiting = below
+    end loop
+
+    assert_eq(int(seen.len()), run.next_id - 1, "and none is passed over")
+end no_two_nodes_of_a_run_have_one_id
+
+@test
+a_script_that_shows_nothing_says_to_call_show()
+    val why = failure("print(\"made\")\nval b = box(1, 1, 1)")
+
+    assert(why.sentence.contains("call `show`"), why.sentence)
+    assert_eq(why.line, None, "no line is to blame")
+    assert_eq(why.printed, "made\n", "what it printed is kept")
+end a_script_that_shows_nothing_says_to_call_show
+
+@test
+a_failure_reads_as_its_script_its_line_and_its_sentence()
+    assert_eq(s"${failure("\nthrow \"no room\"")}", "test.sl:2: no room", "with a line")
+    assert(s"${failure("1")}".starts_with("test.sl: This script shows nothing"), "without one")
+
+@test
+the_name_of_a_script_changes_nothing_but_its_name()
+    run_script("\nbox()", "a\n --> b:9:9") match
+        Ok(_) -> panic("it ran")
+        Err(why) ->
+            assert_eq(why.line, Some(2), "the line is the script's")
+            assert_eq(why.name, "a\n --> b:9:9", "and the name the caller's")
+
+@test
+a_sentence_slate_breaks_over_lines_is_one_sentence()
+    val why = failure("f(x) = f(x) + 1\nf(1)")
+
+    assert_eq(why.sentence, "this call is 10000 deep, which is farther than slate will go -- a recursion this deep is usually " +
+                            "one that never ends", "joined by single spaces")
+    assert_eq(why.line, Some(1), "with its line")
+end a_sentence_slate_breaks_over_lines_is_one_sentence
+
+@test
+a_script_with_no_words_for_its_failure_still_gets_a_sentence()
+    assert_eq(failure("throw \"\"").sentence, "The script stopped without saying why", "an empty throw")
+
+    val long = failure("throw \"é\".repeat(5000)").sentence
+
+    assert(long.len < 700 && long.ends_with("..."), s"${long.len} bytes")
+    assert(from_utf8(long.bytes).is_ok(), "cut between characters")
+end a_script_with_no_words_for_its_failure_still_gets_a_sentence
+
+@test
+the_first_of_several_mistakes_is_the_one_told()
+    val why = failure("val a = nobody\nval b = nothing")
+
+    assert_eq(why.line, Some(1), "the first line")
+    assert(why.sentence.contains("nobody") && !why.sentence.contains("nothing"), why.sentence)
+
+// ## Printing
+
+@test
+printing_is_kept_and_not_shown()
+    val run = run_script("print(\"a\", 1.5)\nprint()\nprint(\"b\\nc\")\nshow(box(1, 1, 1))", "part.sl").unwrap()
+
+    assert_eq(run.printed, "a 1.5\n\nb\nc\n", "every line, in order")
+
+@test
+a_solid_prints_as_what_it_is()
+    val run = run_script("val b = box(1, 2.5, 3)\nprint(b, half_sphere(4), b + b)\nshow(b)", "part.sl").unwrap()
+
+    assert_eq(run.printed, "Box 1 x 2.5 x 3 mm Half sphere 4 x 4 x 2 mm Solid of 2 parts\n", "in the application's words")
+
+@test
+printing_stops_at_a_limit_and_says_so()
+    val run = run_script("for i in 0..<100000\n    print(\"hello\")\nshow(box(1, 1, 1))", "part.sl").unwrap()
+
+    assert(run.printed.len <= MAX_PRINTED + LEFT_OUT.len + 1, s"${run.printed.len} bytes")
+    assert(run.printed.len > MAX_PRINTED - 10, "and no sooner")
+    assert(run.printed.ends_with(LEFT_OUT + "\n"), "the last line says so")
+    assert_eq(split(run.printed, LEFT_OUT).len, 2, "once")
+end printing_stops_at_a_limit_and_says_so
+
+@test
+one_line_past_the_limit_is_left_out_whole()
+    val run = run_script("print(\"x\".repeat(70000))\nprint(\"after\")\nshow(box(1, 1, 1))", "part.sl").unwrap()
+
+    assert_eq(run.printed, LEFT_OUT + "\n", "and nothing after it is let in")
+
+// ## The same again
+
+@test
+the_same_script_answers_the_same_parts()
+    val source = "var bs = []\nfor i in 0..<5\n    push(bs, sphere(1 + random() * 5).at(random() * 50, 0, 0))\nprint(random())\nshow(joined(bs))"
+    val first = run_script(source, "a.sl").unwrap()
+    val second = run_script(source, "b.sl").unwrap()
+
+    assert_eq(first.printed, second.printed, "the same numbers")
+    assert_eq(script_document(first).unwrap().describe(), script_document(second).unwrap().describe(), "the same parts")
+end the_same_script_answers_the_same_parts
+
+@test
+nothing_is_left_from_one_run_to_the_next()
+    run_script("var count = 1\nbox = 3 catch e -> 0\nshow(sphere(2))", "a.sl").unwrap_or_else(why -> Run(buf(), 1, buf(), why.sentence))
+
+    val why = failure("print(count)")
+
+    assert(why.sentence.contains("`count` is not defined"), why.sentence)
+    assert_near(volume_from("show(box(2, 2, 2))"), 8.0, 1.0e-6, "and the words are whole")
+end nothing_is_left_from_one_run_to_the_next
+
+@test
+a_second_run_shares_what_the_first_one_built()
+    val source = "show(box(20, 20, 20) - cylinder(5, 50))\nshow(torus(30).at(50, 0, 0))"
+    val first = script_document(run_script(source, "a.sl").unwrap()).unwrap()
+
+    assert(first.builds > 0, "the kernel built the first")
+
+    val again = script_document(run_script(source, "a.sl").unwrap(), Some(first.root)).unwrap()
+
+    assert_eq(again.builds, 0, "and was asked for nothing again")
+
+    val moved = script_document(run_script(source + "\nshow(box(3, 3, 3).at(0, 50, 0))", "a.sl").unwrap(), Some(first.root)).unwrap()
+
+    assert(moved.builds > 0 && moved.builds < first.builds, s"only for what is new: ${moved.builds} of ${first.builds}")
+end a_second_run_shares_what_the_first_one_built
+
+// ## The example
+
+@test
+the_example_makes_a_hook()
+    val run = run_script(HOOK, "hook.sl").unwrap()
+    val doc = script_document(run).unwrap()
+    val hook = doc.solid_of(doc.items()[0])
+
+    assert_eq(run.printed, "the screws are 20 mm apart\n", "it prints")
+    assert_eq(run.parameters.len(), 6, "six parameters")
+    assert_eq(doc.items().len, 1, "one part")
+    assert_box(doc.solid_bounds().unwrap(), Vec3(-15.0, -35.0, 0.0), Vec3(15.0, 35.0, 40.0), "lying on its back")
+    assert_eq(hook.decompose().len(), 1, "in one piece")
+    assert_eq(hook.genus(), 2, "with a hole for each screw")
+end the_example_makes_a_hook
+
+@test
+the_example_follows_its_parameters()
+    val doc = document_from(HOOK, [("screws", Number(4.0)), ("height", Number(120.0)), ("reach", Number(20.0))])
+
+    assert_box(doc.solid_bounds().unwrap(), Vec3(-15.0, -60.0, 0.0), Vec3(15.0, 60.0, 25.0), "taller, and not so far out")
+    assert_eq(doc.solid_of(doc.items()[0]).genus(), 4, "four screws")
+end the_example_follows_its_parameters

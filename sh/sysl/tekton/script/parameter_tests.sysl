@@ -1,0 +1,125 @@
+module sh.sysl.tekton.script
+@tests
+
+// The parameters a script declares: the value it is given, what is told of it, and every way to declare one wrongly.
+
+private printed(source: string, values: []const (string, Setting) = []) -> string =
+    run_script(source + "\nshow(box(1, 1, 1))", "a.sl", values).unwrap().printed
+
+private one(source: string, values: []const (string, Setting) = []) -> Parameter =
+    run_script(source + "\nshow(box(1, 1, 1))", "a.sl", values).unwrap().parameters[0]
+
+private assert_refused(source: string, wanted: string)
+    val why = failure("\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(2), s"the line of ${source}")
+end assert_refused
+
+@test
+a_parameter_answers_its_default_or_what_is_set()
+    val source = "print(param(\"w\", 40), param(\"lid\", true), param(\"top\", \"round\", { choices: [\"round\", \"flat\"] }))"
+
+    assert_eq(printed(source), "40 true round\n", "the defaults")
+    assert_eq(printed(source, [("top", Choice("flat")), ("w", Number(12.5)), ("lid", Flag(false))]), "12.5 false flat\n", "what is set")
+end a_parameter_answers_its_default_or_what_is_set
+
+@test
+a_parameter_is_told_as_it_was_declared()
+    val p = one("param(\"w\", 40, { min: 10, max: 200, step: 5, label: \"Width\" })", [("w", Number(60.0))])
+
+    assert_eq((p.name, p.label), ("w", "Width"), "its names")
+    assert_eq((p.default, p.value), (Setting.Number(40.0), Setting.Number(60.0)), "its values")
+    assert_eq((p.min, p.max, p.step), (Some(10.0), Some(200.0), Some(5.0)), "its range")
+
+    val plain = one("param(\"w\", 40)")
+
+    assert_eq(plain.label, "w", "named by its name where it has no label")
+    assert_eq((plain.min, plain.max, plain.step), (None, None, None), "with no range")
+
+    val top = one("param(\"top\", \"a\", { choices: [\"b\", \"a\"] })")
+
+    assert_eq(top.choices.view(), ["b", "a"], "its choices in their order")
+end a_parameter_is_told_as_it_was_declared
+
+@test
+parameters_keep_the_order_of_the_script()
+    val run = run_script("param(\"z\", 1)\nparam(\"a\", 2)\nparam(\"m\", 3)\nshow(box(1, 1, 1))", "a.sl", [("m", Number(9.0)), ("a", Number(8.0))]).unwrap()
+
+    for i in 0..<3 do assert_eq(run.parameters[i].name, ["z", "a", "m"][i], s"parameter ${i}")
+end parameters_keep_the_order_of_the_script
+
+@test
+a_value_outside_the_range_is_brought_into_it()
+    val source = "print(param(\"w\", 40, { min: 10, max: 200 }))"
+
+    assert_eq(printed(source, [("w", Number(5.0))]), "10\n", "from below")
+    assert_eq(printed(source, [("w", Number(1.0e9))]), "200\n", "from above")
+    assert_eq(printed(source, [("w", Number(1.0 / 0.0))]), "200\n", "from as far as there is")
+    assert_eq(printed("print(param(\"w\", 40, { min: 10 }))", [("w", Number(-3.0))]), "10\n", "with only a least")
+    assert_eq(printed("print(param(\"w\", 40, { max: 50 }))", [("w", Number(99.0))]), "50\n", "with only a most")
+    assert_eq(one(source, [("w", Number(5.0))]).value, Setting.Number(10.0), "and the value used is the one told")
+end a_value_outside_the_range_is_brought_into_it
+
+@test
+a_value_that_is_no_number_leaves_the_default()
+    assert_eq(printed("print(param(\"w\", 40))", [("w", Number(0.0 / 0.0))]), "40\n", "not a number")
+    assert_eq(printed("print(param(\"w\", 40))", [("w", Number(1.0 / 0.0))]), "40\n", "infinite, with no range")
+
+@test
+a_value_of_another_kind_leaves_the_default()
+    assert_eq(printed("print(param(\"w\", 40))", [("w", Choice("wide"))]), "40\n", "text for a number")
+    assert_eq(printed("print(param(\"lid\", true))", [("lid", Number(0.0))]), "true\n", "a number for a flag")
+    assert_eq(printed("print(param(\"top\", \"a\", { choices: [\"a\"] }))", [("top", Choice("z"))]), "a\n", "a choice that is not one")
+    assert_eq(printed("print(param(\"w\", 40))", [("x", Number(1.0))]), "40\n", "a value for no parameter at all")
+end a_value_of_another_kind_leaves_the_default
+
+@test
+a_count_is_always_whole()
+    val source = "val n = param(\"n\", 3, { min: 1, max: 8, step: 1 })\nfor i in 0..<n\n    print(i)"
+
+    assert_eq(printed(source, [("n", Number(2.4))]), "0\n1\n", "rounded")
+    assert_eq(printed(source, [("n", Number(4.0))]), "0\n1\n2\n3\n", "and good in a range")
+    assert(one(source).whole, "and told as whole")
+    assert_eq(printed("print(param(\"w\", 40))", [("w", Number(2.4))]), "2.4\n", "a length with no step is not")
+    assert_eq(printed("print(param(\"w\", 40, { step: 0.5 }))", [("w", Number(2.4))]), "2.4\n", "nor one with a part of a step")
+    assert_eq(printed("print(param(\"w\", 40, { step: 1, max: 50.5 }))", [("w", Number(99.0))]), "50.5\n", "nor one whose range is not")
+end a_count_is_always_whole
+
+@test
+a_parameter_declared_wrongly_is_refused_at_its_line()
+    assert_refused("param(\"w\", 1) + param(\"w\", 2)", "there is already a `param` called \"w\"")
+    assert_refused("param(\"w\", 5, { min: 10 })", "the default of \"w\" is 5, which is below its `min` of 10")
+    assert_refused("param(\"w\", 50, { min: 1, max: 10 })", "the default of \"w\" is 50, which is above its `max` of 10")
+    assert_refused("param(\"w\", 5, { min: 10, max: 1 })", "the range of \"w\" is the wrong way round: `min` is 10 and `max` is 1")
+    assert_refused("param(\"w\", 5, { step: 0 })", "`step` of \"w\" must be more than 0, and this is 0")
+    assert_refused("param(\"w\", 5, { min: \"a\" })", "`min` of \"w\" must be a number, and this is the text \"a\"")
+    assert_refused("param(\"w\", 0.0 / 0.0)", "the default of \"w\" must be a finite number, and this is not a number")
+    assert_refused("param(\"w\", null)", "the default of \"w\" must be a number, true, false or text, and this is null")
+    assert_refused("param(\"w\")", "`param` takes a name, a default and options, and this gives it 1 value")
+    assert_refused("param(\"w\", 5, 6)", "`param` takes a name, a default and options, and this gives it 3 values")
+    assert_refused("param(5, 5)", "the name of a `param` must be text, and this is 5")
+    assert_refused("param(\"\", 5)", "the name of a `param` must not be empty")
+    assert_refused("param(\"w\", 5, { maximum: 6 })", "`param` has no option `maximum`: it has `min`, `max`, `step`, `label` and `choices`")
+    assert_refused("param(\"w\", 5, { label: 6 })", "`label` of \"w\" must be text, and this is 6")
+    assert_refused("param(\"w\", 5, { choices: [5] })", "\"w\" is a number, which has no `choices`")
+end a_parameter_declared_wrongly_is_refused_at_its_line
+
+@test
+a_flag_or_a_choice_declared_wrongly_is_refused()
+    assert_refused("param(\"lid\", true, { max: 6 })", "\"lid\" is true or false, which has no `max`")
+    assert_refused("param(\"top\", \"a\")", "\"top\" has text for a default, so it needs `choices`, a list of the texts it may be")
+    assert_refused("param(\"top\", \"a\", { choices: \"a\" })", "`choices` of \"top\" must be a list of texts, and this is the text \"a\"")
+    assert_refused("param(\"top\", \"a\", { choices: [\"a\", 2] })", "`choices` of \"top\" must be a list of texts, and one of them is 2")
+    assert_refused("param(\"top\", \"a\", { choices: [\"b\"] })", "the default of \"top\" is not one of its `choices`")
+    assert_refused("param(\"top\", \"a\", { choices: [\"a\", \"a\"] })", "`choices` of \"top\" has \"a\" twice")
+    assert_refused("param(\"top\", \"a\", { choices: [\"a\"], step: 1 })", "\"top\" is a choice, which has no `step`")
+end a_flag_or_a_choice_declared_wrongly_is_refused
+
+@test
+parameters_have_limits()
+    assert(failure("for i in 0..1000\n    param(\"p\" + string(i), 1)").sentence.contains("at most 200 parameters"), "how many")
+    assert(failure("param(\"p\".repeat(201), 1)").sentence.contains("at most 200 bytes"), "how long a name")
+    assert(failure("param(\"p\", 1, { label: \"p\".repeat(201) })").sentence.contains("at most 200 bytes"), "how long a label")
+    assert(failure("param(\"p\", \"a\", { choices: [\"a\", \"p\".repeat(201)] })").sentence.contains("at most 200 bytes"), "how long a choice")
+end parameters_have_limits

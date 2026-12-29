@@ -3,7 +3,7 @@ module sh.sysl.tekton.script
 import dev.slatelang.slate.host.{Failure as Stop, Ref, Slate, restricted}
 import sh.sysl.tekton.document.{Document, Node, NO_SHELL, restored_document, restored_group, restored_shape, shared_items}
 import sysl.buf.{Buf, buf}
-import sysl.text.{lines, parse_int, replace_all}
+import sysl.text.{is_char_boundary, lines, parse_int, replace_all}
 
 // Running a slate script that describes a part, and answering the part as nodes of a document.
 //
@@ -21,8 +21,9 @@ import sysl.text.{lines, parse_int, replace_all}
 // The most memory a script's values may take in slate, in bytes.
 const SCRIPT_HEAP: usize = 64 * 1024 * 1024
 
-// The most steps a run may take, where a step is one turn of a loop or one call. A part of a few hundred shapes takes a
-// few thousand, and a loop with no end reaches this in under a second.
+// The most steps a run may take, where a step is one turn of a loop or one call. A part of two thousand shapes takes some
+// ten thousand. A loop with no end reaches this in 30 ms where it does nothing, and in under a second where each step is
+// as dear as one can be.
 const SCRIPT_STEPS: u64 = 5000000
 
 // The longest script, in bytes. Reading one takes no steps, so its length is what bounds that.
@@ -79,9 +80,8 @@ run_script(source: string, name: string, values: []const (string, Setting) = [])
     if source.len > MAX_SOURCE
         return Err(Failure(name, s"This script is too long: a script may be at most ${MAX_SOURCE / 1024} KB", None, ""))
 
-    val session = new_session(values)
-    val slate = interpreter(session) match
-        Ok(s) -> s
+    val (slate, session) = started(values) match
+        Ok(both) -> both
         Err(why) -> return Err(Failure(name, s"The script could not be started: ${why}", None, ""))
     val ended = slate.eval(SCRIPT, source)
 
@@ -107,9 +107,10 @@ private finished_run(session: &Session) -> &Run
     Run(parts, next, session.parameters, session.printed())
 end finished_run
 
-// An interpreter with the words defined, that can reach nothing but them.
-private interpreter(session: &Session) -> Result[&Slate, string]
+// An interpreter with the words defined, that can reach nothing but them, and the session they work in.
+private started(values: []const (string, Setting)) -> Result[(&Slate, &Session), string]
     val s = restricted(SCRIPT_HEAP)?
+    val session = new_session(values, s.canceller)
 
     // One this build of slate left out is refused already.
     for name in MODULES do s.deny(name).unwrap_or(())
@@ -120,8 +121,10 @@ private interpreter(session: &Session) -> Result[&Slate, string]
     s.eval("words", WRAPPING).map_err(stop -> stop.message)?
     session.wrapping = Some(Wrapping(word(s, "solid_wrapped")?, word(s, "solid_number")?))
     s.set_step_limit(SCRIPT_STEPS)
-    Ok(s)
-end interpreter
+    Ok((s, session))
+end started
+
+private const TOO_LONG: string = "The script was stopped because it had too much to do: it may hold a loop that never ends"
 
 private word(s: &Slate, name: string) -> Result[Ref, string] = s.global(name).ok_or(s"`${name}` is missing")
 
@@ -129,14 +132,27 @@ private word(s: &Slate, name: string) -> Result[Ref, string] = s.global(name).ok
 private explained(stop: Stop) -> (string, Option[int])
     val (said, line) = read_diagnostic(stop.message)
     val sentence = stop.outcome match
-        StepLimit -> "The script was stopped because it did not finish: it may hold a loop that never ends"
-        Cancelled -> "The script was stopped"
+        StepLimit -> TOO_LONG
+        Cancelled -> TOO_LONG
         OutOfMemory -> "The script was stopped because it used too much memory"
         Exited -> "The script ended itself before it was finished"
-        Failed -> said
+        Failed -> if said == "" then "The script stopped without saying why" else shortened(said)
 
     (sentence, line)
 end explained
+
+// The most of a script's own words a sentence repeats, in bytes.
+private const MAX_SENTENCE: usize = 600
+
+private shortened(text: string) -> string
+    if text.len <= MAX_SENTENCE then return text
+
+    var end = MAX_SENTENCE
+
+    while !is_char_boundary(text.bytes[end]) do end -= 1
+
+    s"${text[0..<end]}..."
+end shortened
 
 // The sentence and the line of the first thing slate's diagnostic says, which is laid out as
 //
@@ -162,8 +178,9 @@ private read_diagnostic(message: string) -> (string, Option[int])
             return (sentence, parse_int(place[0..<end]).ok())
         end if
 
-        if part != ""
-            sentence = if sentence == "" then (if part.starts_with("error: ") then part[7..] else part) else s"${sentence} ${part}"
+        val words = if sentence == "" && part.starts_with("error:") then part[6..].trim() else part
+
+        if words != "" then sentence = if sentence == "" then words else s"${sentence} ${words}"
     end for
 
     (sentence, None)

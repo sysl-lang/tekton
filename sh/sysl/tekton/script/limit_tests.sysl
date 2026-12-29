@@ -1,0 +1,107 @@
+module sh.sysl.tekton.script
+@tests
+
+import sysl.text.repeat
+import sysl.time.monotonic
+
+// What an untrusted script may not do: run for ever, fill the memory, nest without end, or reach anything outside itself.
+
+// A script that is stopped, how it is told, and the program still able to run the next one.
+private assert_stopped(source: string, wanted: string)
+    val began = monotonic()
+    val why = failure(source)
+    val took = monotonic() - began
+
+    assert(why.sentence.contains(wanted), s"${source}: ${why.sentence}")
+    assert(took.as_seconds() < 5.0, s"${source}: stopped after ${took}")
+    assert_near(volume_from("show(box(2, 2, 2))"), 8.0, 1.0e-6, "the next script runs")
+end assert_stopped
+
+private const TOO_MUCH: string = "had too much to do"
+
+@test
+a_loop_with_no_end_is_stopped()
+    assert_stopped("while true\n    1", TOO_MUCH)
+    assert_stopped("f(n) = if n < 2 then n else f(n - 1) + f(n - 2)\nf(90)", TOO_MUCH)
+    assert_eq(failure("show(box(1, 1, 1))\n\nwhile true\n    1").line, Some(3), "at its line, and what it showed is not taken")
+
+@test
+a_loop_that_catches_every_refusal_is_stopped()
+    assert_stopped("while true\n    box(0, 0, 0) catch e -> 1", TOO_MUCH)
+    assert_stopped("val b = box(1, 1, 1)\nwhile true\n    b.at(0, 0, 0) catch e -> 1", TOO_MUCH)
+    assert_stopped("while true\n    sleep(1) catch e -> 1", TOO_MUCH)
+
+@test
+a_recursion_with_no_end_is_stopped()
+    assert_stopped("f(x) = f(x) + 1\nf(1)", "deep")
+    assert_stopped("f(b) = f(b + box(1, 1, 1)) + b\nf(box(1, 1, 1))", "at most 2000 shapes")
+    assert_stopped("f(x) = map([1], y -> f(y))\nf(1)", "deep")
+
+@test
+a_script_that_fills_the_memory_is_stopped()
+    assert_stopped("val xs = []\nwhile true\n    push(xs, \"hello\".repeat(1000))", "too much memory")
+    assert_stopped("var s = \"x\"\nwhile true\n    s = s + s", "too much memory")
+
+@test
+a_script_may_not_make_solids_without_end()
+    assert_stopped("var b = box(1, 1, 1)\nwhile true\n    b = b.at(0, 0, 0)", "makes too many solids")
+    assert_stopped("var b = box(1, 1, 1)\nfor i in 0..100\n    b = b + b.at(1, 0, 0)", "at most 2000 shapes")
+    assert_stopped("var b = box(1, 1, 1)\nfor i in 0..100\n    b = (b + box(1, 1, 1)).at(1, 0, 0)", "more than 100 deep")
+    assert_stopped("val b = joined(map(array(0..<900), i -> box(1, 1, 1)))\nshow(b)\nshow(b)\nshow(b)", "at most 2000 shapes")
+
+@test
+as_many_parts_as_a_script_may_have_are_made_and_read_back()
+    val run = run_script("var b = box(1, 1, 1)\nfor i in 1..<1999\n    b = b + box(1, 1, 1).at(i / 4, 0, 0)\nshow(b)", "a.sl").unwrap()
+
+    assert_eq(run.next_id, MAX_NODES + 1, "one at a time, to the last")
+
+@test
+solids_as_deep_as_they_may_be_stand_in_a_document()
+    val doc = document_from("var b = box(1, 1, 1)\nfor i in 1..<100\n    b = (b + box(1, 1, 1)).at(1, 0, 0)\nshow(b)")
+
+    assert_near(doc.solid_bounds().unwrap().max.x, 99.5, 1.0e-3, "every one built")
+
+@test
+a_script_reaches_no_module()
+    for name in ["time", "regex", "url", "crypto", "jwt", "gzip", "brotli", "zstd", "fs", "net", "http", "process", "actor", "cluster",
+                 "sqlite", "ws", "window", "dom", "image", "redis", "lmdb"]
+        val why = failure(s"import { a } from slate:${name}")
+
+        assert_eq(why.line, Some(1), name)
+        assert(why.sentence.contains("not allowed") || why.sentence.contains("slate:"), s"${name}: ${why.sentence}")
+    end for
+end a_script_reaches_no_module
+
+@test
+a_script_reaches_no_file_and_no_network()
+    assert(failure("import { a } from \"./other.sl\"").sentence.contains("not allowed"), "another script")
+    assert(failure("import { a } from \"/etc/passwd\"").sentence.contains("not allowed"), "a file")
+    assert(failure("import { a } from thing").line == Some(1), "a package")
+    assert(failure("fetch(\"http://localhost\")").sentence.contains("not allowed"), "the network")
+
+    for name in ["readFile", "exit", "env", "args", "process", "run", "now", "Date"]
+        assert(failure(s"print(${name})").sentence.contains("not defined"), s"there is no ${name}")
+end a_script_reaches_no_file_and_no_network
+
+@test
+a_script_may_not_wait()
+    for source in ["await sleep(100000)", "setTimeout(() -> 1, 100000)", "setInterval(() -> 1, 1)"]
+        assert(failure(source).sentence.starts_with("a script may not wait"), source)
+
+@test
+a_promise_nobody_keeps_does_not_hold_the_run()
+    assert(failure("await pending()\nshow(box(1, 1, 1))").sentence != "", "at the top")
+    assert(failure("async f()\n    await pending()\n    show(box(1, 1, 1))\nf()").sentence != "", "or in a function")
+
+@test
+a_script_too_long_to_read_is_refused()
+    val long = failure(repeat("// a line of a long script\n", 10000))
+
+    assert_eq(long.sentence, "This script is too long: a script may be at most 256 KB", "without reading it")
+    assert_eq(long.line, None, "at no line")
+end a_script_too_long_to_read_is_refused
+
+@test
+source_nested_without_end_is_refused()
+    assert(failure("show(" + repeat("(", 5000) + "1").line.is_some(), "brackets")
+    assert(failure(repeat("[", 100000)).sentence != "", "and more of them")
