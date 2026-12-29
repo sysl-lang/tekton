@@ -1,0 +1,411 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.profile.{Profile, read_profile}
+import sh.sysl.tekton.space.{Aabb, Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+
+// A palette shape drawn as an outline: the same solid in the same place until its outline is another.
+
+private val TURNED_SHAPES = [Primitive.Cylinder, Primitive.Cone, Primitive.Tube, Primitive.Sphere, Primitive.HalfSphere,
+                             Primitive.Torus]
+private val PULLED_SHAPES = [Primitive.Box, Primitive.Pyramid, Primitive.PolygonPrism]
+
+private near(a: real, b: real, within: real = 1.0e-6) -> bool = (a - b).abs() <= within
+
+private free() -> &Document = new_document(rigid = false)
+
+private shape(doc: &Document, p: Primitive, t: Transform = identity_transform()) -> int
+    val id = doc.add_shape(p)
+
+    doc.set_transform(id, t)
+    id
+
+private node(doc: &Document, id: int) -> &Node = doc.find(id).unwrap()
+
+private sized(x: real, y: real, z: real) -> Transform = Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(x, y, z))
+
+private about(axis: [3]real, degrees: real) -> Quaternion[real]
+    val half = degrees * real.pi() / 360.0
+    val a = vec3(axis).unit() * half.sin()
+
+    Quaternion(half.cos(), a.x, a.y, a.z)
+
+// The shape as the sketch of its own outline, no command having changed it.
+private drawn(n: &Node) -> &Node
+    val (profile, making) = outline_of(n).unwrap()
+
+    redrawn(n, profile, making)
+
+// How a shape and the sketch of it differ: their volumes and what the two do not share, each as a part of the shape's
+// volume, and the furthest apart their boxes are, in millimetres.
+struct Difference
+    volume: real
+    apart: real
+    box: real
+end Difference
+
+private difference(doc: &Document, n: &Node) -> Difference
+    val a = doc.solid_of(n)
+    val b = doc.solid_of(drawn(n))
+    val shared = a.intersection(b).volume()
+    val (p, q) = (a.bounding_box(), b.bounding_box())
+    val low = [p.min().x - q.min().x, p.min().y - q.min().y, p.min().z - q.min().z]
+    val high = [p.max().x - q.max().x, p.max().y - q.max().y, p.max().z - q.max().z]
+
+    Difference((b.volume() - a.volume()).abs() / a.volume(), (a.volume() + b.volume() - 2.0 * shared) / a.volume(),
+               vec3(low).length().max(vec3(high).length()))
+end difference
+
+private assert_same(doc: &Document, id: int, volume: real, box: real, what: string)
+    val d = difference(doc, node(doc, id))
+
+    assert(d.volume <= volume && d.apart <= 1.05 * volume + 1.0e-6 && d.box <= box,
+           s"${what}: volume ${d.volume}, apart ${d.apart}, box ${d.box}")
+
+// Moved, turned, and stretched evenly, along the axis, and out of round.
+private placements() -> Buf[Transform]
+    var all: Buf[Transform] = buf()
+    val away = Vec3(37.5, -12.25, 8.0)
+
+    for scale in [Vec3(1.0, 1.0, 1.0), Vec3(1.7, 1.7, 1.7), Vec3(1.5, 1.5, 0.35), Vec3(0.8, 2.3, 1.1)]
+        all.push(Transform(away, Quaternion.identity(), scale))
+        all.push(Transform(away, about([1.0, 2.0, 0.5], 73.0), scale))
+
+    all
+end placements
+
+// ---- the outline and the solid it makes
+
+@test
+a_shape_is_drawn_at_its_real_size()
+    val doc = free()
+    val texts = [(Primitive.Cylinder, "M 0 0 L 15 0 L 15 40 L 0 40 Z"), (Primitive.Cone, "M 0 0 L 15 0 L 0 40 Z"),
+                 (Primitive.Tube, "M 12 0 L 15 0 L 15 40 L 12 40 Z"),
+                 (Primitive.Box, "M -15 -15 L 15 -15 L 15 15 L -15 15 Z"),
+                 (Primitive.Pyramid, "M -15 -15 L 15 -15 L 15 15 L -15 15 Z")]
+
+    for (p, text) in texts
+        val n = node(doc, shape(doc, p, sized(1.5, 1.5, 2.0)))
+        val (profile, _) = outline_of(n).unwrap()
+
+        assert(*profile == *read_profile(text).unwrap(), s"${primitive_name(p)}: ${profile.text()}")
+        assert_eq(drawn(n).transform.scale, Vec3(1.0, 1.0, 1.0))
+        assert_eq(drawn(n).segments, Some(ROUND_SEGMENTS))
+    end for
+
+    assert(outline_of(node(doc, shape(doc, Primitive.Pyramid, sized(1.0, 1.0, 1.5)))).unwrap().1 == Making.Extrude(30.0, 0.0))
+    assert(outline_of(node(doc, shape(doc, Primitive.Box, sized(1.0, 1.0, 1.5)))).unwrap().1 == Making.Extrude(30.0, 1.0))
+    assert(outline_of(node(doc, shape(doc, Primitive.Cone))).unwrap().1 == Making.Revolve(FULL_TURN))
+end a_shape_is_drawn_at_its_real_size
+
+@test
+a_ball_is_drawn_with_arcs_and_a_squashed_one_with_curves()
+    val doc = free()
+    val outline = (p: Primitive, t: Transform) -> outline_of(node(doc, shape(doc, p, t))).unwrap().0.text()
+
+    assert_eq(outline(Primitive.Sphere, sized(1.5, 1.5, 1.5)), "M 0 0 A 15 15 0 0 1 0 30 Z")
+    assert_eq(outline(Primitive.HalfSphere, sized(1.5, 1.5, 1.5)), "M 0 0 L 15 0 A 15 15 0 0 1 0 15 Z")
+    assert_eq(outline(Primitive.Torus, sized(1.0, 1.0, 1.0)), "M 10 3 A 3 3 0 0 1 4 3 A 3 3 0 0 1 10 3 Z")
+
+    for p in [Primitive.Sphere, Primitive.HalfSphere, Primitive.Torus]
+        assert(outline(p, sized(1.5, 1.5, 1.0)).contains("C"), primitive_name(p))
+end a_ball_is_drawn_with_arcs_and_a_squashed_one_with_curves
+
+@test
+a_flat_sided_shape_or_one_of_straight_sides_is_exactly_the_same_solid_wherever_it_stands()
+    val doc = free()
+
+    for p in [Primitive.Cylinder, Primitive.Cone, Primitive.Tube, Primitive.Box, Primitive.Pyramid, Primitive.PolygonPrism]
+        for t in placements().view() do assert_same(doc, shape(doc, p, t), 1.0e-6, 1.0e-6, primitive_name(p))
+
+@test
+a_ball_a_half_ball_and_a_ring_are_the_same_within_their_facets_wherever_they_stand()
+    val doc = free()
+
+    for (p, volume) in [(Primitive.Sphere, 0.004), (Primitive.HalfSphere, 0.004), (Primitive.Torus, 0.011)]
+        for t in placements().view() do assert_same(doc, shape(doc, p, t), volume, 0.05, primitive_name(p))
+
+@test
+any_number_of_sides_is_kept()
+    val doc = free()
+
+    for sides in [3, 5, 12, 200]
+        for p in [Primitive.Cylinder, Primitive.Cone, Primitive.Tube]
+            val id = shape(doc, p)
+
+            assert(doc.set_segments(id, sides).is_ok())
+            assert_eq(drawn(node(doc, id)).segments, Some(sides))
+            assert_same(doc, id, 1.0e-6, 1.0e-6, s"${primitive_name(p)} of ${sides}")
+
+        val prism = shape(doc, Primitive.PolygonPrism)
+
+        assert(doc.set_sides(prism, sides).is_ok())
+        assert_same(doc, prism, 1.0e-6, 1.0e-6, s"prism of ${sides}")
+        assert_eq(drawn(node(doc, prism)).segments, Some(ROUND_SEGMENTS), "its sides are its corners now")
+    end for
+end any_number_of_sides_is_kept
+
+@test
+the_rims_of_a_cylinder_are_in_its_outline()
+    val doc = free()
+
+    for chamfer in [false, true]
+        // The last is past what there is room for, where the rims meet and the ends come to nothing.
+        for radius in [1.0, 4.0, 50.0]
+            for t in placements().view()
+                val id = shape(doc, Primitive.Cylinder, t)
+
+                assert(doc.set_edge_radius(id, radius).is_ok() && doc.set_edge_chamfer(id, chamfer).is_ok())
+                assert_same(doc, id, 1.0e-6, 1.0e-6, s"${radius} ${chamfer} ${t.scale}")
+
+    val id = shape(doc, Primitive.Cylinder)
+
+    assert(doc.set_edge_radius(id, 2.0).is_ok())
+    assert_eq(outline_of(node(doc, id)).unwrap().0.text(), "M 0 0 L 8 0 A 2 2 0 0 1 10 2 L 10 18 A 2 2 0 0 1 8 20 L 0 20 Z")
+    assert(doc.set_edge_chamfer(id, true).is_ok())
+    assert_eq(outline_of(node(doc, id)).unwrap().0.text(), "M 0 0 L 8 0 L 10 2 L 10 18 L 8 20 L 0 20 Z")
+end the_rims_of_a_cylinder_are_in_its_outline
+
+// ---- where it stands
+
+@test
+a_reflected_shape_stands_where_it_stood()
+    val doc = free()
+
+    for p in [Primitive.Cone, Primitive.HalfSphere, Primitive.Pyramid, Primitive.PolygonPrism]
+        for t in placements().view()
+            for axis in 0..<3
+                val id = shape(doc, p, t)
+
+                assert(p != Primitive.PolygonPrism || doc.set_sides(id, 5).is_ok())
+                doc.select(Some(id))
+                assert(doc.mirror_selected(axis).is_ok())
+                assert(node(doc, id).mirror.any)
+                assert_same(doc, id, if p == Primitive.HalfSphere then 0.004 else 1.0e-6, 0.05, s"${primitive_name(p)} ${axis}")
+            end for
+end a_reflected_shape_stands_where_it_stood
+
+@test
+what_a_reflected_shape_keeps_of_its_outline_stays_where_it_stands()
+    for t in placements().view()
+        val doc = free()
+        val id = shape(doc, Primitive.Cone, t)
+
+        doc.select(Some(id))
+        assert(doc.mirror_selected(2).is_ok())
+
+        val before = node(doc, id)
+        val (r, h) = (t.scale.x * 10.0, t.scale.z * 20.0)
+
+        // The same cone with a stalk under its base, which moves the middle of its box.
+        val stalked = read_profile(s"M 0 -10 L 1 -10 L 1 0 L ${r} 0 L 0 ${h} Z").unwrap()
+
+        assert(doc.set_outline(id, stalked).is_ok())
+
+        val (a, b) = (doc.solid_of(before), doc.solid_of(node(doc, id)))
+
+        assert(near(a.intersection(b).volume() / a.volume(), 1.0), s"${t.scale}: ${a.intersection(b).volume() / a.volume()}")
+        assert(b.volume() > a.volume() + 20.0 * t.scale.y / t.scale.x, "and the stalk")
+    end for
+end what_a_reflected_shape_keeps_of_its_outline_stays_where_it_stands
+
+@test
+a_part_of_a_turned_and_stretched_group_stays_where_it_is_and_cuts_what_it_cut()
+    val doc = free()
+    val block = shape(doc, Primitive.Box, sized(3.0, 3.0, 1.0))
+    val hole = shape(doc, Primitive.Cylinder, Transform(Vec3(5.0, 3.0, -5.0), about([1.0, 0.0, 0.0], 10.0), Vec3(1.2, 0.9, 2.0)))
+
+    doc.set_part_hole(hole, true)
+    doc.select_more(ids(block, hole))
+
+    val group = doc.group_selected().unwrap()
+
+    doc.set_transform(group, Transform(Vec3(10.0, 20.0, 5.0), about([0.0, 1.0, 1.0], 35.0), Vec3(1.0, 2.0, 0.7)))
+
+    val before = doc.solid_of(node(doc, group))
+    val was = node(doc, hole)
+    val (profile, making) = outline_of(was).unwrap()
+
+    // A hair wider, so that it is another outline.
+    val wider = read_profile(replace_all(profile.text(), "12", "12.000001")).unwrap()
+
+    assert(doc.set_outline(hole, wider).is_ok())
+
+    val now = node(doc, hole)
+    val after = doc.solid_of(node(doc, group))
+
+    assert(now.sketch.is_some() && now.hole && making == now.sketch.unwrap().1)
+    assert_eq(now.transform.scale, Vec3(1.0, 0.75, 1.0))
+    assert(near(after.volume() / before.volume(), 1.0) && near(before.intersection(after).volume() / before.volume(), 1.0),
+           s"${before.volume()} ${after.volume()}")
+    assert_eq(node(doc, group).children.len(), 2)
+    assert(node(doc, group).children[1].id == hole, "in its place in the group")
+end a_part_of_a_turned_and_stretched_group_stays_where_it_is_and_cuts_what_it_cut
+
+private ids(a: int, b: int) -> Buf[int]
+    var both: Buf[int] = buf()
+
+    both.push(a)
+    both.push(b)
+    both
+
+// ---- hollow
+
+@test
+a_hollow_shape_keeps_its_shell()
+    val doc = free()
+
+    for p in [Primitive.Cylinder, Primitive.Cone, Primitive.Sphere, Primitive.HalfSphere, Primitive.Box, Primitive.Pyramid,
+              Primitive.PolygonPrism]
+        for open in [false, true]
+            val id = shape(doc, p, sized(2.0, 2.0, 2.0))
+
+            doc.select(Some(id))
+            assert(doc.hollow_selected(2.0, open).is_ok(), primitive_name(p))
+
+            if outline_of(node(doc, id)) is Err(_)
+                assert(open)
+                continue
+
+            assert_eq(drawn(node(doc, id)).shell, Shell(2.0, open))
+            assert_same(doc, id, 0.03, 0.05, s"${primitive_name(p)} ${open}")
+        end for
+end a_hollow_shape_keeps_its_shell
+
+@test
+a_shape_open_wider_than_a_drawn_one_opens_is_to_be_closed_first()
+    val doc = free()
+
+    for (p, radius, chamfer, refused) in [(Primitive.Sphere, 0.0, false, true), (Primitive.HalfSphere, 0.0, false, true),
+                                          (Primitive.Cone, 0.0, false, true), (Primitive.Pyramid, 0.0, false, true),
+                                          (Primitive.Torus, 0.0, false, true), (Primitive.Tube, 0.0, false, false),
+                                          (Primitive.PolygonPrism, 0.0, false, false), (Primitive.Box, 0.0, false, false),
+                                          (Primitive.Cylinder, 0.0, false, false), (Primitive.Cylinder, 2.0, false, false),
+                                          (Primitive.Cylinder, 2.1, false, true), (Primitive.Cylinder, 1.1, true, false),
+                                          (Primitive.Cylinder, 1.3, true, true)]
+        val id = shape(doc, p, sized(2.0, 2.0, 2.0))
+        val shelled = (open: bool) ->
+            restored_shape(id, p, node(doc, id).transform, 0, false, node(doc, id).segments.unwrap_or(DEFAULT_SIDES),
+                           edges = Edges(radius, chamfer), shell = Shell(if p == Primitive.Tube then 0.5 else 2.0, open))
+        val finished = shelled(true)
+
+        outline_of(finished) match
+            Ok(_) -> assert(!refused, s"${primitive_name(p)} ${radius}")
+            Err(why) ->
+                assert(refused, s"${primitive_name(p)} ${radius}")
+                assert_eq(why, "Choose Closed first: a drawn shape opens only as wide as its own top")
+        assert(outline_of(shelled(false)).is_ok(), "closed")
+
+        if !refused
+            val d = difference(doc, finished)
+
+            assert(d.apart <= 0.04 && d.box <= 0.05, s"${primitive_name(p)} ${radius}: ${d.volume} ${d.apart}")
+    end for
+end a_shape_open_wider_than_a_drawn_one_opens_is_to_be_closed_first
+
+// ---- the command
+
+private const WAIST = "M 0 0 L 10 0 C 4 7 4 13 10 20 L 0 20 Z"
+
+@test
+another_outline_makes_the_shape_a_sketch_in_one_step()
+    val doc = free()
+    val below = shape(doc, Primitive.Box)
+    val id = shape(doc, Primitive.Cylinder, Transform(Vec3(40.0, 0.0, 0.0), about([0.0, 0.0, 1.0], 30.0), Vec3(1.0, 1.0, 1.0)))
+    val above = shape(doc, Primitive.Cone)
+
+    doc.select(Some(id))
+    assert(doc.set_segments(id, 48).is_ok() && doc.set_hole(true).is_ok())
+
+    val before = doc.describe()
+    val was = node(doc, id)
+
+    assert(doc.set_outline(id, read_profile(WAIST).unwrap()).is_ok())
+
+    val now = node(doc, id)
+
+    assert_eq(now.sketch.unwrap().0.text(), WAIST)
+    assert(now.tint == was.tint && now.hole && now.segments == Some(48) && now.transform == was.transform)
+    assert(doc.items()[0].id == below && doc.items()[1].id == id && doc.items()[2].id == above, "in its place")
+    assert_eq(doc.selected, Some(id))
+    assert(doc.problem().is_none())
+    assert(doc.solid_of(now).volume() < doc.solid_of(was).volume() * 0.7, "a waist")
+
+    assert(doc.undo())
+    assert_eq(doc.describe(), before, "one step, and the palette shape again")
+    assert(node(doc, id).sketch.is_none())
+    assert(doc.redo() && node(doc, id).sketch.is_some())
+end another_outline_makes_the_shape_a_sketch_in_one_step
+
+@test
+the_outline_a_shape_has_leaves_it_as_it_was()
+    val doc = free()
+
+    for shapes in [TURNED_SHAPES[0..<6], PULLED_SHAPES[0..<3]]
+        for p in shapes
+            val id = shape(doc, p, sized(1.3, 0.9, 1.1))
+            val before = doc.describe()
+
+            doc.mark_saved()
+            assert(doc.set_outline(id, outline_of(node(doc, id)).unwrap().0).is_ok())
+            assert(node(doc, id).sketch.is_none() && !doc.is_dirty(), primitive_name(p))
+            assert_eq(doc.describe(), before)
+        end for
+end the_outline_a_shape_has_leaves_it_as_it_was
+
+@test
+what_has_no_outline_to_edit_says_so()
+    val doc = free()
+    val profile = read_profile(WAIST).unwrap()
+    val wedge = shape(doc, Primitive.Wedge)
+    val rounded_box = shape(doc, Primitive.Box)
+
+    assert(doc.set_edge_radius(rounded_box, 2.0).is_ok())
+
+    for id in [wedge, rounded_box]
+        assert(!has_outline(node(doc, id)))
+        assert_eq(doc.set_outline(id, profile), Err("This shape has no outline to edit"))
+
+    doc.select_more(ids(wedge, rounded_box))
+
+    val group = doc.group_selected().unwrap()
+
+    assert(!has_outline(node(doc, group)))
+    assert_eq(doc.set_outline(group, profile), Err("This shape has no outline to edit"))
+
+    val hole = shape(doc, Primitive.Cylinder)
+
+    doc.select(Some(hole))
+    assert(doc.set_hole(true).is_ok() && doc.set_clearance(hole, 0.2).is_ok())
+
+    val before = doc.describe()
+
+    assert(has_outline(node(doc, hole)), "it could be drawn")
+    assert_eq(doc.set_outline(hole, profile), Err("Set the clearance to 0 first: a drawn shape has none"))
+    assert_eq(doc.describe(), before)
+    assert(doc.set_clearance(hole, 0.0).is_ok() && doc.set_outline(hole, profile).is_ok())
+end what_has_no_outline_to_edit_says_so
+
+@test
+a_solid_drops_the_clearance_it_never_used()
+    val doc = free()
+    val id = shape(doc, Primitive.Cylinder)
+
+    doc.select(Some(id))
+    assert(doc.set_hole(true).is_ok() && doc.set_clearance(id, 0.2).is_ok() && doc.set_hole(false).is_ok())
+    assert(doc.set_outline(id, read_profile(WAIST).unwrap()).is_ok())
+    assert_eq(node(doc, id).clearance, 0.0)
+
+@test
+an_outline_that_cannot_be_turned_is_refused_and_the_shape_stays()
+    val doc = free()
+    val id = shape(doc, Primitive.Cylinder)
+    val before = doc.describe()
+
+    assert_eq(doc.set_outline(id, read_profile("M -5 0 L 10 0 L 10 20 Z").unwrap()),
+              Err("The outline reaches left of the axis it turns about"))
+    assert_eq(doc.describe(), before)
+end an_outline_that_cannot_be_turned_is_refused_and_the_shape_stays
