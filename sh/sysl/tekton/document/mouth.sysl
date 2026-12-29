@@ -1,7 +1,7 @@
 module sh.sysl.tekton.document
 
-import sh.sysl.manifold.{CrossSection, FillRule, Manifold, Op, Vec2, Vec3 as KernelVec3, batch, batch_sections, cross_section,
-                         hull_points, square}
+import sh.sysl.manifold.{CrossSection, FillRule, JoinType, Manifold, Op, Vec2, Vec3 as KernelVec3, batch, batch_sections,
+                         cross_section, hull_of_points, hull_points, square}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 
@@ -214,26 +214,26 @@ private const LAP: real = 0.05
 // What is within the wall of these leaning sides of a solid without a dent, and of the rim where they meet its level top.
 //
 // Behind each side it is a slab as thick as the wall, a lap wider than the side, which shuts the cleft between two sides that dent
-// the solid by as little as `cavity_behind_faces` lets pass. Over a side with an edge in the rim it goes on round that
-// edge by the sides of a cylinder that touch the circle of the wall's radius from outside, to a little past level.
+// the solid by as little as `cavity_behind_faces` lets pass. Along each edge of the rim over such a side it goes on, from
+// square to the side round to a little past level, by the sides of a cylinder that touch the circle of the wall's radius from outside.
 //
-// **Each is the hull of its slab and its cylinder's part, and nothing in it is further from the side than the wall** but for
-// the lap and what the cylinder's sides stand off the circle: how far a point is from a flat convex side has no peak between two points.
+// **Every part is an outline pulled straight**, since the hull of points as near one plane as these are is one the kernel at
+// times leaves a corner out of.
 private beside(leaning: []const Slope, tops: &CrossSection, rim: real, wall: real, segments: int) -> &Manifold
-    var parts: Buf[Buf[KernelVec3]] = buf()
+    val lap = LAP * wall
+    var parts: Buf[&Manifold] = buf()
 
     for side in leaning
-        val u = side.out.cross(Vec3(0.0, 0.0, 1.0)).unit() * (LAP * wall)
-        val v = side.out.cross(u)
-        var points: Buf[KernelVec3] = buf()
+        val out = side.out
+        val u = out.cross(Vec3(0.0, 0.0, 1.0)).unit()
+        val v = out.cross(u)
+        val origin = side.corners[0]
+        var seen: Buf[Vec2] = buf()
 
-        for p in side.corners.view()
-            for off in [u, v, u * -1.0, v * -1.0]
-                val (over, under) = (p + off, p + off - side.out * wall)
+        for p in side.corners.view() do seen.push(Vec2(u.dot(p - origin), v.dot(p - origin)))
 
-                points.extend([KernelVec3(over.x, over.y, over.z), KernelVec3(under.x, under.y, under.z)])
-
-        parts.push(points)
+        parts.push(hull_of_points(seen.view()).offset(lap, JoinType.Miter).extrude(wall)
+            .transform(kernel(u), kernel(v), kernel(out), kernel(origin - out * wall)))
     end for
 
     for around in tops.to_polygons().view()
@@ -241,30 +241,25 @@ private beside(leaning: []const Slope, tops: &CrossSection, rim: real, wall: rea
             val (a, b) = (around[i], around[(i + 1) % around.len()])
             val (from, to) = (Vec3(a.x, a.y, rim), Vec3(b.x, b.y, rim))
 
-            if under_edge(leaning, from, to) is Some(which)
-                val out = leaning[which].out
+            if under_edge(leaning, from, to) is Some(out)
                 val along = (to - from).unit()
                 val outward = Vec3(along.y, -along.x, 0.0)
                 val (o, z) = (out.dot(outward), out.z)
 
-                // As seen along the edge, outward and up: up the side, and at the rim round by a side more than to upright.
+                // As seen along the edge, outward and up: a lap of the slab, and at the rim round by a side more than to upright.
                 val round = fan(Vec2(0.0, 0.0), Vec2(-z, o), -z.atan2(o) - 2.0 * real.pi() / real(segments), wall, segments)
 
-                for p in round.view()
-                    for end_at in [from - along * (LAP * wall), to + along * (LAP * wall)]
-                        val q = end_at + outward * p.x
-
-                        parts[which].push(KernelVec3(q.x, q.y, q.z + p.y))
+                round.extend([Vec2(z * lap, -o * lap), Vec2(z * lap - o * wall, -o * lap - z * wall)])
+                parts.push(hull_of_points(round.view()).extrude((to - from).length() + 2.0 * lap)
+                    .transform(kernel(outward), KernelVec3(0.0, 0.0, 1.0), kernel(along * -1.0), kernel(to + along * lap)))
             end if
         end for
     end for
 
-    var solids: Buf[&Manifold] = buf()
-
-    for points in parts.view() do solids.push(hull_points(points.view()))
-
-    batch(solids.view(), Op.Add)
+    batch(parts.view(), Op.Add)
 end beside
+
+private kernel(v: Vec3) -> KernelVec3 = KernelVec3(v.x, v.y, v.z)
 
 // What a ball of the wall's radius covers, rolled over every one of these sides.
 private rolled_over(leaning: []const Slope, wall: real) -> &Manifold
@@ -289,18 +284,17 @@ end rolled_over
 // How near the ends of an edge of the rim are to a side that ends in it, in millimetres.
 private const ON_SIDE: real = 1.0e-5
 
-// Which of the leaning sides ends in this edge of the rim, or nothing where the side under it does not lean in.
-private under_edge(leaning: []const Slope, a: Vec3, b: Vec3) -> Option[usize]
-    var found: Option[usize] = None
+// The way out of the leaning side that ends in this edge of the rim, or nothing where the side under it does not lean in.
+private under_edge(leaning: []const Slope, a: Vec3, b: Vec3) -> Option[Vec3]
+    var found: Option[Vec3] = None
     var nearest = ON_SIDE
 
-    for i in 0..<leaning.len
-        val side = leaning[i]
+    for side in leaning
         val off = (side.out.dot(a) - side.at).abs().max((side.out.dot(b) - side.at).abs())
 
         if off < nearest
             nearest = off
-            found = Some(i)
+            found = Some(side.out)
 
     found
 end under_edge
