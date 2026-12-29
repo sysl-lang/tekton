@@ -98,7 +98,7 @@ The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of 
 bracket, Revolved shape a vase, Loft a square that rises to a circle, and **Draw** opens an empty sheet for one of your
 own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent (100 is straight, 0 a
 point), a revolved shape's Turn in degrees, a loft's Height, and for all of them the Outline as text (a loft has two,
-Bottom outline and Top outline, and Edit outline opens the bottom one), to edit or to paste over with a path from a
+Bottom outline and Top outline), to edit or to paste over with a path from a
 drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it was and says why. Height
 is as seen: a shape stretched by its size shows and takes the stretched height, so it always agrees with the size.
 
@@ -112,6 +112,18 @@ radius of an arc or a circle, an upright rectangle's width and height about its 
 axis is drawn heavy and the side left of it shaded, since nothing can go there.
 
 The toolbar's buttons have words beside their glyphs wherever all of them fit, and in a narrower window only the tools do.
+
+**A loft has a button for each of its outlines**, Edit bottom and Edit top, and a double click opens the bottom. The panel
+says which one is on the board, and the other is drawn behind it as a thin faint line: it cannot be taken hold of, but
+points go in line with its corners too. One is drawn at a time, so Done or Cancel comes before the other. Outlines that
+are fine by themselves may still not join; Done then says why, and the board stays open with the drawing.
+
+**An extrusion becomes a loft by Different top…**, beside its Top size. The board opens with the top it has, and Done with
+another makes the loft, as one undo step; Done with nothing changed leaves the extrusion. A Top size of 0 is a point and
+has no such button. Nor has a box or a polygon prism, whose panel has no room for it in a small window: with its outline
+edited it is an extrusion, and has it then.
+
+**The outline of a shape that is spun is half of it, seen from the side**, and the panel says so while one is on the board.
 
 **A palette shape's outline is edited the same way**, so a cylinder can be given a waist or a flared foot. The board opens
 with the outline the shape has at its real size, and the shape stays a palette shape until Done with another outline makes
@@ -373,7 +385,8 @@ Everything runs without a window, so a test or an agent can use the application 
     (ids, in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
     `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
-    new one, which has a `making`, `extrude` or `revolve`), the `tool` (`select`, `pen`, `rectangle` or `circle`), the
+    new one, which has a `making`, `extrude` or `revolve`), its `end` as `bottom` or `top` for a loft's or for an
+    extrusion's new top, the `tool` (`select`, `pen`, `rectangle` or `circle`), the
     `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an
     outline now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of
     the view in millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`.
