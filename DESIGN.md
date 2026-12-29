@@ -55,16 +55,15 @@ group a hole cuts at any depth, grown by its clearance.
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
-an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6` when
-it holds a loft),
-the format version, read by itself before anything else, so a newer format is told "too new" whatever else it holds.
-It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed beside). Meshes are
-derived, and the selection and the history belong to a session. Every number is written as the shortest text that
-reads back as the same value, so a saved document comes back bit for bit. A round shape writes its `segments`; format
-2 added them, and a format 1 file still opens, its round shapes at the default 64. A shape with a hole clearance
-writes `clearance` in millimetres, and one without says nothing. A box or cylinder with finished edges writes
-`edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with Rigid off writes `rigid =
-false`; format 3 added it, and a file that does not say opens with Rigid on.
+an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
+when it holds a loft), the format version, read by itself before anything else, so a newer format is told "too new"
+whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed
+beside). Meshes are derived, and the selection and the history belong to a session. Every number is written as the
+shortest text that reads back as the same value, so a saved document comes back bit for bit. A round shape writes its
+`segments`; format 2 added them, and a format 1 file still opens, its round shapes at the default 64. A shape with a
+hole clearance writes `clearance` in millimetres, and one without says nothing. A box or cylinder with finished edges
+writes `edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with Rigid off writes `rigid
+= false`; format 3 added it, and a file that does not say opens with Rigid on.
 
 A bad file is refused with its line and the problem, and whatever is open stays as it was. That covers more than
 syntax: an id used twice, a transform no edit could make, groups nested past 128, a group the kernel cannot
@@ -96,12 +95,12 @@ The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of 
 (`Operation.Sketch`, `document/sketch.sysl`), saved in its file.
 
 **In the window**, the library's From an outline section adds one from a ready-made outline: Extrusion an L-shaped
-bracket, Revolved shape a vase, Loft a square that rises to a circle, and **Draw** opens an empty sheet for one of your own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent
-(100 is straight, 0 a point), a revolved shape's Turn in degrees, a loft's Height, and for all of them the Outline as
-text (a loft has two, Bottom outline and Top outline, and Edit outline opens the bottom one), to edit or to paste
-over with a path from a drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it
-was and says why. Height is as seen: a shape stretched by its size shows and takes the stretched height, so it always
-agrees with the size.
+bracket, Revolved shape a vase, Loft a square that rises to a circle, and **Draw** opens an empty sheet for one of your
+own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent (100 is straight, 0 a
+point), a revolved shape's Turn in degrees, a loft's Height, and for all of them the Outline as text (a loft has two,
+Bottom outline and Top outline, and Edit outline opens the bottom one), to edit or to paste over with a path from a
+drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it was and says why. Height
+is as seen: a shape stretched by its size shows and takes the stretched height, so it always agrees with the size.
 
 **Edit outline, or a double click on the shape, puts its outline on the drawing board** in the place of the 3D view: a
 flat sheet seen straight on, x right and y up, on a millimetre grid. A click selects a corner, an edge or, inside it, a
@@ -365,20 +364,20 @@ Everything runs without a window, so a test or an agent can use the application 
   over the frame with a mark while a button is held; a drag moves at a watchable pace.
   **Tekton's own routes**, added through `syslui-sdl`'s `routes` (asked before the built-ins; everything
   else passes on to them):
-  - `GET /tekton/state` answers one line of JSON: `items` (the document's tree: each node's `id`, `kind`,
-    `hole`, `position`, `size` in millimetres along its own axes, `rotation` as `[w,x,y,z]`, for a round shape
-    its `segments`, for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its
-    `edge_radius` and (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an
-    intersection `mode`, for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's
-    `angle` or a loft's `height` and `top_outline`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection` (ids,
-    in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
+  - `GET /tekton/state` answers one line of JSON: `items` (the document's tree: each node's `id`, `kind`, `hole`,
+    `position`, `size` in millimetres along its own axes, `rotation` as `[w,x,y,z]`, for a round shape its `segments`,
+    for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its `edge_radius` and
+    (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
+    for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
+    `height` and `top_outline`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection`
+    (ids, in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
     `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
     new one, which has a `making`, `extrude` or `revolve`), the `tool` (`select`, `pen`, `rectangle` or `circle`), the
-    `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an outline
-    now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of the view in
-    millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`. A number JSON
-    cannot spell is `null`.
+    `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an
+    outline now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of
+    the view in millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`.
+    A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
