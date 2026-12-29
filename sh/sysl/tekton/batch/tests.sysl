@@ -9,6 +9,7 @@ import sh.sysl.tekton.printer.CORE_ONE
 import sh.sysl.tekton.scenes.add_demo_scene
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
+import sysl.env.get_or
 import sysl.fs.{copy_file, exists, make_dir_all, make_temp_dir, read_bytes, read_text, remove_dir_all, write_text}
 import sysl.process.{Status, capture}
 import sysl.testing.skip
@@ -133,7 +134,14 @@ private run_tekton(binary: string, args: []string) -> (Status, string, string)
 private the_program_exports_without_a_window_and_fails_with_one_line_and_status_1()
     val dir = make_temp_dir("tekton-cli").unwrap()
     val binary = s"${dir}/tekton"
-    val built = capture("sysl", ["build", ".", "-o", binary], stderr = true).unwrap()
+    var command: Buf[string] = buf()
+
+    command.extend(["build", ".", "-o", binary])
+
+    // A package used from a source root is told to this build as it was to the tests' own.
+    if get_or("TEKTON_LIB", "") != "" then command.extend(["--lib", get_or("TEKTON_LIB", "")])
+
+    val built = capture("sysl", command.view(), stderr = true).unwrap()
 
     assert(built.status.ok(), s"${built.text}${built.err.unwrap_or("")}")
 
@@ -164,12 +172,40 @@ private the_program_exports_without_a_window_and_fails_with_one_line_and_status_
 
     val (status, text, err) = run_tekton(binary, ["--export"])
 
-    assert_eq((status, text), (Status.Exited(1), ""))
-    assert(err.starts_with("error: --export takes a file\n"), err)
+    assert_eq((status, text, err), (Status.Exited(1), "", "error: --export takes a file\n"))
+    runs_a_script(binary, dir)
 
     remove_dir_all(dir).unwrap()
     remove_dir_all(direct).unwrap()
 end the_program_exports_without_a_window_and_fails_with_one_line_and_status_1
+
+// The program runs a script with its answer on standard output, and what the script prints and any failure on standard
+// error.
+private runs_a_script(binary: string, dir: string)
+    val script = s"${dir}/part.sl"
+    val saved = s"${dir}/saved.tekton"
+
+    write_text(script, "val w = param(\"w\", 40, { max: 90 })\nprint(\"w is\", w)\nshow(box(w, 20, 5))\nif w > 80 then box(0, 1, 1)\n").unwrap()
+
+    val (status, text, err) = run_tekton(binary, ["--report", "--parameters", "--set", "w=60", "--save", saved, script])
+    val facts = facts_json(facts_of(load_file(saved).unwrap(), CORE_ONE).unwrap())
+
+    assert_eq((status, err), (Status.Exited(0), "w is 60\n"))
+    assert(text.starts_with("{\"parameters\":[{\"name\":\"w\",\"kind\":\"number\",\"value\":60,"), text)
+    assert(text.ends_with(s"],\"report\":${facts}}\n"), text)
+    assert(facts.starts_with("{\"size\":[60,20,5],"), facts)
+
+    // Quiet on both where nothing is asked to be told.
+    write_text(script, "show(box(1, 1, 1))").unwrap()
+    assert_eq(run_tekton(binary, ["--save", saved, script]), (Status.Exited(0), "", ""))
+
+    write_text(script, "print(\"first\")\nprint(\"second\")\nbox(0, 1, 1)").unwrap()
+    assert_eq(run_tekton(binary, ["--report", "--export", s"${dir}/none.stl", script]),
+              (Status.Exited(1), "", s"first\nsecond\nerror: ${script}:3: the width of `box` must be more than 0, and this is 0\n"))
+    assert(!exists(s"${dir}/none.stl"), "nothing written")
+    assert_eq(run_tekton(binary, ["--set", "w", script]),
+              (Status.Exited(1), "", "error: --set takes name=value, and this is \"w\"\n"))
+end runs_a_script
 
 // -- PrusaSlicer ----------------------------------------------------------------------------------------------------
 

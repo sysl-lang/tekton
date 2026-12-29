@@ -1,0 +1,298 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.tekton.facts.{facts_json, facts_of}
+import sh.sysl.tekton.files.load_file
+import sh.sysl.tekton.options.parse_options
+import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.tekton.script.{run_script, script_document}
+import sh.sysl.tekton.sheet.in_desktop_session
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.parse
+import sysl.fs.{entries, exists, hard_link, make_dir, make_temp_dir, read_bytes, read_text, remove_dir_all, set_permissions, symlink, write_bytes,
+                write_text}
+import sysl.testing.skip
+import sysl.text.split
+
+// A slate script on the command line.
+
+private const PART: string =
+    raw"""
+    print("making it")
+    val w = param("w", 40, { min: 10, max: 200, step: 5, label: "Width" })
+    val lid = param("lid", true)
+    val top = param("top", "10", { choices: ["10", "flat \"x\""] })
+    val lean = param("lean", 1.5, { max: 9 })
+
+    if w == 100 then box(0, 1, 1)
+    print(w, lid, top, lean)
+    show(box(w, 20, 5) - cylinder(4, 20).at(0, 0, -5))
+    if lid then show(sphere(10).at(0, 40, 0).colored("#3a7bd5"))
+    """
+
+private struct Told
+    answer: Result[string, string]
+    printed: string
+
+// What `tekton` answers to these arguments, and what the script printed meanwhile.
+private told(args: []string) -> Told
+    var all: Buf[string] = buf()
+    var said: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+
+    val answer = batch_command(parse_options(all.view()).unwrap(), text -> said.push(text))
+
+    assert(said.len() <= 1, "all of it at once")
+    Told(answer, if said.len() == 0 then "" else said[0])
+end told
+
+private refused(args: []string, why: string) = assert_eq(told(args).answer, Err(why))
+
+private with_dir(body: string -> unit)
+    val dir = make_temp_dir("tekton-script").unwrap()
+
+    body(dir)
+    remove_dir_all(dir).unwrap()
+
+private written(dir: string, name: string, source: string) -> string
+    val file = s"${dir}/${name}"
+
+    write_text(file, source).unwrap()
+    file
+
+private count(dir: string) -> usize = entries(dir).unwrap().len()
+
+@test
+private a_script_is_measured_exported_and_saved_as_what_it_makes()
+    with_dir(dir ->
+        val file = written(dir, "part.SL", PART)
+        val made = script_document(run_script(PART, "part").unwrap()).unwrap()
+        val facts = facts_json(facts_of(made, CORE_ONE).unwrap())
+        val got = told(["--report", "--export", s"${dir}/a.stl", "--save", s"${dir}/a.Tekton", file])
+
+        assert_eq(got.answer, Ok(facts), "the facts alone, as of a document")
+        assert_eq(got.printed, "making it\n40 true 10 1.5\n")
+        assert_eq(told(["--report", s"${dir}/a.Tekton"]).answer, Ok(facts), "the saved document is the same part")
+        assert_eq(told([file, "--export", s"${dir}/b.3mf"]).answer, Ok(""), "nothing is answered unasked")
+        assert(exists(s"${dir}/b.3mf"), "the 3MF")
+
+        told(["--export", s"${dir}/b.stl", s"${dir}/a.Tekton"]).answer.unwrap()
+        assert(same_bytes_of(s"${dir}/a.stl", s"${dir}/b.stl"), "and exports the same")
+
+        val saved = load_file(s"${dir}/a.Tekton").unwrap()
+
+        assert_eq(saved.items().len, 2, "each part a node of its own")
+
+        // What is there already is replaced, as an export replaces it.
+        told(["--set", "lid=false", "--save", s"${dir}/a.Tekton", file]).answer.unwrap()
+        assert_eq(load_file(s"${dir}/a.Tekton").unwrap().items().len, 1, "written over"))
+end a_script_is_measured_exported_and_saved_as_what_it_makes
+
+private same_bytes_of(a: string, b: string) -> bool = read_bytes(a).unwrap().view() == read_bytes(b).unwrap().view()
+
+@test
+private a_script_is_drawn_from_every_side_and_alone()
+    if !in_desktop_session() then skip("no desktop session, so nothing can be drawn")
+
+    with_dir(dir ->
+        val file = written(dir, "part.sl", PART)
+
+        assert_eq(told(["--views", s"${dir}/v.png", "--picture", s"${dir}/p.png", "--shadow", "--view", "0.5,0.4", "--size",
+                        "600x400", file]).answer, Ok(""))
+        assert(exists(s"${dir}/v.png") && exists(s"${dir}/p.png"), "both pictures")
+
+        // A picture that cannot be drawn leaves nothing else of the run behind.
+        val before = count(dir)
+
+        refused(["--export", s"${dir}/x.stl", "--save", s"${dir}/x.tekton", "--views", s"${dir}/x.png", "--size", "100x100", file],
+                "A sheet of views is from 300 to 6000 pixels a side")
+        assert_eq(count(dir), before, "nothing written"))
+end a_script_is_drawn_from_every_side_and_alone
+
+@test
+private each_kind_of_parameter_is_set_from_text()
+    with_dir(dir ->
+        val file = written(dir, "part.sl", PART)
+
+        assert_eq(told(["--set", "w=60", "--set", "lid=false", "--set", "top=flat \"x\"", "--set", "lean=-2.5", "--parameters",
+                        file]).printed, "making it\n60 false flat \"x\" -2.5\n")
+
+        // A choice that reads as a number is still a choice, and one may hold `=` or be empty.
+        assert_eq(told(["--set", "top=10", "--parameters", file]).printed, "making it\n40 true 10 1.5\n")
+
+        val odd = written(dir, "odd.sl", "print(\"[\" + param(\"t\", \"a\", { choices: [\"a\", \"\", \"b=c\", \"true\"] }) + \"]\")\nshow(box(1, 1, 1))")
+
+        assert_eq(told(["--set", "t=", "--parameters", odd]).printed, "[]\n")
+        assert_eq(told(["--set", "t=b=c", "--parameters", odd]).printed, "[b=c]\n")
+        assert_eq(told(["--set", "t=true", "--parameters", odd]).printed, "[true]\n"))
+end each_kind_of_parameter_is_set_from_text
+
+@test
+private a_setting_the_script_cannot_take_is_refused_and_writes_nothing()
+    with_dir(dir ->
+        val file = written(dir, "part.sl", PART)
+        val out = s"${dir}/x.stl"
+        val none = (setting: string, why: string) ->
+            val got = told(["--report", "--export", out, "--set", setting, file])
+
+            assert_eq(got.answer, Err(why))
+            assert_eq(got.printed, "", "nothing the script made of another value")
+            assert(!exists(out), "nothing written")
+
+        none("wide=4", s"${file} has no parameter \"wide\": it has \"w\", \"lid\", \"top\", \"lean\"")
+        none("W=40", s"${file} has no parameter \"W\": it has \"w\", \"lid\", \"top\", \"lean\"")
+        none("w=thin", "\"w\" must be a number, and --set gives \"thin\"")
+        none("w=", "\"w\" must be a number, and --set gives \"\"")
+        none("w=true", "\"w\" must be a number, and --set gives \"true\"")
+        none("w=inf", "\"w\" must be a number, and --set gives \"inf\"")
+        none("w=nan", "\"w\" must be a number, and --set gives \"nan\"")
+        none("w=9", "\"w\" must be from 10 to 200, and --set gives \"9\"")
+        none("w=200.5", "\"w\" must be from 10 to 200, and --set gives \"200.5\"")
+        none("w=40.5", "\"w\" must be a whole number, and --set gives \"40.5\"")
+        none("lean=9.01", "\"lean\" must be at most 9, and --set gives \"9.01\"")
+        none("lid=yes", "\"lid\" must be true or false, and --set gives \"yes\"")
+        none("lid=1", "\"lid\" must be true or false, and --set gives \"1\"")
+        none("top=round", "\"top\" must be one of \"10\", \"flat \\\"x\\\"\", and --set gives \"round\"")
+
+        // The ends of a range are in it.
+        assert(told(["--parameters", "--set", "w=10", file]).answer.is_ok() && told(["--parameters", "--set", "w=200", file]).answer.is_ok(),
+               "both ends")
+
+        val low = written(dir, "low.sl", "param(\"n\", 2, { min: 1.5 })\nshow(box(1, 1, 1))")
+
+        refused(["--report", "--set", "n=1", low], "\"n\" must be at least 1.5, and --set gives \"1\"")
+
+        val bare = written(dir, "bare.sl", "show(box(1, 1, 1))")
+
+        refused(["--report", "--set", "n=1", bare], s"${bare} has no parameter \"n\": it has none"))
+end a_setting_the_script_cannot_take_is_refused_and_writes_nothing
+
+@test
+private a_refused_setting_is_told_before_what_it_did_to_the_script()
+    with_dir(dir ->
+        val file = written(dir, "part.sl", "val w = param(\"w\", 5, { max: 9 })\nif w == 9 then box(0, 1, 1)\nparam(\"late\", 1)\nshow(box(w, 1, 1))")
+
+        refused(["--report", "--set", "w=12", file], "\"w\" must be at most 9, and --set gives \"12\"")
+        refused(["--report", "--set", "w=9", "--set", "late=2", file],
+                s"${file}:2: the width of `box` must be more than 0, and this is 0"))
+end a_refused_setting_is_told_before_what_it_did_to_the_script
+
+@test
+private a_script_that_fails_says_its_line_after_what_it_printed_and_writes_nothing()
+    with_dir(dir ->
+        val file = written(dir, "part.sl", PART)
+        val before = count(dir)
+        val got = told(["--report", "--set", "w=100", "--export", s"${dir}/x.stl", "--save", s"${dir}/x.tekton", file])
+
+        assert_eq(got.answer, Err(s"${file}:7: the width of `box` must be more than 0, and this is 0"))
+        assert_eq(got.printed, "making it\n")
+        assert_eq(count(dir), before, "nothing written")
+
+        val gone = written(dir, "gone.sl", "show(box(1, 1, 1) - box(3, 3, 3).at(0, 0, -1))")
+
+        refused(["--save", s"${dir}/x.tekton", gone],
+                s"${gone}: Part 1 cannot be made: The holes in this group cut away all of its solid")
+        assert(!exists(s"${dir}/x.tekton"), "a part that cannot be built is not saved"))
+end a_script_that_fails_says_its_line_after_what_it_printed_and_writes_nothing
+
+@test
+private the_parameters_are_one_line_of_json_and_go_with_the_report()
+    with_dir(dir ->
+        val file = written(dir, "part.sl", PART)
+        val list = "[{\"name\":\"w\",\"kind\":\"number\",\"value\":60,\"default\":40,\"min\":10,\"max\":200,\"step\":5,\"whole\":true,\"label\":\"Width\",\"choices\":[]}," +
+                   "{\"name\":\"lid\",\"kind\":\"flag\",\"value\":false,\"default\":true,\"min\":null,\"max\":null,\"step\":null,\"whole\":false,\"label\":\"lid\",\"choices\":[]}," +
+                   "{\"name\":\"top\",\"kind\":\"choice\",\"value\":\"10\",\"default\":\"10\",\"min\":null,\"max\":null,\"step\":null,\"whole\":false,\"label\":\"top\",\"choices\":[\"10\",\"flat \\\"x\\\"\"]}," +
+                   "{\"name\":\"lean\",\"kind\":\"number\",\"value\":1.5,\"default\":1.5,\"min\":null,\"max\":9,\"step\":null,\"whole\":false,\"label\":\"lean\",\"choices\":[]}]"
+        val facts = told(["--report", "--set", "w=60", "--set", "lid=false", file]).answer.unwrap()
+
+        assert_eq(told(["--parameters", "--set", "w=60", "--set", "lid=false", file]).answer, Ok(s"{\"parameters\":${list}}"))
+        assert_eq(told(["--report", "--parameters", "--set", "w=60", "--set", "lid=false", file]).answer,
+                  Ok(s"{\"parameters\":${list},\"report\":${facts}}"))
+        assert_eq(told(["--parameters", "--export", s"${dir}/x.stl", "--set", "w=60", "--set", "lid=false", file]).answer,
+                  Ok(s"{\"parameters\":${list}}"), "beside an export")
+        assert(exists(s"${dir}/x.stl"), "which is written")
+
+        val odd = written(dir, "odd.sl", "param(\"a\\nb\", 0.1)\nparam(\"big\", 1.0e300)\nparam(\"neg\", -0.0)\nshow(box(1, 1, 1))")
+        val text = told(["--parameters", odd]).answer.unwrap()
+        val all = parse(text).unwrap().get("parameters").unwrap()
+
+        assert(!text.contains("\n"), "one line whatever a name holds")
+        assert_eq(all.at(0).unwrap().get("name").unwrap().as_str(), Some("a\nb"))
+        assert_eq(all.at(1).unwrap().get("value").unwrap().as_real(), Some(1.0e300))
+        assert_eq(all.at(2).unwrap().get("value").unwrap().as_real(), Some(0.0))
+
+        val bare = written(dir, "bare.sl", "show(box(1, 1, 1))")
+
+        assert_eq(told(["--parameters", bare]).answer, Ok("{\"parameters\":[]}")))
+end the_parameters_are_one_line_of_json_and_go_with_the_report
+
+@test
+private a_script_with_nothing_to_do_and_an_option_without_a_script_are_refused()
+    val say_what = "a script opens no window, so say what to do with part.sl: --views, --picture, --export, --save, --report or --parameters"
+
+    refused(["part.sl"], say_what)
+    refused(["part.sl", "--set", "w=4"], say_what)
+    refused(["part.sl", "--shot", "a.png", "--demo"], say_what)
+
+    for file in ["part.tekton", "--demo"]
+        refused(["--set", "w=4", "--report", file], "--set needs a slate script, a file whose name ends in .sl")
+        refused(["--parameters", "--report", file], "--parameters needs a slate script, a file whose name ends in .sl")
+        refused(["--save", "a.tekton", file], "--save needs a slate script, a file whose name ends in .sl")
+
+    for line in ["tekton part.sl", "tekton --parameters", "tekton --set a=1", "tekton --save a.tekton"]
+        assert(is_batch(parse_options(split(line, " ")).unwrap()), line)
+end a_script_with_nothing_to_do_and_an_option_without_a_script_are_refused
+
+@test
+private nothing_is_written_over_the_script_by_any_name()
+    with_dir(dir ->
+        val file = written(dir, "part.sl", PART)
+        val (link, twin) = (s"${dir}/link.tekton", s"${dir}/twin.stl")
+
+        symlink(file, link).unwrap()
+        hard_link(file, twin).unwrap()
+
+        for (option, out) in [("--save", file), ("--save", link), ("--save", s"${dir}/../${dir[dir.last_index_of("/").unwrap() + 1..]}/part.sl"),
+                              ("--export", twin), ("--views", file), ("--picture", file)]
+            refused([option, out, file], s"${option} would write over the script itself: ${out}")
+
+        assert_eq(read_text(file).unwrap(), PART, "the script as it was")
+        refused(["--save", s"${dir}/a.stl", file], s"--save writes a document, so its file must end in .tekton: ${dir}/a.stl")
+        refused(["--save", s"${dir}/a", file], s"--save writes a document, so its file must end in .tekton: ${dir}/a")
+        refused(["--export", s"${dir}/a.obj", file], s"Not an export format: ${dir}/a.obj (Tekton writes .stl and .3mf)")
+        refused(["--save", s"${dir}/no/a.tekton", file], s"Could not write ${dir}/no/a.tekton: no such file or directory"))
+end nothing_is_written_over_the_script_by_any_name
+
+@test
+private a_file_that_is_no_script_has_a_sentence()
+    with_dir(dir ->
+        val missing = s"${dir}/missing.sl"
+        val folder = s"${dir}/folder.sl"
+        val bytes = s"${dir}/bytes.sl"
+        val shut = written(dir, "shut.sl", PART)
+
+        make_dir(folder).unwrap()
+        write_bytes(bytes, [0x61u8, 0x0au8, 0x0au8, 0xffu8]).unwrap()
+        set_permissions(shut, 0).unwrap()
+
+        refused(["--report", missing], s"Could not open ${missing}: no such file or directory")
+        refused(["--report", folder], s"Could not open ${folder}: is a directory")
+        refused(["--report", shut], s"Could not open ${shut}: permission denied")
+        refused(["--report", bytes], s"${bytes}:3: This is not UTF-8 text")
+
+        for source in ["", " \n\t\n", "\u{feff}"]
+            val file = written(dir, "empty.sl", source)
+
+            refused(["--report", file], s"${file}: This script is empty: call `show` with a solid to make it a part")
+
+        val comment = written(dir, "comment.sl", "// a hook, one day\n")
+
+        refused(["--report", comment], s"${comment}: This script shows nothing: call `show` with a solid to make it a part")
+
+        // The mark some editors begin a file with is no part of the script, and nor are a Windows line's ends.
+        val marked = written(dir, "marked.sl", "\u{feff}show(box(1, 1, 1))\r\nbox(0, 1, 1)\r\n")
+
+        refused(["--report", marked], s"${marked}:2: the width of `box` must be more than 0, and this is 0"))
+end a_file_that_is_no_script_has_a_sentence
