@@ -1,0 +1,68 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.document.{Primitive, Setting}
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.script.{add_script, set_parameter}
+import sh.sysl.ui.*
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.text.replace_all
+
+// A scripted item in the window, which has no controls of its own there: it is drawn, picked out, saved, opened and taken
+// from a changed file as a group is, with parts or without.
+
+private val SCREEN: Rect = Rect(0, 0, 1280, 800)
+
+private const PART: string = "val w = param(\"w\", 20, { min: 0, max: 90 })\nshow(box(w, 20, 5))\nshow(sphere(10).at(0, 40, 0))"
+
+private set(w: &Workspace, id: int, to: real) = set_parameter(w.doc, id, "w", Setting.Number(to)).map_err(why -> s"${why}").unwrap()
+
+@test
+an_item_is_saved_opened_and_taken_from_a_file_another_program_changed()
+    val dir = make_temp_dir("tekton-scripted").unwrap()
+    val file = s"${dir}/part.tekton"
+    val w = new_workspace()
+
+    w.doc.add_shape(Primitive.Box)
+
+    val id = add_script(w.doc, "part.sl", PART).unwrap()
+
+    w.file = file
+    w.save()
+    w.look_at_file()
+    assert(!w.doc.is_dirty(), "clean")
+    set(w, id, 30.0)
+    assert(w.doc.is_dirty(), "a value is something to save")
+    w.doc.undo()
+    assert(!w.doc.is_dirty(), "and undone it is not")
+
+    // Another program sets the value.
+    val text = read_text(file).unwrap()
+
+    write_text(file, replace_all(text, "    source = ", "    values { w = 50 }\n    source = ")).unwrap()
+    w.look_at_file()
+    assert_eq(w.doc.find(id).unwrap().script.unwrap().value("w"), Some(Setting.Number(50.0)), "taken")
+    assert_eq(w.doc.selected, Some(id), "and selected still")
+    assert(w.doc.undo() && w.doc.find(id).unwrap().script.unwrap().values.len() == 0, "one step")
+    w.doc.redo()
+
+    // And one it fails at, which is a change like any other.
+    write_text(file, replace_all(text, "    source = ", "    values { w = 0 }\n    source = ")).unwrap()
+    w.look_at_file()
+    assert(w.doc.find(id).unwrap().script.unwrap().fault.is_some(), "it says why")
+    assert_eq(w.doc.items().len, 2, "and nothing is lost")
+
+    var c = recorder()
+
+    render(w.tree(), &c, SCREEN)
+    w.next_frame(0.1)
+    render(w.tree(), &c, SCREEN)
+    w.export_stl_file()
+    assert_eq(w.problem.read(), "Could not export: part.sl:2: the width of `box` must be more than 0, and this is 0 (shape 2)")
+    set(w, id, 40.0)
+    render(w.tree(), &c, SCREEN)
+    w.save()
+    assert(!w.doc.is_dirty() && w.open_path(file), "brought back, saved and opened")
+    assert_eq(document_text(w.doc), read_text(file).unwrap())
+    remove_dir_all(dir).unwrap()
+end an_item_is_saved_opened_and_taken_from_a_file_another_program_changed
