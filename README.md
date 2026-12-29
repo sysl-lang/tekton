@@ -54,6 +54,11 @@ sysl build . && ./tekton
   given) before it is trimmed to the part. File > Export Picture… does the same from the way the window looks.
 - `./tekton --report part.tekton` prints the part's measurements as JSON: size, volume, separate pieces and the gaps
   between them, holes that go through, and the thinnest wall. `--export`, `--views`, `--picture` and `--report` go together in one run.
+- `./tekton --views sheet.png --report part.sl` runs a [slate](https://github.com/slate-language/slate) script that
+  describes a part and does the same with what it makes; all four options take a script. `--set width=40` sets one of its
+  parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes the part as a
+  document to open in the window. What a script prints goes to standard error. The words a script has are in
+  [DESIGN.md](DESIGN.md#scripting).
 
 ## Tests
 
@@ -83,4 +88,4 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
-| `batch` | `--export`, `--views` and `--report`: the document the command line names, written, drawn or measured with no window | |
+| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; and a script's `--set`, `--parameters` and `--save` | |

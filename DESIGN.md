@@ -308,7 +308,8 @@ and the 3D pass, so the interface and the viewport share a window.
 
 The scripting language is [slate](https://github.com/slate-language/slate), as it is: Tekton adds words to it, not
 syntax. **What is built is `script/`: a function that runs a script and answers the parts it describes, or why there are
-none.** Nothing in the application calls it yet; what is not built is listed at the end of this section.
+none.** The command line runs one (§ Modelling with an AI); the window does not yet, and what is not built is listed at
+the end of this section.
 
 ```slate
 // A box for screws with a lid that drops in.
@@ -360,7 +361,7 @@ turned solid shears it, by way of a group.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
-for the default. A number whose default, step and range are all whole is always whole, so a count is good in a loop.
+for the default, which suits a slider whose range a script has since changed; the command line refuses both. A number whose default, step and range are all whole is always whole, so a count is good in a loop.
 
 **The words are host functions, the methods and operators among them**, because slate reports what is wrong with a call
 of one at the line that made it. A word written in slate would be blamed at its own line, which is no line of the
@@ -410,10 +411,37 @@ judge a model, for a file on the command line and for a running application over
   other way within about 30 degrees, so it is exact between parallel sides and the least of the places measured
   between slanted ones; an edge or a tip where faces meet is not a wall. Past 200 pieces `nearest` is `null`.
 
-A document with nothing solid is refused by both, with the export's reason. Two things are not built yet:
+A document with nothing solid is refused by both, with the export's reason.
 
-- **Run a script from the command line**, answering a model, or slate's diagnostic with its line and a failing exit
-  status.
+**A script is run by naming it**, a file ending in `.sl` in any case, where a document would be named:
+
+```
+tekton --views sheet.png --report hook.sl
+tekton --set width=40 --set screws=3 --export hook.stl hook.sl
+tekton --parameters hook.sl
+tekton --save hook.tekton hook.sl
+```
+
+- `--views`, `--picture`, `--export`, `--report`, `--parameters` and `--save` go together in any mix, in one run of the
+  script. With none of them it is refused, since no window opens a script yet.
+- **`--set name=value`**, as often as wanted, sets a parameter. The kind the script declared decides what the value is, so
+  `10` is a number for one parameter and a text for another. A name the script does not declare, a value of the wrong kind,
+  one outside the range, a fraction for a parameter that is always whole, and a name given twice are each refused in a
+  sentence: somebody typed them, and a part made of another value than the one asked for is a wrong answer.
+- **`--parameters`** lists what may be set, in the script's order. Every parameter has every key: `name`, `kind`
+  (`number`, `flag` or `choice`), `value` (used in this run), `default`, `min`, `max`, `step`, `whole`, `label` and
+  `choices`, those its kind has not being `null`, `false` or `[]`.
+- **Standard output is one line of JSON or nothing**: `--report` alone is the facts as they are for a document,
+  `--parameters` alone is `{"parameters":[...]}`, and both are `{"parameters":[...],"report":{...}}`.
+- **`--save part.tekton`** writes what the script made as an ordinary document, its parts plain nodes with nothing of the
+  script in them, so the window can open it. Like an export it replaces what is there. No option may write over the
+  script itself, by any name or link it has.
+- **What the script prints goes to standard error**, and so does a failure, after it, as one line with status 1:
+  ``error: hook.sl:3: the width of `box` must be more than 0, and this is 0``. Nothing is written then: everything is
+  built, measured and drawn before the first file is.
+
+One thing is not built yet:
+
 - **A shared model**: when a script's file changes on disk, the open window runs it again, so one side writes while the
   other watches, moves the sliders and says what is wrong. Slider values the person set are kept where the parameter
   still exists and its range still allows them.
@@ -459,6 +487,9 @@ Everything runs without a window, so a test or an agent can use the application 
   **`--hidden`**, meant with `--control`, creates the window hidden: it paints every frame as usual,
   `/shot` reads it back, and nothing appears on the screen. It still needs a desktop session (Aqua) to
   open at all; there is no headless mode below that.
+- **Work with no window at all** is `batch`: `--export`, `--views`, `--picture` and `--report` for a document, and those with
+  `--set`, `--parameters` and `--save` for a script (§ Modelling with an AI). Standard output holds only what was asked
+  to be told, and any failure, a mistake in the options too, is one line on standard error and status 1.
 - **Screenshots are real frames**: the same GPU pass and interface, read back into a PNG. Pixel
   assertions run against a fixed camera and size. `--menu <title>` takes one with that menu open.
 
