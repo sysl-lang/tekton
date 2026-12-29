@@ -290,6 +290,12 @@ struct Derived
     local: Option[&Manifold]
     mesh: Option[&Mesh]
 
+    // What a sketch's outline makes before it is hollowed or reflected, or why it makes nothing. A copy with another
+    // shell, reflection or size has the same, and a loft can take a second to join.
+    drawn: Option[Result[&Manifold, string]]
+
+private[document] underived() -> &Derived = Derived(None, None, None)
+
 // Which of a node's own axes its solid is reflected along, through the middle of its own box, before its
 // transform.
 //
@@ -410,7 +416,10 @@ struct Node
     // What a copy of this node placed by `t` may share of what it derived: all of it, unless its solid is built
     // at its real size and `t` sizes it otherwise.
     private derived_at(&self, t: Transform) -> &Derived =
-        if self.sized_by_scale && t.scale != self.transform.scale then Derived(None, None) else self.derived
+        if self.sized_by_scale && t.scale != self.transform.scale then self.only_drawn() else self.derived
+
+    // What a copy of this node with another shell, reflection or size may share of what it derived.
+    private only_drawn(&self) -> &Derived = Derived(None, None, self.derived.drawn)
 
     is_group -> bool =
         self.operation match
@@ -432,23 +441,23 @@ struct Node
         Node(self.id, self.operation, t, self.mirror, self.tint, self.hole, self.clearance, self.shell, self.children,
              self.derived_at(t), None, None)
 
-    // This node reflected otherwise and placed by `t`: its own solid is another, so nothing derived holds.
+    // This node reflected otherwise and placed by `t`: its own solid is another, made of the same outline.
     private with_mirror(&self, t: Transform, m: Mirror) -> &Node =
         Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.children,
-             Derived(None, None), None, None)
+             self.only_drawn(), None, None)
 
     // This node as solid or as hole: the same triangles in the same place, but a clearance grows only a hole, so
     // a node with one cuts from somewhere else, and one built at its real size is built again at the new one.
     private with_hole(&self, hole: bool) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, hole, self.clearance, self.shell,
-             self.children, if self.sized_by_scale && self.clearance != 0.0 then Derived(None, None) else self.derived,
+             self.children, if self.sized_by_scale && self.clearance != 0.0 then underived() else self.derived,
              if self.clearance == 0.0 then self.solid else None, self.bounds)
 
     // This node with another clearance: the same triangles in the same place, cut from somewhere else; for a
     // hole built at its real size, built again at the size it now cuts.
     private with_clearance(&self, clearance: real) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, clearance, self.shell,
-             self.children, if self.sized_by_scale && self.hole then Derived(None, None) else self.derived, None, self.bounds)
+             self.children, if self.sized_by_scale && self.hole then underived() else self.derived, None, self.bounds)
 
     // This shape with another number of sides, so nothing derived from the old one holds.
     private with_segments(&self, segments: int) -> &Node =
@@ -471,17 +480,17 @@ struct Node
 
     private with_operation(&self, operation: Operation) -> &Node =
         Node(self.id, operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             self.children, Derived(None, None), None, None)
+             self.children, underived(), None, None)
 
-    // This node hollowed otherwise, so nothing derived from the old shell holds.
+    // This node hollowed otherwise: nothing derived from the old shell holds, and what a sketch's outline makes does.
     private with_shell(&self, shell: Shell) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, shell,
-             self.children, Derived(None, None), None, None)
+             self.children, self.only_drawn(), None, None)
 
     // This node made of other children, so nothing derived from the old ones holds.
     private with_children(&self, children: Buf[&Node]) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             children.freeze(), Derived(None, None), None, None)
+             children.freeze(), underived(), None, None)
 
     // This tree with the node of `with`'s id replaced by `with`, sharing everything off the path to it; or
     // nothing, if that id is not here.
@@ -560,6 +569,9 @@ struct Document
     // How many times the kernel has been asked for a solid or its triangles on a node's behalf, so a test
     // can see a cache working.
     builds: int
+
+    // How many times an outline has been made into a solid, which for a loft is most of the work.
+    outlines_made: int
     next_revision: int
 
     undos: Buf[DocumentState]
@@ -632,10 +644,14 @@ struct Document
                 return Some((node.id, s"Scale must be from ${MIN_SCALE} to ${MAX_SCALE.round()}"))
 
         node.operation match
-            Sketch(profile, _, making) ->
+            Sketch(profile, segments, making) ->
                 making_problem(profile, making) match
                     Some(why) -> return Some((node.id, why))
                     None -> ()
+
+                self.drawn_by(node, profile, segments, making) match
+                    Err(why) -> return Some((node.id, why))
+                    Ok(_) -> ()
 
                 val made = self.local_of(node)
 
@@ -855,7 +871,7 @@ struct Document
     // A solid no other node is, with the id and the colour the next one gets.
     private new_node(&self, operation: Operation, t: Transform) -> &Node =
         Node(self.next_id, operation, t, NO_MIRROR, self.next_id - 1, false, 0.0, NO_SHELL, buf().freeze(),
-             Derived(None, None), None, None)
+             underived(), None, None)
 
     // The command every added node goes through: it stands on the ground after what is there, and is selected.
     private add_item(&self, node: &Node)
@@ -938,8 +954,32 @@ struct Document
 
         if *profile == *now then return Ok(())
 
-        val drawn = redrawn(node, profile, making)
+        self.put_redrawn(node, redrawn(node, profile, making))
+    end set_outline
 
+    // The command behind redrawing a shape's top: this outline at its height instead, and its sides running to it from the
+    // outline it stands on. Refused, leaving the document as it was, where the two cannot be joined or the shape has no
+    // such outline (`top_outline_of`), and an outline equal to the one it has is not a step.
+    //
+    // **An extrusion becomes a loft here, and only by another outline**, and so does a palette shape an extrusion could
+    // make: as high as it was, and everything else about it kept. What its sides share stays where it stands, as it does
+    // for `set_outline`.
+    set_top_outline(&self, id: int, profile: &Profile) -> Result[unit, string]
+        val node = self.find(id).ok_or("Nothing is selected")?
+
+        if *profile == *top_outline_of(node)? then return Ok(())
+
+        val (bottom, making) = outline_of(node)?
+        val height = making match
+            Extrude(h, _) -> h
+            Loft(h, _) -> h
+            Revolve(_) -> return Err(NO_TOP_OUTLINE)
+
+        self.put_redrawn(node, redrawn(node, bottom, Making.Loft(height, profile)))
+    end set_top_outline
+
+    // Put a node drawn otherwise in the place of the one it was, where it stands, as one step; or say why it cannot be.
+    private put_redrawn(&self, node: &Node, drawn: &Node) -> Result[unit, string]
         self.checked_sketch(drawn)?
 
         val changed = self.kept_in_place(node, drawn)
@@ -948,9 +988,9 @@ struct Document
         self.record()
         self.put_node(changed)
         Ok(())
-    end set_outline
+    end put_redrawn
 
-    // The command behind a sketch's height, top and angle: the same outline made into a solid this way instead. Refused,
+    // The command behind a sketch's height, top size and angle: the same outline made into a solid this way instead. Refused,
     // leaving the document as it was, where a number is out of range or the outline cannot be made so, and a making
     // equal to the one it has is not a step.
     set_making(&self, id: int, making: Making) -> Result[unit, string]
@@ -1182,7 +1222,7 @@ struct Document
                 if tint.is_none() && !item.hole then tint = Some(item.tint)
 
         val group = Node(self.next_id, Operation.Group(intersect), moved_to(origin), NO_MIRROR, tint.unwrap(), false, 0.0,
-                         NO_SHELL, parts.freeze(), Derived(None, None), None, None)
+                         NO_SHELL, parts.freeze(), underived(), None, None)
         val joined = self.local_of(group)
 
         joined.status() match
@@ -1279,7 +1319,7 @@ struct Document
         self.next_id += 1
 
         Node(id, Operation.Group(false), group.transform, group.mirror, part.tint, part.hole, 0.0, NO_SHELL, inside.freeze(),
-             Derived(None, None), None, None)
+             underived(), None, None)
     end wrapped_part
 
     // Whether a mirror and a drop have something to work on.
@@ -1560,14 +1600,14 @@ struct Document
         parts.push(solid.with_transform(Transform(t.translation - origin, t.rotation, t.scale)))
         parts.push(Node(self.next_id, Operation.Shape(Primitive.Box, ROUND_SEGMENTS, SHARP_EDGES, TUBE_WALL),
                         Transform(cutter_at, Quaternion.identity(), cutter_scale), NO_MIRROR, thing.tint, true, 0.0,
-                        NO_SHELL, buf().freeze(), Derived(None, None), None, None))
+                        NO_SHELL, buf().freeze(), underived(), None, None))
 
         val id = self.next_id + 1
 
         self.next_id += 2
 
         Node(id, Operation.Group(false), moved_to(origin), NO_MIRROR, thing.tint, thing.hole, 0.0, NO_SHELL, parts.freeze(),
-             Derived(None, None), None, None)
+             underived(), None, None)
     end half
 
     // The command behind Duplicate: a copy of everything selected, a group with all of its parts, moved `step`
@@ -2014,7 +2054,8 @@ struct Document
 
                 if node.is_hollow then hollowed(combined, node.shell, node.transform.scale, Opening.Whole) else combined
             Sketch(profile, segments, making) ->
-                val solid = sketch_solid(profile, segments, making)
+                // The document refuses an outline that makes nothing, and draws nothing for one asked about all the same.
+                val solid = self.drawn_by(node, profile, segments, making).unwrap_or(empty())
 
                 if node.is_hollow then hollowed(solid, node.shell, node.transform.scale, Opening.Top) else solid
 
@@ -2023,6 +2064,21 @@ struct Document
         node.derived.local = Some(own)
         own
     end local_of
+
+    // What this sketch's outline makes, before its shell and its reflection, or why it makes nothing: worked out once,
+    // for every copy of the node with that outline made that way.
+    private drawn_by(&self, node: &Node, profile: &Profile, segments: int, making: Making) -> Result[&Manifold, string]
+        node.derived.drawn match
+            Some(known) -> return known
+            None -> ()
+
+        self.outlines_made += 1
+
+        val made = sketch_solid(profile, segments, making)
+
+        node.derived.drawn = Some(made)
+        made
+    end drawn_by
 
     // A group's solid parts joined, or with `intersect` only what all of them share, before its holes cut.
     //
@@ -2174,10 +2230,10 @@ new_document(next_revision: int = 1, rigid: bool = true) -> &Document =
 // id and its revision, and a new document's first shape has the id an old one's did.
 restored_document(items: Buf[&Node], next_id: int, last_placed: Option[int], next_revision: int, rigid: bool = true) -> &Document
     val root = Node(0, Operation.Group(false), identity_transform(), NO_MIRROR, 0, false, 0.0, NO_SHELL, items.freeze(),
-                    Derived(None, None),
+                    underived(),
                     None, None)
 
-    Document(root, buf(), last_placed, next_id, rigid, 0, next_revision, buf(), buf(), false, None, HISTORY_MESH_BYTES,
+    Document(root, buf(), last_placed, next_id, rigid, 0, 0, next_revision, buf(), buf(), false, None, HISTORY_MESH_BYTES,
              model_text(root), root, false, rigid, None, buf())
 end restored_document
 
@@ -2188,7 +2244,7 @@ solid_document(solids: []const (&Manifold, int)) -> &Document
 
     for (solid, tint) in solids
         items.push(Node(int(items.len()) + 1, Operation.Group(false), identity_transform(), NO_MIRROR, tint, false, 0.0,
-                        NO_SHELL, buf().freeze(), Derived(Some(solid), None), None, None))
+                        NO_SHELL, buf().freeze(), Derived(Some(solid), None, None), None, None))
 
     restored_document(items, int(items.len()) + 1, None, 1)
 end solid_document
@@ -2197,19 +2253,19 @@ end solid_document
 restored_shape(id: int, p: Primitive, t: Transform, tint: int, hole: bool, segments: int = ROUND_SEGMENTS,
                mirror: Mirror = NO_MIRROR, clearance: real = 0.0, edges: Edges = SHARP_EDGES,
                wall: real = TUBE_WALL, shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Shape(p, segments, edges, wall), t, mirror, tint, hole, clearance, shell, buf().freeze(), Derived(None, None),
+    Node(id, Operation.Shape(p, segments, edges, wall), t, mirror, tint, hole, clearance, shell, buf().freeze(), underived(),
          None, None)
 
 // A group as a file says it.
 restored_group(id: int, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
                intersect: bool = false, shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, parts.freeze(), Derived(None, None), None, None)
+    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, parts.freeze(), underived(), None, None)
 
 // A sketch as a file says it.
 restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: int, hole: bool,
                 segments: int = ROUND_SEGMENTS, mirror: Mirror = NO_MIRROR, shell: Shell = NO_SHELL) -> &Node =
     Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, buf().freeze(),
-         Derived(None, None), None, None)
+         underived(), None, None)
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
 // pulled up and as wide as one reaches.

@@ -5,7 +5,7 @@ import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
 import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Shell, Transform, default_segments, exact_color, exact_tint, is_round, making_key, primitive_key, restored_document, restored_group, restored_shape, restored_sketch, shared_items, takes_edges}
-import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf, byte_sink}
 import sysl.container.{Set, set}
@@ -72,10 +72,14 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // its `segments`. An `extrude` says its `height`, and how big its top is compared to its bottom, as `top = 0.5`, unless
 // they are the same; a `revolve` says how many degrees it turns, as `angle = 180.0`, unless that is a whole turn.
 
+// Format 6 added a third, the `loft`: its `outline` is the one it stands on, its `top_outline` the one it runs to, drawn
+// about the same origin, and its `height` how far above the first that is.
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 5
+const FORMAT_VERSION: long = 6
+const SKETCH_FORMAT: long = 5
 const COLOR_FORMAT: long = 4
 const SHELL_FORMAT: long = 3
 const PLAIN_FORMAT: long = 2
@@ -106,6 +110,15 @@ private needs_format_5(node: &Node) -> bool
 
     false
 end needs_format_5
+
+// Whether this node or one under it runs from one outline to another, which only format 6 can say.
+private needs_format_6(node: &Node) -> bool
+    if node.sketch is Some((_, Loft(_, _))) then return true
+
+    for child in node.children.view() do if needs_format_6(child) then return true
+
+    false
+end needs_format_6
 
 // The largest id or tint a file may hold, far past what any model reaches, so that counting on from one is safe.
 const NUMBER_LIMIT: long = 1 << 30
@@ -177,6 +190,8 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
 
                     if top != 1.0 then b.push(s"${inner}top = ${real_text(top)}\n")
                 Revolve(angle) -> if angle != FULL_TURN then b.push(s"${inner}angle = ${real_text(angle)}\n")
+                Loft(height, top) ->
+                    b.push(s"${inner}height = ${real_text(height)}\n${inner}top_outline = \"${top.text()}\"\n")
         None -> ()
 
     // A box with finished edges says its segments while they are chamfered too, so a choice of round comes back.
@@ -228,7 +243,8 @@ end write_node
 document_text(doc: &Document) -> string
     var b: &StrBuilder = str_builder()
 
-    val format = if needs_format_5(doc.root) then FORMAT_VERSION
+    val format = if needs_format_6(doc.root) then FORMAT_VERSION
+                 elif needs_format_5(doc.root) then SKETCH_FORMAT
                  elif needs_format_4(doc.root) then COLOR_FORMAT
                  elif !doc.rigid || needs_format_3(doc.root) then SHELL_FORMAT
                  else PLAIN_FORMAT
@@ -368,7 +384,7 @@ private struct Reading
 
             if !listed.is_arr() then return Err(self.refusal(listed.span, "`parts` must be a list"))
 
-            self.none_of(v, "a group", ["clearance", "edge_radius", "edge_style", "outline", "height", "top", "angle"])?
+            self.none_of(v, "a group", ["clearance", "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle"])?
 
             val intersect = v.get("mode") match
                 Some(given) ->
@@ -386,7 +402,7 @@ private struct Reading
 
             return Ok(restored_group(id, t, tint, hole, children, mirror, intersect, shell))
 
-        if kind == "extrude" || kind == "revolve" then return self.sketch(v, kind, id, t, tint, hole, mirror)
+        if kind == "extrude" || kind == "revolve" || kind == "loft" then return self.sketch(v, kind, id, t, tint, hole, mirror)
 
         val primitive = primitive_named(kind).ok_or(self.refusal(kind_value.span, s"unknown kind `${kind}`"))?
 
@@ -396,7 +412,7 @@ private struct Reading
             Some(given) -> return Err(self.refusal(given.span, s"a ${kind} has no `mode`"))
             None -> ()
 
-        self.none_of(v, s"a ${kind}", ["outline", "height", "top", "angle"])?
+        self.none_of(v, s"a ${kind}", ["outline", "top_outline", "height", "top", "angle"])?
 
         val shell = self.shell(v)?
 
@@ -462,17 +478,19 @@ private struct Reading
 
     // A shape made from an outline.
     private sketch(&self, v: Value, kind: string, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
-        val extruded = kind == "extrude"
-        val called = if extruded then "an extrude" else "a revolve"
+        val called = if kind == "extrude" then "an extrude" else s"a ${kind}"
 
         self.none_of(v, called, ["parts", "mode", "sides", "tube_wall", "clearance", "edge_radius", "edge_style"])?
-        self.none_of(v, called, if extruded then ["angle"][..] else ["height", "top"][..])?
+        self.none_of(v, called, kind match
+            "extrude" -> ["angle", "top_outline"][..]
+            "loft" -> ["angle", "top"][..]
+            else ["height", "top", "top_outline"][..])?
 
-        val written = self.needed(v, "outline")?
-        val outline = written.as_text().ok_or(self.refusal(written.span, "`outline` must be a path in quotes"))?
-        val profile = read_profile(outline).map_err(why -> self.refusal(written.span, s"`outline` ${why}"))?
-        val making = if extruded
-            val height = self.number_from(self.needed(v, "height")?, "height", MIN_HEIGHT, MAX_HEIGHT, " mm")?
+        val profile = self.outline(v, "outline")?
+        val making = if kind == "loft"
+            Making.Loft(self.height(v)?, self.outline(v, "top_outline")?)
+        elif kind == "extrude"
+            val height = self.height(v)?
             val top = v.get("top") match
                 Some(given) -> self.number_from(given, "top", 0.0, MAX_TOP, "")?
                 None -> 1.0
@@ -488,6 +506,17 @@ private struct Reading
 
         Ok(restored_sketch(id, profile, making, t, tint, hole, segments, mirror, self.shell(v)?))
     end sketch
+
+    // An outline a key gives as path text.
+    private outline(&self, v: Value, key: string) -> Result[&Profile, string]
+        val written = self.needed(v, key)?
+        val text = written.as_text().ok_or(self.refusal(written.span, s"`${key}` must be a path in quotes"))?
+
+        read_profile(text).map_err(why -> self.refusal(written.span, s"`${key}` ${why}"))
+    end outline
+
+    private height(&self, v: Value) -> Result[real, string] =
+        self.number_from(self.needed(v, "height")?, "height", MIN_HEIGHT, MAX_HEIGHT, " mm")
 
     // A number a key gives, held to these limits, themselves allowed.
     private number_from(&self, given: Value, key: string, least: real, most: real, units: string) -> Result[real, string]
@@ -601,7 +630,7 @@ end color_from
 
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "height", "top", "angle", "mode", "wall", "open_top", "parts"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts"]
         if k == key then return true
 
     false

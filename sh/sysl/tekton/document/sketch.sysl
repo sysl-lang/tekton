@@ -1,6 +1,7 @@
 module sh.sysl.tekton.document
 
-import sh.sysl.manifold.{FillRule, Manifold, Vec2, cross_section, empty}
+import sh.sysl.manifold.{CrossSection, FillRule, Manifold, Vec2, cross_section, empty}
+import sh.sysl.tekton.loft.lofted
 import sh.sysl.tekton.profile.{AXIS_TOLERANCE, MAX_REACH, Profile}
 import sysl.buf.{Buf, buf}
 import sysl.math.max
@@ -21,6 +22,10 @@ enum Making derives Eq
     // Turned about the outline's y axis by `angle` degrees, counter-clockwise from x as seen from above. That axis is
     // the solid's z, and the outline's x is how far from it.
     Revolve(angle: real)
+
+    // Run from the outline, on z = 0, to `top` at `height` millimetres. Both are drawn about one origin, so where `top` was
+    // drawn is where it stands over the outline.
+    Loft(height: real, top: &Profile)
 
 // The least and the greatest height an outline is pulled up, in millimetres.
 const MIN_HEIGHT: real = 0.1
@@ -43,28 +48,32 @@ making_name(m: Making) -> string =
     m match
         Extrude(_, _) -> "Extrusion"
         Revolve(_) -> "Revolved shape"
+        Loft(_, _) -> "Loft"
 
 // What a file and a driver call it.
 making_key(m: Making) -> string =
     m match
         Extrude(_, _) -> "extrude"
         Revolve(_) -> "revolve"
+        Loft(_, _) -> "loft"
 
 // Everything a sketch's solid is made from, as text, every number exact.
 private[document] sketch_text(profile: &Profile, segments: int, making: Making) -> string
     val how = making match
         Extrude(height, top) -> s"${height}/${top}"
         Revolve(angle) -> s"${angle}"
+        Loft(height, top) -> s"${height}/${top.text()}"
 
     s"${making_name(making)}/${segments}/${how}/${profile.text()}"
 end sketch_text
 
-// Why this outline cannot be made into a solid this way, if it cannot. What only the kernel can say is not among it.
+// Why this outline cannot be made into a solid this way, if it cannot. What only making it can say is not among it:
+// that is `sketch_solid`'s to refuse.
 private[document] making_problem(profile: &Profile, making: Making) -> Option[string] =
     making match
         Extrude(height, top) ->
-            if !(height >= MIN_HEIGHT && height <= MAX_HEIGHT)
-                Some(s"The height must be from ${MIN_HEIGHT} to ${MAX_HEIGHT.round()} mm")
+            if height_problem(height) is Some(why)
+                Some(why)
             elif !(top >= 0.0 && top <= MAX_TOP)
                 Some(s"The top must be from 0 to ${MAX_TOP.round()} times as big as the bottom")
             else
@@ -76,10 +85,27 @@ private[document] making_problem(profile: &Profile, making: Making) -> Option[st
                 Some("The outline reaches left of the axis it turns about")
             else
                 None
+        Loft(height, _) -> height_problem(height)
+
+private height_problem(height: real) -> Option[string] =
+    if height >= MIN_HEIGHT && height <= MAX_HEIGHT then None
+    else Some(s"The height must be from ${MIN_HEIGHT} to ${MAX_HEIGHT.round()} mm")
 
 // The solid an outline makes, `segments` being the sides of a whole turn: of the outline's own arcs, and of a revolve.
 // Part of a turn has its share of them, rounded up, and at least three. Empty where the outline encloses nothing.
-sketch_solid(profile: &Profile, segments: int, making: Making) -> &Manifold
+// Two outlines a loft cannot join are refused, in a sentence.
+sketch_solid(profile: &Profile, segments: int, making: Making) -> Result[&Manifold, string] =
+    making match
+        Extrude(height, top) -> Ok(pulled(section_of(profile, segments), profile, height, top))
+        Revolve(angle) ->
+            val section = section_of(profile, segments)
+
+            Ok(if section.is_empty() then empty()
+               else section.revolve(max(3, int((real(segments) * angle / FULL_TURN).ceil())), angle))
+        Loft(height, top) -> lofted(profile, top, height, segments)
+
+// What an outline encloses, its arcs and curves flattened.
+private section_of(profile: &Profile, segments: int) -> &CrossSection
     var loops: Buf[Buf[Vec2]] = buf()
 
     for points in profile.polygons(segments).view()
@@ -93,21 +119,17 @@ sketch_solid(profile: &Profile, segments: int, making: Making) -> &Manifold
 
     for corners in loops.view() do contours.push(corners.view())
 
-    val section = cross_section(contours.view(), FillRule.EvenOdd)
+    cross_section(contours.view(), FillRule.EvenOdd)
+end section_of
 
-    // The kernel calls making nothing into a solid a mistake.
+// This section of an outline pulled up. The kernel calls making nothing into a solid a mistake.
+private pulled(section: &CrossSection, profile: &Profile, height: real, top: real) -> &Manifold
     if section.is_empty() then return empty()
+    if top == 1.0 then return section.extrude(height)
 
-    making match
-        Extrude(height, top) ->
-            if top == 1.0 then return section.extrude(height)
+    // The kernel scales about the origin, so the middle goes there and back.
+    val box = profile.bounds()
+    val middle = (box.min + box.max) * 0.5
 
-            // The kernel scales about the origin, so the middle goes there and back.
-            val box = profile.bounds()
-            val middle = (box.min + box.max) * 0.5
-
-            section.translate(-middle.x, -middle.y).extrude(height, scale_x = top, scale_y = top)
-                .translate(middle.x, middle.y, 0.0)
-        Revolve(angle) ->
-            section.revolve(max(3, int((real(segments) * angle / FULL_TURN).ceil())), angle)
-end sketch_solid
+    section.translate(-middle.x, -middle.y).extrude(height, scale_x = top, scale_y = top).translate(middle.x, middle.y, 0.0)
+end pulled

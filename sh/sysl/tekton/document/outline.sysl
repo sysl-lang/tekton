@@ -17,6 +17,10 @@ private const SAME_SIZE: real = 1.0e-9
 // than three parts in ten thousand, a quarter of what a side of a 64-sided circle does.
 private const QUARTER: real = 0.5522847498307936
 
+// How much longer than half the way between its ends an arc's radius may be, as a part of it, for the arc to be half a
+// circle.
+private const HALF_TURN: real = 1.0e-12
+
 // Whether a node's outline can be put on a drawing board: a sketch's own, and that of a palette shape an outline can make.
 // **A wedge is left out because it lies on its side**: the extrusion that makes it is pulled up along what was its depth,
 // so its sizes and its rotation would read otherwise. A box with finished edges is, because an extrusion can finish the
@@ -47,6 +51,68 @@ outline_of(node: &Node) -> Result[(&Profile, Making), string] =
         Group(_) -> Err("This shape has no outline to edit")
         Sketch(profile, _, making) -> Ok((profile, making))
 
+// What a shape with no outline at its top is refused with.
+private[document] const NO_TOP_OUTLINE: string = "Only a loft, an extrusion, a box or a polygon prism has a top outline to edit"
+
+// The outline at the top of a node, drawn about the same origin as the one it stands on: a loft's own, and an
+// extrusion's by how big its top is, whether it is a sketch or a palette shape an extrusion could make. Or why there is
+// none to edit.
+top_outline_of(node: &Node) -> Result[&Profile, string]
+    node.operation match
+        Shape(p, _, _, _) ->
+            if p == Primitive.Pyramid then return Err("A pyramid ends in a point, and a point has no outline")
+            if p != Primitive.Box && p != Primitive.PolygonPrism then return Err(NO_TOP_OUTLINE)
+        Group(_) -> return Err(NO_TOP_OUTLINE)
+        Sketch(_, _, _) -> ()
+
+    val (profile, making) = outline_of(node)?
+
+    making match
+        Extrude(_, top) -> shrunk(profile, top)
+        Loft(_, top) -> Ok(top)
+        Revolve(_) -> Err(NO_TOP_OUTLINE)
+end top_outline_of
+
+// This outline `by` times as big about the middle of its box, as an extrusion's top is.
+private shrunk(profile: &Profile, by: real) -> Result[&Profile, string]
+    if by == 0.0 then return Err("Set Top size above 0 first: a point has no outline")
+    if by == 1.0 then return Ok(profile)
+
+    val box = profile.bounds()
+    val middle = (box.min + box.max) * 0.5
+    val moved = (p: Vec2) ->
+        val q = middle + (p - middle) * by
+
+        settled_point(q.x, q.y)
+    var loops: Buf[Loop] = buf()
+
+    for loop_ in profile.loops.view()
+        val start = moved(loop_.start)
+        var edges: Buf[Stroke] = buf()
+        var (from, now) = (loop_.start, start)
+
+        for edge in loop_.edges.view()
+            val to = moved(edge.end_point())
+
+            edges.push(edge match
+                Line(_) -> Stroke.Line(to)
+                Arc(ended, radius, large, ccw) ->
+                    // Half a circle stays one: a radius that is not half the way between its ends to the last bit
+                    // would move its middle by far more than the difference.
+                    val half = radius <= (ended - from).length() * 0.5 * (1.0 + HALF_TURN)
+
+                    Stroke.Arc(to, if half then (to - now).length() * 0.5 else settled_length(radius * by), large, ccw)
+                Curve(c1, c2, _) -> Stroke.Curve(moved(c1), moved(c2), to))
+            from = edge.end_point()
+            now = to
+        end for
+
+        loops.push(Loop(start, edges.freeze()))
+    end for
+
+    from_loops(loops.view()).map_err(why -> s"The top at this size is no outline: ${why}")
+end shrunk
+
 // This node drawn with another outline. A palette shape becomes the sketch of it, everything else about it kept, but for a
 // clearance, which a sketch has none of.
 private[document] redrawn(node: &Node, profile: &Profile, making: Making) -> &Node
@@ -54,13 +120,13 @@ private[document] redrawn(node: &Node, profile: &Profile, making: Making) -> &No
 
     Node(node.id, Operation.Sketch(profile, node.segments.unwrap_or(ROUND_SEGMENTS), making),
          if node.sketch.is_some() then t else Transform(t.translation, t.rotation, drawn_scale(t.scale, making)),
-         node.mirror, node.tint, node.hole, 0.0, node.shell, node.children, Derived(None, None), None, None)
+         node.mirror, node.tint, node.hole, 0.0, node.shell, node.children, underived(), None, None)
 end redrawn
 
 // The stretch left to a palette shape's node once its outline has its size.
 private drawn_scale(scale: Vec3, making: Making) -> Vec3 =
     making match
-        Extrude(_, _) -> Vec3(1.0, 1.0, 1.0)
+        Extrude(_, _) | Loft(_, _) -> Vec3(1.0, 1.0, 1.0)
         Revolve(_) -> Vec3(1.0, if same(scale.x, scale.y) then 1.0 else scale.y / scale.x, 1.0)
 
 private same(a: real, b: real) -> bool = (a - b).abs() <= SAME_SIZE * a.abs().max(b.abs())

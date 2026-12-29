@@ -111,11 +111,15 @@ val BASIC_SHAPES = [Primitive.Box, Primitive.Cylinder, Primitive.Sphere, Primiti
 val MORE_SHAPES = [Primitive.Wedge, Primitive.Pyramid, Primitive.Tube, Primitive.HalfSphere, Primitive.PolygonPrism]
 
 // What the library's From an outline section adds: an L-shaped bracket 30 by 20 mm with rounded corners, pulled
-// straight up, and half the silhouette of a vase 40 mm across and 40 mm high, turned all the way round.
+// straight up, half the silhouette of a vase 40 mm across and 40 mm high, turned all the way round, and a square 20 mm
+// wide that rises 20 mm to a circle 12 mm across.
 const BRACKET: string = "M -13 -10 L 13 -10 A 2 2 0 0 1 15 -8 L 15 -4 A 2 2 0 0 1 13 -2 L -4 -2 A 3 3 0 0 0 -7 1 " +
                         "L -7 8 A 2 2 0 0 1 -9 10 L -13 10 A 2 2 0 0 1 -15 8 L -15 -8 A 2 2 0 0 1 -13 -10 Z"
 const VASE: string = "M 0 0 L 12 0 C 17 3 20 8 20 14 C 20 22 9 24 9 31 C 9 35 11 38 13 40 L 0 40 Z"
-val OUTLINE_SHAPES = [(BRACKET, Making.Extrude(10.0, 1.0)), (VASE, Making.Revolve(FULL_TURN))]
+const SQUARE_FOOT: string = "M -10 -10 L 10 -10 L 10 10 L -10 10 Z"
+const ROUND_TOP: string = "M 6 0 A 6 6 0 0 1 -6 0 A 6 6 0 0 1 6 0 Z"
+val OUTLINE_SHAPES = [(BRACKET, Making.Extrude(10.0, 1.0)), (VASE, Making.Revolve(FULL_TURN)),
+                      (SQUARE_FOOT, Making.Loft(20.0, read_profile(ROUND_TOP).unwrap()))]
 
 // What the status line says while nothing is wrong.
 val HINTS = ["Drag a shape to move it", "Drag empty space to orbit", "Right-drag to pan, wheel to zoom",
@@ -158,7 +162,7 @@ val HOLLOW_TOPS = ["Closed", "Open top"]
 
 // The keyboard id of the first of the drawing board's fields, and where in `number_fields` they start.
 const FIRST_BOARD_ID: int = 130
-const BOARD_FIELDS: usize = 19
+const BOARD_FIELDS: usize = 20
 
 // What the question about unsaved changes answers for each of its buttons, and the line under its title.
 const SAVE_ANSWER: i32 = 1
@@ -211,7 +215,7 @@ enum Gesture
     Edit(drag: Drag)
     Box(x: real, y: real)
 
-// Which of the selection's numbers a field shows, or the text of its outline. The last six are of what is selected on
+// Which of the selection's numbers a field shows, or the text of its outline or of the one at its top. The last six are of what is selected on
 // the drawing board: where a corner is, a line's length, the radius of an arc or a circle, and a rectangle's sides.
 enum Quantity
     Position
@@ -227,12 +231,32 @@ enum Quantity
     SketchTop
     SketchAngle
     Outline
+    TopOutline
     CornerX
     CornerY
     EdgeLength
     ArcRadius
     LoopWidth
     LoopHeight
+
+// An outline and its text. An outline may have thousands of edges, and its field is painted every frame, so it is written
+// out only when it is not the one last asked for.
+struct WrittenOutline
+    profile: Option[&Profile]
+    text: string
+
+    of(*self, wanted: &Profile) -> string
+        val known = self.profile match
+            Some(p) -> p === wanted
+            None -> false
+
+        if !known
+            self.text = wanted.text()
+            self.profile = Some(wanted)
+
+        self.text
+    end of
+end WrittenOutline
 
 // A click selected or cleared the selection, or the palette added a shape. What a document's panel
 // shows follows this.
@@ -263,10 +287,9 @@ struct Workspace
     overlay: &Layout
     fields: Buf[&NumberField]
 
-    // The outline last written out for its field, and its text: an outline may have thousands of edges, and the field
-    // is painted every frame.
-    written_outline: Option[&Profile]
-    outline_text: string
+    // What the fields of the selected sketch's outline and of the one at its top show.
+    written_outline: WrittenOutline
+    written_top: WrittenOutline
 
     // What is wrong with the number last typed or the command last asked for, or nothing.
     problem: &Signal[string]
@@ -1778,7 +1801,7 @@ struct Workspace
         tile_grid(all)
     end tiles
 
-    // The two shapes made from an outline, and an empty sheet to draw another on.
+    // The three shapes made from an outline, and an empty sheet to draw another on.
     private outline_tiles(&self) -> &View
         var all: Buf[&View] = buf()
 
@@ -1786,6 +1809,7 @@ struct Workspace
             val tip = making match
                 Extrude(_, _) -> "Add an extrusion: an outline pulled straight up"
                 Revolve(_) -> "Add a revolved shape: an outline turned about its axis"
+                Loft(_, _) -> "A shape that goes from one outline to another"
 
             all.push(tile(making_glyph(making), tile_label(making_name(making)), () -> self.add_sketch(outline, making), tip,
                           making_key(making), !self.is_drawing()))
@@ -2139,7 +2163,7 @@ struct Workspace
                 None -> joined(HINTS)
 
     // The nine number fields, the segments, clearance, edge radius, sides, tube wall and shell wall fields, then a
-    // sketch's height, top, angle and outline, then the drawing board's six, made once, because each remembers what is
+    // sketch's height, top, angle, outline and top outline, then the drawing board's six, made once, because each remembers what is
     // being typed in it.
     number_fields(&self) -> []const &NumberField
         if self.fields.len() == 0
@@ -2150,7 +2174,8 @@ struct Workspace
                     self.fields.push(new_number_field(self, q, axis, id))
 
             for q in [Quantity.Segments, Quantity.Clearance, Quantity.EdgeRadius, Quantity.Sides, Quantity.TubeWall,
-                      Quantity.Wall, Quantity.SketchHeight, Quantity.SketchTop, Quantity.SketchAngle, Quantity.Outline]
+                      Quantity.Wall, Quantity.SketchHeight, Quantity.SketchTop, Quantity.SketchAngle, Quantity.Outline,
+                      Quantity.TopOutline]
                 self.fields.push(new_number_field(self, q, 0, FIRST_FIELD_ID + int(self.fields.len())))
 
             for (i, q) in [(0, Quantity.CornerX), (1, Quantity.CornerY), (2, Quantity.EdgeLength), (3, Quantity.ArcRadius),
@@ -2235,17 +2260,28 @@ struct Workspace
                     Some((_, Revolve(_))) ->
                         parts.push(text("Turn, degrees").font_size(11.0))
                         parts.push(row([fields[17].view().named("panel.sketch_angle")], 3))
+                    Some((_, Loft(_, _))) ->
+                        parts.push(text("Height, mm").font_size(11.0))
+                        parts.push(row([fields[15].view().named("panel.sketch_height")], 3))
                     None -> ()
 
                 if node.segments.is_some()
                     parts.push(text("Segments").font_size(11.0))
                     parts.push(row([fields[9].view().named("panel.segments")], 3))
 
-                if node.sketch.is_some()
-                    // One row for both, so that the field under them is in sight in the smallest window.
-                    parts.push(row([text("Outline").font_size(11.0).flex(),
-                                    self.edit_outline_button()], 6))
-                    parts.push(fields[18].view().named("panel.outline"))
+                node.sketch match
+                    Some((_, making)) ->
+                        val lofted = making is Loft(_, _)
+
+                        // One row for both, so that the field under them is in sight in the smallest window.
+                        parts.push(row([text(if lofted then "Bottom outline" else "Outline").font_size(11.0).flex(),
+                                        self.edit_outline_button()], 6))
+                        parts.push(fields[18].view().named("panel.outline"))
+
+                        if lofted
+                            parts.push(text("Top outline").font_size(11.0))
+                            parts.push(fields[19].view().named("panel.top_outline"))
+                    None -> ()
 
                 if node.sides.is_some()
                     parts.push(text("Sides").font_size(11.0))
@@ -2293,24 +2329,16 @@ struct Workspace
 
     // What a field should show now.
     private shown(&self, q: Quantity, axis: int) -> string =
-        if q == Quantity.Outline then self.outline_shown() else self.number(q, axis).map(v -> format_number(v)).unwrap_or("")
+        if is_outline(q) then self.outline_shown(q) else self.number(q, axis).map(v -> format_number(v)).unwrap_or("")
 
-    // The selected sketch's outline as its field shows it, written out only when it is not the outline last asked for.
-    private outline_shown(&self) -> string
-        val profile = self.doc.selected.and_then(id -> self.doc.find(id)).and_then(node -> node.sketch) match
-            Some((p, _)) -> p
-            None -> return ""
-
-        val known = self.written_outline match
-            Some(p) -> p === profile
-            None -> false
-
-        if !known
-            self.outline_text = profile.text()
-            self.written_outline = Some(profile)
-
-        self.outline_text
-    end outline_shown
+    // The selected sketch's outline, or a loft's at its top, as its field shows it.
+    private outline_shown(&self, q: Quantity) -> string =
+        self.doc.selected.and_then(id -> self.doc.find(id)).and_then(node -> node.sketch) match
+            Some((profile, making)) ->
+                if q == Quantity.Outline then self.written_outline.of(profile)
+                elif making is Loft(_, top) then self.written_top.of(top)
+                else ""
+            None -> ""
 
     // The number a field should show now, or nothing where the selection has none.
     private number(&self, q: Quantity, axis: int) -> Option[real]
@@ -2331,6 +2359,7 @@ struct Workspace
             SketchHeight ->
                 node.sketch? match
                     (_, Extrude(height, _)) -> height * node.transform.scale.z
+                    (_, Loft(height, _)) -> height * node.transform.scale.z
                     _ -> return None
             SketchTop ->
                 node.sketch? match
@@ -2359,7 +2388,7 @@ struct Workspace
 
     // The command behind what was typed into a field.
     private send(&self, q: Quantity, axis: int, typed: string) -> Result[unit, string]
-        if q == Quantity.Outline then return self.put_outline(typed)
+        if is_outline(q) then return self.put_outline(q, typed)
 
         parse_real(typed) match
             Ok(v) -> self.put(q, axis, v)
@@ -2367,30 +2396,38 @@ struct Workspace
     end send
 
     // The command behind an outline typed or pasted into its field.
-    private put_outline(&self, typed: string) -> Result[unit, string]
+    private put_outline(&self, q: Quantity, typed: string) -> Result[unit, string]
         val id = self.doc.selected.ok_or("nothing selected")?
-        val profile = read_profile(typed).map_err(why -> s"Outline: ${why}")?
+        val top = q == Quantity.TopOutline
+        val profile = read_profile(typed).map_err(why -> s"${if top then "Top outline" else "Outline"}: ${why}")?
 
-        self.doc.set_outline(id, profile)?
+        if top then self.doc.set_top_outline(id, profile)? else self.doc.set_outline(id, profile)?
+
         self.changed()
         Ok(())
     end put_outline
 
-    // An extrusion's height and top as its fields give them. **A height is in millimetres as seen**, the outline's own
-    // times the node's stretch, so it agrees with the size above it, and one out of range is refused in the same
-    // millimetres.
-    private put_extrude(&self, id: int, node: &Node, height: Option[real], top: Option[real]) -> Result[unit, string]
-        val (own, now) = node.sketch match
-            Some((_, Extrude(h, t))) -> (h, t)
-            _ -> return Err("Only an extrusion has a height and a top")
+    // An extrusion's or a loft's height as its field gives it. **It is in millimetres as seen**, the shape's own times the
+    // node's stretch, so it agrees with the size above it, and one out of range is refused in the same millimetres.
+    private put_height(&self, id: int, node: &Node, height: real) -> Result[unit, string]
         val stretch = node.transform.scale.z
-        val wanted = height.map(h -> h / stretch).unwrap_or(own)
+        val wanted = height / stretch
+        val making = node.sketch match
+            Some((_, Extrude(_, top))) -> Making.Extrude(wanted, top)
+            Some((_, Loft(_, top))) -> Making.Loft(wanted, top)
+            _ -> return Err("Only an extrusion or a loft has a height")
 
         if stretch != 1.0 && !(wanted >= MIN_HEIGHT && wanted <= MAX_HEIGHT)
             return Err(s"The height must be from ${format_number(MIN_HEIGHT * stretch)} to ${format_number(MAX_HEIGHT * stretch)} mm")
 
-        self.doc.set_making(id, Making.Extrude(wanted, top.unwrap_or(now)))
-    end put_extrude
+        self.doc.set_making(id, making)
+    end put_height
+
+    // An extrusion's top as its field gives it, as a part of its bottom.
+    private put_top(&self, id: int, node: &Node, top: real) -> Result[unit, string] =
+        node.sketch match
+            Some((_, Extrude(height, _))) -> self.doc.set_making(id, Making.Extrude(height, top))
+            _ -> Err("Only an extrusion has a top size")
 
     // The command behind a number typed into a field.
     private put(&self, q: Quantity, axis: int, value: real) -> Result[unit, string]
@@ -2417,8 +2454,8 @@ struct Workspace
             Clearance -> self.doc.set_clearance(id, value)
             EdgeRadius -> self.doc.set_edge_radius(id, value)
             Wall -> self.doc.set_wall(id, value)
-            SketchHeight -> self.put_extrude(id, node, Some(value), None)
-            SketchTop -> self.put_extrude(id, node, None, Some(value / 100.0))
+            SketchHeight -> self.put_height(id, node, value)
+            SketchTop -> self.put_top(id, node, value / 100.0)
             SketchAngle -> self.doc.set_making(id, Making.Revolve(value))
             Rotation ->
                 if !value.is_finite()
@@ -2474,6 +2511,8 @@ struct Workspace
         Ok(())
     end put_drawn
 end Workspace
+
+private is_outline(q: Quantity) -> bool = q == Quantity.Outline || q == Quantity.TopOutline
 
 private is_drawn(q: Quantity) -> bool =
     q == Quantity.CornerX || q == Quantity.CornerY || q == Quantity.EdgeLength || q == Quantity.ArcRadius ||
@@ -2990,7 +3029,8 @@ end box_strokes
 
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
-              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), None, "", signal(""), buf(), None, false, signal(NO_MENU), false,
+              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), WrittenOutline(None, ""), WrittenOutline(None, ""),
+              signal(""), buf(), None, false, signal(NO_MENU), false,
               () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),
               signal(false),
