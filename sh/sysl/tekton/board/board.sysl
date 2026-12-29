@@ -125,6 +125,14 @@ tool_key(t: Tool) -> string =
         Rectangle -> "rectangle"
         Circle -> "circle"
 
+// Which of a loft's two outlines is drawn.
+enum End
+    Bottom
+    Top
+
+// What a driver calls it.
+end_key(e: End) -> string = if e == End.Top then "top" else "bottom"
+
 // What the board says of something that did not do what was asked.
 const DRAG_RECTANGLE: string = "Hold the button down and drag from one corner to the opposite one"
 const DRAG_CIRCLE: string = "Hold the button down and drag from the middle outwards"
@@ -135,7 +143,8 @@ const KEEP_OR_CANCEL: string = "Press Cancel to leave without keeping the change
 // ---- what a picture is drawn in
 
 // The colours of the board, each 0xRRGGBB: the sheet, its grid and the stronger lines of it, what lies beyond the axis,
-// the two axes, an outline's edges and its inside, what is under the pointer, and what is selected.
+// the two axes, an outline's edges and its inside, the outline at the other end, what is under the pointer, and what is
+// selected.
 struct Inks derives Eq
     sheet: u32
     fine: u32
@@ -145,6 +154,7 @@ struct Inks derives Eq
     axis_y: u32
     edge: u32
     inside: u32
+    behind: u32
     near: u32
     chosen: u32
 end Inks
@@ -180,6 +190,11 @@ struct Board
     id: Option[int]
     private original: Option[&Profile]
     draft: &Draft
+
+    // Which end of a loft the outline is, where it is of one, and the outline at the other end. That one is only looked
+    // at: it is seen faintly, points line up with its corners, and no press takes hold of it.
+    end_: Option[End]
+    private behind: Option[&Profile]
 
     // What a press does. Change it with `choose`.
     tool: Tool
@@ -384,10 +399,10 @@ struct Board
             self.frame()
     end fit
 
-    // The whole outline in the middle, and with it the axis it is turned about. An empty sheet has its origin in the
-    // middle, or its axis near the left.
+    // The whole outline in the middle, and with it the axis it is turned about or the outline at the other end. An empty
+    // sheet has its origin in the middle, or its axis near the left.
     frame(&self)
-        if self.is_empty
+        if self.is_empty && self.behind.is_none()
             val middle = Vec2(if self.draft.axis then BLANK_SPAN * 0.5 - BLANK_LEFT else 0.0, 0.0)
 
             self.paper = Paper(middle, (self.width / BLANK_SPAN).max(LEAST_SCALE).min(MOST_SCALE))
@@ -396,8 +411,11 @@ struct Board
         var low = Vec2(0.0, 0.0)
         var high = low
         var first = !self.draft.axis
+        val shown = self.all_loops()
 
-        for path in self.all_loops().view()
+        if self.behind is Some(p) then shown.extend(p.loops.view())
+
+        for path in shown.view()
             var from = path.start
 
             if path.edges.len() == 0
@@ -712,7 +730,7 @@ struct Board
 
     // ---- the picture
 
-    // Everything on the sheet, the first at the back: the grid, the outline, and the marks of what is selected and what
+    // Everything on the sheet, the first at the back: the grid, the outline at the other end, the outline drawn, and the marks of what is selected and what
     // is under the pointer. The sheet's own colour is left to whoever paints this.
     picture(&self, inks: Inks) -> Buf[Path]
         self.look()
@@ -742,6 +760,7 @@ struct Board
 
         out.push(filled(inside, inks.inside))
         self.add_axes(out, inks)
+        self.add_behind(out, inks)
 
         // The mark of a loop that is selected hides its own line.
         if self.draft.selection is Whole(l) && !self.is_open(l) then shapes[l] = buf()
@@ -759,6 +778,16 @@ struct Board
         self.add_aim(out, inks)
         out
     end picture
+
+    // The outline at the other end: a thin line, without points.
+    private add_behind(&self, out: Buf[Path], inks: Inks)
+        if self.behind is Some(p)
+            val shapes: Buf[Buf[Vec2]] = buf()
+
+            for l in p.loops.view() do shapes.push(clipped(self.traced(l), self.width, self.height))
+
+            add_outlines(out, shapes, 1.0, inks.behind)
+    end add_behind
 
     // The edge the pen would add, where it is not pressed.
     private add_next(&self, out: Buf[Path], inks: Inks)
@@ -1049,11 +1078,21 @@ end Board
 new_board(id: int, profile: &Profile, axis: bool) -> &Board =
     board_with(Some(id), Some(profile), draft_of(profile, axis), Tool.Select)
 
+// A board with one end of a loft on it, or what is to be one, and the outline at its other end faintly behind.
+new_end_board(id: int, profile: &Profile, end_: End, other: &Profile) -> &Board
+    val b = new_board(id, profile, false)
+
+    b.end_ = Some(end_)
+    b.behind = Some(other)
+    b.draft.line_up_with(other)
+    b
+end new_end_board
+
 // An empty board to draw a new outline on, the pen taken up.
 blank_board() -> &Board = board_with(None, None, empty_draft(), Tool.Pen)
 
 private board_with(id: Option[int], original: Option[&Profile], draft: &Draft, tool: Tool) -> &Board =
-    Board(id, original, draft, tool, "", Paper(Vec2(0.0, 0.0), 1.0), 0.0, 0.0, false, Part.Nothing, None, None, None, None,
+    Board(id, original, draft, None, None, tool, "", Paper(Vec2(0.0, 0.0), 1.0), 0.0, 0.0, false, Part.Nothing, None, None, None, None,
           None, false, None, None, false, Err(""), false, buf(), false)
 
 // A loop by its number, the open one being after all the others.

@@ -225,6 +225,9 @@ struct Draft
 
     // Whether the outline is kept right of x = 0. Change it with `set_axis`.
     axis: bool
+
+    // The corners of an outline that is only looked at, which a point lines up with as with the drawing's own.
+    private beside: Buf[Vec2]
     private undos: Buf[State]
     private redos: Buf[State]
     private drag: Option[Drag]
@@ -365,6 +368,15 @@ struct Draft
         best
     end around
 
+    // From now on points line up with this outline's corners too. It is no part of the drawing.
+    line_up_with(&self, other: &Profile)
+        self.beside.clear()
+
+        for path in other.loops.view()
+            for i in 0..<path.edges.len()
+                self.beside.push(if i == 0 then path.start else path.edges[i - 1].end_point())
+    end line_up_with
+
     // Where a wanted point goes, one coordinate at a time: onto the x or the y of the nearest corner within `reach`, or
     // else to the nearest whole `step`, a step of 0 being none. `moving` is what is being moved, whose own corners are
     // not lined up with. With `straight_from`, the point is straight across or straight up from there, whichever is
@@ -373,52 +385,36 @@ struct Draft
     snap(&self, wanted: Vec2, step: real, reach: real, moving: Part = Part.Nothing,
          straight_from: Option[Vec2] = None, off: bool = false) -> Snapped
         val want = Vec2(if wanted.x == wanted.x then wanted.x else 0.0, if wanted.y == wanted.y then wanted.y else 0.0)
+        var near = Lining(want, reach, reach, None, None)
         var x = want.x
         var y = want.y
-        var same_x: Option[Vec2] = None
-        var same_y: Option[Vec2] = None
 
         if !off
-            x = to_step(x, step)
-            y = to_step(y, step)
-
-            var least_x = reach
-            var least_y = reach
-
             for l in 0..<self.now.count()
                 val path = self.now.path(l).unwrap()
 
                 for i in 0..<path.corners()
                     if moving == Part.Corner(l, i) || moving == Part.Whole(l) then continue
 
-                    val c = path.corner(i)
-                    val across = (c.x - want.x).abs()
-                    val up = (c.y - want.y).abs()
+                    near.offer(path.corner(i))
 
-                    if across <= reach && (across < least_x || nearer(c, same_x, want, across == least_x))
-                        same_x = Some(c)
-                        least_x = across
-                        x = c.x
+            for c in self.beside.view() do near.offer(c)
 
-                    if up <= reach && (up < least_y || nearer(c, same_y, want, up == least_y))
-                        same_y = Some(c)
-                        least_y = up
-                        y = c.y
-                end for
-            end for
+            x = near.same_x.map(c -> c.x).unwrap_or(to_step(x, step))
+            y = near.same_y.map(c -> c.y).unwrap_or(to_step(y, step))
         end if
 
         if straight_from is Some(from)
             if (want.x - from.x).abs() >= (want.y - from.y).abs()
                 y = from.y
-                same_y = None
+                near.same_y = None
             else
                 x = from.x
-                same_x = None
+                near.same_x = None
 
         val at = held(if sound(Vec2(x, y)) then Vec2(x, y) else want, self.axis)
 
-        Snapped(at, lined(same_x, c -> c.x == at.x), lined(same_y, c -> c.y == at.y))
+        Snapped(at, lined(near.same_x, c -> c.x == at.x), lined(near.same_y, c -> c.y == at.y))
     end snap
 
     // ---- measures
@@ -1017,11 +1013,11 @@ end Draft
 empty_draft(axis: bool = false) -> &Draft
     val none: Buf[Loop] = buf()
 
-    Draft(Drawing(none.freeze(), None, None), Part.Nothing, axis, buf(), buf(), None)
+    Draft(Drawing(none.freeze(), None, None), Part.Nothing, axis, buf(), buf(), buf(), None)
 
 // The outline to edit, unchanged: its draft's `profile()` is equal to it, bit for bit.
 draft_of(profile: &Profile, axis: bool = false) -> &Draft =
-    Draft(Drawing(profile.loops, None, None), Part.Nothing, axis, buf(), buf(), None)
+    Draft(Drawing(profile.loops, None, None), Part.Nothing, axis, buf(), buf(), buf(), None)
 
 private push_grip(out: Buf[Part], path: Path, l: usize, e: usize, second: bool)
     path.edges[e] match
@@ -1076,11 +1072,34 @@ private to_step(x: real, step: real) -> real
     (x / step).round() * step
 end to_step
 
+// The corners a wanted point is in line with, the nearest of those offered so far, and how far off each is. One is taken
+// no further off than the distances this begins with.
+private struct Lining
+    want: Vec2
+    least_x: real
+    least_y: real
+    same_x: Option[Vec2]
+    same_y: Option[Vec2]
+
+    offer(*self, c: Vec2)
+        val across = (c.x - self.want.x).abs()
+        val up = (c.y - self.want.y).abs()
+
+        if across < self.least_x || across == self.least_x && nearer(c, self.same_x, self.want)
+            self.same_x = Some(c)
+            self.least_x = across
+
+        if up < self.least_y || up == self.least_y && nearer(c, self.same_y, self.want)
+            self.same_y = Some(c)
+            self.least_y = up
+    end offer
+end Lining
+
 // Whether a corner as far off along one coordinate as the one lined up with is nearer to the point as a whole.
-private nearer(c: Vec2, best: Option[Vec2], want: Vec2, tied: bool) -> bool =
-    tied && (best match
+private nearer(c: Vec2, best: Option[Vec2], want: Vec2) -> bool =
+    best match
         Some(b) -> (c - want).length() < (b - want).length()
-        None -> true)
+        None -> true
 
 private lined(corner: Option[Vec2], still: Vec2 -> bool) -> Option[Vec2] =
     corner match
