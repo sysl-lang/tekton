@@ -146,6 +146,16 @@ circular only; and every loop ends with `Z`. It is written one way only, as abso
 numbers that read back the same, so an outline comes back bit for bit. A bad text is refused with the position and the
 problem. An outline reaches at most 10 000 mm from the origin and has at most 10 000 edges.
 
+**A loft runs from one outline at the bottom to another at the top** (`sh.sysl.tekton.loft`), and this is the rule of the
+solid: both ends are exactly the outlines, and each edge of one is joined by a flat triangle to the corner of the other
+that faces the way the edge does. So a square to a circle has four flat sides and a quarter of a cone at each corner, two
+outlines with no dents make their hull, and an outline to itself at another size is the tapered extrusion. Where an
+outline has a dent, what is near counts too, once both are laid middle on middle at one size. Openings go to openings,
+each to the one nearest in the same way. How an outline was drawn does not matter, and a small change of it is a small
+change of the solid, except where two ways of joining are equally good. A loft is refused, in a sentence, where the ends
+have different numbers of shapes or openings, where it is not clear which goes to which, where an outline crosses or
+touches itself, and where the sides would cross at any height, which is worked out exactly and not at some heights.
+
 **The rules of drawing and editing an outline with a mouse are in `sh.sysl.tekton.draft`**, which knows of no window. What
 the pointer does with them and what the drawing board shows are in `sh.sysl.tekton.board`, which knows of none either:
 it turns points of the screen into millimetres, picks what a press takes hold of, and answers the picture as plain

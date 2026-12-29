@@ -1,20 +1,656 @@
 module sh.sysl.tekton.loft
 @tests
 
-import sh.sysl.manifold.Manifold
-import sh.sysl.tekton.profile.{Profile, circle, read_profile, rectangle}
+import sh.sysl.manifold.{CrossSection, FillRule, Manifold, Status, Vec2 as Point, Vec3 as Spot, cross_section, hull_points}
+import sh.sysl.tekton.profile.{MAX_REACH, Profile, circle, polyline, read_profile, rectangle, regular_polygon}
 import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.time.now
+
+private near(a: real, b: real, within: real = 1.0e-6) -> bool = (a - b).abs() <= within
+
+private at(x: real, y: real) -> Vec2 = Vec2(x, y)
 
 private plate(x0: real, y0: real, x1: real, y1: real) -> &Profile =
-    rectangle(Vec2((x0 + x1) / 2.0, (y0 + y1) / 2.0), x1 - x0, y1 - y0).unwrap()
+    rectangle(at((x0 + x1) / 2.0, (y0 + y1) / 2.0), x1 - x0, y1 - y0).unwrap()
+
+private round(x: real, y: real, radius: real) -> &Profile = circle(at(x, y), radius).unwrap()
+
+private line_of(points: []const Vec2) -> &Profile = polyline(points).unwrap()
+
+// The loops of several outlines as one.
+private together(parts: []const &Profile) -> &Profile
+    var text = ""
+
+    for part in parts do text = text + part.text() + " "
+
+    read_profile(text).unwrap()
+end together
+
+private turned(angle: real, radius: real) -> Vec2 = Vec2(radius * angle.cos(), radius * angle.sin())
+
+private star(points: int, outer: real, inner: real, turn: real = 0.0) -> &Profile
+    val out: Buf[Vec2] = buf()
+
+    for i in 0..<2 * points
+        out.push(turned(turn + real.pi() * real(i) / real(points), if i % 2 == 0 then outer else inner))
+
+    line_of(out.view())
+end star
+
+// A polygon of any number of sides about a point of the x axis.
+private many_sided(sides: int, x: real, radius: real) -> &Profile
+    val out: Buf[Vec2] = buf()
+
+    for i in 0..<sides do out.push(at(x, 0.0) + turned(2.0 * real.pi() * real(i) / real(sides), radius))
+
+    line_of(out.view())
+end many_sided
+
+// A loop of `points` points that swings in and out `waves` times.
+private wavy(points: int, waves: int, size: real) -> &Profile
+    val out: Buf[Vec2] = buf()
+
+    for i in 0..<points
+        val angle = 2.0 * real.pi() * real(i) / real(points)
+
+        out.push(turned(angle, size * (1.0 + 0.2 * (real(waves) * angle).cos())))
+
+    line_of(out.view())
+end wavy
+
+private bracket() -> &Profile =
+    line_of([at(-15.0, -15.0), at(15.0, -15.0), at(15.0, -3.0), at(-3.0, -3.0), at(-3.0, 15.0), at(-15.0, 15.0)])
+
+// A C open to the right, and one open to the left.
+private c_shape(side: real) -> &Profile =
+    line_of([at(-15.0 * side, -15.0), at(15.0 * side, -15.0), at(15.0 * side, -7.0), at(-7.0 * side, -7.0),
+             at(-7.0 * side, 7.0), at(15.0 * side, 7.0), at(15.0 * side, 15.0), at(-15.0 * side, 15.0)])
 
 private joined(bottom: &Profile, top: &Profile, height: real, segments: int = 64) -> &Manifold =
     lofted(bottom, top, height, segments) match
-        Ok(m) -> m
+        Ok(m) ->
+            assert_eq(m.status(), Status.NoError, "a sound solid")
+            m
         Err(why) -> panic(why)
+
+private refusal(bottom: &Profile, top: &Profile, height: real = 10.0, segments: int = 64) -> string =
+    lofted(bottom, top, height, segments) match
+        Ok(m) -> s"a solid of ${m.volume()}"
+        Err(why) -> why
+
+// How much is in one of two solids and not in both.
+private apart(a: &Manifold, b: &Manifold) -> real = a.difference(b).volume() + b.difference(a).volume()
+
+private section(profile: &Profile, segments: int = 64) -> &CrossSection
+    val loops: Buf[Buf[Point]] = buf()
+
+    for points in profile.polygons(segments).view()
+        val corners: Buf[Point] = buf()
+
+        for p in points.view() do corners.push(Point(p.x, p.y))
+
+        loops.push(corners)
+
+    val views: Buf[[]const Point] = buf()
+
+    for corners in loops.view() do views.push(corners.view())
+
+    cross_section(views.view(), FillRule.EvenOdd)
+end section
+
+// The hull of two outlines at their heights, which the kernel makes by itself.
+private hull_of(bottom: &Profile, top: &Profile, height: real, segments: int = 64) -> &Manifold
+    val spots: Buf[Spot] = buf()
+
+    for points in bottom.polygons(segments).view()
+        for p in points.view() do spots.push(Spot(p.x, p.y, 0.0))
+
+    for points in top.polygons(segments).view()
+        for p in points.view() do spots.push(Spot(p.x, p.y, height))
+
+    hull_points(spots.view())
+end hull_of
+
+// A pair of outlines with dents, corners, curves, openings and several pieces, by number.
+private const PAIRS: int = 14
+
+private pair(i: int) -> (&Profile, &Profile) =
+    i match
+        0 -> (plate(-15.0, -15.0, 15.0, 15.0), round(0.0, 0.0, 8.0))
+        1 -> (regular_polygon(at(0.0, 0.0), 16.0, 3).unwrap(), regular_polygon(at(2.0, 1.0), 9.0, 6).unwrap())
+        2 -> (star(5, 16.0, 7.0), round(0.0, 0.0, 9.0))
+        3 -> (bracket(), plate(-10.0, -8.0, 10.0, 8.0))
+        4 -> (c_shape(1.0), round(3.0, 2.0, 10.0))
+        5 -> (star(10, 16.0, 12.0), star(10, 10.0, 7.0, 0.1))
+        6 -> (wavy(150, 3, 15.0), wavy(170, 4, 12.0))
+        7 -> (star(5, 16.0, 8.0), star(6, 16.0, 8.0))
+        8 -> (bracket(), c_shape(1.0))
+        9 -> (together([plate(-15.0, -15.0, 15.0, 15.0), round(0.0, 0.0, 9.0)]), together([round(0.0, 0.0, 7.0), round(0.0, 0.0, 10.0)]))
+        10 ->
+            (together([plate(-20.0, -10.0, 20.0, 10.0), round(-10.0, 0.0, 5.0), plate(5.0, -5.0, 15.0, 5.0)]),
+             together([round(12.0, 1.0, 4.0), plate(-18.0, -9.0, 22.0, 11.0), star(5, 5.0, 3.0, 0.3)]))
+        11 -> (together([plate(0.0, 0.0, 10.0, 10.0), round(30.0, 5.0, 6.0)]), together([round(34.0, 5.0, 3.0), round(5.0, 5.0, 4.0)]))
+        12 ->
+            (together([round(0.0, 0.0, 20.0), round(0.0, 0.0, 14.0), plate(-5.0, -5.0, 5.0, 5.0)]),
+             together([round(1.0, 0.0, 4.0), plate(-18.0, -18.0, 18.0, 18.0), round(0.0, 0.0, 12.0)]))
+        _ -> (c_shape(1.0), c_shape(0.8))
+end pair
 
 @test
 a_rectangle_to_itself_is_a_box()
     val m = joined(plate(-10.0, -5.0, 10.0, 5.0), plate(-10.0, -5.0, 10.0, 5.0), 5.0)
+    val box = m.bounding_box()
 
-    assert((m.volume() - 1000.0).abs() < 1.0e-9, s"${m.volume()}")
+    assert(near(m.volume(), 1000.0), s"${m.volume()}")
+    assert(near(box.min().z, 0.0) && near(box.max().z, 5.0), "from the ground to its height")
+    assert(near(box.min().x, -10.0) && near(box.max().y, 5.0), "where the outline is")
+
+@test
+a_smaller_top_gives_the_part_of_a_pyramid_or_a_cone()
+    val h = 30.0
+    val square = joined(plate(-10.0, -10.0, 10.0, 10.0), plate(-5.0, -5.0, 5.0, 5.0), h)
+
+    // A circle is a polygon of 64 sides.
+    val low = 0.5 * 64.0 * 100.0 * (2.0 * real.pi() / 64.0).sin()
+    val cone = joined(round(3.0, 4.0, 10.0), round(-7.0, 1.0, 5.0), h)
+
+    assert(near(square.volume(), 7000.0), s"${square.volume()}")
+
+    // A third of the height times both ends and the mean between them, wherever the top is.
+    assert(near(cone.volume(), h / 3.0 * low * (1.0 + 0.25 + 0.5)), s"${cone.volume()}")
+
+@test
+the_same_outline_at_another_size_is_the_tapered_extrusion()
+    val outlines = [bracket(), c_shape(1.0), star(7, 15.0, 6.0), round(0.0, 0.0, 12.0), wavy(120, 5, 10.0),
+                    together([plate(-15.0, -15.0, 15.0, 15.0), round(-6.0, 0.0, 4.0), round(6.0, 2.0, 5.0)])]
+
+    for outline in outlines
+        for size in [0.5, 1.0, 1.7]
+            val scaled: Buf[&Profile] = buf()
+
+            for points in outline.polygons().view()
+                val out: Buf[Vec2] = buf()
+
+                for p in points.view() do out.push(p * size)
+
+                scaled.push(line_of(out.view()))
+
+            val ours = joined(outline, together(scaled.view()), 20.0)
+
+            // The kernel rounds an outline's points, so it is not as near as two lofts are.
+            val kernels = section(outline).extrude(20.0, scale_x = size, scale_y = size)
+
+            assert(near(ours.volume(), kernels.volume(), 1.0e-4), s"${ours.volume()} and ${kernels.volume()}")
+            assert(apart(ours, kernels) < 1.0e-4, s"${apart(ours, kernels)} apart at ${size}")
+        end for
+end the_same_outline_at_another_size_is_the_tapered_extrusion
+
+@test
+two_outlines_with_no_dents_make_their_hull()
+    val pairs = [(plate(-15.0, -15.0, 15.0, 15.0), round(0.0, 0.0, 8.0)), (round(0.0, 0.0, 5.0), plate(10.0, 2.0, 60.0, 5.0)),
+                 (regular_polygon(at(0.0, 0.0), 16.0, 3).unwrap(), regular_polygon(at(0.0, 0.0), 9.0, 6).unwrap()),
+                 (plate(-10.0, -10.0, 10.0, 10.0), line_of([at(14.0, 0.0), at(0.0, 14.0), at(-14.0, 0.0), at(0.0, -14.0)])),
+                 (plate(-40.0, -1.0, 40.0, 1.0), plate(-1.0, -40.0, 1.0, 40.0))]
+
+    for (bottom, top) in pairs
+        val ours = joined(bottom, top, 25.0)
+        val hull = hull_of(bottom, top, 25.0)
+
+        assert(near(ours.volume(), hull.volume(), 1.0e-6), s"${ours.volume()} and ${hull.volume()}")
+        assert(apart(ours, hull) < 1.0e-5, s"${apart(ours, hull)} apart")
+end two_outlines_with_no_dents_make_their_hull
+
+@test
+a_square_to_a_circle_is_four_flat_triangles_and_four_fans()
+    val low = ring(plate(-15.0, -15.0, 15.0, 15.0).polygons()[0])
+    val high = ring(round(0.0, 0.0, 8.0).polygons()[0])
+    val seam = matched(low, high).unwrap()
+    var i = seam.low
+    var j = seam.high
+    var flat = 0
+    var fan = 0
+
+    for rising in seam.steps.view()
+        if rising
+            val middle = (low[i] + low[(i + 1) % 4]) * 0.5
+
+            assert((high[j] - middle * (8.0 / 15.0)).length() < 1.0e-9, "a side of the square ends at the point in front of it")
+            flat += 1
+            i = (i + 1) % 4
+        else
+            j = (j + 1) % high.len()
+            fan += 1
+            assert(low[i].dot(high[j]) > 0.0, "a corner fans to its own side of the circle")
+        end if
+    end for
+
+    assert_eq((flat, fan), (4, 64))
+end a_square_to_a_circle_is_four_flat_triangles_and_four_fans
+
+// Every corner of a section goes in a straight line from one end to the other, so each edge of it, and with that its
+// area, is a polynomial of the second degree in the height, and Simpson's rule on the ends and the middle is exact. The
+// areas are the outlines' own and the kernel's of a cut.
+@test
+the_volume_is_what_the_ends_and_the_middle_say()
+    for i in 0..<PAIRS
+        val (bottom, top) = pair(i)
+        val m = joined(bottom, top, 30.0)
+        val expected = 5.0 * (section(bottom).area() + 4.0 * m.slice(15.0).area() + section(top).area())
+
+        assert(near(m.volume(), expected, 1.0e-5), s"pair ${i}: ${m.volume()} and ${expected}")
+end the_volume_is_what_the_ends_and_the_middle_say
+
+@test
+a_bracket_to_a_rectangle_has_the_volume_worked_out_by_hand()
+    // Half way up the bracket's corners are half way to the rectangle's: 25 by 23, less a notch of 9 by 9.
+    val m = joined(bracket(), plate(-10.0, -8.0, 10.0, 8.0), 30.0)
+
+    assert(near(m.slice(15.0).area(), 494.0), s"${m.slice(15.0).area()}")
+    assert(near(m.volume(), 5.0 * (576.0 + 4.0 * 494.0 + 320.0)), s"${m.volume()}")
+
+@test
+each_end_is_the_outline_itself()
+    for i in 0..<PAIRS
+        val (bottom, top) = pair(i)
+        val mesh = joined(bottom, top, 30.0).to_mesh()
+        val stride = mesh.num_prop()
+        val numbers = mesh.vert_properties()
+        val corners = mesh.tri_verts()
+
+        for (outline, z) in [(bottom, 0.0), (top, 30.0)]
+            var area = 0.0
+
+            for t in 0..<corners.len() / 3
+                val p = corner_of(numbers, stride, corners[3 * t])
+                val q = corner_of(numbers, stride, corners[3 * t + 1])
+                val r = corner_of(numbers, stride, corners[3 * t + 2])
+
+                if p.1 == z && q.1 == z && r.1 == z then area += 0.5 * (q.0 - p.0).cross(r.0 - p.0)
+            end for
+
+            assert(near(area.abs(), section(outline).area(), 1.0e-3), s"pair ${i} at ${z}: ${area}")
+            assert((area > 0.0) == (z > 0.0), "facing out")
+
+            for points in outline.polygons().view()
+                for p in points.view()
+                    var found = false
+
+                    for v in 0..<numbers.len() / stride
+                        val c = corner_of(numbers, stride, u32(v))
+
+                        if c.1 == z && (c.0 - p).length() < 1.0e-4 then found = true
+
+                    assert(found, s"pair ${i} at ${z}: ${p.x}, ${p.y} is a corner")
+                end for
+        end for
+    end for
+end each_end_is_the_outline_itself
+
+private corner_of(numbers: Buf[f32], stride: usize, v: u32) -> (Vec2, real)
+    val k = usize(v) * stride
+
+    (Vec2(real(numbers[k]), real(numbers[k + 1])), real(numbers[k + 2]))
+
+@test
+a_star_to_a_circle_is_the_same_from_each_of_its_points()
+    val m = joined(star(5, 16.0, 7.0), round(0.0, 0.0, 9.0), 30.0, 60)
+
+    assert(apart(m, m.rotate(0.0, 0.0, 72.0)) < 1.0e-5, s"${apart(m, m.rotate(0.0, 0.0, 72.0))}")
+    assert(apart(m, m.mirror(0.0, 1.0, 0.0)) < 1.0e-5, "and seen in a mirror")
+
+@test
+openings_go_to_openings()
+    val m = joined(pair(9).0, pair(9).1, 30.0)
+    val outer = joined(plate(-15.0, -15.0, 15.0, 15.0), round(0.0, 0.0, 10.0), 30.0)
+    val bore = joined(round(0.0, 0.0, 9.0), round(0.0, 0.0, 7.0), 30.0)
+
+    assert_eq(m.genus(), 1, "one way through")
+    assert(apart(m, outer.difference(bore)) < 1.0e-5, "a cone taken from the solid of the outer loops")
+
+    // Written in another order at the top, each goes to the one near it.
+    val two = joined(pair(10).0, pair(10).1, 30.0)
+
+    assert_eq(two.genus(), 2, "two ways through")
+
+    val left = joined(round(-10.0, 0.0, 5.0), star(5, 5.0, 3.0, 0.3), 30.0)
+    val right = joined(plate(5.0, -5.0, 15.0, 5.0), round(12.0, 1.0, 4.0), 30.0)
+
+    assert(near(two.intersection(left).volume(), 0.0) && near(two.intersection(right).volume(), 0.0), "each its own way")
+end openings_go_to_openings
+
+@test
+pieces_and_what_stands_in_an_opening_find_their_own()
+    assert_eq(joined(pair(11).0, pair(11).1, 30.0).decompose().len(), 2, "two pieces")
+
+    val ringed = joined(pair(12).0, pair(12).1, 30.0)
+    val pin = joined(plate(-5.0, -5.0, 5.0, 5.0), round(1.0, 0.0, 4.0), 30.0)
+
+    assert_eq(ringed.decompose().len(), 2, "a tube and a pin in it")
+    assert(near(ringed.intersection(pin).volume(), pin.volume()), "the pin is solid")
+
+    // Far off and at a tenth of the size, where the top's loops are all nearest to one of the bottom's.
+    val holes = together([plate(-40.0, -10.0, 40.0, 10.0), round(-30.0, 0.0, 5.0), round(0.0, 0.0, 5.0), round(30.0, 0.0, 5.0)])
+    val small = together([plate(96.0, -1.0, 104.0, 1.0), round(103.0, 0.0, 0.5), round(97.0, 0.0, 0.5), round(100.0, 0.0, 0.5)])
+
+    assert_eq(joined(holes, small, 50.0).genus(), 3, "each hole to its own")
+end pieces_and_what_stands_in_an_opening_find_their_own
+
+// The outline's loops, flattened, in another order, each the other way round and from another corner.
+private redrawn(outline: &Profile, shift: usize) -> &Profile
+    val out: Buf[&Profile] = buf()
+    val loops = outline.polygons()
+
+    for k in 0..<loops.len()
+        val points = loops[loops.len() - 1 - k]
+        val n = points.len()
+        val back: Buf[Vec2] = buf()
+
+        for i in 0..<n do back.push(points[(2 * n + shift - i) % n])
+
+        out.push(line_of(back.view()))
+    end for
+
+    together(out.view())
+end redrawn
+
+@test
+how_an_outline_was_drawn_does_not_matter()
+    for i in 0..<PAIRS
+        val (bottom, top) = pair(i)
+        val m = joined(bottom, top, 30.0)
+
+        for shift in 0..2
+            val other = joined(redrawn(bottom, usize(shift)), redrawn(top, usize(2 * shift)), 30.0)
+
+            assert(near(m.volume(), other.volume(), 1.0e-7), s"pair ${i}: ${m.volume()} and ${other.volume()}")
+            assert(apart(m, other) < 1.0e-5, s"pair ${i}: ${apart(m, other)} apart")
+    end for
+
+    // Turned by half a point, a star's points are as near on one side as on the other: still always the same way.
+    val half = star(5, 16.0, 8.0, real.pi() / 5.0)
+    val twist = joined(star(5, 16.0, 8.0), half, 60.0)
+
+    for shift in 1..4
+        assert(apart(twist, joined(redrawn(star(5, 16.0, 8.0), usize(shift)), redrawn(half, usize(2 * shift)), 60.0)) < 1.0e-5, "the same twist")
+end how_an_outline_was_drawn_does_not_matter
+
+// Numbers that look like chance and are the same each time.
+private struct Chance
+    state: u64
+
+    next(*self) -> real
+        self.state = self.state ^ (self.state << 13)
+        self.state = self.state ^ (self.state >> 7)
+        self.state = self.state ^ (self.state << 17)
+        real(self.state >> 11) / 9007199254740992.0
+end Chance
+
+private shaken(outline: &Profile, chance: *Chance, by: real) -> &Profile
+    val out: Buf[&Profile] = buf()
+
+    for points in outline.polygons().view()
+        val moved: Buf[Vec2] = buf()
+
+        for p in points.view() do moved.push(p + Vec2(chance.next() - 0.5, chance.next() - 0.5) * by)
+
+        out.push(line_of(moved.view()))
+
+    together(out.view())
+end shaken
+
+@test
+a_small_change_of_an_outline_is_a_small_change_of_the_solid()
+    var chance = Chance(88172645463325252)
+
+    for i in 0..<PAIRS
+        val (bottom, top) = pair(i)
+        val m = joined(bottom, top, 30.0)
+
+        for by in [1.0e-7, 1.0e-5, 1.0e-3]
+            val other = joined(shaken(bottom, &chance, by), shaken(top, &chance, by), 30.0)
+
+            // At most as if every wall had moved a hundred times as far as a corner may have.
+            assert(apart(m, other) < 100.0 * by * m.surface_area(), s"pair ${i} by ${by}: ${apart(m, other)}")
+    end for
+
+    // The square's sides with the least of dents, where nearness begins to count.
+    val square = plate(-10.0, -10.0, 10.0, 10.0)
+    val straight = joined(square, round(3.0, 0.0, 6.0), 30.0)
+
+    for dent in [1.0e-7, 1.0e-4, 1.0e-2]
+        val dented = line_of([at(-10.0, -10.0), at(0.0, -10.0 + dent), at(10.0, -10.0), at(10.0, 10.0), at(0.0, 10.0 - dent), at(-10.0, 10.0)])
+
+        assert(apart(straight, joined(dented, round(3.0, 0.0, 6.0), 30.0)) < 600.0 * dent + 1.0e-5, s"a dent of ${dent}")
+end a_small_change_of_an_outline_is_a_small_change_of_the_solid
+
+@test
+what_cannot_be_joined_is_said()
+    val square = plate(-10.0, -10.0, 10.0, 10.0)
+    val holed = together([square, round(0.0, 0.0, 3.0)])
+    val crossing = "These two outlines cannot be joined without the sides crossing"
+    val itself = "outline crosses or touches itself, so it cannot be joined to another"
+
+    for height in [0.0, -5.0, 0.09, 10001.0, real.nan(), real.infinity()]
+        assert_eq(refusal(square, square, height), "The height must be from 0.1 to 10000 mm")
+
+    assert_eq(refusal(c_shape(1.0), c_shape(-1.0)), crossing, "a C to its mirror image")
+    assert_eq(refusal(together([plate(-20.0, -10.0, 20.0, 10.0), round(-14.0, 0.0, 3.0), round(-6.0, 0.0, 3.0)]),
+                      together([plate(-20.0, -10.0, 20.0, 10.0), round(14.0, 6.0, 3.0), round(14.0, -6.0, 3.0)])),
+              "It is not clear which opening of the bottom goes to which of the top: move one of them a little")
+    assert_eq(refusal(together([bracket(), round(-9.0, 10.0, 3.0)]), together([bracket(), round(10.0, -9.0, 3.0)])), crossing,
+              "an opening that would sweep through the notch")
+    assert_eq(refusal(holed, square), "The bottom outline has 1 opening and the top has no openings: both need the same number")
+    assert_eq(refusal(square, together([square, round(20.0, 0.0, 3.0), round(30.0, 0.0, 3.0)])),
+              "The bottom outline has 1 separate shape and the top has 3 separate shapes: both need the same number")
+    assert_eq(refusal(together([holed, plate(20.0, 0.0, 30.0, 10.0), round(4.0, 5.0, 1.0)]),
+                      together([holed, plate(20.0, 0.0, 30.0, 10.0), round(25.0, 5.0, 1.0)])),
+              "The openings of the two outlines are not in the same shapes, so they cannot be paired")
+    assert_eq(refusal(together([round(-10.0, 0.0, 4.0), round(10.0, 0.0, 4.0)]), together([round(0.0, -10.0, 4.0), round(0.0, 10.0, 4.0)])),
+              "It is not clear which shape of the bottom goes to which of the top: move one of them a little")
+
+    assert_eq(refusal(together([square, plate(0.0, 0.0, 20.0, 20.0)]), holed), s"The bottom ${itself}", "two loops that cross")
+    assert_eq(refusal(square, line_of([at(0.0, 0.0), at(10.0, 10.0), at(10.0, 0.0), at(0.0, 12.0)])), s"The top ${itself}", "one that does")
+    assert_eq(refusal(together([square, plate(10.0, -5.0, 20.0, 5.0)]), square), s"The bottom ${itself}", "two side by side")
+    assert_eq(refusal(together([square, line_of([at(10.0, 10.0), at(20.0, 10.0), at(20.0, 20.0)])]), square), s"The bottom ${itself}",
+              "two at one corner")
+end what_cannot_be_joined_is_said
+
+@test
+what_would_take_too_long_is_refused()
+    assert_eq(refusal(star(1501, 20.0, 19.0), round(0.0, 0.0, 9.0)),
+              "A loop with dents comes to 3002 points and at most 3000 can be joined: give its curves fewer sides")
+
+    val rounds: Buf[&Profile] = buf()
+    val squares: Buf[&Profile] = buf()
+
+    for i in 0..<501
+        if i < 11 then rounds.push(round(real(3 * i), 0.0, 1.0))
+
+        squares.push(plate(real(3 * i), 0.0, real(3 * i) + 1.0, 1.0))
+
+    assert_eq(refusal(together(rounds.view()), plate(0.0, 0.0, 1.0, 1.0), 10.0, 512),
+              "The bottom outline comes to 5632 points and at most 5000 can be joined: give its curves fewer sides")
+    assert_eq(refusal(plate(0.0, 0.0, 1.0, 1.0), together(squares.view())), "The top outline has 501 loops and at most 500 can be joined")
+end what_would_take_too_long_is_refused
+
+@test
+the_smallest_and_the_largest_are_joined()
+    val r = MAX_REACH
+    val square = plate(-r, -r, r, r)
+    val far = plate(r - 1.0, r - 1.0, r, r)
+
+    assert(near(joined(square, square, MIN_HEIGHT).volume(), 4.0 * r * r * MIN_HEIGHT, 1.0), "as wide and as low as may be")
+    assert(near(joined(round(0.0, 0.0, 0.01), round(0.0, 0.0, 0.005), MAX_HEIGHT).volume(),
+                MAX_HEIGHT / 3.0 * section(round(0.0, 0.0, 0.01)).area() * 1.75, 1.0e-6), "as thin as a hair")
+
+    for height in [MIN_HEIGHT, MAX_HEIGHT]
+        val expected = height / 3.0 * (4.0 * r * r + 2.0 * r + 1.0)
+
+        assert(near(joined(square, far, height).volume() / expected, 1.0, 1.0e-9), "to a millimetre in the corner")
+
+        val away = joined(together([plate(-r, -r, 0.0, 0.0), round(-5000.0, -5000.0, 100.0)]), together([star(9, 9.0, 5.0), round(0.0, 0.0, 2.0)]), height)
+
+        assert_eq(away.genus(), 1, "an opening far from the middle")
+    end for
+end the_smallest_and_the_largest_are_joined
+
+// The points of every section between two loops are on the lines of the sides, so whether it is clear of itself can be
+// seen at any one height. That is tried at many, for many pairs of loops joined in any order at all, against the answer
+// for every height at once.
+@test
+sides_that_meet_are_found_at_whatever_height()
+    var chance = Chance(362436069)
+    var clear = 0
+    var met = 0
+    var unseen = 0
+
+    for _ in 0..<1500
+        val (low, high) = (ragged(&chance), ragged(&chance))
+        val spans: Buf[Span] = buf()
+        val facets: Buf[Facet] = buf()
+        val offset = usize(int(chance.next() * real(high.len())))
+        var i: usize = 0
+        var j: usize = 0
+
+        while i < low.len() || j < high.len()
+            val a = i % low.len()
+            val b = (offset + j) % high.len()
+
+            // About as far round one loop as round the other, give or take.
+            val ahead = real(i) / real(low.len()) - real(j) / real(high.len()) + 0.6 * (chance.next() - 0.5)
+
+            spans.push(Span(a, b))
+
+            if j == high.len() || (i < low.len() && ahead <= 0.0)
+                facets.push(Facet(a, (a + 1) % low.len(), b, true))
+                i += 1
+            else
+                facets.push(Facet((b + 1) % high.len(), b, a, false))
+                j += 1
+        end while
+
+        val said = sides_meet(low, high, spans, facets)
+        var seen = false
+
+        for step in 1..<200
+            if !seen
+                val t = real(step) / 200.0
+                val cut: Buf[Vec2] = buf()
+
+                for s in spans.view() do cut.push(low[s.low] * (1.0 - t) + high[s.high] * t)
+
+                val loops: Buf[Buf[Vec2]] = buf()
+
+                loops.push(cut)
+                seen = meets_itself(loops)
+            end if
+        end for
+
+        assert(said || !seen, "a section that crosses itself and was not found")
+
+        if !said then clear += 1 elif seen then met += 1 else unseen += 1
+    end for
+
+    assert(clear > 100 && met > 100, s"${clear} clear and ${met} not: both kinds tried")
+    assert(unseen * 50 < met, s"${unseen} between the heights looked at")
+end sides_that_meet_are_found_at_whatever_height
+
+// A loop of 4 to 11 corners, clear of itself, at any distances from its middle.
+private ragged(chance: *Chance) -> Buf[Vec2]
+    val n = 4 + int(chance.next() * 8.0)
+    val out: Buf[Vec2] = buf()
+
+    for i in 0..<n do out.push(turned(2.0 * real.pi() * (real(i) + 0.8 * chance.next()) / real(n), 2.0 + 10.0 * chance.next()))
+
+    out
+end ragged
+
+// What is accepted, of outlines as ragged as these, is a sound solid of the volume its sections say.
+@test
+ragged_outlines_give_sound_solids_or_none()
+    var chance = Chance(521288629)
+    var made = 0
+
+    for _ in 0..<400
+        val bottom = line_of(ragged(&chance).view())
+        val top = line_of(ragged(&chance).view())
+
+        lofted(bottom, top, 12.0, 64) match
+            Ok(m) ->
+                val expected = 2.0 * (section(bottom).area() + 4.0 * m.slice(6.0).area() + section(top).area())
+
+                made += 1
+                assert_eq((m.status(), m.genus(), m.decompose().len()), (Status.NoError, 0, 1))
+                assert(near(m.volume(), expected, 1.0e-5), s"${m.volume()} and ${expected}")
+            Err(why) -> assert_eq(why, "These two outlines cannot be joined without the sides crossing")
+    end for
+
+    assert(made > 300, s"${made} of 400 joined")
+end ragged_outlines_give_sound_solids_or_none
+
+@test
+partners_are_those_whose_distances_add_up_to_the_least()
+    var chance = Chance(123456789)
+
+    for n in 1..6
+        for _ in 0..<40
+            val from: Buf[Vec2] = buf()
+            val to: Buf[Vec2] = buf()
+
+            for _ in 0..<n
+                from.push(at(chance.next(), chance.next()))
+                to.push(at(chance.next(), chance.next()))
+
+            val partners = paired(from, to).unwrap()
+            var sum = 0.0
+
+            for i in 0..<from.len() do sum += (from[i] - to[partners[i]]).dot(from[i] - to[partners[i]])
+
+            assert(near(sum, least_sum(from, to, 0, buf_filled(to.len(), false)), 1.0e-12), s"${n} pairs")
+        end for
+
+    assert(paired(square_of(0.0), square_of(real.pi() / 4.0)).is_none(), "each half way between two")
+    assert(paired(square_of(0.0), square_of(real.pi() / 4.0 - 0.001)).is_some(), "and nearer to one")
+end partners_are_those_whose_distances_add_up_to_the_least
+
+private square_of(turn: real) -> Buf[Vec2]
+    val out: Buf[Vec2] = buf()
+
+    for i in 0..<4 do out.push(turned(turn + 0.5 * real.pi() * real(i), 10.0))
+
+    out
+
+// Every way of pairing tried.
+private least_sum(from: Buf[Vec2], to: Buf[Vec2], i: usize, taken: Buf[bool]) -> real
+    if i == from.len() then return 0.0
+
+    var least = real.infinity()
+
+    for j in 0..<to.len()
+        if !taken[j]
+            taken[j] = true
+            least = least.min((from[i] - to[j]).dot(from[i] - to[j]) + least_sum(from, to, i + 1, taken))
+            taken[j] = false
+
+    least
+end least_sum
+
+// The bounds are several times what each takes, for a machine that is busy with other things.
+@test
+a_loft_is_quick()
+    val took = (bottom: &Profile, top: &Profile) ->
+        val began = now().us
+
+        joined(bottom, top, 30.0)
+        real(now().us - began) / 1000.0
+
+    val usual = took(wavy(300, 3, 15.0), wavy(300, 4, 15.0))
+    val round_ends = took(many_sided(5000, 0.0, 15.0), many_sided(4999, 900.0, 8.0))
+    val most = took(wavy(3000, 3, 15.0), wavy(3000, 4, 15.0))
+
+    println(s"300 points ${usual} ms, 5000 with no dents ${round_ends} ms, 3000 with dents ${most} ms")
+    assert(usual < 100.0, s"${usual} ms for 300 points")
+    assert(round_ends < 4000.0, s"${round_ends} ms for 5000 with no dents")
+    assert(most < 8000.0, s"${most} ms for 3000 with dents")
+end a_loft_is_quick

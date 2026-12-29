@@ -16,6 +16,9 @@ private val START: Vec2 = Vec2(0.3819660112501051, 0.9241763718304448)
 // its hull. It counts less the fuller the loops are, and not at all where both are convex.
 private const PULL: real = 10.0
 
+// The most points either of two loops may have where one of them has a dent: the search takes time by the product.
+const MAX_DENTED: usize = 3000
+
 // The largest turn the wrong way, in radians, a corner of a convex loop makes: only what rounding does to a straight
 // line.
 private const STRAIGHT: real = 1.0e-9
@@ -199,8 +202,10 @@ private struct Search
 
     // The cheapest way from row `start` of the first column to the same corner one round on, staying between two others.
     cheapest(self, start: usize, floor: Buf[usize], ceiling: Buf[usize]) -> Way
-        val costs = self.costs
-        val came = self.came_by_row
+        var kept = self.costs
+        var flags = self.came_by_row
+        val costs = kept.view_mut()
+        val came = flags.view_mut()
         val end_row = start + self.m
         var offsets: Buf[usize] = buf()
         var used: usize = 0
@@ -265,19 +270,24 @@ private struct Search
     end between
 end Search
 
-// The way two loops made by `ring` are joined.
-private[loft] matched(bottom: Buf[Vec2], top: Buf[Vec2]) -> Seam
+// The way two loops made by `ring` are joined, or why they are too much to join.
+private[loft] matched(bottom: Buf[Vec2], top: Buf[Vec2]) -> Result[Seam, string]
     val low = directions(bottom)
     val high = directions(top)
 
-    if convex(low) && convex(high) then return merged(low, high)
+    if convex(low) && convex(high) then return Ok(merged(low, high))
+
+    val most = max(bottom.len(), top.len())
+
+    if most > MAX_DENTED
+        return Err(s"A loop with dents comes to ${most} points and at most ${MAX_DENTED} can be joined: give its curves fewer sides")
 
     val pull = PULL * hollowness(bottom).max(hollowness(top))
     val swapped = bottom.len() > top.len()
     val rows = if swapped then side_of(top, high) else side_of(bottom, low)
     val columns = if swapped then side_of(bottom, low) else side_of(top, high)
     val m = min(bottom.len(), top.len())
-    val n = max(bottom.len(), top.len())
+    val n = most
     val search = Search(rows.runs.view(), rows.corners.view(), columns.runs.view(), columns.corners.view(), m, n, pull,
                         buf_filled(2 * m + 1, 0.0), buf_filled((m + 1) * (n + 1), false))
     val first = search.cheapest(0, buf_filled(n + 1, 0), buf_filled(n + 1, m))
@@ -297,7 +307,7 @@ private[loft] matched(bottom: Buf[Vec2], top: Buf[Vec2]) -> Seam
 
     val start = best.low[0] % m
 
-    Seam(if swapped then 0 else start, if swapped then start else 0, steps)
+    Ok(Seam(if swapped then 0 else start, if swapped then start else 0, steps))
 end matched
 
 // The seam of two convex loops: their edges in order of direction, which makes the sides of the hull of the two ends.

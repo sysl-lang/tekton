@@ -76,6 +76,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `picking` | which shape a ray meets first | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does | quaternion |
 | `draft` | the rules of drawing and editing an outline: what a drag of a corner, a handle or an arc does, snapping, measures and undo | |
+| `loft` | the solid from one outline at the bottom to another at the top: which corner goes to which, which opening to which, and whether the sides would cross | Manifold |
 | `board` | the sheet an outline is drawn and edited on: its tools, millimetres to the screen and back, what a press takes hold of, and the picture as paths | Manifold, for what crossing loops enclose |
 | `renderer` | draws a document and a handle layout into any targets it is handed | SDL_GPU |
 | `interface` | the palette, viewport, selection panel and number fields, the pointer and the shortcuts | syslUI, syslui-sdl |
