@@ -1,0 +1,222 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Failure as Stop, Ref, Slate, restricted}
+import sh.sysl.tekton.document.{Document, Node, NO_SHELL, restored_document, restored_group, restored_shape, shared_items}
+import sysl.buf.{Buf, buf}
+import sysl.text.{lines, parse_int, replace_all}
+
+// Running a slate script that describes a part, and answering the part as nodes of a document.
+//
+// **A script describes a solid and never builds one.** Its words (`words.sysl`) answer solids made of the document's own
+// operations (`solid.sysl`), so no triangle passes through slate and the kernel runs only when a document asks it to.
+// Nothing here changes a document: a run answers values, and whoever asked for it decides what becomes of them.
+//
+// **A script is not trusted.** It runs in an interpreter of its own that reaches no file, network, process, clock or
+// module, and that holds only so much memory and takes only so many steps. A run that is stopped is a failure like any
+// other, and the next one starts afresh.
+//
+// **The same script and values always answer the same parts**: `random()` answers the same numbers every run, and
+// there is nothing else in reach that differs from one run to the next.
+
+// The most memory a script's values may take in slate, in bytes.
+const SCRIPT_HEAP: usize = 64 * 1024 * 1024
+
+// The most steps a run may take, where a step is one turn of a loop or one call. A part of a few hundred shapes takes a
+// few thousand, and a loop with no end reaches this in under a second.
+const SCRIPT_STEPS: u64 = 5000000
+
+// The longest script, in bytes. Reading one takes no steps, so its length is what bounds that.
+const MAX_SOURCE: usize = 256 * 1024
+
+private const SEED: u64 = 1
+
+// What slate calls a script in its diagnostics, whatever the caller calls it.
+private const SCRIPT: string = "script"
+
+// Every module a restricted script is otherwise given. None is needed to model with, and some answer the time or
+// numbers nobody chose.
+private val MODULES = ["slate:time", "slate:regex", "slate:url", "slate:crypto", "slate:jwt", "slate:gzip", "slate:brotli", "slate:zstd"]
+
+// What a script that ran to its end made.
+struct Run
+    // The solids it showed, in order, each with ids of its own from 1 up and no two alike.
+    parts: Buf[&Node]
+
+    // The first id no part has.
+    next_id: int
+    parameters: Buf[Parameter]
+    printed: string
+end Run
+
+// Why a script made nothing.
+struct Failure
+    // What the caller called the script.
+    name: string
+
+    // What went wrong, in one sentence.
+    sentence: string
+
+    // The line of the script it is about, from 1, where there is one.
+    line: Option[int]
+
+    // What the script printed before it.
+    printed: string
+end Failure
+
+// `hook.sl:3: what went wrong`, or without a line where there is none.
+impl Display for Failure
+    display(self, out: *Writer, fmt: FormatSpec)
+        val at = self.line match
+            Some(n) -> s":${n}"
+            None -> ""
+
+        display_str(s"${self.name}${at}: ${self.sentence}", out, fmt)
+    end display
+
+// Run a script. `name` is what a failure calls it, and `values` what its parameters are set to: one it does
+// not declare, or that is another kind of value, is passed over.
+run_script(source: string, name: string, values: []const (string, Setting) = []) -> Result[&Run, Failure]
+    if source.len > MAX_SOURCE
+        return Err(Failure(name, s"This script is too long: a script may be at most ${MAX_SOURCE / 1024} KB", None, ""))
+
+    val session = new_session(values)
+    val slate = interpreter(session) match
+        Ok(s) -> s
+        Err(why) -> return Err(Failure(name, s"The script could not be started: ${why}", None, ""))
+    val ended = slate.eval(SCRIPT, source)
+
+    ended match
+        Err(stop) ->
+            val (sentence, line) = explained(stop)
+
+            Err(Failure(name, sentence, line, session.printed()))
+        Ok(_) ->
+            if session.shown.len() == 0
+                Err(Failure(name, "This script shows nothing: call `show` with a solid to make it a part", None, session.printed()))
+            else
+                Ok(finished_run(session))
+end run_script
+
+private finished_run(session: &Session) -> &Run
+    var parts: Buf[&Node] = buf()
+    var next = 1
+
+    // A part nobody coloured gets the next of the renderer's own colours, as a shape added by hand does.
+    for i in 0..<session.shown.len() do parts.push(numbered(session.shown[i].node, &next, int(i)))
+
+    Run(parts, next, session.parameters, session.printed())
+end finished_run
+
+// An interpreter with the words defined, that can reach nothing but them.
+private interpreter(session: &Session) -> Result[&Slate, string]
+    val s = restricted(SCRIPT_HEAP)?
+
+    // One this build of slate left out is refused already.
+    for name in MODULES do s.deny(name).unwrap_or(())
+
+    s.on_output(line -> session.print(line))
+    s.seed(SEED)
+    define_words(s, session)?
+    s.eval("words", WRAPPING).map_err(stop -> stop.message)?
+    session.wrapping = Some(Wrapping(word(s, "solid_wrapped")?, word(s, "solid_number")?))
+    s.set_step_limit(SCRIPT_STEPS)
+    Ok(s)
+end interpreter
+
+private word(s: &Slate, name: string) -> Result[Ref, string] = s.global(name).ok_or(s"`${name}` is missing")
+
+// How a run ended, in one sentence, and the line of the script it had reached.
+private explained(stop: Stop) -> (string, Option[int])
+    val (said, line) = read_diagnostic(stop.message)
+    val sentence = stop.outcome match
+        StepLimit -> "The script was stopped because it did not finish: it may hold a loop that never ends"
+        Cancelled -> "The script was stopped"
+        OutOfMemory -> "The script was stopped because it used too much memory"
+        Exited -> "The script ended itself before it was finished"
+        Failed -> said
+
+    (sentence, line)
+end explained
+
+// The sentence and the line of the first thing slate's diagnostic says, which is laid out as
+//
+//     error: what went wrong, over as
+//            many lines as it takes
+//      --> name:line:column
+//
+// with the line of the program under it. A line of another program than the script is not the script's.
+private read_diagnostic(message: string) -> (string, Option[int])
+    var sentence = ""
+
+    for text in lines(message)
+        val part = text.trim()
+
+        if part.starts_with("--> ")
+            val at = part[4..]
+
+            if !at.starts_with(SCRIPT + ":") then return (sentence, None)
+
+            val place = at[SCRIPT.len + 1..]
+            val end = place.index_of(":").unwrap_or(place.len)
+
+            return (sentence, parse_int(place[0..<end]).ok())
+        end if
+
+        if part != ""
+            sentence = if sentence == "" then (if part.starts_with("error: ") then part[7..] else part) else s"${sentence} ${part}"
+    end for
+
+    (sentence, None)
+end read_diagnostic
+
+// The parts as a document of their own, each a thing on its ground, or a sentence saying which could not stand there and
+// why. **This is where the kernel first builds them**, sharing what equal nodes under `like` have already derived. What
+// is wrong with a solid once it is built, such as a cut that leaves nothing, is known only here.
+script_document(run: &Run, like: Option[&Node] = None) -> Result[&Document, string]
+    val doc = restored_document(shared_items(run.parts, like), run.next_id, None, 1)
+
+    doc.problem() match
+        Some((id, why)) -> return Err(s"${part_name(run, id)} cannot be made: ${on_one_line(why)}")
+        None -> ()
+
+    for i in 0..<doc.items().len
+        unhollowed(doc, doc.items()[i]) match
+            Some(wall) -> return Err(s"A wall of ${plain(wall)} mm leaves no room inside a solid of part ${i + 1}")
+            None -> ()
+
+    Ok(doc)
+end script_document
+
+private on_one_line(text: string) -> string = replace_all(text, "\n", " ")
+
+// The part a node is in, as a sentence names it. Ids go up from one part to the next.
+private part_name(run: &Run, id: int) -> string
+    var n = 0
+
+    for part in run.parts.view() do if part.id <= id then n += 1
+
+    s"Part ${n}"
+end part_name
+
+// The wall of the first hollowed node in this tree that is solid all the same, its wall leaving no room for a hollow.
+private unhollowed(doc: &Document, n: &Node) -> Option[real]
+    if n.is_hollow
+        val plain_one = n.operation match
+            Shape(p, sides, edges, wall) ->
+                restored_shape(n.id, p, n.transform, n.tint, n.hole, sides, n.mirror, n.clearance, edges, wall, NO_SHELL)
+            _ ->
+                var parts: Buf[&Node] = buf()
+
+                parts.extend(n.children.view())
+                restored_group(n.id, n.transform, n.tint, n.hole, parts, n.mirror, n.intersects, NO_SHELL)
+
+        if doc.solid_of(n).volume() >= doc.solid_of(plain_one).volume() * (1.0 - 1.0e-6) then return Some(n.shell.wall)
+    end if
+
+    for child in n.children.view()
+        unhollowed(doc, child) match
+            Some(wall) -> return Some(wall)
+            None -> ()
+
+    None
+end unhollowed

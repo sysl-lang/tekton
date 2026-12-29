@@ -1,0 +1,282 @@
+module sh.sysl.tekton.script
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Edges, MAX_SIZE, MIN_SCALE, NO_MIRROR, NO_SHELL, Node, Operation, PALETTE_SIDE, POSITION_LIMIT,
+                                Primitive, SHARP_EDGES, Shell, TORUS_TUBE, Transform, clamped_edge_radius, composed,
+                                identity_transform, restored_group, restored_shape, takes_edges}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.{max, pi}
+
+// What a script's words make: solids described with the document's own operations, and never built here.
+//
+// **Every operation answers a new solid and changes none.** Solids share the nodes they have in common, and a node
+// here has no id and no colour of its own until `numbered` gives it one.
+//
+// **Every shape stands on z = 0 in the middle of x and y**, as the document's shapes do in their own space, and every
+// move, turn, scale and reflection is about the origin, after the ones before it.
+
+// The colour of a node nobody has coloured: it is drawn as the group around it is.
+private const UNCOLORED: int = -1
+
+// The smallest side a shape may have inside another solid, in millimetres. One that stands alone is held to the
+// document's own least size when it is shown.
+const MIN_SIDE: real = 0.01
+
+// A solid a script holds. `nodes` is how many nodes it comes to in a document, where a part used twice is two, and
+// `depth` how many of them are one inside another.
+private[script] struct Solid
+    node: &Node
+    nodes: int
+    depth: int
+
+    // How many nodes making something of this solid's parts goes through.
+    parts -> int = int(self.node.children.len()) + 1
+end Solid
+
+// How wide, deep and high each shape is before its transform sizes it.
+private own_size(p: Primitive) -> Vec3 =
+    p match
+        Torus -> Vec3(PALETTE_SIDE, PALETTE_SIDE, 2.0 * TORUS_TUBE)
+        HalfSphere -> Vec3(PALETTE_SIDE, PALETTE_SIDE, PALETTE_SIDE / 2.0)
+        _ -> Vec3(PALETTE_SIDE, PALETTE_SIDE, PALETTE_SIDE)
+
+// A shape `size` across, standing on z = 0 in the middle of x and y. `wall` is a tube's, at the palette's size.
+private[script] shape(p: Primitive, size: Vec3, sides: int, wall: real) -> &Solid
+    val own = own_size(p)
+    val scale = Vec3(size.x / own.x, size.y / own.y, size.z / own.z)
+    val t = Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), scale)
+
+    Solid(restored_shape(0, p, t, UNCOLORED, false, sides, wall = wall), 1, 1)
+end shape
+
+// This node placed, coloured, hollowed or cut out otherwise.
+private remade(n: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node =
+    n.operation match
+        Shape(p, sides, edges, wall) ->
+            val held = Edges(clamped_edge_radius(edges.radius, sides_of(p, t)), edges.chamfer)
+
+            restored_shape(0, p, t, tint, hole, sides, NO_MIRROR, 0.0, held, wall, shell)
+        Group(intersect) -> restored_group(0, t, tint, hole, copied(n), NO_MIRROR, intersect, shell)
+        Sketch(_, _, _) -> n
+
+private copied(n: &Node) -> Buf[&Node]
+    var out: Buf[&Node] = buf()
+
+    out.extend(n.children.view())
+    out
+
+private sides_of(p: Primitive, t: Transform) -> Vec3 = own_size(p).times(t.scale)
+
+// The sides of a shape, or nothing for a combination, whose size only the kernel knows.
+private[script] shape_size(s: &Solid) -> Option[Vec3] =
+    s.node.operation match
+        Shape(p, _, _, _) -> Some(sides_of(p, s.node.transform))
+        _ -> None
+
+// The same solid placed otherwise, or why it may not stand there.
+private placed(s: &Solid, t: Transform) -> Result[&Solid, string]
+    val p = t.translation
+
+    if !t.is_usable() then return Err("this solid would be too small or too large to be made")
+
+    if p.x.abs() > POSITION_LIMIT || p.y.abs() > POSITION_LIMIT || p.z.abs() > POSITION_LIMIT
+        return Err(s"a solid may stand at most ${POSITION_LIMIT.round()} mm from the origin")
+
+    Ok(Solid(remade(s.node, t, s.node.tint, false, s.node.shell), s.nodes, s.depth))
+end placed
+
+private[script] moved(s: &Solid, by: Vec3) -> Result[&Solid, string]
+    val t = s.node.transform
+
+    placed(s, Transform(t.translation + by, t.rotation, t.scale))
+
+// Turned about the x axis, then y, then z, in degrees, which is what the application's panel shows.
+private[script] turned(s: &Solid, angles: Vec3) -> Result[&Solid, string]
+    val radians = pi / 180.0
+    val q = Quaternion.from_euler(angles.z * radians, angles.y * radians, angles.x * radians)
+    val t = s.node.transform
+    val at = Transform(Vec3(0.0, 0.0, 0.0), q, Vec3(1.0, 1.0, 1.0)).turned(t.translation)
+
+    placed(s, Transform(at, settled(q * t.rotation), t.scale))
+end turned
+
+// A turn of length one with its sign chosen, so that one turn is always the same four numbers.
+private settled(q: Quaternion[real]) -> Quaternion[real]
+    val unit = q.normalize()
+    val out = if unit.w < 0.0 then -unit else unit
+
+    Quaternion(out.w + 0.0, out.x + 0.0, out.y + 0.0, out.z + 0.0)
+end settled
+
+// Stretched along x, y and z from the origin. A stretch across a turned solid shears it, which one transform cannot
+// say, so there the solid goes into a group that is stretched.
+private[script] scaled(s: &Solid, by: Vec3) -> Result[&Solid, string]
+    val stretch = Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), by)
+    val out = composed(stretch, s.node.transform) match
+        Some(t) -> placed(s, Transform(t.translation, settled(t.rotation), t.scale))?
+        None ->
+            val inside = Solid(group([s.node], false, s.node.tint), s.nodes + 1, s.depth + 1)
+
+            placed(inside, stretch)?
+
+    shape_size(out) match
+        Some(size) -> side_problem(size) match
+            Some(why) -> return Err(why)
+            None -> ()
+        None -> ()
+
+    for i in 0..<3
+        val factor = out.node.transform.scale.axis(i)
+
+        if factor < MIN_SCALE || factor > 1.0 / MIN_SCALE then return Err("this solid would be too small or too large to be made")
+
+    Ok(out)
+end scaled
+
+private[script] side_problem(size: Vec3) -> Option[string]
+    for i in 0..<3
+        val side = size.axis(i)
+
+        if side < MIN_SIDE || side > MAX_SIZE
+            return Some(s"every side of a shape must be from ${MIN_SIDE} to ${MAX_SIZE.round()} mm, and this one would be ${side}")
+
+    None
+end side_problem
+
+// Reflected through the plane where x, y or z is nothing.
+//
+// **A reflected shape is the same shape turned**, because every shape the document has is its own reflection through
+// y = 0. So nothing here needs the middle of a box, which only the kernel could answer: a group is reflected by
+// reflecting its parts through y = 0 and turning it, and its top stays its top.
+private[script] mirrored(s: &Solid, axis: int) -> Result[&Solid, string] =
+    placed(Solid(reflected(s.node, axis), s.nodes, s.depth), reflected_transform(s.node.transform, axis))
+
+private reflected(n: &Node, axis: int) -> &Node
+    val t = reflected_transform(n.transform, axis)
+
+    if !n.is_group then return remade(n, t, n.tint, n.hole, n.shell)
+
+    var parts: Buf[&Node] = buf()
+
+    for child in n.children.view() do parts.push(reflected(child, 1))
+
+    restored_group(0, t, n.tint, n.hole, parts, NO_MIRROR, n.intersects, n.shell)
+end reflected
+
+// Where something that is its own reflection through y = 0 stands once it is reflected along `axis`. A reflection is a
+// half turn about its axis with every direction turned back, and between two of them the turning back is undone.
+private reflected_transform(t: Transform, axis: int) -> Transform
+    val at = t.translation.with_axis(axis, 0.0 - t.translation.axis(axis))
+
+    Transform(at, settled(half_turn(axis) * t.rotation * half_turn(1)), t.scale)
+
+private half_turn(axis: int) -> Quaternion[real]
+    val a = Vec3(0.0, 0.0, 0.0).with_axis(axis, 1.0)
+
+    Quaternion(0.0, a.x, a.y, a.z)
+
+private[script] colored(s: &Solid, tint: int) -> &Solid =
+    Solid(remade(s.node, s.node.transform, tint, false, s.node.shell), s.nodes, s.depth)
+
+private[script] hollow(s: &Solid, shell: Shell) -> &Solid =
+    Solid(remade(s.node, s.node.transform, s.node.tint, false, shell), s.nodes, s.depth)
+
+private[script] has_edges(s: &Solid) -> bool =
+    s.node.operation match
+        Shape(p, _, _, _) -> takes_edges(p)
+        _ -> false
+
+// A box or cylinder with its edges finished; any other solid as it is.
+private[script] edged(s: &Solid, edges: Edges) -> &Solid
+    val n = s.node
+
+    n.operation match
+        Shape(p, sides, _, wall) ->
+            Solid(restored_shape(0, p, n.transform, n.tint, false, sides, NO_MIRROR, 0.0, edges, wall, n.shell), 1, 1)
+        _ -> s
+end edged
+
+private group(parts: []const &Node, intersect: bool, tint: int) -> &Node
+    var held: Buf[&Node] = buf()
+
+    held.extend(parts)
+    restored_group(0, identity_transform(), tint, false, held, NO_MIRROR, intersect)
+end group
+
+// Whether a combination is only its parts, standing where they stand, so that they can go straight into another of
+// its kind.
+private is_open(n: &Node, intersect: bool) -> bool =
+    n.is_group && n.intersects == intersect && !n.is_hollow && n.transform == identity_transform()
+
+private has_hole(n: &Node) -> bool
+    for child in n.children.view() do if child.hole then return true
+
+    false
+
+// These solids as one, joined or with `intersect` only what they all share, in the first one's colour. There is at
+// least one.
+//
+// **A combination of the same kind gives its parts up to the new one**, so a loop that adds to a solid a hundred times
+// makes one group of a hundred parts and not a hundred groups one inside another. It keeps them where a hole of its
+// own would cut the other parts too, or where its colour is not the new one's.
+private[script] combined(solids: []const &Solid, intersect: bool) -> &Solid
+    if solids.len == 1 then return solids[0]
+
+    val tint = solids[0].node.tint
+    var parts: Buf[&Node] = buf()
+    var nodes = 1
+    var depth = 0
+
+    for i in 0..<solids.len
+        val s = solids[i]
+        val n = s.node
+
+        if is_open(n, intersect) && !has_hole(n) && (i == 0 || n.tint == UNCOLORED || n.tint == tint)
+            parts.extend(n.children.view())
+            nodes += s.nodes - 1
+            depth = max(depth, s.depth - 1)
+        else
+            parts.push(n)
+            nodes += s.nodes
+            depth = max(depth, s.depth)
+    end for
+
+    Solid(group(parts.view(), intersect, tint), nodes, depth + 1)
+end combined
+
+// `a` with `b` cut out of it, in the colour of `a`. Cutting again adds another hole to the same group.
+private[script] cut(a: &Solid, b: &Solid) -> &Solid
+    val hole = remade(b.node, b.node.transform, b.node.tint, true, b.node.shell)
+    var parts: Buf[&Node] = buf()
+
+    if is_open(a.node, a.node.intersects)
+        parts.extend(a.node.children.view())
+        parts.push(hole)
+
+        return Solid(group(parts.view(), a.node.intersects, a.node.tint), a.nodes + b.nodes, max(a.depth, b.depth + 1))
+
+    parts.push(a.node)
+    parts.push(hole)
+    Solid(group(parts.view(), false, a.node.tint), a.nodes + b.nodes + 1, max(a.depth, b.depth) + 1)
+end cut
+
+// This tree with ids of its own from `next` up, each parent's before its parts', and every node nobody coloured in the
+// colour of what is around it, `tint` at the top.
+private[script] numbered(n: &Node, next: *int, tint: int) -> &Node
+    val id = *next
+    val own = if n.tint == UNCOLORED then tint else n.tint
+
+    *next += 1
+
+    n.operation match
+        Shape(p, sides, edges, wall) ->
+            restored_shape(id, p, n.transform, own, n.hole, sides, n.mirror, n.clearance, edges, wall, n.shell)
+        Group(intersect) ->
+            var parts: Buf[&Node] = buf()
+
+            for child in n.children.view() do parts.push(numbered(child, next, own))
+
+            restored_group(id, n.transform, own, n.hole, parts, n.mirror, intersect, n.shell)
+        Sketch(_, _, _) -> n
+end numbered

@@ -1,0 +1,115 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{HostValue, Ref}
+import sh.sysl.tekton.document.MAX_NESTING
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+
+// What one run of a script holds: the solids it has made, those it has shown, its parameters and what it has printed.
+
+// The most nodes the solids a script shows may come to, and so the most one of them may. A document draws and saves
+// each one, and a part with more than a few hundred is rare.
+const MAX_NODES: int = 2000
+
+// How deep a script's solids may nest. It leaves room under the document's own limit for the groups an item and the
+// person arranging it put around them.
+const MAX_DEPTH: int = MAX_NESTING - 28
+
+// The most a script's words may make altogether, which bounds the memory a run takes outside slate's own heap: 32 MB
+// or so. It is counted in places in a list of parts, and a new node is worth `NODE_COST` of them. A loop that adds the
+// most parts one at a time makes half of it.
+const MAX_MADE: int = 4000000
+private const NODE_COST: int = 64
+
+// The most a script may print, in bytes. What comes after is left out, and the last line says so.
+const MAX_PRINTED: usize = 64 * 1024
+
+const LEFT_OUT: string = "(the rest of what the script printed is left out)"
+
+// The two functions of slate's that a solid goes in and out by. In slate a solid is an object that holds its number here
+// and has the words after a dot for its `proto`, which a host is handed only a reference to.
+private[script] struct Wrapping
+    // The object for a number.
+    wrap: Ref
+
+    // The number of an object, or null for one that is no solid.
+    number: Ref
+
+private[script] struct Session
+    held: Buf[&Solid]
+    shown: Buf[&Solid]
+    shown_nodes: int
+    made: int
+
+    // How slate holds a solid (`WRAPPING` in `words.sysl`): nothing until its words are defined.
+    wrapping: Option[Wrapping]
+
+    // The values the caller set, and what the script has declared so far, in its order.
+    set: []const (string, Setting)
+    parameters: Buf[Parameter]
+
+    lines: Buf[string]
+    printed_bytes: usize
+    printed_cut: bool
+
+    // A solid as slate holds it: its number here, and the words it answers to.
+    kept(&self, s: &Solid) -> Result[HostValue, string]
+        if s.nodes > MAX_NODES then return Err(s"a solid may be made of at most ${MAX_NODES} shapes and combinations")
+
+        if s.depth > MAX_DEPTH
+            return Err(s"solids are combined more than ${MAX_DEPTH} deep here: put the parts in a list and use `joined`")
+
+        self.held.push(s)
+        self.wrapping.expect("the words of a script").wrap.call([Int(long(self.held.len()) - 1)]).map_err(stop -> stop.message)
+    end kept
+
+    // The solid a value slate handed over stands for, or nothing for any other value.
+    solid_of(&self, v: HostValue) -> Option[&Solid]
+        val i = self.wrapping?.number.call([Other(v.as_ref()?)]).ok()?.as_int()?
+
+        if i >= 0 && i < long(self.held.len()) then Some(self.held[usize(i)]) else None
+    end solid_of
+
+    // Count nodes about to be made and parts about to be listed, or say why there have been too many.
+    charge(&self, nodes: int, parts: int) -> Result[unit, string]
+        self.made += nodes * NODE_COST + parts
+
+        if self.made > MAX_MADE then Err("this script makes too many solids") else Ok(())
+    end charge
+
+    show(&self, s: &Solid) -> Result[unit, string]
+        self.shown_nodes += s.nodes
+
+        if self.shown_nodes > MAX_NODES
+            return Err(s"a script may show at most ${MAX_NODES} shapes and combinations altogether")
+
+        self.shown.push(s)
+        Ok(())
+    end show
+
+    print(&self, line: string)
+        if self.printed_cut then return
+
+        if self.printed_bytes + line.len + 1 > MAX_PRINTED
+            self.printed_cut = true
+            self.lines.push(LEFT_OUT)
+            return
+
+        self.printed_bytes += line.len + 1
+        self.lines.push(line)
+    end print
+
+    // Everything printed, a line to each.
+    printed(&self) -> string
+        var out = str_builder()
+
+        for line in self.lines.view()
+            out.push(line)
+            out.push("\n")
+
+        out.finish()
+    end printed
+end Session
+
+private[script] new_session(set: []const (string, Setting)) -> &Session =
+    Session(buf(), buf(), 0, 0, None, set, buf(), buf(), 0, false)

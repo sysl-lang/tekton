@@ -1,0 +1,135 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, HostValue}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.Buf
+
+// Reading what a script gives one of its words. Every refusal is a sentence that names the word and what is wrong with
+// it, and slate reports it at the line of the call.
+
+// One call of a word: `spoken` is how a sentence names it, and `first` the argument its own begin at, which is one
+// past the solid for a word written after a dot.
+private[script] struct Call
+    session: &Session
+    spoken: string
+    args: Args
+    first: usize
+
+    // How many arguments there are, without a last record of options.
+    count: usize
+    options: Option[HostValue]
+
+    // An argument by its place among the word's own.
+    at(self, i: usize) -> HostValue = self.args.at(self.first + i)
+
+    number(self, i: usize, what: string) -> Result[real, string] = number_in(self.session, self.at(i), s"the ${what} of ${self.spoken}")
+
+    // A length more than nothing.
+    length(self, i: usize, what: string) -> Result[real, string] = length_in(self.session, self.at(i), s"the ${what} of ${self.spoken}")
+
+    // Three numbers, one along each axis.
+    axes(self) -> Result[Vec3, string] = Ok(Vec3(self.number(0, "x")?, self.number(1, "y")?, self.number(2, "z")?))
+
+    // The solid before the dot, or the first of an operator's two.
+    subject(self) -> Result[&Solid, string] =
+        self.session.solid_of(self.args.at(0)).ok_or(s"${self.spoken} belongs after a solid and a dot")
+
+    // An option by its name, or nothing where the call leaves it out.
+    option(self, name: string) -> Option[HostValue] = self.options?.get(name)
+
+    // The option `sides`: a whole number in this range, or `usual` where it is left out.
+    sides(self, usual: int, least: int, most: int) -> Result[int, string]
+        val given = self.option("sides") match
+            Some(v) -> v
+            None -> return Ok(usual)
+        val n = number_in(self.session, given, s"`sides` of ${self.spoken}")?
+
+        if n != n.round() || n < real(least) || n > real(most)
+            return Err(s"`sides` of ${self.spoken} must be a whole number from ${least} to ${most}, and this is ${plain(n)}")
+
+        Ok(int(n))
+    end sides
+
+    // An option that is true or false, and false where it is left out.
+    flag(self, name: string) -> Result[bool, string] =
+        self.option(name) match
+            Some(v) -> v.as_bool().ok_or(s"`${name}` of ${self.spoken} must be true or false, and this is ${said(self.session, v)}")
+            None -> Ok(false)
+
+    // What a word was given, to say in a sentence.
+    given(self, i: usize) -> string = said(self.session, self.at(i))
+end Call
+
+// A call of `spoken` with from `least` to `most` arguments and any of the options named, or what is wrong with it.
+// `takes` says in words what the arguments are.
+private[script] call(session: &Session, spoken: string, args: Args, first: usize, least: usize, most: usize, takes: string,
+                     options: []const string) -> Result[Call, string]
+    var count = if args.len > first then args.len - first else 0
+    var given: Option[HostValue] = None
+
+    if count > 0 && options.len > 0
+        val last = args.at(args.len - 1)
+
+        last match
+            Record(_) ->
+                if session.solid_of(last).is_none()
+                    given = Some(last)
+                    count -= 1
+            _ -> ()
+    end if
+
+    if count < least || count > most
+        return Err(s"${spoken} takes ${takes}, and this gives it ${if count == 0 then "nothing" else values(count)}")
+
+    given match
+        Some(Record(fields)) ->
+            for field in fields.view()
+                if !options.contains(field.name)
+                    return Err(s"${spoken} has no option `${field.name}`: it has ${listed(options)}")
+        _ -> ()
+
+    Ok(Call(session, spoken, args, first, count, given))
+end call
+
+private values(n: usize) -> string = if n == 1 then "1 value" else s"${n} values"
+
+// Names in a sentence: `a`, `b` and `c`.
+private listed(names: []const string) -> string
+    var out = ""
+
+    for i in 0..<names.len
+        out = out + (if i == 0 then "" elif i + 1 == names.len then " and " else ", ") + s"`${names[i]}`"
+
+    out
+end listed
+
+private[script] number_in(session: &Session, v: HostValue, what: string) -> Result[real, string]
+    v match
+        Big(_) -> return Err(s"${what} is too large a number")
+        _ -> ()
+
+    val x = v.as_real().ok_or(s"${what} must be a number, and this is ${said(session, v)}")?
+
+    if x.is_finite() then Ok(x) else Err(s"${what} must be a finite number, and this is ${if x.is_nan() then "not a number" else "infinite"}")
+end number_in
+
+private[script] length_in(session: &Session, v: HostValue, what: string) -> Result[real, string]
+    val x = number_in(session, v, what)?
+
+    if x > 0.0 then Ok(x) else Err(s"${what} must be more than 0, and this is ${plain(x)}")
+
+// What a value is, for a sentence that refuses it.
+private[script] said(session: &Session, v: HostValue) -> string = if session.solid_of(v).is_some() then "a solid" else said_plainly(v)
+
+private said_plainly(v: HostValue) -> string =
+    v match
+        Null -> "null"
+        Bool(b) -> s"${b}"
+        Int(n) -> s"${n}"
+        Real(x) -> if x.is_finite() then plain(x) else "not a finite number"
+        Text(s) -> if s.len <= 40 then s"the text \"${s}\"" else "text"
+        Other(r) -> if r.show().starts_with("<") then "a function" else "another kind of value"
+        _ -> v.kind()
+
+// A number as a person writes it: a whole one has no point.
+private[script] plain(x: real) -> string = if x == x.round() && x.abs() < 1.0e15 then s"${long(x)}" else s"${x}"

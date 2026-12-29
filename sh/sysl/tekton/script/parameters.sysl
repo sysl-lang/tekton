@@ -1,0 +1,169 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, HostValue}
+import sysl.buf.{Buf, buf}
+
+// The numbers and choices a script leaves to whoever uses it.
+
+// What a parameter may be set to.
+enum Setting derives Eq
+    Number(n: real)
+    Flag(on: bool)
+    Choice(text: string)
+
+// A parameter as a script declared it. `value` is what this run used: what the caller set, brought into the range, or
+// the default.
+struct Parameter
+    name: string
+    label: string
+    default: Setting
+    value: Setting
+
+    // The range of a number and the step a slider moves it by, where the script gives them.
+    min: Option[real]
+    max: Option[real]
+    step: Option[real]
+
+    // Whether a number is always a whole one, because its default, its step and its range all are.
+    whole: bool
+
+    // What a choice is from, and empty for a number or a flag.
+    choices: Buf[string]
+end Parameter
+
+// The most parameters a script may declare, and how long a name, a label or a choice may be, in bytes.
+const MAX_PARAMETERS: usize = 200
+const MAX_LABEL: usize = 200
+
+// `param(name, default, options)`: declare a parameter and answer the value to use.
+private[script] declared(session: &Session, args: Args) -> Result[HostValue, string]
+    val c = call(session, "`param`", args, 0, 2, 2, "a name, a default and options", ["min", "max", "step", "label", "choices"])?
+    val name = c.at(0).as_text().ok_or(s"the name of a `param` must be text, and this is ${c.given(0)}")?
+
+    if name == "" then return Err("the name of a `param` must not be empty")
+    if name.len > MAX_LABEL then return Err(s"the name of a `param` may be at most ${MAX_LABEL} bytes long")
+
+    for p in session.parameters.view()
+        if p.name == name then return Err(s"there is already a `param` called \"${name}\"")
+
+    if session.parameters.len() >= MAX_PARAMETERS then return Err(s"a script may declare at most ${MAX_PARAMETERS} parameters")
+
+    val label = c.option("label") match
+        Some(v) -> v.as_text().ok_or(s"`label` of \"${name}\" must be text, and this is ${said(session, v)}")?
+        None -> name
+
+    if label.len > MAX_LABEL then return Err(s"`label` of \"${name}\" may be at most ${MAX_LABEL} bytes long")
+
+    val given = c.at(1)
+    val made = given match
+        Bool(on) -> flag(c, name, label, on)?
+        Text(text) -> choice(c, name, label, text)?
+        _ -> numeric(c, name, label)?
+
+    session.parameters.push(made)
+
+    Ok(made.value match
+        Number(n) ->
+            given match
+                Int(_) -> if n == n.round() then Int(long(n)) else Real(n)
+                _ -> Real(n)
+        Flag(on) -> Bool(on)
+        Choice(text) -> Text(text))
+end declared
+
+// What the caller set a parameter to, where it did.
+private set_for(session: &Session, name: string) -> Option[Setting]
+    for (n, setting) in session.set do if n == name then return Some(setting)
+
+    None
+
+private refuse_options(c: Call, name: string, kind: string, words: []const string) -> Result[unit, string]
+    for word in words
+        if c.option(word).is_some() then return Err(s"\"${name}\" is ${kind}, which has no `${word}`")
+
+    Ok(())
+end refuse_options
+
+private flag(c: Call, name: string, label: string, on: bool) -> Result[Parameter, string]
+    refuse_options(c, name, "true or false", ["min", "max", "step", "choices"])?
+
+    val value = set_for(c.session, name) match
+        Some(Flag(set)) -> Flag(set)
+        _ -> Flag(on)
+
+    Ok(Parameter(name, label, Flag(on), value, None, None, None, false, buf()))
+end flag
+
+private choice(c: Call, name: string, label: string, text: string) -> Result[Parameter, string]
+    refuse_options(c, name, "a choice", ["min", "max", "step"])?
+
+    val listed = c.option("choices").ok_or(s"\"${name}\" has text for a default, so it needs `choices`, a list of the texts it may be")?
+    val items = listed.as_list().ok_or(s"`choices` of \"${name}\" must be a list of texts, and this is ${said(c.session, listed)}")?
+    var choices: Buf[string] = buf()
+
+    for item in items.view()
+        val one = item.as_text().ok_or(s"`choices` of \"${name}\" must be a list of texts, and one of them is ${said(c.session, item)}")?
+
+        if one.len > MAX_LABEL then return Err(s"a choice of \"${name}\" may be at most ${MAX_LABEL} bytes long")
+        if choices.view().contains(one) then return Err(s"`choices` of \"${name}\" has \"${one}\" twice")
+
+        choices.push(one)
+    end for
+
+    if !choices.view().contains(text) then return Err(s"the default of \"${name}\" is not one of its `choices`")
+
+    val value = set_for(c.session, name) match
+        Some(Choice(set)) -> if choices.view().contains(set) then Choice(set) else Choice(text)
+        _ -> Choice(text)
+
+    Ok(Parameter(name, label, Choice(text), value, None, None, None, false, choices))
+end choice
+
+private numeric(c: Call, name: string, label: string) -> Result[Parameter, string]
+    refuse_options(c, name, "a number", ["choices"])?
+
+    val first = c.at(1)
+
+    if first.as_real().is_none()
+        return Err(s"the default of \"${name}\" must be a number, true, false or text, and this is ${c.given(1)}")
+
+    val usual = number_in(c.session, first, s"the default of \"${name}\"")?
+    val min = bound(c, name, "min")?
+    val max = bound(c, name, "max")?
+    val step = bound(c, name, "step")?
+    val (low, high) = (min.unwrap_or(usual), max.unwrap_or(usual))
+
+    if min.is_some() && max.is_some() && low > high
+        return Err(s"the range of \"${name}\" is the wrong way round: `min` is ${plain(low)} and `max` is ${plain(high)}")
+
+    if usual < low then return Err(s"the default of \"${name}\" is ${plain(usual)}, which is below its `min` of ${plain(low)}")
+    if usual > high then return Err(s"the default of \"${name}\" is ${plain(usual)}, which is above its `max` of ${plain(high)}")
+    if step.unwrap_or(1.0) <= 0.0 then return Err(s"`step` of \"${name}\" must be more than 0, and this is ${plain(step.unwrap())}")
+
+    val whole = step.is_some() && is_whole(usual) && is_whole(step.unwrap()) && is_whole(low) && is_whole(high)
+    val value = set_for(c.session, name) match
+        Some(Number(set)) -> if set.is_nan() then usual else within(if whole then set.round() else set, min, max)
+        _ -> usual
+
+    // An infinite value with no range to bring it into is no number to build from.
+    val used = if value.is_finite() then value else usual
+
+    Ok(Parameter(name, label, Number(usual), Number(used), min, max, step, whole, buf()))
+end numeric
+
+private bound(c: Call, name: string, option: string) -> Result[Option[real], string] =
+    c.option(option) match
+        Some(v) -> Ok(Some(number_in(c.session, v, s"`${option}` of \"${name}\"")?))
+        None -> Ok(None)
+
+private is_whole(x: real) -> bool = x == x.round()
+
+private within(x: real, min: Option[real], max: Option[real]) -> real
+    val raised = min match
+        Some(low) -> x.max(low)
+        None -> x
+
+    max match
+        Some(high) -> raised.min(high)
+        None -> raised
+end within
