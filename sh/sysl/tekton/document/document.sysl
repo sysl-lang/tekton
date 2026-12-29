@@ -924,22 +924,25 @@ struct Document
         Ok(())
     end set_segments
 
-    // The command behind redrawing a sketch: another outline, made the same way. Refused, leaving the document as it
+    // The command behind redrawing a shape: another outline, made the same way. Refused, leaving the document as it
     // was, where it cannot be made so, and an outline equal to the one it has is not a step.
     //
+    // **A palette shape becomes a sketch here, and only by another outline** (`outline_of`): it keeps its id, its place
+    // among the others, its colour, its shell and whether it is a hole.
+    //
     // **What the two outlines share stays where it stands.** A reflection is through the middle of the solid's own box,
-    // which a new outline can move, so a reflected sketch is moved back by as much.
+    // which a new outline can move, so a reflected shape is moved back by as much.
     set_outline(&self, id: int, profile: &Profile) -> Result[unit, string]
         val node = self.find(id).ok_or("Nothing is selected")?
-        val (now, making) = node.sketch.ok_or("Only a sketched shape has an outline")?
+        val (now, making) = outline_of(node)?
 
         if *profile == *now then return Ok(())
 
-        val redrawn = node.with_operation(Operation.Sketch(profile, node.segments.unwrap(), making))
+        val drawn = redrawn(node, profile, making)
 
-        self.checked_sketch(redrawn)?
+        self.checked_sketch(drawn)?
 
-        val changed = self.kept_in_place(node, redrawn)
+        val changed = self.kept_in_place(node, drawn)
 
         self.checked_sketch(changed)?
         self.record()
@@ -973,16 +976,18 @@ struct Document
     end set_making
 
     // This sketch made otherwise, moved so that what it shares with `node`, which it takes the place of, stays where it
-    // stands. A reflection is through the middle of the solid's own box, so only a reflected one moves.
+    // stands. A reflection is through the middle of the solid's own box, so only a reflected one moves. The two may be
+    // scaled differently, so the middles are compared at the size they are placed at.
     private kept_in_place(&self, node: &Node, remade: &Node) -> &Node
         if !node.mirror.any then return remade
 
-        val t = node.transform
-        var back = (self.local_bounds(node).center() - self.local_bounds(remade).center()) * 2.0
+        val t = remade.transform
+        var back = (self.local_bounds(node).center().times(node.transform.scale) -
+                    self.local_bounds(remade).center().times(t.scale)) * 2.0
 
         for axis in 0..<3 do if !node.mirror.on(axis) then back = back.with_axis(axis, 0.0)
 
-        remade.with_transform(Transform(t.translation + t.turned(back.times(t.scale)), t.rotation, t.scale))
+        remade.with_transform(Transform(t.translation + t.turned(back), t.rotation, t.scale))
     end kept_in_place
 
     // The command behind the sides field: how many sides a polygon prism has, held to what the shape may have. Any
@@ -2441,8 +2446,7 @@ private shape_cavity(p: Primitive, segments: int, e: Edges, shell: Shell, size: 
     if inner.x <= 0.0 || inner.y <= 0.0 || inner.z <= 0.0 then return None
 
     val r = if e.radius > 0.0 && takes_edges(p) then clamped_edge_radius(e.radius, size) else 0.0
-    val moved_in = if e.chamfer then r - w * (2.0 - 2.0.sqrt()) else r - w
-    val r_in = clamped_edge_radius(moved_in, inner)
+    val r_in = clamped_edge_radius(moved_in_radius(r, e.chamfer, w), inner)
     val cavity = p match
         Box ->
             if r_in > 0.0 then edged_box(inner, r_in, e.chamfer, segments).translate(0.0, 0.0, w)
@@ -2459,6 +2463,11 @@ private shape_cavity(p: Primitive, segments: int, e: Edges, shell: Shell, size: 
 
     Some(if shell.open then batch_hull([cavity, cavity.translate(0.0, 0.0, size.z)]) else cavity)
 end shape_cavity
+
+// The radius of a rounded edge, or how far back a chamfered one is cut, once its faces have moved in by a wall: nothing or
+// less where the wall leaves the edge sharp.
+private[document] moved_in_radius(r: real, chamfer: bool, wall: real) -> real =
+    if chamfer then r - wall * (2.0 - 2.0.sqrt()) else r - wall
 
 // The cavity of a cone of this size: its base raised by the wall and its slope moved in by the wall, so its apex
 // drops. Out of round, each axis is moved in by its own slope and the lower apex is taken, which leaves the other

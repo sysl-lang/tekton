@@ -1,0 +1,181 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.tekton.profile.{Edge as Stroke, Loop, Profile, circle as circle_outline, from_loops, polyline, regular_polygon}
+import sh.sysl.tekton.space.{Vec2, Vec3}
+import sysl.buf.{Buf, buf}
+
+// The outline a palette shape could be drawn as.
+//
+// **A shape is given at its real size**, where the palette's is 20 mm and its transform sizes it: a drawing board shows
+// millimetres. A solid of revolution stretched to an oval is the one that cannot be, since an outline turned about an
+// axis is round. It takes the size along x, and the rest of the stretch stays with the node.
+
+// How near two sizes are, as a part of the larger, to be taken as one: the rounding of a size typed or dragged.
+private const SAME_SIZE: real = 1.0e-9
+
+// The handles of a quarter of an ellipse as one curve, as a part of its radii. The curve strays from the ellipse by less
+// than three parts in ten thousand, a quarter of what a side of a 64-sided circle does.
+private const QUARTER: real = 0.5522847498307936
+
+// Whether a node's outline can be put on a drawing board: a sketch's own, and that of a palette shape an outline can make.
+// **A wedge is left out because it lies on its side**: the extrusion that makes it is pulled up along what was its depth,
+// so its sizes and its rotation would read otherwise. A box with finished edges is, because an extrusion can finish the
+// edges along its height at most.
+has_outline(node: &Node) -> bool =
+    node.operation match
+        Shape(p, _, e, _) -> p != Primitive.Wedge && (p != Primitive.Box || e.radius == 0.0)
+        Group(_) -> false
+        Sketch(_, _, _) -> true
+
+// The outline a node has, or the one that would make the palette shape it is, and how it is made into the solid. Or why
+// there is none to edit.
+outline_of(node: &Node) -> Result[(&Profile, Making), string] =
+    node.operation match
+        Shape(p, n, e, w) ->
+            if !has_outline(node) then return Err("This shape has no outline to edit")
+            if node.hole && node.clearance > 0.0 then return Err("Set the clearance to 0 first: a drawn shape has none")
+            if opens_wider(node, p, e) then
+                return Err("Choose Closed first: a drawn shape opens only as wide as its own top")
+
+            val size = node.transform.scale * PALETTE_SIDE
+            val profile = shape_outline(p, n, e, w, size)?
+            val making = shape_making(p, size.z)
+
+            making_problem(profile, making) match
+                Some(why) -> Err(why)
+                None -> Ok((profile, making))
+        Group(_) -> Err("This shape has no outline to edit")
+        Sketch(profile, _, making) -> Ok((profile, making))
+
+// This node drawn with another outline. A palette shape becomes the sketch of it, everything else about it kept, but for a
+// clearance, which a sketch has none of.
+private[document] redrawn(node: &Node, profile: &Profile, making: Making) -> &Node
+    val t = node.transform
+
+    Node(node.id, Operation.Sketch(profile, node.segments.unwrap_or(ROUND_SEGMENTS), making),
+         if node.sketch.is_some() then t else Transform(t.translation, t.rotation, drawn_scale(t.scale, making)),
+         node.mirror, node.tint, node.hole, 0.0, node.shell, node.children, Derived(None, None), None, None)
+end redrawn
+
+// The stretch left to a palette shape's node once its outline has its size.
+private drawn_scale(scale: Vec3, making: Making) -> Vec3 =
+    making match
+        Extrude(_, _) -> Vec3(1.0, 1.0, 1.0)
+        Revolve(_) -> Vec3(1.0, if same(scale.x, scale.y) then 1.0 else scale.y / scale.x, 1.0)
+
+private same(a: real, b: real) -> bool = (a - b).abs() <= SAME_SIZE * a.abs().max(b.abs())
+
+// Whether a palette shape open at its top opens wider than the same shape drawn would: its whole cavity is carried up,
+// where a drawn shape's is only as wide as it is at its own top. The two are one where the cavity does not narrow
+// toward its top.
+private opens_wider(node: &Node, p: Primitive, e: Edges) -> bool
+    if !node.is_hollow || !node.shell.open then return false
+
+    p match
+        Box -> false
+        Tube -> false
+        PolygonPrism -> false
+        Cylinder -> e.radius > 0.0 && moved_in_radius(e.radius, e.chamfer, node.shell.wall) > 0.0
+        _ -> true
+end opens_wider
+
+private shape_making(p: Primitive, height: real) -> Making =
+    p match
+        Box -> Making.Extrude(settled_length(height), 1.0)
+        PolygonPrism -> Making.Extrude(settled_length(height), 1.0)
+        Pyramid -> Making.Extrude(settled_length(height), 0.0)
+        _ -> Making.Revolve(FULL_TURN)
+
+// A palette shape's outline at this size: what stands on the ground for one pulled up, and for one turned what is to the
+// right of its axis.
+private shape_outline(p: Primitive, segments: int, e: Edges, wall: real, size: Vec3) -> Result[&Profile, string]
+    val r = size.x / 2.0
+    val h = size.z
+
+    p match
+        Box -> plan(size)
+        Pyramid -> plan(size)
+        PolygonPrism ->
+            var corners: Buf[Vec2] = buf()
+
+            for corner in regular_polygon(Vec2(0.0, 0.0), 1.0, segments)?.polygons()[0].view()
+                corners.push(settled_point(corner.x * r, corner.y * size.y / 2.0))
+
+            polyline(corners.view())
+        Cylinder ->
+            if e.radius > 0.0 then finished_side(r, h, clamped_edge_radius(e.radius, size), e.chamfer)
+            else polyline([Vec2(0.0, 0.0), settled_point(r, 0.0), settled_point(r, h), settled_point(0.0, h)])
+        Cone -> polyline([Vec2(0.0, 0.0), settled_point(r, 0.0), settled_point(0.0, h)])
+        Tube ->
+            val inner = r - clamped_tube_wall(wall) * size.x / PALETTE_SIDE
+
+            polyline([settled_point(inner, 0.0), settled_point(r, 0.0), settled_point(r, h), settled_point(inner, h)])
+        Sphere -> loop_of(Vec2(0.0, 0.0), rounded(Vec2(0.0, h / 2.0), Vec2(r, h / 2.0), 3, 2))
+        // The palette's half ball is half as high as its box.
+        HalfSphere ->
+            var edges: Buf[Stroke] = buf()
+
+            edges.push(Stroke.Line(settled_point(r, 0.0)))
+
+            for edge in rounded(Vec2(0.0, 0.0), Vec2(r, h / 2.0), 0, 1).view() do edges.push(edge)
+
+            loop_of(Vec2(0.0, 0.0), edges)
+        Torus ->
+            // The palette's ring lies flat, its tube's radii their share of the size.
+            val (across, up) = (size.x * TORUS_TUBE / PALETTE_SIDE, h * TORUS_TUBE / PALETTE_SIDE)
+            val center = settled_point(r - across, up)
+
+            if same(across, up) then return circle_outline(center, settled_length(across))
+
+            loop_of(settled_point(center.x + across, up), rounded(center, Vec2(across, up), 0, 4))
+        Wedge -> Err("This shape has no outline to edit")
+end shape_outline
+
+// A rectangle about the origin, as wide and as deep as this size.
+private plan(size: Vec3) -> Result[&Profile, string]
+    val c = settled_point(size.x / 2.0, size.y / 2.0)
+
+    polyline([Vec2(-c.x, -c.y), Vec2(c.x, -c.y), c, Vec2(-c.x, c.y)])
+
+// The side of a cylinder whose two rims are rounded, or cut at 45 degrees, `by` this much.
+private finished_side(r: real, h: real, by: real, chamfer: bool) -> Result[&Profile, string]
+    val rim = settled_length(by)
+    var edges: Buf[Stroke] = buf()
+
+    for (from, to) in [(settled_point(r - by, 0.0), settled_point(r, by)), (settled_point(r, h - by), settled_point(r - by, h))]
+        edges.push(Stroke.Line(from))
+        edges.push(if chamfer then Stroke.Line(to) else Stroke.Arc(to, rim, false, true))
+
+    edges.push(Stroke.Line(settled_point(0.0, h)))
+    loop_of(Vec2(0.0, 0.0), edges)
+end finished_side
+
+// This many quarters of an ellipse, counter-clockwise from its right (0), top (1), left (2) or bottom (3). Where its two
+// radii are one it is a circle, and as many as two quarters are one arc of it; otherwise each quarter is a curve.
+private rounded(center: Vec2, radii: Vec2, first: int, quarters: int) -> Buf[Stroke]
+    var edges: Buf[Stroke] = buf()
+    val at = (q: int, along: real, on: real) ->
+        val (a, b) = (quarter_way(q), quarter_way(q + 1))
+
+        settled_point(center.x + (a.x * along + b.x * on) * radii.x, center.y + (a.y * along + b.y * on) * radii.y)
+
+    if same(radii.x, radii.y)
+        edges.push(Stroke.Arc(at(first + quarters, 1.0, 0.0), settled_length(radii.x), false, true))
+        return edges
+
+    for q in first..<first + quarters
+        edges.push(Stroke.Curve(at(q, 1.0, QUARTER), at(q, QUARTER, 1.0), at(q, 0.0, 1.0)))
+
+    edges
+end rounded
+
+// Right, up, left and down.
+private quarter_way(q: int) -> Vec2 = [Vec2(1.0, 0.0), Vec2(0.0, 1.0), Vec2(-1.0, 0.0), Vec2(0.0, -1.0)][q % 4]
+
+private loop_of(start: Vec2, edges: Buf[Stroke]) -> Result[&Profile, string] = from_loops([Loop(start, edges.freeze())])
+
+// A length to the nearest millionth of a thousandth of a millimetre, so that 30 mm reads as 30 whatever the last bit of
+// the scale it came from is.
+private settled_length(v: real) -> real = (v * 1.0e9).round() / 1.0e9 + 0.0
+
+private settled_point(x: real, y: real) -> Vec2 = Vec2(settled_length(x), settled_length(y))

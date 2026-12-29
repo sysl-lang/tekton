@@ -110,6 +110,26 @@ or a curve and the selected corner smooth or sharp, and the panel takes numbers:
 radius of an arc or a circle, an upright rectangle's width and height about its lower left corner. A revolved shape's
 axis is drawn heavy and the side left of it shaded, since nothing can go there.
 
+The toolbar's buttons have words beside their glyphs wherever all of them fit, and in a narrower window only the tools do.
+
+**A palette shape's outline is edited the same way**, so a cylinder can be given a waist or a flared foot. The board opens
+with the outline the shape has at its real size, and the shape stays a palette shape until Done with another outline makes
+it a sketched one, as one undo step: in the same place, at the same size, with its colour, its shell and its place in its
+group. Undo gives the palette shape back.
+
+- A cylinder, cone, sphere, half sphere, tube or torus is a revolved outline, a cylinder's rounded or chamfered rims in it.
+  One stretched to an oval takes its size along x, and the rest of the stretch stays with the shape. One squashed in height
+  has curves where a round one has arcs.
+- A box, pyramid or polygon prism is an extrusion, the pyramid's top 0. A prism's sides become its corners.
+- A wedge, a box with finished edges and a group have no outline to edit.
+- A hole with a clearance is refused until it is 0, since a sketched shape has none. So is a shape with an open top that a
+  sketched one would open less widely: a sphere, half sphere, cone, torus or pyramid, or a cylinder whose rims are rounded
+  past its wall.
+
+The solid is the same but for the facets of a sphere (0.2% of its volume at 64 segments) and of a torus (1%, its tube
+having all the segments and not three eighths of them), and a shell's wall, which is up to 4.8% thicker where the palette's
+is built exactly, and even all round where that is thinner between the axes of a stretched shape.
+
 **Four tools draw and edit alike, on a new sheet and on an outline there is**, so an opening is a loop drawn inside
 another. One is always taken up, by the toolbar or by its key:
 
@@ -492,9 +512,8 @@ their own tests, so most changes never need the whole application linked or a wi
    - **Sketching**: on the workplane, draw a closed profile from lines, rectangles, circles, arcs and spline
      curves with typed lengths; Extrude it to a height (straight or tapered) or Revolve it about an axis by an
      angle, or Loft between two profiles on parallel planes. The result is a shape like any other that keeps
-     its profiles, so it can be opened and edited again. **Edit Profile** turns a round shape (cylinder, cone,
-     sphere, half sphere, tube, polygon prism) into the sketch that makes it, so a body started from the palette
-     can be given a curved, waisted or flared side without being rebuilt.
+     its profiles, so it can be opened and edited again. **Edit outline** on a palette shape, which turns it
+     into the sketch that makes it, is done (§ Sketched shapes).
    - **Edit Mesh**: any item (a shape, a group, an import) can be turned into an editable mesh, a kind of item
      like any other: grouped, cut by holes, arrayed, mirrored, saved. Opened for editing, its vertices, edges
      and faces are selected and moved with the same handles, snapping and typed values as items, and faces are
