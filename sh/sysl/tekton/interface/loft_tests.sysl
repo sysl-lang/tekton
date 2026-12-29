@@ -1,0 +1,358 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.board.{Board, End, Paper, Tool}
+import sh.sysl.tekton.document.{Making, PRIMITIVES, primitive_name}
+import sh.sysl.tekton.draft.Part
+import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.space.Vec2
+import sh.sysl.ui.*
+import sysl.buf.buf
+
+// Both outlines of a loft on the drawing board, and an extrusion given another outline at its top, as a person does it
+// with the pointer.
+
+private val SCREEN: Rect = Rect(0, 0, 1280, 800)
+private val SMALL: Rect = Rect(0, 0, 1024, 700)
+
+private const SQUARE: string = "M 0 0 L 20 0 L 20 20 L 0 20 Z"
+private const HALF: string = "M 5 5 L 15 5 L 15 15 L 5 15 Z"
+
+// A C open to the right, one a little shorter, and one open to the left. The first two can be joined, and neither to the
+// last.
+private const OPEN_RIGHT: string = "M 0 0 L 20 0 L 20 4 L 4 4 L 4 16 L 20 16 L 20 20 L 0 20 Z"
+private val SHORTER = [(0.0, 0.0), (18.0, 0.0), (18.0, 4.0), (4.0, 4.0), (4.0, 16.0), (18.0, 16.0), (18.0, 20.0), (0.0, 20.0)]
+private val OPEN_LEFT = [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 16.0), (16.0, 16.0), (16.0, 4.0), (0.0, 4.0)]
+
+private look(w: &Workspace, c: *Recorder, at: Rect = SCREEN) -> Snapshot
+    c.taps.reset()
+    render(w.tree(), c, at)
+    snapshot(w.tree(), c, at)
+
+private press_at(w: &Workspace, c: *Recorder, x: int, y: int)
+    c.point(x, y, true)
+    look(w, c)
+    c.release(x, y)
+    look(w, c)
+    look(w, c)
+
+private tap(w: &Workspace, c: *Recorder, name: string)
+    val (x, y) = look(w, c).click_point(name).unwrap()
+
+    press_at(w, c, x, y)
+
+private shows(w: &Workspace, c: *Recorder, name: string) -> bool = look(w, c).find(name).is_ok()
+
+// How many runs of text on the screen hold these words.
+private times(w: &Workspace, c: *Recorder, words: string) -> int
+    c.ops = buf()
+    render(w.tree(), c, SCREEN)
+
+    var n = 0
+
+    for op in c.ops.view() do if op.contains(words) then n += 1
+
+    n
+end times
+
+private board(w: &Workspace) -> &Board = w.board.unwrap()
+
+private drawn(w: &Workspace) -> string = board(w).outline().unwrap().text()
+
+// A click on the sheet at a point of the outline.
+private click(w: &Workspace, c: *Recorder, x: real, y: real)
+    val p = board(w).on_screen(Vec2(x, y))
+
+    press_at(w, c, w.board_at.x + int(p.x.round()), w.board_at.y + int(p.y.round()))
+
+// Take away what is drawn and draw this instead, corner by corner.
+private draw_instead(w: &Workspace, c: *Recorder, corners: []const (real, real))
+    board(w).draft.select(Part.Whole(0))
+    tap(w, c, "toolbar.delete")
+    assert(board(w).is_empty, "nothing left")
+    tap(w, c, "toolbar.pen")
+
+    for (x, y) in corners do click(w, c, x, y)
+
+    c.key(press(Key.Enter))
+    look(w, c)
+    look(w, c)
+end draw_instead
+
+private with_sketch(text: string, making: Making) -> (&Workspace, int)
+    val w = new_workspace()
+
+    (w, w.doc.add_sketch(read_profile(text).unwrap(), making).unwrap())
+
+private loft(bottom: string, top: string) -> (&Workspace, int) = with_sketch(bottom, Making.Loft(10.0, read_profile(top).unwrap()))
+
+// The sheet twelve points to a millimetre.
+private zoomed(w: &Workspace)
+    board(w).paper = Paper(Vec2(10.0, 10.0), 12.0)
+
+private bottom_of(w: &Workspace, id: int) -> string = w.doc.find(id).unwrap().sketch.unwrap().0.text()
+
+// The outline at a loft's top, or how else the shape is made.
+private top_of(w: &Workspace, id: int) -> string =
+    w.doc.find(id).unwrap().sketch.unwrap().1 match
+        Loft(_, top) -> top.text()
+        Extrude(height, top) -> s"extruded ${height} to ${top}"
+        Revolve(_) -> "revolved"
+
+// ---- the buttons
+
+@test
+the_top_is_edited_by_a_loft_and_an_extrusion_that_has_one()
+    val loft_ = Making.Loft(10.0, read_profile(HALF).unwrap())
+
+    for (making, top, words) in [(loft_, true, "Edit top"), (Making.Extrude(10.0, 1.0), true, "Different top…"),
+                                 (Making.Extrude(10.0, 0.5), true, "Different top…"), (Making.Extrude(10.0, 0.0), false, ""),
+                                 (Making.Revolve(360.0), false, "")]
+        val (w, id) = with_sketch(SQUARE, making)
+        var c = recorder()
+
+        w.doc.select(Some(id))
+
+        val s = look(w, &c)
+
+        assert_eq(s.find("panel.edit_top_outline").is_ok(), top, words)
+        assert_eq(s.find("panel.edit_outline").unwrap().label, if making is Loft(_, _) then "Edit bottom" else "Edit outline")
+
+        if top
+            val e = s.find("panel.edit_top_outline").unwrap()
+
+            assert_eq(e.label, words)
+            assert_eq(e.tip, if making is Loft(_, _) then "Draw the outline at the top" else "Draw another outline for the top")
+    end for
+
+    for p in PRIMITIVES
+        val w = new_workspace()
+        var c = recorder()
+
+        w.add(p)
+        assert(!shows(w, &c, "panel.edit_top_outline"), primitive_name(p))
+end the_top_is_edited_by_a_loft_and_an_extrusion_that_has_one
+
+@test
+the_command_says_why_a_shape_has_no_top_to_edit()
+    for (making, why) in [(Making.Extrude(10.0, 0.0), "Set Top size above 0 first: a point has no outline"),
+                          (Making.Revolve(360.0), "Only a loft, an extrusion, a box or a polygon prism has a top outline to edit")]
+        val (w, id) = with_sketch(SQUARE, making)
+
+        w.doc.select(Some(id))
+        w.edit_top_outline()
+        assert(!w.is_drawing(), "no board")
+        assert_eq(w.status(), why)
+
+    val none = new_workspace()
+
+    none.edit_top_outline()
+    assert_eq(none.status(), "Nothing is selected")
+end the_command_says_why_a_shape_has_no_top_to_edit
+
+@test
+the_panels_of_both_are_whole_in_the_smallest_window()
+    for (making, names) in [(Making.Loft(10.0, read_profile(HALF).unwrap()),
+                             ["panel.edit_outline", "panel.outline", "panel.edit_top_outline", "panel.top_outline"]),
+                            (Making.Extrude(10.0, 1.0),
+                             ["panel.sketch_top", "panel.edit_top_outline", "panel.edit_outline", "panel.outline"])]
+        val (w, id) = with_sketch(SQUARE, making)
+        var c = recorder()
+
+        w.doc.select(Some(id))
+
+        val s = look(w, &c, SMALL)
+
+        for name in names
+            val e = s.find(name).unwrap()
+
+            assert(e.shown == e.rect && e.rect.x + e.rect.w <= SMALL.w, s"${name}: ${e.shown} of ${e.rect}")
+end the_panels_of_both_are_whole_in_the_smallest_window
+
+// ---- a loft
+
+@test
+each_button_of_a_loft_opens_its_own_outline_and_the_panel_says_which()
+    val ends = [("panel.edit_outline", SQUARE, End.Bottom, "Bottom outline", "The faint outline is the top."),
+                ("panel.edit_top_outline", HALF, End.Top, "Top outline", "The faint outline is the bottom.")]
+
+    for (button_, mine, end_, heading, caption) in ends
+        val (w, id) = loft(SQUARE, HALF)
+        var c = recorder()
+
+        w.doc.select(Some(id))
+        tap(w, &c, button_)
+        assert_eq(drawn(w), mine)
+        assert(board(w).end_ == Some(end_), heading)
+        assert_eq(times(w, &c, heading), 1)
+        assert_eq(times(w, &c, caption), 1)
+
+        // They stay while something is selected, with its own name under them.
+        board(w).draft.select(Part.Corner(0, 0))
+        assert(times(w, &c, heading) == 1 && times(w, &c, caption) == 1 && times(w, &c, "Corner") == 1, "a corner too")
+
+        val x = look(w, &c, SMALL).find("panel.corner_x").unwrap()
+
+        assert(x.shown == x.rect, "its numbers in sight in the smallest window")
+        assert(!shows(w, &c, "panel.pull_up") && !shows(w, &c, "panel.edit_top_outline"), "one outline at a time")
+        tap(w, &c, "toolbar.cancel")
+        assert(!w.is_drawing() && w.doc.undos.len() == 1, "as it was")
+    end for
+end each_button_of_a_loft_opens_its_own_outline_and_the_panel_says_which
+
+@test
+done_changes_the_end_that_was_drawn_as_one_step()
+    val corners = [(2.0, 2.0), (18.0, 2.0), (10.0, 17.0)]
+    val triangle = "M 2 2 L 18 2 L 10 17 Z"
+
+    for (button_, bottom, top) in [("panel.edit_outline", triangle, HALF), ("panel.edit_top_outline", SQUARE, triangle)]
+        val (w, id) = loft(SQUARE, HALF)
+        var c = recorder()
+
+        w.doc.select(Some(id))
+        tap(w, &c, button_)
+        zoomed(w)
+        draw_instead(w, &c, corners)
+        assert(bottom_of(w, id) == SQUARE && top_of(w, id) == HALF, "nothing until Done")
+        tap(w, &c, "toolbar.done")
+        assert(!w.is_drawing(), w.status())
+        assert_eq(bottom_of(w, id), bottom)
+        assert_eq(top_of(w, id), top)
+        assert_eq(w.doc.undos.len(), 2, "one step")
+        w.undo()
+        assert(bottom_of(w, id) == SQUARE && top_of(w, id) == HALF, "and one back")
+    end for
+end done_changes_the_end_that_was_drawn_as_one_step
+
+@test
+done_with_neither_end_changed_is_no_step()
+    for button_ in ["panel.edit_outline", "panel.edit_top_outline"]
+        val (w, id) = loft(SQUARE, HALF)
+        var c = recorder()
+
+        w.doc.select(Some(id))
+        tap(w, &c, button_)
+        tap(w, &c, "toolbar.done")
+        assert(!w.is_drawing() && w.doc.undos.len() == 1, button_)
+        assert(bottom_of(w, id) == SQUARE && top_of(w, id) == HALF, "as it was")
+
+@test
+a_top_that_cannot_be_joined_stays_on_the_board_until_it_can()
+    val (w, id) = loft(OPEN_RIGHT, OPEN_RIGHT)
+    var c = recorder()
+
+    w.doc.select(Some(id))
+    tap(w, &c, "panel.edit_top_outline")
+    zoomed(w)
+    draw_instead(w, &c, OPEN_LEFT)
+
+    val b = board(w)
+    val text = drawn(w)
+
+    assert(!look(w, &c).find("toolbar.done").unwrap().marks.contains("disabled"), "an outline by itself")
+    tap(w, &c, "toolbar.done")
+    assert(w.is_drawing() && board(w) === b && drawn(w) == text, "still drawing, the drawing as it was")
+    assert_eq(w.status(), "These two outlines cannot be joined without the sides crossing")
+    assert(top_of(w, id) == OPEN_RIGHT && w.doc.undos.len() == 1, "the shape as it was")
+    assert(!look(w, &c).find("toolbar.done").unwrap().marks.contains("disabled"), "and Done to try again")
+
+    draw_instead(w, &c, SHORTER)
+    assert_eq(w.problem.read(), "", "the next change clears it")
+    tap(w, &c, "toolbar.done")
+    assert(!w.is_drawing(), w.status())
+    assert_eq(top_of(w, id), "M 0 0 L 18 0 L 18 4 L 4 4 L 4 16 L 18 16 L 18 20 L 0 20 Z")
+    assert_eq(w.doc.undos.len(), 2, "one step")
+end a_top_that_cannot_be_joined_stays_on_the_board_until_it_can
+
+@test
+a_double_click_on_a_loft_opens_its_bottom()
+    val (w, id) = loft(SQUARE, HALF)
+    var c = recorder()
+
+    w.doc.select(None)
+    w.camera.frame(w.doc)
+
+    val r = look(w, &c).find("viewport").unwrap().rect
+    val (x, y) = (r.x + r.w / 2, r.y + r.h / 2)
+
+    w.click(x, y, r)
+    w.click(x, y, r, presses = 2)
+    assert(w.doc.selected == Some(id) && w.is_drawing(), "open")
+    assert(board(w).end_ == Some(End.Bottom) && drawn(w) == SQUARE, "the bottom")
+end a_double_click_on_a_loft_opens_its_bottom
+
+// ---- an extrusion's new top
+
+@test
+an_extrusion_given_another_top_is_a_loft_and_undo_gives_it_back()
+    for (by, first) in [(1.0, SQUARE), (0.5, HALF)]
+        val (w, id) = with_sketch(SQUARE, Making.Extrude(10.0, by))
+        val was = top_of(w, id)
+        var c = recorder()
+
+        w.doc.select(Some(id))
+        tap(w, &c, "panel.edit_top_outline")
+        assert_eq(drawn(w), first, "the top it has")
+        assert(board(w).end_ == Some(End.Top) && times(w, &c, "Top outline") == 1, "said so")
+        tap(w, &c, "toolbar.done")
+        assert(top_of(w, id) == was && w.doc.undos.len() == 1, "unchanged, it is an extrusion still")
+
+        tap(w, &c, "panel.edit_top_outline")
+        zoomed(w)
+        draw_instead(w, &c, [(2.0, 2.0), (18.0, 2.0), (10.0, 17.0)])
+        tap(w, &c, "toolbar.cancel")
+        assert(top_of(w, id) == was && w.doc.undos.len() == 1, "Cancel leaves it")
+
+        tap(w, &c, "panel.edit_top_outline")
+        zoomed(w)
+        draw_instead(w, &c, [(2.0, 2.0), (18.0, 2.0), (10.0, 17.0)])
+        tap(w, &c, "toolbar.done")
+        assert(bottom_of(w, id) == SQUARE && top_of(w, id) == "M 2 2 L 18 2 L 10 17 Z", s"a loft, to ${by}")
+        assert_eq(w.doc.undos.len(), 2, "one step")
+        assert_eq(look(w, &c).find("panel.edit_top_outline").unwrap().label, "Edit top")
+        w.undo()
+        assert_eq(top_of(w, id), was)
+    end for
+end an_extrusion_given_another_top_is_a_loft_and_undo_gives_it_back
+
+@test
+the_outline_of_an_extrusion_is_drawn_alone()
+    val (w, id) = with_sketch(SQUARE, Making.Extrude(10.0, 0.5))
+    var c = recorder()
+
+    w.doc.select(Some(id))
+    tap(w, &c, "panel.edit_outline")
+    assert(board(w).end_.is_none() && times(w, &c, "The faint outline") == 0, "no other end is spoken of")
+    assert_eq(times(w, &c, "You are drawing"), 0, "nor an axis")
+
+// ---- half of a shape that is spun
+
+@test
+an_outline_that_is_spun_is_said_to_be_half_of_the_shape_once()
+    var c = recorder()
+    val (turned, id) = with_sketch(SQUARE, Making.Revolve(360.0))
+
+    turned.doc.select(Some(id))
+    tap(turned, &c, "panel.edit_outline")
+    assert_eq(times(turned, &c, "You are drawing"), 1, "a revolved shape's")
+
+    // Whatever is selected, its numbers are in sight in the smallest window.
+    for (part, names) in [(Part.Corner(0, 1), ["panel.corner_x", "panel.corner_y"]),
+                          (Part.Whole(0), ["panel.loop_width", "panel.loop_height"])]
+        board(turned).draft.select(part)
+
+        val s = look(turned, &c, SMALL)
+
+        for name in names
+            val e = s.find(name).unwrap()
+
+            assert(e.shown == e.rect, name)
+
+    val fresh = new_workspace()
+
+    tap(fresh, &c, "palette.draw")
+    assert_eq(times(fresh, &c, "You are drawing"), 0, "pulled up")
+    tap(fresh, &c, "panel.spin")
+    assert_eq(times(fresh, &c, "You are drawing"), 1, "a new one")
+    assert_eq(times(fresh, &c, "Spin: "), 0, "and nothing else says it")
+end an_outline_that_is_spun_is_said_to_be_half_of_the_shape_once

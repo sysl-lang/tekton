@@ -1,13 +1,13 @@
 module sh.sysl.tekton.interface
 
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.board.{Board, Inks, Tool, blank_board, new_board, tool_key}
+import sh.sysl.tekton.board.{Board, End, Inks, Tool, blank_board, new_board, new_end_board, tool_key}
 import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.cube.view_cube
 import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
 import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, has_outline,
-                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name}
+                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name, top_outline_of}
 import sh.sysl.tekton.draft.Part
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answer, save_answer, save_file}
@@ -141,6 +141,9 @@ val TOOL_KEYS = [(u8('v'), Tool.Select), (u8('p'), Tool.Pen), (u8('r'), Tool.Rec
 
 // What a new outline is made into: pulled up this high, or turned all the way round.
 const NEW_HEIGHT: real = 10.0
+
+// What the panel says of an outline that is turned about its axis.
+const SPIN_HINT: string = "You are drawing half of the shape, seen from the side. Tekton spins it round the axis."
 
 // What an empty sheet says while the pen is taken up, and the second line of it where the outline will be turned.
 const FIRST_STEPS: string = "Click to place corners. Click the first one again to finish."
@@ -1020,22 +1023,28 @@ struct Workspace
 
     // Put the selected shape's outline on the drawing board, in the place of the 3D view: a sketched shape's own, or the
     // one a palette shape could be drawn as, at its real size. What is half typed into a field is sent first, as leaving
-    // the field sends it.
-    edit_outline(&self)
+    // the field sends it. A loft's is the one at its bottom.
+    edit_outline(&self) = self.open_board(End.Bottom)
+
+    // The same for the outline at the top of the selected shape: a loft's own, or the one an extrusion's top has at its
+    // size, which makes a loft of it once Done with another.
+    edit_top_outline(&self) = self.open_board(End.Top)
+
+    private open_board(&self, end_: End)
         if self.is_busy() then return
 
         self.finish_typing()
 
         self.doc.selected.and_then(id -> self.doc.find(id)) match
             Some(node) ->
-                outline_of(node) match
-                    Ok((profile, making)) -> self.board = Some(new_board(node.id, profile, making is Revolve(_)))
+                board_of(node, end_) match
+                    Ok(b) -> self.board = Some(b)
                     Err(why) -> return self.answer(Err(why))
             None -> return self.answer(Err("Nothing is selected"))
 
         self.settle_board()
         self.problem.set("")
-    end edit_outline
+    end open_board
 
     // What is half typed into a field is sent, as leaving the field sends it.
     private finish_typing(&self)
@@ -1060,9 +1069,9 @@ struct Workspace
         else Some(if b.draft.axis then Making.Revolve(FULL_TURN) else Making.Extrude(NEW_HEIGHT, 1.0))
     end new_making
 
-    // Done: the drawing becomes the shape's outline, or a new shape, as one step of the document, or none if it is the outline
-    // the shape has. An outline
-    // the document refuses stays on the board, with the reason.
+    // Done: the drawing becomes the shape's outline, the one at its top where that is drawn, or a new shape, as one step
+    // of the document, or none if it is the outline the shape has. An outline the document refuses stays on the board,
+    // with the reason.
     accept_drawing(&self)
         val b = self.board match
             Some(on) -> on
@@ -1075,7 +1084,9 @@ struct Workspace
         b.outline() match
             Ok(profile) ->
                 val done = b.id match
-                    Some(id) -> self.doc.set_outline(id, profile)
+                    Some(id) ->
+                        if b.end_ == Some(End.Top) then self.doc.set_top_outline(id, profile)
+                        else self.doc.set_outline(id, profile)
                     None -> self.doc.add_sketch(profile, self.new_making().unwrap()).map(id -> ())
 
                 if done.is_ok()
@@ -1135,7 +1146,8 @@ struct Workspace
             None -> next_color(self.doc)
 
         Inks(sheet, packed(p.fine), packed(p.coarse), packed(p.off_bed), packed(p.axis_x), packed(p.axis_y), look.mark_ink,
-             mix(sheet, packed(color), INSIDE_TINT), mix(look.mark_ink, CHOSEN, 60), CHOSEN)
+             mix(sheet, packed(color), INSIDE_TINT), mix(sheet, look.mark_ink, BEHIND_TINT),
+             mix(look.mark_ink, CHOSEN, 60), CHOSEN)
     end board_inks
 
     // What the pointer and the keys did over the drawing board this frame. As in the 3D view, it hears nothing while a
@@ -2061,9 +2073,17 @@ struct Workspace
         if fresh
             parts.push(text("Make it a shape by").font_size(11.0))
             parts.push(self.pull_or_spin(b))
-            parts.push(paragraph(if b.draft.axis then "Spin: the outline goes all the way round the axis."
+            parts.push(paragraph(if b.draft.axis then SPIN_HINT
                                  else s"Pull up: straight up, ${millimetres(NEW_HEIGHT)} high.").text_style(TextStyle.Caption)
                 .pad(bottom = 8))
+        elif b.end_ is Some(e)
+            val top = e == End.Top
+
+            parts.push(text(if top then "Top outline" else "Bottom outline").font_size(16.0))
+            parts.push(paragraph(if top then "The faint outline is the bottom." else "The faint outline is the top.")
+                .text_style(TextStyle.Caption).pad(bottom = 8))
+        elif b.draft.axis
+            parts.push(paragraph(SPIN_HINT).text_style(TextStyle.Caption).pad(bottom = 8))
 
         val name = b.draft.selection match
             Corner(_, _) -> "Corner"
@@ -2075,7 +2095,7 @@ struct Workspace
                     _ -> "Line"
             else "Outline"
 
-        parts.push(text(name).font_size(16.0))
+        if b.end_.is_none() || b.draft.selection != Part.Nothing then parts.push(text(name).font_size(16.0))
 
         if b.on_corner
             parts.push(text("X and Y, mm").font_size(11.0))
@@ -2229,6 +2249,9 @@ struct Workspace
     private edit_outline_button(&self) -> &View =
         self.small_button("Edit outline", () -> self.edit_outline(), "panel.edit_outline", true)
 
+    private edit_top_button(&self, label: string, tip: string) -> &View =
+        low_button(label, () -> self.edit_top_outline(), tip, "panel.edit_top_outline")
+
     private selection_panel(&self) -> &View
         val count = self.doc.selection.len()
 
@@ -2252,11 +2275,19 @@ struct Workspace
                     parts.push(row([fields[i].view(), fields[i + 1].view(), fields[i + 2].view()], 3))
 
                 node.sketch match
-                    Some((_, Extrude(_, _))) ->
+                    Some((_, Extrude(_, top))) ->
                         parts.push(text("Height, mm").font_size(11.0))
                         parts.push(row([fields[15].view().named("panel.sketch_height")], 3))
                         parts.push(text("Top size, %").font_size(11.0))
-                        parts.push(row([fields[16].view().named("panel.sketch_top")], 3))
+
+                        val size: &View = fields[16].view().named("panel.sketch_top")
+
+                        // A point has no outline to draw another in the place of.
+                        if top > 0.0
+                            val other = self.edit_top_button("Different top…", "Draw another outline for the top")
+
+                            parts.push(row([size, other.flex()], 6))
+                        else parts.push(row([size], 3))
                     Some((_, Revolve(_))) ->
                         parts.push(text("Turn, degrees").font_size(11.0))
                         parts.push(row([fields[17].view().named("panel.sketch_angle")], 3))
@@ -2275,11 +2306,14 @@ struct Workspace
 
                         // One row for both, so that the field under them is in sight in the smallest window.
                         parts.push(row([text(if lofted then "Bottom outline" else "Outline").font_size(11.0).flex(),
-                                        self.edit_outline_button()], 6))
+                                        if lofted then low_button("Edit bottom", () -> self.edit_outline(),
+                                                                  "Draw the outline at the bottom", "panel.edit_outline")
+                                        else self.edit_outline_button()], 6))
                         parts.push(fields[18].view().named("panel.outline"))
 
                         if lofted
-                            parts.push(text("Top outline").font_size(11.0))
+                            parts.push(row([text("Top outline").font_size(11.0).flex(),
+                                            self.edit_top_button("Edit top", "Draw the outline at the top")], 6))
                             parts.push(fields[19].view().named("panel.top_outline"))
                     None -> ()
 
@@ -2706,6 +2740,9 @@ end paint_label
 const INSIDE_TINT: int = 34
 const CHOSEN: u32 = 0x0A7AFFu32
 
+// How much of the ink is in the line of the outline at the other end, in percent.
+const BEHIND_TINT: int = 45
+
 // How large an empty sheet says what to do first, in points.
 const STEPS_FONT: real = 13.0
 
@@ -2792,6 +2829,22 @@ impl View for BoardView
 
         c.unclip()
     end paint
+
+// A button no higher than a number field, so that it takes no room of its own beside one or beside a label.
+private low_button(label: string, tap: &Fn() -> unit, tip: string, name: string) -> &View =
+    button_with(text(label).font_size(11.0), tap, Role.Primary, Variant.Soft).restyle(t -> t with { pad = 4 }).tooltip(tip)
+        .named(name)
+
+// A board with this shape's outline on it, or the one at its top, and a loft's other one behind. Or why there is none.
+private board_of(node: &Node, end_: End) -> Result[&Board, string]
+    val (profile, making) = outline_of(node)?
+
+    if end_ == End.Top then return Ok(new_end_board(node.id, top_outline_of(node)?, end_, profile))
+
+    Ok(making match
+        Loft(_, top) -> new_end_board(node.id, profile, end_, top)
+        _ -> new_board(node.id, profile, making is Revolve(_)))
+end board_of
 
 // What of the drawing board the panel, the toolbar and the status line show, to tell whether any of it has changed.
 private struct Shown derives Eq

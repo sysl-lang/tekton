@@ -98,7 +98,7 @@ The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of 
 bracket, Revolved shape a vase, Loft a square that rises to a circle, and **Draw** opens an empty sheet for one of your
 own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent (100 is straight, 0 a
 point), a revolved shape's Turn in degrees, a loft's Height, and for all of them the Outline as text (a loft has two,
-Bottom outline and Top outline, and Edit outline opens the bottom one), to edit or to paste over with a path from a
+Bottom outline and Top outline), to edit or to paste over with a path from a
 drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it was and says why. Height
 is as seen: a shape stretched by its size shows and takes the stretched height, so it always agrees with the size.
 
@@ -112,6 +112,18 @@ radius of an arc or a circle, an upright rectangle's width and height about its 
 axis is drawn heavy and the side left of it shaded, since nothing can go there.
 
 The toolbar's buttons have words beside their glyphs wherever all of them fit, and in a narrower window only the tools do.
+
+**A loft has a button for each of its outlines**, Edit bottom and Edit top, and a double click opens the bottom. The panel
+says which one is on the board, and the other is drawn behind it as a thin faint line: it cannot be taken hold of, but
+points go in line with its corners too. One is drawn at a time, so Done or Cancel comes before the other. Outlines that
+are fine by themselves may still not join; Done then says why, and the board stays open with the drawing.
+
+**An extrusion becomes a loft by Different top…**, beside its Top size. The board opens with the top it has, and Done with
+another makes the loft, as one undo step; Done with nothing changed leaves the extrusion. A Top size of 0 is a point and
+has no such button. Nor has a box or a polygon prism, whose panel has no room for it in a small window: with its outline
+edited it is an extrusion, and has it then.
+
+**The outline of a shape that is spun is half of it, seen from the side**, and the panel says so while one is on the board.
 
 **A palette shape's outline is edited the same way**, so a cylinder can be given a waist or a flared foot. The board opens
 with the outline the shape has at its real size, and the shape stays a palette shape until Done with another outline makes
@@ -128,8 +140,9 @@ group. Undo gives the palette shape back.
   past its wall.
 
 The solid is the same but for the facets of a sphere (0.2% of its volume at 64 segments) and of a torus (1%, its tube
-having all the segments and not three eighths of them), and a shell's wall, which is up to 4.8% thicker where the palette's
-is built exactly, and even all round where that is thinner between the axes of a stretched shape.
+having all the segments and not three eighths of them), and a shell's wall, which is exact where the palette's half sphere,
+pyramid, tube or polygon prism has one up to 4.8% thicker, and even all round where the palette's is thinner between the axes of a
+stretched shape or by the facets of a round one (0.1% at 64 segments).
 
 **Four tools draw and edit alike, on a new sheet and on an outline there is**, so an opening is a loop drawn inside
 another. One is always taken up, by the toolbar or by its key:
@@ -214,10 +227,18 @@ It moves, resizes, groups, cuts, splits, mirrors and hollows like any shape, wit
 0.1 to 20 000 mm, where another shape's is from 1 to 4000; and it takes no hole clearance, since stretching its box
 would not grow it evenly.
 
+**Hollowed, a sketched shape's wall is nowhere thinner than asked, and exact wherever its cavity can be built**
+(`document/cavity.sysl`). A straight extrusion's is its outline moved in by the wall, between a floor and a roof. A
+turned one's is its outline moved in and turned the same way, the wall measured between the flat sides, the axis no
+wall, and each end of a part turn a wall of its own. Any solid without a dent, such as a tapered box, a square that rises to a
+circle or a flared vase made oval, has what is behind all its faces, each moved in by the wall. These take milliseconds and
+are as smooth inside as outside. The others are eroded by a ball, their wall up to 4.8% thicker and exact at level
+faces: a tapered extrusion or a loft with a dent or an opening, and a turned shape with a dent made oval (up to two seconds).
+
 **Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: its topmost
 section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome
 has no section at its very top and opens by the one a tenth of the wall lower, a small hole. Of several necks only the
-highest opens. Nothing standing higher above the cavity's top than a level wall is thick is cut away: over a neck too
+highest opens. Nothing standing more than a twentieth higher above the cavity's top than the wall is thick is cut away: over a neck too
 thin to be hollow, a sharp point or a ridge the shell stays closed, and the commands that would open it refuse with a
 sentence (Hollow…, the wall field and Open top). A shape sized down to that, or read so from a file, keeps `open_top`
 and is built closed.
@@ -423,7 +444,8 @@ Everything runs without a window, so a test or an agent can use the application 
     (ids, in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
     `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
-    new one, which has a `making`, `extrude` or `revolve`), the `tool` (`select`, `pen`, `rectangle` or `circle`), the
+    new one, which has a `making`, `extrude` or `revolve`), its `end` as `bottom` or `top` for a loft's or for an
+    extrusion's new top, the `tool` (`select`, `pen`, `rectangle` or `circle`), the
     `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an
     outline now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of
     the view in millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`.
@@ -538,7 +560,9 @@ their own tests, so most changes never need the whole application linked or a wi
      Closed / Open top pair, and a resize rebuilds it keeping the wall. A box, cylinder, sphere or cone builds its
      cavity exactly (moved in by the wall, rounds and chamfers with it, a cone's slope parallel); a torus, wedge,
      pyramid, tube, half sphere, polygon prism or group is eroded by a ball (Minkowski difference; about a second for
-     a torus), whose wall is nowhere thinner than asked and at most 4.8% thicker, as it is at a level face; a tube's shell is made inside its own wall, which stays the tube's. Open carries the cavity straight up
+     a torus), whose wall is nowhere thinner than asked and at most 4.8% thicker, as it is at a level face; a sketched
+     shape's cavity is exact but for the few kinds listed under Sketched shapes; a tube's shell is made inside its own wall,
+     which stays the tube's. Open carries the cavity straight up
      through the node's own top (a sketched shape's only by its topmost section: see
      Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file says `mode =
      intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports `mode`, `wall` and

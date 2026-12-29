@@ -1,0 +1,314 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.{CrossSection, FillRule, Manifold, Op, Vec2, Vec3 as KernelVec3, batch_sections, cross_section,
+                         cube, empty_section, hull_points, sphere, square}
+import sh.sysl.tekton.profile.Profile
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.math.max
+
+// The cavity of a hollowed sketch: every point of its solid at least the wall from everything outside it.
+//
+// **It is built exactly wherever that has a simple form**, and then its faces are as smooth as the solid's own and a level
+// face is exactly the wall thick:
+//
+// - an outline pulled straight up: the outline moved in by the wall, standing between a floor and a roof;
+// - an outline turned about its axis, as wide in x as in y: the outline moved in by the wall and turned the same way;
+// - any solid without a dent, a tapered box or a square that rises to a circle: what is behind all of its faces, each
+//   moved in by the wall.
+//
+// Every other solid, a tapered or joined outline with a dent or an opening in it, or one with a dent turned and then
+// stretched to an oval, has its cavity cut by a ball rolled around inside its surface.
+
+// A sketch's solid hollowed into a shell, built at the size `scale` gives it, and brought back. `m` is what
+// `sketch_solid` makes of the outline.
+private[document] hollowed_sketch(m: &Manifold, profile: &Profile, segments: int, making: Making, shell: Shell,
+                                  scale: Vec3) -> &Manifold
+    val outer = m.scale(scale.x, scale.y, scale.z)
+
+    sketch_cavity(outer, profile, segments, making, shell, scale) match
+        Some(c) -> outer.difference(c).scale(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z)
+        None -> m
+end hollowed_sketch
+
+// The cavity of this sketch at its real size, with its opening where the shell is open, or nothing where no room is left.
+private sketch_cavity(outer: &Manifold, profile: &Profile, segments: int, making: Making, shell: Shell,
+                      scale: Vec3) -> Option[&Manifold]
+    val w = shell.wall
+    val exact = built_cavity(outer, profile, segments, making, w, scale)
+    val cavity = if exact is Some(c) then c else rolled_cavity(outer, w)
+
+    if cavity.is_empty() then return None
+    if !shell.open then return Some(cavity)
+
+    Some(opened_at_top(outer, cavity, shell, w * OVER_TOP, if exact is Some(_) then EXACT_LAYER else TOP_LAYER))
+end sketch_cavity
+
+// The most a solid may stand over its cavity's top for the shell to open there, as a part of the wall: a level top stands
+// exactly the wall over it, and the crown of a dome, flat sided and all but level, a hair more.
+private const OVER_TOP: real = 1.048
+
+// How far below its highest point the section of a flat top of an exact cavity is taken, in millimetres: near enough to
+// be the top's own, and far enough for the kernel to tell from it.
+private const EXACT_LAYER: real = 1.0e-6
+
+// The cavity of a sketch where it can be built exactly, empty where no room is left; or nothing where it cannot.
+private built_cavity(outer: &Manifold, profile: &Profile, segments: int, making: Making, wall: real,
+                     scale: Vec3) -> Option[&Manifold]
+    making match
+        Extrude(height, top) ->
+            if top == 1.0
+                val inner = moved_in(section_of(profile, segments).scale(scale.x, scale.y), wall, segments)
+                val room = height * scale.z - 2.0 * wall
+
+                if inner.is_empty() || room <= 0.0 then return Some(empty_solid())
+
+                return Some(inner.extrude(room).translate(0.0, 0.0, wall))
+        Revolve(angle) ->
+            if (scale.x - scale.y).abs() <= ROUND * scale.x.max(scale.y)
+                return Some(turned_cavity(section_of(profile, segments), segments, angle, wall, scale))
+        Loft(_, _) -> ()
+
+    cavity_behind_faces(outer, wall)
+end built_cavity
+
+// How unlike a turned solid's two widths may be made, as a part of them, for it to be round still.
+private const ROUND: real = 1.0e-10
+
+private empty_solid() -> &Manifold = sh.sysl.manifold.empty()
+
+// ---- outlines moved in
+
+// The least area, in square millimetres, a piece of a section moved in may have: less is what rounding leaves where two
+// walls just meet.
+private const SPECK: real = 1.0e-6
+
+// What of this section is at least `wall` from everything outside it, sharp in its corners and round about the corners that
+// stick into it.
+//
+// **Nowhere nearer the edge than the wall.** It is the section less a strip as wide as the wall along every edge and, at
+// every corner that sticks into it, a fan whose sides touch the circle of the wall's radius from outside. A corner that
+// turns by no more than one of the `segments` sides of a circle has one side of that kind, so a curve stays as smooth as it was.
+private[document] moved_in(section: &CrossSection, wall: real, segments: int) -> &CrossSection
+    var strips: Buf[Buf[Vec2]] = buf()
+
+    for corners in section.to_polygons().view()
+        val n = corners.len()
+
+        for i in 0..<n
+            val (a, b, c) = (corners[i], corners[(i + 1) % n], corners[(i + 2) % n])
+            val (along, next) = (heading(a, b), heading(b, c))
+
+            // What an outline encloses is on the left of its edges, and holes run the other way round.
+            strips.push(strip(a, b, along, wall))
+
+            val turn = (along.x * next.y - along.y * next.x).atan2(along.x * next.x + along.y * next.y)
+
+            if turn < 0.0 then strips.push(fan(b, along, turn, wall, segments))
+        end for
+    end for
+
+    if strips.len() == 0 then return section
+
+    var contours: Buf[[]const Vec2] = buf()
+
+    for points in strips.view() do contours.push(points.view())
+
+    var kept: Buf[&CrossSection] = buf()
+
+    for piece in section.difference(cross_section(contours.view(), FillRule.Positive)).decompose().view()
+        if piece.area() > SPECK then kept.push(piece)
+
+    if kept.len() == 0 then empty_section() else batch_sections(kept.view(), Op.Add)
+end moved_in
+
+// Which way it is from one corner to the next.
+private heading(a: Vec2, b: Vec2) -> Vec2
+    val length = (b.x - a.x).hypot(b.y - a.y)
+
+    Vec2((b.x - a.x) / length, (b.y - a.y) / length)
+
+// The strip as wide as the wall on the left of an edge.
+private strip(a: Vec2, b: Vec2, along: Vec2, wall: real) -> Buf[Vec2]
+    val (x, y) = (-along.y * wall, along.x * wall)
+
+    var points: Buf[Vec2] = buf()
+
+    points.extend([a, b, Vec2(b.x + x, b.y + y), Vec2(a.x + x, a.y + y)])
+    points
+end strip
+
+// What is within the wall of a corner that turns right by `turn`, less than 0, between the strips of its two edges: sides
+// that touch the circle of the wall's radius, each for as much of the turn as a side of a circle of `segments`.
+private fan(corner: Vec2, along: Vec2, turn: real, wall: real, segments: int) -> Buf[Vec2]
+    // A quarter turn is a quarter of the sides, whatever rounding makes of it.
+    val sides = max(1, int((-turn * real(segments) / (2.0 * real.pi()) - 1.0e-9).ceil()))
+    val step = turn / real(sides)
+    val square_to = along.y.atan2(along.x) + real.pi() / 2.0
+    val at = (angle: real, r: real) -> Vec2(corner.x + r * angle.cos(), corner.y + r * angle.sin())
+    var points: Buf[Vec2] = buf()
+
+    points.extend([corner, at(square_to + turn, wall)])
+
+    for i in 0..<sides do points.push(at(square_to + turn - step * (real(i) + 0.5), wall / (step / 2.0).cos()))
+
+    points.push(Vec2(corner.x - along.y * wall, corner.y + along.x * wall))
+    points
+end fan
+
+// ---- turned outlines
+
+// The cavity of an outline turned about its axis, whose sizes across and up are `scale`'s.
+//
+// **The wall is measured between flat sides.** The turned solid's sides are flat, and halfway along one the solid comes
+// nearer the axis than at its corners by the cosine of half a side's angle. So the outline is moved in as it is there, and
+// widened again to where the corners are. The solid folds onto half a side at every plane that halves a side or runs
+// through a corner, and folding brings nothing further apart, so what is a wall from the outside there is so everywhere.
+//
+// The axis is not a wall: the outline is moved in together with its reflection in it. Part of a turn has a flat face at
+// each end, and what is within the wall of either is left out.
+private turned_cavity(half: &CrossSection, segments: int, angle: real, wall: real, scale: Vec3) -> &Manifold
+    val sides = turn_sides(segments, angle)
+    val flat = (angle / real(sides) / 2.0).to_radians().cos()
+    val drawn = half.scale(scale.x * flat, scale.z)
+    val whole = moved_in(drawn.union(drawn.mirror(1.0, 0.0)), wall, segments)
+
+    if whole.is_empty() then return empty_solid()
+
+    val box = whole.bounds()
+    val (low, high, reach) = (box.min().y, box.max().y, box.max().x)
+    val inner = whole.intersection(square(reach + 1.0, high - low + 2.0).translate(0.0, low - 1.0)).scale(1.0 / flat, 1.0)
+
+    if inner.is_empty() then return empty_solid()
+
+    val turned = inner.revolve(sides, angle)
+
+    if angle >= FULL_TURN then return turned
+
+    val between = moved_in(turn_plan(angle, 3.0 * (reach / flat + wall)), wall, segments)
+
+    if between.is_empty() then return empty_solid()
+
+    turned.intersection(between.extrude(high - low + 2.0).translate(0.0, 0.0, low - 1.0))
+end turned_cavity
+
+// Part of a turn as seen from above, out to about this radius: a slice of a pie, counter-clockwise from x.
+private turn_plan(angle: real, radius: real) -> &CrossSection
+    val steps = int((angle / 10.0).ceil())
+    var points: Buf[Vec2] = buf()
+
+    points.extend([Vec2(0.0, 0.0)])
+
+    for i in 0..steps
+        val a = (angle * real(i) / real(steps)).to_radians()
+
+        points.push(Vec2(radius * a.cos(), radius * a.sin()))
+
+    cross_section([points.view()])
+end turn_plan
+
+// ---- solids without a dent
+
+// The plane of a face: every point `p` with `out.dot(p) == at`, `out` being the way out of the solid.
+private struct Face
+    out: Vec3
+    at: real
+
+// How far a corner of a solid may stand outside the plane of one of its faces, as a part of the wall, for the solid to be
+// taken as one without a dent. The wall is thicker than asked by no more than that.
+private const DENT: real = 0.01
+
+// The least height of a triangle that says which way its face looks, in millimetres. A narrower one lies in the planes of
+// those beside it.
+private const NARROW: real = 1.0e-7
+
+// How far a triangle's corners may be from a face's plane to be part of that face, in millimetres.
+private const FLAT: real = 1.0e-10
+
+// The cavity of a solid without a dent, empty where no room is left; or nothing where the solid has one.
+//
+// **Exact, whatever the solid's segments.** What is behind the plane of every face, each moved in by the wall, is at least
+// the wall from every point of every face. Each face's part of the cavity's surface is its moved plane cut by all the others, and
+// the cavity is the hull of their corners, each of which is behind them all.
+private[document] cavity_behind_faces(m: &Manifold, wall: real) -> Option[&Manifold]
+    val mesh = m.to_mesh64()
+    val (at, corners, step) = (mesh.vert_properties(), mesh.tri_verts(), mesh.num_prop())
+    var points: Buf[Vec3] = buf()
+    var faces: Buf[Face] = buf()
+
+    for i in 0..<mesh.num_vert() do points.push(Vec3(at[i * step], at[i * step + 1], at[i * step + 2]))
+
+    for i in 0..<corners.len() / 3
+        val (a, b, c) = (points[usize(corners[3 * i])], points[usize(corners[3 * i + 1])], points[usize(corners[3 * i + 2])])
+        val across = (b - a).cross(c - a)
+        val longest = (b - a).length().max((c - a).length()).max((c - b).length())
+
+        if across.length() <= NARROW * longest then continue
+
+        val out = across.unit()
+        val face = Face(out, out.dot(a))
+        val known = faces.view().any(f ->
+            f.out.dot(out) > 0.999 && (f.out.dot(a) - f.at).abs() < FLAT && (f.out.dot(b) - f.at).abs() < FLAT &&
+                (f.out.dot(c) - f.at).abs() < FLAT)
+
+        if !known then faces.push(face)
+    end for
+
+    for f in faces.view()
+        for p in points.view() do if f.out.dot(p) - f.at > DENT * wall then return None
+
+    val b = m.bounding_box()
+    val box = Aabb(Vec3(b.min().x, b.min().y, b.min().z), Vec3(b.max().x, b.max().y, b.max().z))
+    var moved: Buf[Face] = buf()
+    var found: Buf[KernelVec3] = buf()
+
+    for f in faces.view() do moved.push(Face(f.out, f.at - wall))
+
+    for i in 0..<moved.len()
+        for p in face_behind(moved.view(), i, box).view() do found.push(KernelVec3(p.x, p.y, p.z))
+
+    Some(if found.len() < 4 then empty_solid() else hull_points(found.view()))
+end cavity_behind_faces
+
+// The corners of what of one face's plane is behind all the others, inside a solid with this box.
+private face_behind(faces: []const Face, which: usize, box: Aabb) -> Buf[Vec3]
+    val face = faces[which]
+    val middle = box.center() + face.out * (face.at - face.out.dot(box.center()))
+    val reach = box.size().length()
+    val u = face.out.cross(if face.out.z.abs() > 0.7 then Vec3(1.0, 0.0, 0.0) else Vec3(0.0, 0.0, 1.0)).unit() * reach
+    val v = face.out.cross(u)
+    var points: Buf[Vec3] = buf()
+
+    points.extend([middle + u + v, middle - u + v, middle - u - v, middle + u - v])
+
+    for i in 0..<faces.len
+        if i != which && points.view().any(p -> faces[i].out.dot(p) > faces[i].at)
+            points = cut(points.view(), faces[i])
+
+            if points.len() == 0 then return points
+
+    points
+end face_behind
+
+// The part of a flat piece behind a face's plane.
+private cut(points: []const Vec3, face: Face) -> Buf[Vec3]
+    var kept: Buf[Vec3] = buf()
+
+    for i in 0..<points.len
+        val (a, b) = (points[i], points[(i + 1) % points.len])
+        val (from, to) = (face.out.dot(a) - face.at, face.out.dot(b) - face.at)
+
+        if from <= 0.0 then kept.push(a)
+        if (from < 0.0 && to > 0.0) || (from > 0.0 && to < 0.0) then kept.push(a + (b - a) * (from / (from - to)))
+
+    kept
+end cut
+
+// ---- any other solid
+
+// The cavity a ball of the wall's radius leaves, rolled around inside a solid's surface.
+//
+// **The ball holds a round one of the wall's radius and is held between two level planes that touch that one**, so the wall
+// is nowhere thinner than asked, at most 4.8% thicker, and exactly the wall at a level face.
+private rolled_cavity(m: &Manifold, wall: real) -> &Manifold =
+    m.minkowski_difference(rolling_ball(wall).intersection(cube(4.0 * wall, 4.0 * wall, 2.0 * wall, center = true)))
