@@ -1,7 +1,7 @@
 module sh.sysl.tekton.document
 @tests
 
-import sh.sysl.manifold.{Manifold, cylinder}
+import sh.sysl.manifold.{Manifold, cube, cylinder}
 import sh.sysl.tekton.profile.read_profile
 import sh.sysl.tekton.space.Vec3
 
@@ -21,6 +21,9 @@ private shelled(text: string, making: Making, open: bool) -> (&Document, int)
     (doc, id)
 
 private solid(doc: &Document, id: int) -> &Manifold = doc.solid_of(doc.find(id).unwrap())
+
+// How thick a level face is under a 2 mm wall: the ball's corners stand 4.8% further out than its nearest facets.
+const FLOOR: real = 2.096
 
 // An upright pin about this axis, from `from` to far above anything here.
 private pin(x: real, y: real, r: real, from: real) -> &Manifold = cylinder(200.0, r, r, 16).translate(x, y, from)
@@ -78,7 +81,7 @@ a_bottle_keeps_its_shoulders_and_its_neck()
     val want = disc(20.0) * 30.0 + disc(8.0) * 20.0 - disc(18.0) * 26.0 - disc(6.0) * 22.0
 
     assert(near(made.volume(), want, want * 0.03), s"${made.volume()} against ${want}")
-    assert_open(doc, id, 0.0, 0.0, 5.8, 2.04, "the bottle")
+    assert_open(doc, id, 0.0, 0.0, 5.8, FLOOR, "the bottle")
 
     // The shoulder between the neck and the belly is a whole plate, as thick as the wall.
     val shoulder = between(made, 28.0, 30.0)
@@ -115,46 +118,142 @@ a_vase_that_flares_opens_whole_with_an_even_rim()
     val (doc, id) = shelled(FLARED, Making.Revolve(360.0), true)
     val rim = solid(doc, id).slice(44.9999)
 
-    assert_open(doc, id, 0.0, 0.0, 7.0, 2.04, "the vase")
+    assert_open(doc, id, 0.0, 0.0, 7.0, FLOOR, "the vase")
     assert_eq(rim.num_contour(), 2, "a ring")
     assert_mouth_is_the_cavitys_top(FLARED, Making.Revolve(360.0), 45.0)
 
-    // The wall takes 2.04 mm off the height, over which the side comes in by a third of that, and then 2.04 mm along the
-    // side's normal.
-    val inner = 25.0 - 2.04 / 3.0 - 2.04 * (10.0.sqrt() / 3.0)
+    // The wall takes a floor's thickness off the height, over which the side comes in by a third of that, and then as
+    // much along the side's normal.
+    val inner = 25.0 - FLOOR / 3.0 - FLOOR * (10.0.sqrt() / 3.0)
 
     assert(near(rim.area(), disc(25.0) - disc(inner), 8.0), s"${rim.area()} against ${disc(25.0) - disc(inner)}")
 end a_vase_that_flares_opens_whole_with_an_even_rim
 
 @test
-a_cavity_that_ends_in_a_point_or_an_edge_still_opens()
+a_dome_opens_and_a_sharp_point_or_ridge_stays_whole()
     // A half ball of radius 20: its cavity's top is a cap of radius 18, open by its section at the depth.
     val (dome, d) = shelled("M 0 0 L 20 0 A 20 20 0 0 1 0 20 Z", Making.Revolve(360.0), true)
 
-    assert_open(dome, d, 0.0, 0.0, 0.5, 2.04, "the dome")
+    assert_open(dome, d, 0.0, 0.0, 0.5, FLOOR, "the dome")
     assert(solid(dome, d).slice(19.0).area() > disc(5.0), "its crown still there")
 
-    val (cone, c) = shelled("M 0 0 L 20 0 L 0 20 Z", Making.Revolve(360.0), true)
+    // Over a slope of 45 degrees or more there is 1.4 times the wall and more above the cavity's highest point.
+    assert_shut("M 0 0 L 20 0 L 0 20 Z", Making.Revolve(360.0), "a cone")
+    assert_shut("M -10 -10 L 10 -10 L 10 10 L -10 10 Z", Making.Extrude(20.0, 0.0), "a pyramid")
+    assert_shut("M 10 0 L 30 0 L 20 20 Z", Making.Revolve(360.0), "a ring with a ridge")
+end a_dome_opens_and_a_sharp_point_or_ridge_stays_whole
 
-    assert_open(cone, c, 0.0, 0.0, 0.02, 2.04, "the cone")
-    assert(solid(cone, c).slice(17.5).area() > disc(2.0), "its point still there")
+// That a sketch hollowed 2 mm thick is refused an open top, and built closed where it is asked to be open all the same.
+private assert_shut(text: string, making: Making, what: string)
+    val (doc, id) = shelled(text, making, false)
+    val closed = solid(doc, id).volume()
+    val steps = doc.undos.len()
 
-    val (roof, r) = shelled("M -10 -10 L 10 -10 L 10 10 L -10 10 Z", Making.Extrude(20.0, 0.0), true)
+    doc.set_open_top(id, true) match
+        Ok(_) -> assert(false, s"${what} opened")
+        Err(why) -> assert_eq(why, "The top is too thin to open.\nThe shape is hollow but closed", what)
 
-    assert_open(roof, r, 0.0, 0.0, 0.01, 2.04, "the pyramid")
+    assert(!doc.find(id).unwrap().shell.open && doc.undos.len() == steps, s"${what} is left as it was")
+    assert(doc.hollow_selected(2.0, true).is_err(), s"${what} is not hollowed open")
 
-    // A ring with a ridge round its top, 20 from the axis.
-    val (ridge, e) = shelled("M 10 0 L 30 0 L 20 20 Z", Making.Revolve(360.0), true)
+    val forced = doc.local_of(doc.find(id).unwrap().with_shell(Shell(2.0, true)))
 
-    assert_open(ridge, e, 20.0, 0.0, 0.005, 2.04, "the ridge")
-end a_cavity_that_ends_in_a_point_or_an_edge_still_opens
+    assert(near(forced.volume(), closed, 1.0e-9 * closed), s"${what} stays closed")
+end assert_shut
+
+@test
+a_neck_too_thin_to_be_hollow_is_never_cut_away()
+    assert_shut("M 0 0 L 20 0 L 20 30 L 1.5 30 L 1.5 50 L 0 50 Z", Making.Revolve(360.0), "a spindle on a belly")
+
+    // A collar as high as the belly the spindle stands on: the collar opens and the belly does not.
+    val text = "M 0 0 L 40 0 L 40 30 L 30 30 L 30 20 L 10 20 L 10 30 L 1.5 30 L 1.5 50 L 0 50 Z"
+    val (doc, id) = shelled(text, Making.Revolve(360.0), true)
+    val made = solid(doc, id)
+
+    assert_open(doc, id, 35.0, 0.0, 2.5, FLOOR, "the collar")
+    assert(near(between(made, 30.0, 50.0), disc(1.5) * 20.0, 1.0e-6), "the spindle is whole")
+    assert(near(made.slice(29.0).area(), disc(40.0) - disc(40.0 - FLOOR) + disc(30.0 + FLOOR) - disc(30.0) + disc(10.0), 8.0),
+           "and stands on a whole top")
+end a_neck_too_thin_to_be_hollow_is_never_cut_away
+
+@test
+a_wall_that_would_shut_an_open_neck_is_refused_and_a_neck_sized_down_shuts()
+    val (doc, id) = shelled("M 0 0 L 20 0 L 20 30 L 4 30 L 4 50 L 0 50 Z", Making.Revolve(360.0), true)
+
+    assert_open(doc, id, 0.0, 0.0, 1.8, FLOOR, "the bottle")
+    doc.set_wall(id, 4.0) match
+        Ok(_) -> assert(false, "a 4 mm wall fills the neck")
+        Err(why) -> assert(why.contains("too thin to open"), why)
+    assert_eq(doc.find(id).unwrap().shell, Shell(2.0, true), "the wall it had")
+
+    // Half as wide, the neck is as thin as the wall: it is whole, and the shell closed under it.
+    doc.resize_to(id, Vec3(20.0, 20.0, 50.0)).unwrap()
+
+    val made = solid(doc, id)
+
+    assert(doc.problem().is_none(), "sound")
+    assert(near(between(made, 30.0, 50.0), disc(2.0) * 20.0, 1.0e-6), "the neck is whole")
+    assert_eq(made.decompose().len(), 2, "with its cavity shut inside")
+    doc.set_open_top(id, false).unwrap()
+    assert(near(solid(doc, id).volume(), made.volume(), 1.0e-6), "and closing it changes nothing")
+end a_wall_that_would_shut_an_open_neck_is_refused_and_a_neck_sized_down_shuts
+
+// How near the cavity of a shape hollowed `wall` thick and closed comes to the outside, anywhere, and how far from the
+// outside the furthest of some 60 of the cavity's corners is.
+private walls(doc: &Document, id: int, wall: real) -> (real, real)
+    doc.set_wall(id, 0.0).unwrap()
+
+    val whole = solid(doc, id)
+
+    doc.select(Some(id))
+    doc.hollow_selected(wall, false).unwrap()
+
+    val cavity = whole.difference(solid(doc, id))
+    val outside = cube(400.0, 400.0, 400.0, center = true).difference(whole)
+    val mesh = cavity.to_mesh64()
+    val (at, step) = (mesh.vert_properties(), mesh.num_prop())
+    val every = mesh.num_vert() / 60 + 1
+    val speck = cube(1.0e-7, 1.0e-7, 1.0e-7, center = true)
+    var most = 0.0
+    var i = 0usize
+
+    while i < mesh.num_vert()
+        val there = speck.translate(at[i * step], at[i * step + 1], at[i * step + 2])
+
+        most = most.max(outside.min_gap(there, 4.0 * wall))
+        i += every
+
+    (outside.min_gap(cavity, 4.0 * wall), most)
+end walls
+
+@test
+a_wall_is_nowhere_thinner_than_asked_nor_a_twentieth_thicker()
+    val doc = new_document(rigid = false)
+    val bottle = read_profile("M 0 0 L 22 0 C 28 0 28 8 28 20 C 28 42 10 42 9 58 L 9 75 L 0 75 Z").unwrap()
+    val vase = read_profile("M 0 0 L 12 0 C 26 10 24 25 24 35 C 24 50 30 55 34 70 L 0 70 Z").unwrap()
+    val ids = [doc.add_sketch(bottle, Making.Revolve(360.0)).unwrap(), doc.add_sketch(vase, Making.Revolve(360.0)).unwrap(),
+               doc.add_shape(Primitive.Torus), doc.add_shape(Primitive.Pyramid), doc.add_shape(Primitive.HalfSphere),
+               doc.add_shape(Primitive.Wedge)]
+
+    doc.resize_to(ids[2], Vec3(80.0, 80.0, 30.0)).unwrap()
+    doc.resize_to(ids[3], Vec3(60.0, 50.0, 45.0)).unwrap()
+    doc.resize_to(ids[4], Vec3(70.0, 70.0, 35.0)).unwrap()
+    doc.resize_to(ids[5], Vec3(60.0, 50.0, 40.0)).unwrap()
+
+    for id in ids
+        for wall in [0.8, 2.0, 5.0]
+            val (least, most) = walls(doc, id, wall)
+
+            assert(least >= wall - 1.0e-6, s"shape ${id}: ${least} for ${wall}")
+            assert(most <= wall * 1.048 + 1.0e-6, s"shape ${id}: ${most} for ${wall}")
+end a_wall_is_nowhere_thinner_than_asked_nor_a_twentieth_thicker
 
 @test
 only_the_highest_of_several_necks_opens()
     // A tank with a neck on its axis and a lower collar round its edge.
     val (doc, id) = shelled("M 0 0 L 40 0 L 40 30 L 28 30 L 28 20 L 8 20 L 8 40 L 0 40 Z", Making.Revolve(360.0), true)
 
-    assert_open(doc, id, 0.0, 0.0, 5.8, 2.04, "the tank")
+    assert_open(doc, id, 0.0, 0.0, 5.8, FLOOR, "the tank")
 
     // The collar's top plate and the neck's wall beside it.
     val plate = (disc(40.0) - disc(28.0) + disc(8.0) - disc(6.0)) * 2.0
@@ -168,8 +267,8 @@ a_cavity_in_several_pieces_opens_the_highest()
     val text = "M 0 0 L 20 0 L 20 8 L 30 8 L 30 0 L 50 0 L 50 20 L 30 20 L 30 11 L 20 11 L 20 20 L 0 20 Z"
     val (doc, id) = shelled(text, Making.Extrude(20.0, 1.0), true)
 
-    assert_open(doc, id, 10.0, 10.0, 5.0, 2.04, "the first block")
-    assert_open(doc, id, 40.0, 10.0, 5.0, 2.04, "the second, as high")
+    assert_open(doc, id, 10.0, 10.0, 5.0, FLOOR, "the first block")
+    assert_open(doc, id, 40.0, 10.0, 5.0, FLOOR, "the second, as high")
 
     // Turned about its axis, two bellies with a waist of 1.5 between them: the upper opens and the lower stays shut.
     val (waisted, w) = shelled("M 0 0 L 12 0 L 12 20 L 1.5 20 L 1.5 24 L 12 24 L 12 44 L 0 44 Z", Making.Revolve(360.0), true)
@@ -188,20 +287,20 @@ tapered_pierced_and_part_turned_shapes_open()
     // The top is 15 mm square.
     val mouth = 225.0 - solid(tapered, t).slice(29.99).area()
 
-    assert_open(tapered, t, 0.0, 0.0, 5.0, 2.04, "a tapered block")
+    assert_open(tapered, t, 0.0, 0.0, 5.0, FLOOR, "a tapered block")
     assert(mouth > 100.0 && mouth < 144.0, s"no wider than its top leaves: ${mouth}")
     assert_mouth_is_the_cavitys_top(square, Making.Extrude(30.0, 0.5), 30.0)
 
     val (pierced, p) = shelled(s"${square} M -5 -5 L 5 -5 L 5 5 L -5 5 Z", Making.Extrude(20.0, 1.0), true)
     val ring = 900.0 - 26.0 * 26.0 + 14.0 * 14.0 - 100.0
 
-    assert_open(pierced, p, 10.0, 0.0, 2.8, 2.04, "a pierced block")
+    assert_open(pierced, p, 10.0, 0.0, 2.8, FLOOR, "a pierced block")
     assert(near(solid(pierced, p).slice(19.99).area(), ring, ring * 0.03), "a wall inside and out")
     assert_eq(solid(pierced, p).slice(19.99).num_contour(), 4, "both of them whole")
 
     val (half, h) = shelled(BOTTLE, Making.Revolve(180.0), true)
 
-    assert_open(half, h, 0.0, 4.0, 1.5, 2.04, "half a bottle")
+    assert_open(half, h, 0.0, 4.0, 1.5, FLOOR, "half a bottle")
     assert(between(solid(half, h), 28.0, 30.0) > (disc(20.0) - disc(9.0)), "with its shoulder")
 end tapered_pierced_and_part_turned_shapes_open
 
@@ -218,13 +317,13 @@ a_neck_keeps_its_wall_however_the_bottle_is_sized_or_mirrored()
 
         assert(near(area, ring, ring * 0.03), s"${area} against ${ring} at ${z}")
 
-    assert_open(doc, id, 0.0, 0.0, 13.5, 2.04, "twice as big")
+    assert_open(doc, id, 0.0, 0.0, 13.5, FLOOR, "twice as big")
 
     val whole = solid(doc, id).volume()
 
     doc.mirror_selected(0).unwrap()
     assert(near(solid(doc, id).volume(), whole, 1.0e-6), "reflected in x")
-    assert_open(doc, id, 0.0, 0.0, 13.5, 2.04, "reflected in x")
+    assert_open(doc, id, 0.0, 0.0, 13.5, FLOOR, "reflected in x")
 
     // Reflected in z it stands on its mouth, as any open shape does: its own top is below.
     doc.mirror_selected(2).unwrap()
