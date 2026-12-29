@@ -175,9 +175,12 @@ It moves, resizes, groups, cuts, splits, mirrors and hollows like any shape, wit
 would not grow it evenly.
 
 **Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: its topmost
-section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome, a ridge or a point
+section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome
 has no section at its very top and opens by the one a tenth of the wall lower, a small hole. Of several necks only the
-highest opens.
+highest opens. Nothing standing higher above the cavity's top than a level wall is thick is cut away: over a neck too
+thin to be hollow, a sharp point or a ridge the shell stays closed, and the commands that would open it refuse with a
+sentence (Hollow…, the wall field and Open top). A shape sized down to that, or read so from a file, keeps `open_top`
+and is built closed.
 
 **In a file** it is `kind = extrude`, with `outline`, `height` and, unless it is 1, `top`; or `kind = revolve`, with
 `outline` and, unless it is a whole turn, `angle`.
@@ -444,7 +447,7 @@ their own tests, so most changes never need the whole application linked or a wi
      Closed / Open top pair, and a resize rebuilds it keeping the wall. A box, cylinder, sphere or cone builds its
      cavity exactly (moved in by the wall, rounds and chamfers with it, a cone's slope parallel); a torus, wedge,
      pyramid, tube, half sphere, polygon prism or group is eroded by a ball (Minkowski difference; about a second for
-     a torus); a tube's shell is made inside its own wall, which stays the tube's. Open carries the cavity straight up
+     a torus), whose wall is nowhere thinner than asked and at most 4.8% thicker, as it is at a level face; a tube's shell is made inside its own wall, which stays the tube's. Open carries the cavity straight up
      through the node's own top (a sketched shape's only by its topmost section: see
      Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file says `mode =
      intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports `mode`, `wall` and
