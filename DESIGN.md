@@ -44,7 +44,7 @@ beside it never reaches the model or the camera.
 
 A document is a tree of operations, not a mesh: shapes and groups, each with a transform and a
 solid-or-hole flag. Meshes are derived from it by the kernel and cached per node, so an edit recomputes
-only the path from that node to the root. This same tree is what a script will produce.
+only the path from that node to the root. This same tree is what a script produces.
 
 **A hole cuts only the solids it is grouped with**, as in Tinkercad. The ground is not a group: a hole standing
 loose there cuts nothing, on screen (it is drawn as a hole over whole solids), in an export, or in any figure
@@ -52,18 +52,66 @@ loose there cuts nothing, on screen (it is drawn as a hole over whole solids), i
 outside). Ungrouping a group frees its holes to cut nothing, and undoing the ungroup brings the cut back. Inside a
 group a hole cuts at any depth, grown by its clearance.
 
+**A scripted item is a group that also holds its script** (`document/scripted.sysl`): a name, the source, the values set
+for its parameters, and what the script declared when it last ran. Its children are what the script made. The document
+only holds this and never runs anything; `script/item.sysl` runs a script and hands over the parts, and nothing in the
+document changes unless the whole run succeeded. The commands are there: `add_script`, `set_parameter`,
+`set_parameters` (several at once, for a script that takes them only together) and `replace_source`, and the document's
+own `release_script`, which leaves a plain group with the same parts and ids. Each is one undo step, and a slider's
+drag is one between `begin_step` and `end_step`, as a drag of a shape is.
+
+- **Through a new run the item keeps** its id, place, rotation, scale, colour, hole, mirror, hollow, name and
+  selection. Parts take the ids of the parts they replace, in order. Equal parts keep their solids, so the kernel is
+  asked only for what changed. A mirrored item is shifted so that what both runs have in common stays put.
+- **Everything done to a group works on it.** A copy has its own values and its own source. Its parts are not edited one
+  by one, because the next run would replace them: a command on one is refused with a sentence, and so is making the
+  item a union or an intersection. **Ungroup gives the script up**, for that is asking for the parts.
+- **It is drawn in one colour, as every group is**: the colour of the script's first part, when it is added, and what the
+  person set after that. A script of several colours shows them once it is ungrouped.
+- **Rigid**: a number goes as far as it can before the item would press into a neighbour, as a resize does. A value with
+  no way in between (a flag, a choice, a new source) is refused and names the neighbour.
+- A value outside its parameter's range is brought into it. One the parameter cannot take is refused. A new source keeps
+  the values it still declares and still allows.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
-when it holds a loft), the format version, read by itself before anything else, so a newer format is told "too new"
-whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed
+when it holds a loft, `7` when it holds a scripted item), the format version, read by itself before anything else, so a
+newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed
 beside). Meshes are derived, and the selection and the history belong to a session. Every number is written as the
 shortest text that reads back as the same value, so a saved document comes back bit for bit. A round shape writes its
 `segments`; format 2 added them, and a format 1 file still opens, its round shapes at the default 64. A shape with a
 hole clearance writes `clearance` in millimetres, and one without says nothing. A box or cylinder with finished edges
 writes `edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with Rigid off writes `rigid
 = false`; format 3 added it, and a file that does not say opens with Rigid on.
+
+**A scripted item is written as its script, not as its parts**, and opening the file runs it, in the same restricted
+interpreter as any script:
+
+```
+    kind = script
+    name = "hook.sl"
+    values {
+      "width" = 40.0
+    }
+    source = """val width = param("width", 30, { min: 20, max: 80 })
+show(box(width, 70, 5))
+"""
+```
+
+- The source stands between the quotes as it is, not indented, so it can be read and changed by hand, and comes back
+  byte for byte: tabs, line ends, `${`, a last line with no end. Only a source that itself holds `"""` is written as one
+  quoted line with escapes.
+- `values` holds only what differs from the script's defaults. A value the script does not take is kept in the file and
+  not used, so nothing a person wrote is lost.
+- `next` is the first id after the ones written, since parts get theirs on opening.
+- **A script that fails does not stop the file from opening.** The item is there with its source and values, stands with
+  no parts and says why, and saving writes it back unchanged. An export, the views, a picture and a report of the
+  document are refused with that reason. A corrected value or source brings it back.
+- **Opening runs scripts for at most ten seconds** (`OPENING_SECONDS`), looked at before each one, so the last to start
+  may end after them, within the limits of one run (§ Scripting). Equal scripts with equal values run once. Those left
+  say they were not run, as a failure does.
 
 A bad file is refused with its line and the problem, and whatever is open stays as it was. That covers more than
 syntax: an id used twice, a transform no edit could make, groups nested past 128, a group the kernel cannot
@@ -254,8 +302,8 @@ not saved are never replaced; the panel says the file changed, and Save or Open 
 changes nothing and says why. A drag, a field being typed in or a dialog puts the look off.
 
 Nodes read from a file are new, so they share what the kernel derived for equal nodes, among themselves and in the
-document they replace (`shared_items` in `sharing.sysl`): only what changed is built again. A scripted object's next
-run is to use the same.
+document they replace (`shared_items` in `sharing.sysl`): only what changed is built again. A scripted item's
+next run uses the same. A script another program put a mistake in is a change like any other: the item says why.
 
 ## Export
 
@@ -308,8 +356,9 @@ and the 3D pass, so the interface and the viewport share a window.
 
 The scripting language is [slate](https://github.com/slate-language/slate), as it is: Tekton adds words to it, not
 syntax. **What is built is `script/`: a function that runs a script and answers the parts it describes, or why there are
-none.** The command line runs one (§ Modelling with an AI); the window does not yet, and what is not built is listed at
-the end of this section.
+none, and the commands that keep its result in a document as a scripted item** (§ The document), which a file holds
+(§ Files). The command line runs one (§ Modelling with an AI). The window opens, draws, moves and saves such an item, but
+has nothing yet to add one or to set its parameters with: **the panel is not built**.
 
 ```slate
 // A box for screws with a lid that drops in.
@@ -379,17 +428,11 @@ a build without OpenSSL. Tekton carries libuv, which slate cannot be built witho
 
 **Not built yet:**
 
-- **A scripted object.** A script makes one item, not the whole document. The item is like any other: it is moved,
-  turned, grouped, cut, arrayed and undone with the same commands. It holds its source and the values of its parameters,
-  and its parts are ordinary nodes the script generated. Those parts are not edited by hand, since the next run would
-  replace them; turning a scripted object into a plain group gives them up for editing and drops the script. Dragging
-  never rewrites source.
-- **The panel**: parameters as sliders and fields, one drag of a slider being one undo step. A failed run changes nothing:
-  the last good parts stay, and the panel shows the sentence with its line, and what the script printed.
-- **A run rebuilds only what changed.** Generated nodes are new on every run, so `shared_items` finds a node's solid by its
-  content (operation, numbers and children). `script_document` does that already for a tree it is given; what is missing
-  is the item that gives it.
-- **Files** hold the source, the parameter values and the format version that added them. Opening a file runs its scripts.
+- **The panel**: a way to add a script to the window's document, its parameters as sliders and fields, one drag of a
+  slider being one undo step, and its source replaced. A failed run changes nothing: the last good parts stay, and the
+  panel shows the sentence with its line, and what the script printed. Dragging the item never rewrites source. Until
+  then an item whose script failed on opening shows in the window only as a selection with no parts, and `/tekton/state`
+  says why.
 
 ## Modelling with an AI
 
@@ -433,8 +476,8 @@ tekton --save hook.tekton hook.sl
   `choices`, those its kind has not being `null`, `false` or `[]`.
 - **Standard output is one line of JSON or nothing**: `--report` alone is the facts as they are for a document,
   `--parameters` alone is `{"parameters":[...]}`, and both are `{"parameters":[...],"report":{...}}`.
-- **`--save part.tekton`** writes what the script made as an ordinary document, its parts plain nodes with nothing of the
-  script in them, so the window can open it. Like an export it replaces what is there. No option may write over the
+- **`--save part.tekton`** writes a document that holds the script as one scripted item with the values `--set` gave it,
+  standing where the script put it, so the window can open it and go on. Ungroup gives its plain parts. Like an export it replaces what is there. No option may write over the
   script itself, by any name or link it has.
 - **What the script prints goes to standard error**, and so does a failure, after it, as one line with status 1:
   ``error: hook.sl:3: the width of `box` must be more than 0, and this is 0``. Nothing is written then: everything is
@@ -468,8 +511,9 @@ Everything runs without a window, so a test or an agent can use the application 
     for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its `edge_radius` and
     (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
-    `height` and `top_outline`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection`
-    (ids, in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
+    `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, and for a scripted item also
+    `script`: its `name`, `parameters` as `--parameters` prints them, `values`, and `failure`, which is `null` or the
+    `sentence`, `line` and `printed` of the run that left it with no parts), `selection` (ids, in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
     `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
     new one, which has a `making`, `extrude` or `revolve`), its `end` as `bottom` or `top` for a loft's or for an
@@ -506,7 +550,7 @@ their own tests, so most changes never need the whole application linked or a wi
 **The order of what is left** is by use, not by the numbers below, which say what each item is:
 
 1. In slate: stopping a run, and the restricted mode.
-2. Scripted objects (item 8) and the loop in § Modelling with an AI, over the shapes there are now.
+2. The panel of a scripted item (item 8) and the loop in § Modelling with an AI, over the shapes there are now.
 3. Sketching (in item 7), by mouse and from slate alike.
 4. Text, importing models, and threads.
 5. The rest of item 7, with Edit Mesh and Smooth last: they are for sculpted shapes that sketches cannot describe.
@@ -639,4 +683,5 @@ their own tests, so most changes never need the whole application linked or a wi
    - **Smooth**: an editable mesh can be smoothed by subdivision (levels 0–4), its edited cage staying the
      thing that is edited, so organic shapes, a grip that fits a hand, are made by shaping a rough cage. Edges
      can be marked sharp so a smooth body keeps a crisp rim.
-8. slate scripting: scripted objects with parameters in the panel (§ Scripting).
+8. slate scripting (§ Scripting). Built: scripted items in the document, in files and on the command line. Not built:
+   their parameters in the panel.
