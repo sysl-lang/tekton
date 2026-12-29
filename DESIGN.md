@@ -19,7 +19,7 @@ A model is made from a few ideas:
 
 - **Shapes.** Pick one from the library on the left and it stands on the ground plane. The library has three sections
   that fold: Basic (box, cylinder, sphere, cone, torus), More (wedge, pyramid, tube, half sphere, polygon prism) and
-  From an outline (extrusion, revolved shape, or one of your own; § Sketched shapes).
+  From an outline (extrusion, revolved shape, loft, or one of your own; § Sketched shapes).
 - **Move, rotate, resize.** Drag handles on the selected shape, snapped to a grid. Numbers can be typed.
 - **Solid or hole.** Every shape is one or the other. Grouping shapes joins the solids and cuts the
   holes out of them.
@@ -55,7 +55,8 @@ group a hole cuts at any depth, grown by its clearance.
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
-an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape),
+an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6` when
+it holds a loft),
 the format version, read by itself before anything else, so a newer format is told "too new" whatever else it holds.
 It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed beside). Meshes are
 derived, and the selection and the history belong to a session. Every number is written as the shortest text that
@@ -95,8 +96,9 @@ The outline is `sh.sysl.tekton.profile`, and a shape made from one is a node of 
 (`Operation.Sketch`, `document/sketch.sysl`), saved in its file.
 
 **In the window**, the library's From an outline section adds one from a ready-made outline: Extrusion an L-shaped
-bracket, Revolved shape a vase, and **Draw** opens an empty sheet for one of your own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent
-(100 is straight, 0 a point), a revolved shape's Turn in degrees, and for both the Outline as text, to edit or to paste
+bracket, Revolved shape a vase, Loft a square that rises to a circle, and **Draw** opens an empty sheet for one of your own. The panel then changes it: an extrusion's Height in millimetres and Top size in percent
+(100 is straight, 0 a point), a revolved shape's Turn in degrees, a loft's Height, and for all of them the Outline as
+text (a loft has two, Bottom outline and Top outline, and Edit outline opens the bottom one), to edit or to paste
 over with a path from a drawing tool. Each change is one undo step, and one the document refuses leaves the shape as it
 was and says why. Height is as seen: a shape stretched by its size shows and takes the stretched height, so it always
 agrees with the size.
@@ -188,12 +190,21 @@ enclosing nothing goes. A point goes to the grid, or, more strongly, in line wit
 undo step. For an outline that will be turned, nothing can be taken left of the axis: points are held at it, and an arc
 is held to where it touches.
 
-**A sketched shape is made from an outline in one of two ways**:
+**A sketched shape is made from an outline in one of three ways**:
 
 - **Extrude**: a height from 0.1 to 10 000 mm, and how big the top is compared to the bottom, up to 10 times: 1 is
   straight, 0 is a point. The top shrinks about the middle of the outline's box, wherever the outline was drawn.
 - **Revolve**: turned about the outline's y axis by 1 to 360 degrees. x is the radius, so an outline reaching left of
   the axis is refused.
+- **Loft**: the outline is the bottom, and another is the top, at a height from 0.1 to 10 000 mm. Both are drawn about one
+  origin. Two that cannot be joined are refused by whichever command asked for it: adding the shape, either outline, the
+  height or the segments.
+
+**`set_top_outline` changes the outline at the top.** On an extrusion it makes a loft of it, as high as it was, unless the
+outline is the one its top has already (`top_outline_of`: its own at its Top size). A box or a polygon prism goes the same
+way at its real size. An extrusion or a pyramid that ends in a point has no top outline, and nor has any other shape.
+Joining outlines can take a second, so what an outline makes is kept with the node: a command joins them once, and
+moving, stretching, reflecting or hollowing the shape not at all.
 
 Its size is the outline's real millimetres, not the palette's 20 mm box, and the shape keeps its outline, so it can be
 edited again (`set_outline`, `set_making`). The outline's origin is the node's, so an edit leaves what it did not change
@@ -213,7 +224,7 @@ sentence (Hollow…, the wall field and Open top). A shape sized down to that, o
 and is built closed.
 
 **In a file** it is `kind = extrude`, with `outline`, `height` and, unless it is 1, `top`; or `kind = revolve`, with
-`outline` and, unless it is a whole turn, `angle`.
+`outline` and, unless it is a whole turn, `angle`; or `kind = loft`, with `outline`, `height` and `top_outline`.
 
 ## A file changed by another program
 
@@ -358,7 +369,8 @@ Everything runs without a window, so a test or an agent can use the application 
     `hole`, `position`, `size` in millimetres along its own axes, `rotation` as `[w,x,y,z]`, for a round shape
     its `segments`, for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its
     `edge_radius` and (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an
-    intersection `mode`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection` (ids,
+    intersection `mode`, for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's
+    `angle` or a loft's `height` and `top_outline`, for a hollow node `wall` and `open_top`, and for a group its `children`), `selection` (ids,
     in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
     `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
     `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
