@@ -1,0 +1,186 @@
+module sh.sysl.tekton.batch
+
+import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.options.{Options, is_script}
+import sh.sysl.tekton.script.{Parameter, Run, Setting, run_script, script_document}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.fs.{metadata, read_bytes}
+import sysl.path.extension
+import sysl.text.{from_utf8, parse_real, to_lower}
+
+// A slate script on the command line: which options go with one, what its parameters are set to, and running it.
+
+// Why these options do not go together, where a script or an option only a script has is among them.
+private[batch] check_script_options(o: Options) -> Result[unit, string]
+    if !is_script(o.file)
+        val only = if o.settings.len() > 0 then "--set" elif o.parameters then "--parameters" elif o.save != "" then "--save" else ""
+
+        return if only == "" then Ok(()) else Err(s"${only} needs a slate script, a file whose name ends in .sl")
+
+    if !(o.export != "" || o.views != "" || o.picture != "" || o.save != "" || o.report || o.parameters)
+        return Err(s"a script opens no window, so say what to do with ${o.file}: --views, --picture, --export, --save, --report or --parameters")
+
+    for (option, out) in [("--export", o.export), ("--views", o.views), ("--picture", o.picture), ("--save", o.save)]
+        if out != "" && same_file(out, o.file) then return Err(s"${option} would write over the script itself: ${out}")
+
+    if o.save != "" && to_lower(extension(o.save).unwrap_or("")) != "tekton"
+        return Err(s"--save writes a document, so its file must end in .tekton: ${o.save}")
+
+    Ok(())
+end check_script_options
+
+// Whether two paths lead to one file, by whatever names. One that leads nowhere is the same as no other.
+private same_file(a: string, b: string) -> bool =
+    (metadata(a), metadata(b)) match
+        (Ok(one), Ok(other)) -> one.same_file(other)
+        _ -> false
+
+// Run the script the options name with its parameters set as they ask, handing what it prints to `say`; or say why not.
+// **A setting that is refused is all that is told**: what the script printed, and what may have gone wrong in it, came
+// of a value nobody asked for.
+private[batch] run_named_script(o: Options, say: string -> unit) -> Result[&Run, string]
+    val ran = run_script(script_text(o.file)?, o.file, readings(o.settings).view())
+    val declared = ran match
+        Ok(made) -> made.parameters
+        Err(why) -> why.parameters
+
+    for (name, text) in o.settings.view()
+        parameter_named(declared, name) match
+            Some(p) -> check_setting(p, text)?
+            // A script that stopped might have declared it later.
+            None -> if ran.is_ok() then return Err(s"${o.file} has no parameter ${quoted(name)}: it has ${names_of(declared)}")
+
+    val printed = ran match
+        Ok(made) -> made.printed
+        Err(why) -> why.printed
+
+    if printed != "" then say(printed)
+
+    ran.map_err(why -> s"${why}")
+end run_named_script
+
+// The text of a script, or why there is none, in one line.
+private script_text(file: string) -> Result[string, string]
+    val bytes = read_bytes(file).map_err(why -> s"Could not open ${file}: ${why}")?
+    val text = from_utf8(bytes) match
+        Ok(t) -> t
+        Err(e) ->
+            var line = 1
+
+            for b in bytes[0..<e.offset] do if b == u8('\n') then line += 1
+
+            return Err(s"${file}:${line}: This is not UTF-8 text")
+
+    // Some editors begin a file with a mark of its encoding, which is no part of the script.
+    val source = if text.starts_with("\u{feff}") then text[3..] else text
+
+    if source.trim() == "" then Err(s"${file}: This script is empty: call `show` with a solid to make it a part") else Ok(source)
+end script_text
+
+// Everything each setting's text may mean. Which it is rests on the kind of the parameter, known once the script
+// declares it, so `10` is given both as a number and as a choice.
+private readings(settings: Buf[(string, string)]) -> Buf[(string, Setting)]
+    var all: Buf[(string, Setting)] = buf()
+
+    for (name, text) in settings.view()
+        all.push((name, Setting.Choice(text)))
+
+        flag_in(text) match
+            Some(on) -> all.push((name, Setting.Flag(on)))
+            None -> ()
+
+        number_in(text) match
+            Some(n) -> all.push((name, Setting.Number(n)))
+            None -> ()
+
+    all
+end readings
+
+private flag_in(text: string) -> Option[bool] =
+    text match
+        "true" -> Some(true)
+        "false" -> Some(false)
+        _ -> None
+
+private number_in(text: string) -> Option[real] = parse_real(text).ok().filter(n -> n.is_finite())
+
+private parameter_named(all: Buf[Parameter], name: string) -> Option[Parameter]
+    for p in all.view() do if p.name == name then return Some(p)
+
+    None
+
+private names_of(all: Buf[Parameter]) -> string
+    var names: Buf[string] = buf()
+
+    for p in all.view() do names.push(p.name)
+
+    if names.len() == 0 then "none" else listed(names)
+end names_of
+
+private listed(texts: Buf[string]) -> string
+    var out = ""
+
+    for t in texts.view() do out = s"${out}${if out == "" then "" else ", "}${quoted(t)}"
+
+    out
+end listed
+
+// Why this parameter cannot be set to this text, where it cannot.
+private check_setting(p: Parameter, text: string) -> Result[unit, string]
+    val name = quoted(p.name)
+    val given = s"and --set gives ${quoted(text)}"
+
+    p.default match
+        Flag(_) -> if flag_in(text).is_none() then Err(s"${name} must be true or false, ${given}") else Ok(())
+        Choice(_) ->
+            if p.choices.view().contains(text) then Ok(()) else Err(s"${name} must be one of ${listed(p.choices)}, ${given}")
+        Number(_) ->
+            val n = number_in(text).ok_or(s"${name} must be a number, ${given}")?
+
+            if n < p.min.unwrap_or(n) || n > p.max.unwrap_or(n) then return Err(s"${name} must be ${range_of(p)}, ${given}")
+            if p.whole && n != n.round() then return Err(s"${name} must be a whole number, ${given}")
+
+            Ok(())
+end check_setting
+
+private range_of(p: Parameter) -> string =
+    (p.min, p.max) match
+        (Some(low), Some(high)) -> s"from ${number(low)} to ${number(high)}"
+        (Some(low), None) -> s"at least ${number(low)}"
+        (None, Some(high)) -> s"at most ${number(high)}"
+        (None, None) -> "a number"
+
+// A number as JSON and a person both write it: a whole one has no point.
+private number(x: real) -> string = if x == x.round() && x.abs() < 1.0e15 then s"${long(x)}" else s"${x}"
+
+private setting_json(s: Setting) -> string =
+    s match
+        Number(n) -> number(n)
+        Flag(on) -> s"${on}"
+        Choice(text) -> quoted(text)
+
+private optional_json(x: Option[real]) -> string = x.map(n -> number(n)).unwrap_or("null")
+
+// A script's parameters as a JSON list, in the order declared. Every one has every key: what its kind has not is `null`,
+// or for `choices` an empty list.
+private[batch] parameters_json(all: Buf[Parameter]) -> string
+    var out = ""
+
+    for p in all.view()
+        val kind = p.default match
+            Number(_) -> "number"
+            Flag(_) -> "flag"
+            Choice(_) -> "choice"
+        var choices = ""
+
+        for c in p.choices.view() do choices = s"${choices}${if choices == "" then "" else ","}${quoted(c)}"
+
+        out = out + s"${if out == "" then "" else ","}{\"name\":${quoted(p.name)},\"kind\":\"${kind}\"," +
+              s"\"value\":${setting_json(p.value)},\"default\":${setting_json(p.default)},\"min\":${optional_json(p.min)}," +
+              s"\"max\":${optional_json(p.max)},\"step\":${optional_json(p.step)},\"whole\":${p.whole}," +
+              s"\"label\":${quoted(p.label)},\"choices\":[${choices}]}"
+    end for
+
+    s"[${out}]"
+end parameters_json

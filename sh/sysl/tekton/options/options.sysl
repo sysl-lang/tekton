@@ -3,7 +3,10 @@ module sh.sysl.tekton.options
 // The command line: what `tekton` was asked to open and how to run it.
 
 import sh.sysl.tekton.settings.{Scheme, parse_scheme}
-import sysl.text.{parse_int, parse_real}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.path.extension
+import sysl.text.{parse_int, parse_real, to_lower}
 
 struct Options
     shot: string
@@ -38,7 +41,19 @@ struct Options
 
     // The appearance to draw in over what the settings file says, or nothing to take the file's.
     appearance: Option[Scheme]
+
+    // What a script's parameters are set to, each a name and the text given for it, no name twice.
+    settings: Buf[(string, string)]
+
+    // Whether to print the parameters a script declares.
+    parameters: bool
+
+    // Where to write what a script made as a document.
+    save: string
 end Options
+
+// Whether a file is a slate script, by its extension in any case.
+is_script(file: string) -> bool = to_lower(extension(file).unwrap_or("")) == "sl"
 
 // `WxH`, if it is that.
 parse_size(s: string) -> Option[(int, int)]
@@ -58,9 +73,16 @@ parse_view(s: string) -> Option[(real, real)]
     Some((turn, tilt))
 end parse_view
 
+// `name=value`, the value being everything after the first `=` and perhaps empty, if it is that.
+parse_setting(s: string) -> Option[(string, string)]
+    val at = s.index_of("=")?
+
+    if at == 0 then None else Some((s[0..<at], s[at + 1..<s.len]))
+end parse_setting
+
 // The options in `args`, whose first is the program's own name; or what is wrong with them.
 parse_options(args: []const string) -> Result[Options, string]
-    var o = Options("", 1280, 800, false, false, false, "", None, "", "", "", false, "", "", false, "", false, None)
+    var o = Options("", 1280, 800, false, false, false, "", None, "", "", "", false, "", "", false, "", false, None, buf(), false, "")
     var i = 1
 
     while i < args.len
@@ -116,6 +138,22 @@ parse_options(args: []const string) -> Result[Options, string]
                 o.picture = args[i]
             "--shadow" -> o.shadow = true
             "--report" -> o.report = true
+            "--parameters" -> o.parameters = true
+            "--save" ->
+                i += 1
+                if i >= args.len then return Err("--save takes a file")
+
+                o.save = args[i]
+            "--set" ->
+                i += 1
+                if i >= args.len then return Err("--set takes name=value")
+
+                val (name, value) = parse_setting(args[i]).ok_or(s"--set takes name=value, and this is ${quoted(args[i])}")?
+
+                for (known, _) in o.settings.view()
+                    if known == name then return Err(s"--set gives ${quoted(name)} twice")
+
+                o.settings.push((name, value))
             "--appearance" ->
                 i += 1
                 if i >= args.len then return Err("--appearance takes system, light or dark")
@@ -123,6 +161,10 @@ parse_options(args: []const string) -> Result[Options, string]
                 o.appearance = Some(parse_scheme(args[i]).ok_or(s"not an appearance: ${args[i]}")?)
             other ->
                 if other.starts_with("--") then return Err(s"unknown option: ${other}")
+
+                // A value without its `--set` would otherwise take the script's place in silence.
+                if o.file != "" && (is_script(o.file) || is_script(other))
+                    return Err(s"a script is run alone, and these name two files: ${quoted(o.file)} and ${quoted(other)}")
 
                 o.file = other
 
