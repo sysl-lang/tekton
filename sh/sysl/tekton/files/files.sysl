@@ -4,13 +4,15 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Shell, Transform, default_segments, exact_color, exact_tint, is_round, making_key, primitive_key, restored_document, restored_group, restored_shape, restored_sketch, shared_items, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, Setting, Shell, Transform, default_segments, exact_color, exact_tint, is_round, making_key, new_script, primitive_key, restored_document, restored_group, restored_script, restored_shape, restored_sketch, shared_items, takes_edges}
 import sh.sysl.tekton.profile.{Profile, read_profile}
+import sh.sysl.tekton.script.run_items
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf, byte_sink}
 import sysl.container.{Set, set}
+import sysl.encoding.json.quoted
 import sysl.fs.{read_bytes, write_text_atomic}
-import sysl.math.Float
+import sysl.math.{Float, max}
 import sysl.path.extension
 import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 
@@ -75,10 +77,34 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // Format 6 added a third, the `loft`: its `outline` is the one it stands on, its `top_outline` the one it runs to, drawn
 // about the same origin, and its `height` how far above the first that is.
 
+// Format 7 added the scripted item, a `script`: a group whose parts a slate script makes. It says the script's `name`, its
+// `source`, and as `values` what its parameters are set to, and never its parts, which the script makes again when the
+// file is opened (`script/opening.sysl`).
+//
+//     kind = script
+//     ...
+//     name = "hook.sl"
+//     values {
+//       "width" = 40.0
+//     }
+//     source = """// A hook for a wall.
+//     val width = param("width", 30)
+//     ...
+//     """
+//
+// **The source is between three quotes, exactly as it is**: nothing in it is escaped, so it can be read and edited here,
+// and its lines are not indented, for the spaces would be the script's. The one text that cannot be written so is three
+// quotes together, and a source that holds them is written in one pair of quotes, on one line, with JSON's escapes.
+//
+// The parts of an item have ids like any node, given out from `next` up when the file is opened. So in a file with a
+// scripted item `next` is the first number past the ids that are written in it, and opening and saving a file again gives
+// the same text.
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 6
+const FORMAT_VERSION: long = 7
+const LOFT_FORMAT: long = 6
 const SKETCH_FORMAT: long = 5
 const COLOR_FORMAT: long = 4
 const SHELL_FORMAT: long = 3
@@ -119,6 +145,24 @@ private needs_format_6(node: &Node) -> bool
 
     false
 end needs_format_6
+
+// Whether this node or one under it is a scripted item, which only format 7 can say.
+private needs_format_7(node: &Node) -> bool
+    if node.script.is_some() then return true
+
+    for child in node.children.view() do if needs_format_7(child) then return true
+
+    false
+end needs_format_7
+
+// The largest id written under a node, none of them of a part a script made.
+private largest_id(node: &Node) -> int
+    var largest = node.id
+
+    if node.script.is_none() then for child in node.children.view() do largest = max(largest, largest_id(child))
+
+    largest
+end largest_id
 
 // The largest id or tint a file may hold, far past what any model reaches, so that counting on from one is safe.
 const NUMBER_LIMIT: long = 1 << 30
@@ -166,7 +210,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
     val q = t.rotation
     val kind = node.operation match
         Shape(p, _, _, _) -> primitive_key(p)
-        Group(_) -> "group"
+        Group(_) -> if node.script.is_some() then SCRIPT_KIND else "group"
         Sketch(_, _, making) -> making_key(making)
 
     b.push(s"${indent}{\n${inner}id = ${node.id}\n${inner}kind = ${kind}\n")
@@ -229,27 +273,59 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
 
         if node.shell.open then b.push(s"${inner}open_top = true\n")
 
-    if node.is_group
-        b.push(s"${inner}parts = [\n")
+    node.script match
+        Some(script) -> write_script(b, script, inner)
+        None ->
+            if node.is_group
+                b.push(s"${inner}parts = [\n")
 
-        for child in node.children.view() do write_node(b, child, inner + "  ")
+                for child in node.children.view() do write_node(b, child, inner + "  ")
 
-        b.push(s"${inner}]\n")
+                b.push(s"${inner}]\n")
 
     b.push(s"${indent}}\n")
 end write_node
+
+private const SCRIPT_KIND: string = "script"
+
+private const THREE_QUOTES: string = "\"\"\""
+
+private write_script(b: &StrBuilder, script: &Script, inner: string)
+    b.push(s"${inner}name = ${quoted(script.name)}\n")
+
+    if script.values.len() > 0
+        b.push(s"${inner}values {\n")
+
+        for (name, setting) in script.values.view()
+            val value = setting match
+                Number(n) -> real_text(n)
+                Flag(on) -> s"${on}"
+                Choice(text) -> quoted(text)
+
+            b.push(s"${inner}  ${quoted(name)} = ${value}\n")
+
+        b.push(s"${inner}}\n")
+    end if
+
+    val source = if script.source.contains(THREE_QUOTES) then quoted(script.source)
+                 else THREE_QUOTES + script.source + THREE_QUOTES
+
+    b.push(s"${inner}source = ${source}\n")
+end write_script
 
 // The document as the text of its file.
 document_text(doc: &Document) -> string
     var b: &StrBuilder = str_builder()
 
-    val format = if needs_format_6(doc.root) then FORMAT_VERSION
+    val scripted = needs_format_7(doc.root)
+    val format = if scripted then FORMAT_VERSION
+                 elif needs_format_6(doc.root) then LOFT_FORMAT
                  elif needs_format_5(doc.root) then SKETCH_FORMAT
                  elif needs_format_4(doc.root) then COLOR_FORMAT
                  elif !doc.rigid || needs_format_3(doc.root) then SHELL_FORMAT
                  else PLAIN_FORMAT
 
-    b.push(s"tekton = ${format}\nnext = ${doc.next_id}\n")
+    b.push(s"tekton = ${format}\nnext = ${if scripted then largest_id(doc.root) + 1 else doc.next_id}\n")
 
     doc.last_placed match
         Some(id) -> if doc.find(id).is_some() then b.push(s"last = ${id}\n")
@@ -377,6 +453,10 @@ private struct Reading
 
         self.lines.push((id, self.line_of(v.span)))
 
+        if kind == SCRIPT_KIND then return self.scripted(v, id, t, tint, hole, mirror)
+
+        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source"])?
+
         val parts = v.get("parts")
 
         if kind == "group"
@@ -475,6 +555,45 @@ private struct Reading
 
         Ok(int(n))
     end segments
+
+    // A scripted item, its script not run yet and so without parts.
+    private scripted(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
+        self.none_of(v, "a script", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
+                                     "outline", "top_outline", "height", "top", "angle"])?
+
+        val name = self.text(v, "name")?
+        val source = self.text(v, "source")?
+        var values: Buf[(string, Setting)] = buf()
+
+        v.get("values") match
+            Some(given) ->
+                if !given.is_obj() then return Err(self.refusal(given.span, "`values` must be an object of values by name"))
+
+                for f in given.fields().view() do values.push((f.key, self.setting(f.value)?))
+            None -> ()
+
+        Ok(restored_script(id, new_script(name, source, values), t, tint, hole, buf(), mirror, self.shell(v)?))
+    end scripted
+
+    private text(&self, v: Value, key: string) -> Result[string, string]
+        val given = self.needed(v, key)?
+
+        given.as_text().ok_or(self.refusal(given.span, s"`${key}` must be text in quotes"))
+
+    // What a parameter is set to: the kind of the value is the kind of the setting, so `"10"` is a choice and `10` a number.
+    private setting(&self, v: Value) -> Result[Setting, string]
+        v.as_bool() match
+            Some(on) -> return Ok(Setting.Flag(on))
+            None -> ()
+
+        v.as_text() match
+            Some(text) -> return Ok(Setting.Choice(text))
+            None -> ()
+
+        val x = v.as_real().ok_or(self.refusal(v.span, "a value must be a number, true, false or text in quotes"))?
+
+        if x.is_finite() then Ok(Setting.Number(x)) else Err(self.refusal(v.span, "a value is a number too large to use"))
+    end setting
 
     // A shape made from an outline.
     private sketch(&self, v: Value, kind: string, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
@@ -630,7 +749,7 @@ end color_from
 
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source"]
         if k == key then return true
 
     false
@@ -679,6 +798,69 @@ private check_version(text: string) -> Result[unit, string]
     Ok(())
 end check_version
 
+// This text with everything inside its strings made spaces, their line ends kept, so that what is looked for in it is
+// what the reader would read as a bracket or a substitution, and not the braces of a script. A quote in a comment opens
+// no string.
+private outside_strings(text: string) -> string
+    val from = text.bytes
+    var out: Buf[u8] = buf()
+    var i = 0usize
+
+    while i < from.len
+        val c = from[i]
+
+        if c == u8('#') || (c == u8('/') && i + 1 < from.len && from[i + 1] == u8('/'))
+            while i < from.len && from[i] != u8('\n')
+                out.push(from[i])
+                i += 1
+        elif c == u8('"')
+            val stop = string_end(from, i)
+
+            out.push(c)
+
+            for k in i + 1..<stop do out.push(if from[k] == u8('\n') then u8('\n') else u8(' '))
+
+            i = stop
+        else
+            out.push(c)
+            i += 1
+    end while
+
+    // A comment is copied whole and every other byte put in is ASCII or outside a string, so this is still text.
+    from_utf8(out.view()).unwrap_or(text)
+end outside_strings
+
+// Where the string that opens here ends, as the reader ends it: past the last of the quotes that close three, or past the
+// one quote on the same line that no backslash precedes.
+private string_end(from: []const u8, open: usize) -> usize
+    val quote = u8('"')
+    var i = open + 1
+
+    if open + 2 < from.len && from[open + 1] == quote && from[open + 2] == quote
+        i = open + 3
+
+        while i < from.len
+            if from[i] == quote && i + 2 < from.len && from[i + 1] == quote && from[i + 2] == quote
+                i += 3
+
+                while i < from.len && from[i] == quote do i += 1
+
+                return i
+            end if
+
+            i += 1
+
+        return from.len
+    end if
+
+    while i < from.len && from[i] != u8('\n')
+        if from[i] == quote then return i + 1
+
+        i += if from[i] == u8('\\') && i + 1 < from.len && from[i + 1] != u8('\n') then 2 else 1
+
+    i
+end string_end
+
 // The line a bracket opened past the limit on, if one did. The HOCON reader recurses on each, so a file of nothing
 // but brackets must not reach it.
 private too_deep_at(text: string) -> Option[usize]
@@ -718,14 +900,19 @@ end line_at
 // The document a file's text says, or the line and the problem. Nothing is read twice and nothing outside the
 // answer changes, so a refusal leaves whatever is open untouched. `next_revision` goes on from the document this
 // one will replace.
+//
+// **This runs the scripts the text holds**, in an interpreter that reaches nothing outside itself. One that fails refuses
+// nothing: its item stands without parts and says why.
 document_from_text(text: string, next_revision: int = 1, like: Option[&Document] = None) -> Result[&Document, string]
     check_version(text)?
 
-    too_deep_at(text) match
+    val bare = outside_strings(text)
+
+    too_deep_at(bare) match
         Some(line) -> return Err(s"line ${line}: nested too deeply")
         None -> ()
 
-    substitution_at(text) match
+    substitution_at(bare) match
         Some(line) -> return Err(s"line ${line}: a Tekton document has no substitutions")
         None -> ()
 
@@ -778,10 +965,12 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
         Some(v) -> rigid = v.as_bool().ok_or(reading.refusal(v.span, "`rigid` must be true or false"))?
         None -> ()
 
-    val doc = restored_document(shared_items(items, like.map(d -> d.root)), int(next_id), last, next_revision, rigid)
+    val replaced = like.map(d -> d.root)
+    val opened = run_items(items, int(next_id), next_revision, replaced)
+    val doc = restored_document(shared_items(opened.items, replaced), opened.next_id, last, opened.next_revision, rigid)
 
     doc.problem() match
-        Some((id, why)) -> Err(s"line ${reading.line_of_id(id)}: ${why}")
+        Some((id, why)) -> Err(s"line ${reading.line_of_id(doc.made_by(id).map(n -> n.id).unwrap_or(id))}: ${why}")
         None -> Ok(doc)
 end document_from_text
 

@@ -346,6 +346,9 @@ struct Node
     // How this node's own solid is hollowed, after its parts are combined and before its transform places it.
     shell: Shell
 
+    // The script that made this group's parts, for a scripted item (`scripted.sysl`), and nothing for any other node.
+    script: Option[&Script]
+
     // Frozen, so a node made from this one shares them and nothing can grow or replace them: a committed
     // document, and the undo history holding it, stays exactly as it was committed.
     children: &Frozen[&Node]
@@ -438,26 +441,27 @@ struct Node
 
     // This node somewhere else: the same triangles, unless they were built at a size `t` changes.
     private with_transform(&self, t: Transform) -> &Node =
-        Node(self.id, self.operation, t, self.mirror, self.tint, self.hole, self.clearance, self.shell, self.children,
-             self.derived_at(t), None, None)
+        Node(self.id, self.operation, t, self.mirror, self.tint, self.hole, self.clearance, self.shell, self.script,
+             self.children, self.derived_at(t), None, None)
 
     // This node reflected otherwise and placed by `t`: its own solid is another, made of the same outline.
     private with_mirror(&self, t: Transform, m: Mirror) -> &Node =
-        Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.children,
-             self.only_drawn(), None, None)
+        Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.script,
+             self.children, self.only_drawn(), None, None)
 
     // This node as solid or as hole: the same triangles in the same place, but a clearance grows only a hole, so
     // a node with one cuts from somewhere else, and one built at its real size is built again at the new one.
     private with_hole(&self, hole: bool) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, hole, self.clearance, self.shell,
-             self.children, if self.sized_by_scale && self.clearance != 0.0 then underived() else self.derived,
+             self.script, self.children, if self.sized_by_scale && self.clearance != 0.0 then underived() else self.derived,
              if self.clearance == 0.0 then self.solid else None, self.bounds)
 
     // This node with another clearance: the same triangles in the same place, cut from somewhere else; for a
     // hole built at its real size, built again at the size it now cuts.
     private with_clearance(&self, clearance: real) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, clearance, self.shell,
-             self.children, if self.sized_by_scale && self.hole then underived() else self.derived, None, self.bounds)
+             self.script, self.children, if self.sized_by_scale && self.hole then underived() else self.derived, None,
+             self.bounds)
 
     // This shape with another number of sides, so nothing derived from the old one holds.
     private with_segments(&self, segments: int) -> &Node =
@@ -480,17 +484,61 @@ struct Node
 
     private with_operation(&self, operation: Operation) -> &Node =
         Node(self.id, operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             self.children, underived(), None, None)
+             self.script, self.children, underived(), None, None)
 
     // This node hollowed otherwise: nothing derived from the old shell holds, and what a sketch's outline makes does.
     private with_shell(&self, shell: Shell) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, shell,
-             self.children, self.only_drawn(), None, None)
+             self.script, self.children, self.only_drawn(), None, None)
 
     // This node made of other children, so nothing derived from the old ones holds.
     private with_children(&self, children: Buf[&Node]) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             children.freeze(), underived(), None, None)
+             self.script, children.freeze(), underived(), None, None)
+
+    // This scripted item with what another run of its script made in place of its parts.
+    private with_run(&self, script: &Script, parts: Buf[&Node]) -> &Node =
+        Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
+             Some(script), parts.freeze(), underived(), None, None)
+
+    // This scripted item as a plain group of the same parts: the same solid, so all that was derived holds.
+    private without_script(&self) -> &Node =
+        Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
+             None, self.children, self.derived, self.solid, self.bounds)
+
+    // Why this scripted item has no parts, where its script failed when its file was opened.
+    fault -> Option[string] = self.script.and_then(s -> s.fault).map(f -> s"${f}")
+
+    // Whether this item or one under it is a scripted item whose script failed.
+    has_fault(&self) -> bool = self.first_fault().is_some()
+
+    // The first scripted item here whose script failed, and why it did.
+    private first_fault(&self) -> Option[(int, string)]
+        self.fault match
+            Some(why) -> return Some((self.id, why))
+            None -> ()
+
+        for child in self.children.view()
+            child.first_fault() match
+                Some(found) -> return Some(found)
+                None -> ()
+
+        None
+    end first_fault
+
+    // The scripted item that made the node of this id, or nothing for a node no script made, the item itself among them.
+    private maker_of(&self, id: int) -> Option[&Node]
+        if self.id == id then return None
+
+        if self.script.is_some() then return if self.find(id).is_some() then Some(self) else None
+
+        for child in self.children.view()
+            child.maker_of(id) match
+                Some(found) -> return Some(found)
+                None -> ()
+
+        None
+    end maker_of
 
     // This tree with the node of `with`'s id replaced by `with`, sharing everything off the path to it; or
     // nothing, if that id is not here.
@@ -512,7 +560,8 @@ struct Node
         None
     end replacing
 
-    // What makes this node what it is, with every number exact, and none of what is derived from it.
+    // What makes this node what it is, with every number exact, and none of what is derived from it. A scripted item's
+    // parts are derived from its script, so two runs of one script with the same values are the same model.
     private model(&self) -> string
         val t = self.transform
         val q = t.rotation
@@ -522,14 +571,17 @@ struct Node
             Sketch(profile, n, making) -> sketch_text(profile, n, making)
         var parts = ""
 
-        for child in self.children.view() do parts = s"${parts}${child.model()}"
+        self.script match
+            Some(s) -> parts = s.model()
+            None -> for child in self.children.view() do parts = s"${parts}${child.model()}"
 
         s"${self.id} ${name} ${self.tint} ${self.hole} ${t.translation.x} ${t.translation.y} ${t.translation.z} " +
         s"${q.w} ${q.x} ${q.y} ${q.z} ${t.scale.x} ${t.scale.y} ${t.scale.z}${mirror_text(self.mirror)}" +
         s"${if self.clearance == 0.0 then "" else s" clearance:${self.clearance}"}${shell_text(self.shell)} (${parts})"
     end model
 
-    private find(&self, id: int) -> Option[&Node]
+    // The node of this id, this one or one under it.
+    find(&self, id: int) -> Option[&Node]
         if self.id == id then return Some(self)
 
         for child in self.children.view()
@@ -673,6 +725,10 @@ struct Document
                     None -> ()
 
                 if !child.hole then solids += 1
+
+            // What a group comes to is not known while a script in it has made nothing. The document holds one all the
+            // same, so that its file opens and is saved again, and only `final_solid` refuses it.
+            if node.has_fault() then return None
 
             if solids == 0 then return Some((node.id, "A group needs a solid part"))
 
@@ -841,6 +897,19 @@ struct Document
 
     find(&self, id: int) -> Option[&Node] = self.root.find(id)
 
+    // The scripted item whose script made the node of this id, or nothing for every other node.
+    made_by(&self, id: int) -> Option[&Node] = self.root.maker_of(id)
+
+    // The node a command is to change, or why it may not be: **what a script made is not edited by hand**, because its
+    // next run would undo the edit.
+    private editable(&self, id: int) -> Result[&Node, string]
+        self.made_by(id) match
+            Some(item) -> return Err(s"This part is made by the script\n${item.script.unwrap().name}: ungroup it to change its parts")
+            None -> ()
+
+        self.find(id).ok_or("Nothing is selected")
+    end editable
+
     // The command behind the palette: a new shape on the ground, clear of what is already there, selected.
     add_shape(&self, p: Primitive) -> int
         val at = self.next_place(bounds_of_solid(primitive_solid(p, default_segments(p), TUBE_WALL)))
@@ -856,6 +925,12 @@ struct Document
     add_sketch(&self, profile: &Profile, making: Making) -> Result[int, string]
         val made = self.new_node(Operation.Sketch(profile, ROUND_SEGMENTS, making), identity_transform())
 
+        self.add_item(self.stood_clear(made)?)
+        Ok(made.id)
+    end add_sketch
+
+    // This node standing on the ground clear of what is already there, or why it could not.
+    private stood_clear(&self, made: &Node) -> Result[&Node, string]
         self.checked_item(made)?
 
         val box = self.local_bounds(made)
@@ -864,13 +939,94 @@ struct Document
         val placed = if self.rigid then stood.with_transform(landed(self, stood, stood.transform)) else stood
 
         self.checked_item(placed)?
-        self.add_item(placed)
-        Ok(made.id)
-    end add_sketch
+        Ok(placed)
+    end stood_clear
+
+    // The command that adds a scripted item: what a run of this script made, as one thing on the ground, clear of what is
+    // already there, selected. It has the colour the script gave its first part, or else the next one's. Refused, leaving
+    // the document as it was, where it could not stand there. With `at_origin` it stands where the script says instead.
+    add_script_item(&self, script: &Script, parts: Buf[&Node], at_origin: bool = false) -> Result[int, string]
+        if parts.len() == 0 then return Err("A group needs a solid part")
+
+        val id = self.next_id
+        var next = id + 1
+        val tint = if exact_color(parts[0].tint).is_some() then parts[0].tint else id - 1
+        val made = restored_script(id, script, identity_transform(), tint, false, renumbered(parts.view(), buf(), &next))
+
+        if at_origin then self.checked_item(made)?
+
+        self.add_item(if at_origin then made else self.stood_clear(made)?)
+        self.next_id = next
+        Ok(id)
+    end add_script_item
+
+    // A scripted item by its id, or why there is none.
+    private script_item(&self, id: int) -> Result[&Node, string]
+        val node = self.editable(id)?
+
+        if node.script.is_none() then Err("Only a scripted item has a script") else Ok(node)
+
+    // The thing on the ground that is this scripted item, or holds it, as another run of its script would have it; or why
+    // it could not stand so. The document is not changed: `put_remade` does that.
+    //
+    // **All that is the item's own is kept**: its id, its place, turn and size, its colour, whether it is a hole, its
+    // reflection and its shell. Its parts have the ids of the parts they replace, in order. A reflection is through the
+    // middle of the item's own box, which a new run can move, so a reflected item is moved back by as much, as a redrawn
+    // shape is.
+    remade_item(&self, id: int, script: &Script, parts: Buf[&Node]) -> Result[&Node, string]
+        val node = self.script_item(id)?
+        var next = self.next_id
+        val made = node.with_run(script, renumbered(parts.view(), ids_under(node), &next))
+        val placed = if node.children.len() == 0 then made else self.kept_in_place(node, made)
+
+        for item in self.items()
+            item.replacing(placed) match
+                Some(changed) ->
+                    self.checked_item(changed)?
+                    return Ok(changed)
+                None -> ()
+
+        Err("Nothing is selected")
+    end remade_item
+
+    // Put a thing on the ground that `remade_item` answered in the place of the one it was, as one step.
+    put_remade(&self, item: &Node)
+        self.record()
+        self.put_node(item)
+
+        for id in ids_under(item).view() do self.next_id = max(self.next_id, id + 1)
+    end put_remade
+
+    // The solid a thing on the ground would press into further than it does, were it as `item` has it, if there is one.
+    // With Rigid off nothing presses.
+    pressed_by(&self, item: &Node) -> Option[int]
+        if !self.rigid then return None
+
+        pressed_into(self, self.find(item.id)?, item)
+    end pressed_by
+
+    // The command that gives up a script: a plain group of the same parts, with the same ids, in the same place.
+    release_script(&self, id: int) -> Result[unit, string]
+        val node = self.script_item(id)?
+
+        if node.children.len() == 0 then return Err("The script made no parts\nto keep")
+
+        self.record()
+        self.put_node(node.without_script())
+        Ok(())
+    end release_script
+
+    // Take what the kernel was asked for by a document made aside as asked for by this one, and never give a mesh a
+    // number one of its has: nodes of it are about to stand here.
+    count_in(&self, aside: &Document)
+        self.builds += aside.builds
+        self.outlines_made += aside.outlines_made
+        self.next_revision = max(self.next_revision, aside.next_revision)
+    end count_in
 
     // A solid no other node is, with the id and the colour the next one gets.
     private new_node(&self, operation: Operation, t: Transform) -> &Node =
-        Node(self.next_id, operation, t, NO_MIRROR, self.next_id - 1, false, 0.0, NO_SHELL, buf().freeze(),
+        Node(self.next_id, operation, t, NO_MIRROR, self.next_id - 1, false, 0.0, NO_SHELL, None, buf().freeze(),
              underived(), None, None)
 
     // The command every added node goes through: it stands on the ground after what is there, and is selected.
@@ -910,11 +1066,12 @@ struct Document
 
     // The command that changes where a node is, and every other edit of a transform comes through it. Only
     // the path to the root is computed again, and only when something asks. A transform nothing could draw
-    // is refused, so the document never holds one, and one that changes nothing is not a step.
+    // is refused, so the document never holds one, and one that changes nothing is not a step. A part a script made
+    // stays where the script put it.
     set_transform(&self, id: int, t: Transform)
         if !t.is_usable() then return
 
-        self.find(id) match
+        self.editable(id).ok() match
             Some(node) ->
                 if node.transform == t then return
 
@@ -926,7 +1083,7 @@ struct Document
     // The command behind the segments field: how many sides a round shape has, held to what prints and draws.
     // A shape that is not round is refused, and a number that changes nothing is not a step.
     set_segments(&self, id: int, segments: int) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val now = node.segments.ok_or("Only a round shape has segments")?
         val wanted = clamped_segments(segments)
 
@@ -949,7 +1106,7 @@ struct Document
     // **What the two outlines share stays where it stands.** A reflection is through the middle of the solid's own box,
     // which a new outline can move, so a reflected shape is moved back by as much.
     set_outline(&self, id: int, profile: &Profile) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val (now, making) = outline_of(node)?
 
         if *profile == *now then return Ok(())
@@ -965,7 +1122,7 @@ struct Document
     // make: as high as it was, and everything else about it kept. What its sides share stays where it stands, as it does
     // for `set_outline`.
     set_top_outline(&self, id: int, profile: &Profile) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
 
         if *profile == *top_outline_of(node)? then return Ok(())
 
@@ -994,7 +1151,7 @@ struct Document
     // leaving the document as it was, where a number is out of range or the outline cannot be made so, and a making
     // equal to the one it has is not a step.
     set_making(&self, id: int, making: Making) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val (profile, now) = node.sketch.ok_or("Only a sketched shape is made from an outline")?
 
         if making == now then return Ok(())
@@ -1033,7 +1190,7 @@ struct Document
     // The command behind the sides field: how many sides a polygon prism has, held to what the shape may have. Any
     // other shape is refused, and a number that changes nothing is not a step.
     set_sides(&self, id: int, sides: int) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val now = node.sides.ok_or("Only a polygon prism has sides")?
         val wanted = clamped_sides(sides)
 
@@ -1047,7 +1204,7 @@ struct Document
     // The command behind the tube wall field: how thick a tube's own wall is, held to what leaves it a bore. Any
     // other shape is refused, and a number that changes nothing is not a step.
     set_tube_wall(&self, id: int, wall: real) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val now = node.tube_wall.ok_or("Only a tube has a tube wall")?
 
         if !wall.is_finite() then return Err("The wall must be a number")
@@ -1065,7 +1222,7 @@ struct Document
     // printer needs. A shape a clearance cannot grow is refused, and so is a number that is no distance; one that
     // changes nothing is not a step. A solid takes one too, and keeps it for when it is a hole again.
     set_clearance(&self, id: int, clearance: real) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
 
         if !node.takes_clearance then return Err("Only a box, cylinder, sphere or cone has a clearance")
         if !clearance.is_finite() then return Err("Clearance must be a number of millimetres")
@@ -1084,7 +1241,7 @@ struct Document
     // with no edges to finish is refused, and so is a number that is no distance; one that changes nothing is not
     // a step.
     set_edge_radius(&self, id: int, radius: real) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val now = node.edges.ok_or("Only a box or cylinder has an edge radius")?
 
         if !radius.is_finite() then return Err("Edge radius must be a number of millimetres")
@@ -1101,7 +1258,7 @@ struct Document
     // The command behind the Round and Chamfer buttons: how a box's edges or a cylinder's rims are finished. A
     // sharp shape keeps the choice for when it has a radius.
     set_edge_chamfer(&self, id: int, chamfer: bool) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
         val now = node.edges.ok_or("Only a box or cylinder has edges to finish")?
 
         if chamfer == now.chamfer then return Ok(())
@@ -1114,6 +1271,8 @@ struct Document
     // The command behind the solid and hole buttons, on everything selected.
     set_hole(&self, hole: bool) -> Result[unit, string]
         if self.selection.len() == 0 then return Err("Nothing is selected")
+
+        for id in self.selection.view() do if self.made_by(id).is_some() then self.editable(id)?
 
         var recorded = false
 
@@ -1134,7 +1293,7 @@ struct Document
     // Whether a part of the tree is a hole, wherever it stands in it. A test of what the kernel makes of it,
     // since the interface only reaches what stands on the ground.
     set_part_hole(&self, id: int, hole: bool)
-        self.find(id) match
+        self.editable(id).ok() match
             Some(node) ->
                 if node.hole != hole
                     self.record()
@@ -1222,7 +1381,7 @@ struct Document
                 if tint.is_none() && !item.hole then tint = Some(item.tint)
 
         val group = Node(self.next_id, Operation.Group(intersect), moved_to(origin), NO_MIRROR, tint.unwrap(), false, 0.0,
-                         NO_SHELL, parts.freeze(), underived(), None, None)
+                         NO_SHELL, None, parts.freeze(), underived(), None, None)
         val joined = self.local_of(group)
 
         joined.status() match
@@ -1253,15 +1412,20 @@ struct Document
     // Why the selection cannot be ungrouped, if it cannot.
     private ungroup_refusal(&self) -> Option[string]
         var any_group = false
+        var any_empty = false
 
         for item in self.items()
-            if self.is_selected(item.id) && item.is_group
+            if self.is_selected(item.id) && item.is_group && item.children.len() == 0
+                any_empty = true
+            elif self.is_selected(item.id) && item.is_group
                 any_group = true
 
-                if item.children.len() > 1 || composed(item.transform, item.children[0].transform).is_some()
+                // A scripted item has its script to give up, however its one part is stretched.
+                if item.script.is_some() || item.children.len() > 1 || composed(item.transform, item.children[0].transform).is_some()
                     return None
 
         if any_group then Some("This part was stretched at an\nangle: it stays as one piece")
+        elif any_empty then Some("The script made no parts\nto ungroup")
         else Some("Only a group can be ungrouped")
     end ungroup_refusal
 
@@ -1271,6 +1435,10 @@ struct Document
     // **A part a stretched group sheared cannot stand alone**, because a `Transform` has no shear, so it stays
     // inside a group of its own that keeps the stretch. It is where it was, and it is still a part that can be
     // moved and resized as one thing; a group that is only that has nothing further to give up.
+    //
+    // **A scripted item gives up its script here**, since its parts are asked for, and undoing brings the script back.
+    // One whose script made nothing stays as it is, for there is nothing in it to free. A scripted item inside a group
+    // is a part of that group like any other, and keeps its script.
     ungroup_selected(&self) -> Result[unit, string]
         self.ungroup_refusal() match
             Some(why) -> return Err(why)
@@ -1284,7 +1452,7 @@ struct Document
         for item in self.items()
             if !self.is_selected(item.id)
                 items.push(item)
-            elif !item.is_group
+            elif !item.is_group || item.children.len() == 0
                 items.push(item)
                 chosen.push(item.id)
             else
@@ -1292,7 +1460,7 @@ struct Document
                     val part = self.reflected_in(item, each)
                     val freed = composed(item.transform, part.transform) match
                         Some(t) -> part.with_transform(t)
-                        None if item.children.len() == 1 -> item
+                        None if item.children.len() == 1 -> item.without_script()
                         None -> self.wrapped_part(item, each)
 
                     items.push(freed)
@@ -1318,8 +1486,8 @@ struct Document
 
         self.next_id += 1
 
-        Node(id, Operation.Group(false), group.transform, group.mirror, part.tint, part.hole, 0.0, NO_SHELL, inside.freeze(),
-             underived(), None, None)
+        Node(id, Operation.Group(false), group.transform, group.mirror, part.tint, part.hole, 0.0, NO_SHELL, None,
+             inside.freeze(), underived(), None, None)
     end wrapped_part
 
     // Whether a mirror and a drop have something to work on.
@@ -1389,9 +1557,10 @@ struct Document
     // The command behind Union and Intersect on a selected group: whether it joins its solids or keeps only what
     // all of them share. Refused, leaving the group as it was, where that would leave nothing.
     set_group_mode(&self, id: int, intersect: bool) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
 
         if !node.is_group || node === self.root then return Err("Only a group can intersect")
+        if node.script.is_some() then return Err("The script says how its parts\nare combined: change it there")
         if node.intersects == intersect then return Ok(())
 
         val changed = node.with_operation(Operation.Group(intersect))
@@ -1447,7 +1616,7 @@ struct Document
     // The command behind the wall field: how thick a node's walls are, held to what a printer makes, or solid again
     // at nothing. Refused where the wall would leave no room inside, or would close the top of an open shell.
     set_wall(&self, id: int, wall: real) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
 
         if !wall.is_finite() then return Err("The wall must be a number\nof millimetres")
 
@@ -1469,7 +1638,7 @@ struct Document
 
     // The command behind the Closed and Open Top buttons on a hollow node. Refused where the top is too thin to open.
     set_open_top(&self, id: int, open: bool) -> Result[unit, string]
-        val node = self.find(id).ok_or("Nothing is selected")?
+        val node = self.editable(id)?
 
         if !node.is_hollow then return Err("Only a hollow solid has\na top to open")
         if node.shell.open == open then return Ok(())
@@ -1600,14 +1769,14 @@ struct Document
         parts.push(solid.with_transform(Transform(t.translation - origin, t.rotation, t.scale)))
         parts.push(Node(self.next_id, Operation.Shape(Primitive.Box, ROUND_SEGMENTS, SHARP_EDGES, TUBE_WALL),
                         Transform(cutter_at, Quaternion.identity(), cutter_scale), NO_MIRROR, thing.tint, true, 0.0,
-                        NO_SHELL, buf().freeze(), underived(), None, None))
+                        NO_SHELL, None, buf().freeze(), underived(), None, None))
 
         val id = self.next_id + 1
 
         self.next_id += 2
 
-        Node(id, Operation.Group(false), moved_to(origin), NO_MIRROR, thing.tint, thing.hole, 0.0, NO_SHELL, parts.freeze(),
-             underived(), None, None)
+        Node(id, Operation.Group(false), moved_to(origin), NO_MIRROR, thing.tint, thing.hole, 0.0, NO_SHELL, None,
+             parts.freeze(), underived(), None, None)
     end half
 
     // The command behind Duplicate: a copy of everything selected, a group with all of its parts, moved `step`
@@ -1661,7 +1830,7 @@ struct Document
         var placed: Buf[(int, Transform)] = buf()
 
         for id in self.selection.view()
-            val t = self.find(id).ok_or("nothing selected")?.transform
+            val t = self.editable(id)?.transform
             val p = t.translation + by
 
             if !p.is_finite() || p.x.abs() > POSITION_LIMIT || p.y.abs() > POSITION_LIMIT || p.z.abs() > POSITION_LIMIT
@@ -1797,8 +1966,8 @@ struct Document
 
         val same = t == node.transform
 
-        Node(id, node.operation, t, node.mirror, node.tint, node.hole, node.clearance, node.shell, parts.freeze(),
-             node.derived_at(t),
+        Node(id, node.operation, t, node.mirror, node.tint, node.hole, node.clearance, node.shell, node.script,
+             parts.freeze(), node.derived_at(t),
              if same then node.solid else None, if same then node.bounds else None)
     end fresh_copy
 
@@ -1887,7 +2056,7 @@ struct Document
 
     // The command behind a typed position. With Rigid on, a solid goes only as far as it can toward it.
     move_to(&self, id: int, p: Vec3) -> Result[unit, string]
-        val node = self.find(id).ok_or("nothing selected")?
+        val node = self.editable(id)?
 
         if !p.is_finite() || p.x.abs() > POSITION_LIMIT || p.y.abs() > POSITION_LIMIT || p.z.abs() > POSITION_LIMIT
             return Err(s"Position is limited to ${POSITION_LIMIT.round()} mm")
@@ -1901,7 +2070,7 @@ struct Document
     // The command behind a typed rotation: the shape turns about its own middle, which stays where it is. With
     // Rigid on, a solid turns only as far as it can toward it.
     rotate_to(&self, id: int, q: Quaternion[real]) -> Result[unit, string]
-        val node = self.find(id).ok_or("nothing selected")?
+        val node = self.editable(id)?
         val t = node.transform
         val turned = Transform(t.translation, q.normalize(), t.scale)
 
@@ -1943,7 +2112,7 @@ struct Document
     // The command behind a typed size: the sides along the shape's own axes, in millimetres, growing from
     // its own origin. With Rigid on, a solid grows or shrinks only as far as it can toward it.
     resize_to(&self, id: int, size: Vec3) -> Result[unit, string]
-        val node = self.find(id).ok_or("nothing selected")?
+        val node = self.editable(id)?
         val (least, most) = size_limits(node)
 
         for i in 0..<3
@@ -2146,8 +2315,13 @@ struct Document
     // holes cut. **A hole cuts only what it is grouped with**, so a hole standing loose on the ground cuts nothing
     // and is not sent, as the viewport shows it. Or why there is none: a document that would be refused as a file
     // (which covers a group whose holes cut all of it away, the only holes that cut), or one with nothing solid on
-    // the ground (holes alone are nothing).
+    // the ground (holes alone are nothing). One with a scripted item that has no parts, because its script failed, is
+    // refused too, for what would be sent is not the whole of it.
     final_solid(&self) -> Result[&Manifold, string]
+        self.root.first_fault() match
+            Some((id, why)) -> return Err(s"${why} (shape ${id})")
+            None -> ()
+
         self.problem() match
             Some((id, why)) -> return Err(s"${why} (shape ${id})")
             None -> ()
@@ -2232,9 +2406,8 @@ new_document(next_revision: int = 1, rigid: bool = true) -> &Document =
 // **`next_revision` goes on from the document this one replaces**, because a renderer knows a mesh by its node's
 // id and its revision, and a new document's first shape has the id an old one's did.
 restored_document(items: Buf[&Node], next_id: int, last_placed: Option[int], next_revision: int, rigid: bool = true) -> &Document
-    val root = Node(0, Operation.Group(false), identity_transform(), NO_MIRROR, 0, false, 0.0, NO_SHELL, items.freeze(),
-                    underived(),
-                    None, None)
+    val root = Node(0, Operation.Group(false), identity_transform(), NO_MIRROR, 0, false, 0.0, NO_SHELL, None, items.freeze(),
+                    underived(), None, None)
 
     Document(root, buf(), last_placed, next_id, rigid, 0, 0, next_revision, buf(), buf(), false, None, HISTORY_MESH_BYTES,
              model_text(root), root, false, rigid, None, buf())
@@ -2247,7 +2420,7 @@ solid_document(solids: []const (&Manifold, int)) -> &Document
 
     for (solid, tint) in solids
         items.push(Node(int(items.len()) + 1, Operation.Group(false), identity_transform(), NO_MIRROR, tint, false, 0.0,
-                        NO_SHELL, buf().freeze(), Derived(Some(solid), None, None), None, None))
+                        NO_SHELL, None, buf().freeze(), Derived(Some(solid), None, None), None, None))
 
     restored_document(items, int(items.len()) + 1, None, 1)
 end solid_document
@@ -2256,18 +2429,23 @@ end solid_document
 restored_shape(id: int, p: Primitive, t: Transform, tint: int, hole: bool, segments: int = ROUND_SEGMENTS,
                mirror: Mirror = NO_MIRROR, clearance: real = 0.0, edges: Edges = SHARP_EDGES,
                wall: real = TUBE_WALL, shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Shape(p, segments, edges, wall), t, mirror, tint, hole, clearance, shell, buf().freeze(), underived(),
-         None, None)
+    Node(id, Operation.Shape(p, segments, edges, wall), t, mirror, tint, hole, clearance, shell, None, buf().freeze(),
+         underived(), None, None)
 
 // A group as a file says it.
 restored_group(id: int, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
                intersect: bool = false, shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, parts.freeze(), underived(), None, None)
+    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, None, parts.freeze(), underived(), None, None)
+
+// A scripted item as a file says it, with what a run of its script made, which is nothing where the run failed.
+restored_script(id: int, script: &Script, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
+                shell: Shell = NO_SHELL) -> &Node =
+    Node(id, Operation.Group(false), t, mirror, tint, hole, 0.0, shell, Some(script), parts.freeze(), underived(), None, None)
 
 // A sketch as a file says it.
 restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: int, hole: bool,
                 segments: int = ROUND_SEGMENTS, mirror: Mirror = NO_MIRROR, shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, buf().freeze(),
+    Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, None, buf().freeze(),
          underived(), None, None)
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is

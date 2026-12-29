@@ -1,0 +1,126 @@
+module sh.sysl.tekton.script
+
+import sh.sysl.tekton.document.{Document, Fault, Node, Script, renumbered, restored_group, restored_script}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.time.{Duration, monotonic}
+
+// Running the scripts of the items a file holds.
+//
+// **A script that fails is no reason to refuse a file.** Its item stands with no parts and says why (`Script.fault`),
+// with its source and its values as the file has them, so nothing is lost and saving writes them back.
+//
+// **A file may hold any number of scripts, so the time they take together is bounded.** Items whose scripts and values are
+// equal share one run, so a hundred copies cost what one does. Once running and building them has taken
+// `OPENING_SECONDS`, those that are left are not run, and say so.
+
+// How long the scripts of one file may go on being started, in seconds. One that is running ends by its own limits, so
+// this is passed by what one script takes.
+const OPENING_SECONDS: real = 10.0
+
+private const NOT_RUN: string = "This script was not run, because the scripts before it in the file took too long"
+
+// What running a file's scripts made.
+struct Opened
+    items: Buf[&Node]
+
+    // The first id and the first mesh number nothing has.
+    next_id: int
+    next_revision: int
+end Opened
+
+// What one script made: the script with what its run said, and its parts.
+private struct Made
+    script: &Script
+    parts: Buf[&Node]
+
+private struct Opening
+    began: Duration
+    seconds: real
+    like: Option[&Node]
+    next_id: int
+    next_revision: int
+
+    // What has been run, by the script and its values.
+    known: Map[string, Made]
+
+    // This node with every script under it run.
+    ran(&self, node: &Node) -> &Node
+        if !holds_script(node) then return node
+
+        node.script match
+            Some(script) ->
+                val made = self.made(node.id, script)
+                val parts = renumbered(made.parts.view(), buf(), &self.next_id)
+
+                return restored_script(node.id, made.script, node.transform, node.tint, node.hole, parts, node.mirror, node.shell)
+            None -> ()
+
+        var parts: Buf[&Node] = buf()
+
+        for child in node.children.view() do parts.push(self.ran(child))
+
+        restored_group(node.id, node.transform, node.tint, node.hole, parts, node.mirror, node.intersects, node.shell)
+    end ran
+
+    private made(&self, id: int, script: &Script) -> Made
+        val key = script.model()
+
+        self.known.get(key) match
+            Some(made) -> return made
+            None -> ()
+
+        if real((monotonic() - self.began).us) / 1.0e6 >= self.seconds
+            return Made(failed(script, Failure(script.name, NOT_RUN, None, "", buf())), buf())
+
+        val made = self.run(id, script)
+
+        self.known.put(key, made)
+        made
+    end made
+
+    private run(&self, id: int, script: &Script) -> Made
+        val run = run_script(script.source, script.name, script.values.view()) match
+            Ok(run) -> run
+            Err(why) -> return Made(failed(script, why), buf())
+
+        // The item of the same id in the document this one replaces is the likeliest to have the same parts.
+        val aside = parts_document(run, self.like.and_then(root -> root.find(id)), self.next_revision)
+        val problem = parts_problem(run, aside)
+
+        self.next_revision = aside.next_revision
+
+        problem match
+            Some(why) -> return Made(failed(script, Failure(script.name, why, None, run.printed, run.parameters)), buf())
+            None -> ()
+
+        var parts: Buf[&Node] = buf()
+
+        parts.extend(aside.items())
+        Made(Script(script.name, script.source, script.values, run.parameters.freeze(), run.printed, None), parts)
+    end run
+end Opening
+
+private failed(script: &Script, why: Failure) -> &Script =
+    Script(script.name, script.source, script.values, why.parameters.freeze(), why.printed, Some(why.fault))
+
+private holds_script(node: &Node) -> bool
+    if node.script.is_some() then return true
+
+    for child in node.children.view() do if holds_script(child) then return true
+
+    false
+end holds_script
+
+// These items with the script of every scripted one among them, however deep, run and its parts put in it. The parts have
+// ids from `next_id` up, in the order the items stand, so the same file always opens with the same ones. `like` is the
+// root of the document this one replaces, whose equal parts need no building again.
+run_items(items: Buf[&Node], next_id: int, next_revision: int, like: Option[&Node] = None,
+          seconds: real = OPENING_SECONDS) -> Opened
+    val opening: &Opening = Opening(monotonic(), seconds, like, next_id, next_revision, map())
+    var out: Buf[&Node] = buf()
+
+    for item in items.view() do out.push(opening.ran(item))
+
+    Opened(out, opening.next_id, opening.next_revision)
+end run_items

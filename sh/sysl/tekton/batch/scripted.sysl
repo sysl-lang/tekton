@@ -1,12 +1,12 @@
 module sh.sysl.tekton.batch
 
-import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.document.{Document, Parameter, Setting}
 import sh.sysl.tekton.options.{Options, is_script}
-import sh.sysl.tekton.script.{Parameter, Run, Setting, run_script, script_document}
+import sh.sysl.tekton.script.{Run, plain, run_script, script_item_document}
 import sysl.buf.{Buf, buf}
 import sysl.encoding.json.quoted
 import sysl.fs.{metadata, read_bytes}
-import sysl.path.extension
+import sysl.path.{extension, file_name}
 import sysl.text.{from_utf8, parse_real, to_lower}
 
 // A slate script on the command line: which options go with one, what its parameters are set to, and running it.
@@ -38,9 +38,10 @@ private same_file(a: string, b: string) -> bool =
 
 // Run the script the options name with its parameters set as they ask, handing what it prints to `say`; or say why not.
 // **A setting that is refused is all that is told**: what the script printed, and what may have gone wrong in it, came
-// of a value nobody asked for.
-private[batch] run_named_script(o: Options, say: string -> unit) -> Result[&Run, string]
-    val ran = run_script(script_text(o.file)?, o.file, readings(o.settings).view())
+// of a value nobody asked for. The script's text is answered with the run.
+private[batch] run_named_script(o: Options, say: string -> unit) -> Result[(&Run, string), string]
+    val source = script_text(o.file)?
+    val ran = run_script(source, o.file, readings(o.settings).view())
     val declared = ran match
         Ok(made) -> made.parameters
         Err(why) -> why.parameters
@@ -57,8 +58,13 @@ private[batch] run_named_script(o: Options, say: string -> unit) -> Result[&Run,
 
     if printed != "" then say(printed)
 
-    ran.map_err(why -> s"${why}")
+    ran.map(made -> (made, source)).map_err(why -> s"${why}")
 end run_named_script
+
+// The document `--save` writes: the script as one item, called by the file's own name, with the settings asked for as its
+// values and where the script says it stands.
+private[batch] saved_item(o: Options, run: &Run, source: string) -> Result[&Document, string] =
+    script_item_document(run, file_name(o.file).unwrap_or(o.file), source, readings(o.settings).view())
 
 // The text of a script, or why there is none, in one line.
 private script_text(file: string) -> Result[string, string]
@@ -146,41 +152,7 @@ end check_setting
 
 private range_of(p: Parameter) -> string =
     (p.min, p.max) match
-        (Some(low), Some(high)) -> s"from ${number(low)} to ${number(high)}"
-        (Some(low), None) -> s"at least ${number(low)}"
-        (None, Some(high)) -> s"at most ${number(high)}"
+        (Some(low), Some(high)) -> s"from ${plain(low)} to ${plain(high)}"
+        (Some(low), None) -> s"at least ${plain(low)}"
+        (None, Some(high)) -> s"at most ${plain(high)}"
         (None, None) -> "a number"
-
-// A number as JSON and a person both write it: a whole one has no point.
-private number(x: real) -> string = if x == x.round() && x.abs() < 1.0e15 then s"${long(x)}" else s"${x}"
-
-private setting_json(s: Setting) -> string =
-    s match
-        Number(n) -> number(n)
-        Flag(on) -> s"${on}"
-        Choice(text) -> quoted(text)
-
-private optional_json(x: Option[real]) -> string = x.map(n -> number(n)).unwrap_or("null")
-
-// A script's parameters as a JSON list, in the order declared. Every one has every key: what its kind has not is `null`,
-// or for `choices` an empty list.
-private[batch] parameters_json(all: Buf[Parameter]) -> string
-    var out = ""
-
-    for p in all.view()
-        val kind = p.default match
-            Number(_) -> "number"
-            Flag(_) -> "flag"
-            Choice(_) -> "choice"
-        var choices = ""
-
-        for c in p.choices.view() do choices = s"${choices}${if choices == "" then "" else ","}${quoted(c)}"
-
-        out = out + s"${if out == "" then "" else ","}{\"name\":${quoted(p.name)},\"kind\":\"${kind}\"," +
-              s"\"value\":${setting_json(p.value)},\"default\":${setting_json(p.default)},\"min\":${optional_json(p.min)}," +
-              s"\"max\":${optional_json(p.max)},\"step\":${optional_json(p.step)},\"whole\":${p.whole}," +
-              s"\"label\":${quoted(p.label)},\"choices\":[${choices}]}"
-    end for
-
-    s"[${out}]"
-end parameters_json

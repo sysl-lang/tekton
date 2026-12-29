@@ -1,0 +1,150 @@
+module sh.sysl.tekton.document
+
+import sysl.buf.{Buf, buf, Frozen}
+
+// What a document holds of a scripted item: a group whose parts a script made, with the script and what its parameters
+// are set to.
+//
+// **Nothing here runs a script.** A document keeps what is needed to run one again and what the last run made of it;
+// the running is done above it, in `script/`, which hands the parts back as nodes. The parts are derived from the
+// script, so they are neither edited by hand nor written to a file, and a command that would change one refuses
+// (`Document.made_by`).
+
+// What a parameter may be set to.
+enum Setting derives Eq
+    Number(n: real)
+    Flag(on: bool)
+    Choice(text: string)
+
+// Whether two settings are of one kind, whatever they are set to.
+same_kind(a: Setting, b: Setting) -> bool =
+    (a, b) match
+        (Number(_), Number(_)) -> true
+        (Flag(_), Flag(_)) -> true
+        (Choice(_), Choice(_)) -> true
+        _ -> false
+
+// A parameter as a script declared it. `value` is what the run used: what was set, brought into the range, or the
+// default.
+struct Parameter
+    name: string
+    label: string
+    default: Setting
+    value: Setting
+
+    // The range of a number and the step a slider moves it by, where the script gives them.
+    min: Option[real]
+    max: Option[real]
+    step: Option[real]
+
+    // Whether a number is always a whole one, because its default, its step and its range all are.
+    whole: bool
+
+    // What a choice is from, and empty for a number or a flag.
+    choices: Buf[string]
+end Parameter
+
+// Why a scripted item has no parts.
+struct Fault
+    // What the script is called, what went wrong in one sentence, and the line it is about, where there is one.
+    name: string
+    sentence: string
+    line: Option[int]
+
+// `hook.sl:3: what went wrong`, or without a line where there is none.
+impl Display for Fault
+    display(self, out: *Writer, fmt: FormatSpec)
+        val at = self.line match
+            Some(n) -> s":${n}"
+            None -> ""
+
+        display_str(s"${self.name}${at}: ${self.sentence}", out, fmt)
+    end display
+
+// A script and what its last run said. Never changed once made, so copies of an item share it, and so does the history.
+struct Script
+    name: string
+    source: string
+
+    // What its parameters are set to, by name. One that is not here has its default. One the script does not declare may
+    // be here all the same: a script may declare a parameter only while another is on, and its value waits.
+    values: &Frozen[(string, Setting)]
+
+    // What it declared in the last run, in its order, and what that run printed.
+    parameters: &Frozen[Parameter]
+    printed: string
+
+    // Why it has no parts: only for a script that failed when its file was opened.
+    fault: Option[Fault]
+
+    // What the parameter of this name is set to, where it is set.
+    value(&self, name: string) -> Option[Setting]
+        for (n, setting) in self.values.view() do if n == name then return Some(setting)
+
+        None
+
+    // The parameter of this name as the last run declared it.
+    parameter(&self, name: string) -> Option[Parameter]
+        for p in self.parameters.view() do if p.name == name then return Some(p)
+
+        None
+
+    // What makes this script what it is: its name, its source and its values, each marked off by its length, and
+    // nothing of what a run said.
+    model(&self) -> string
+        var values = ""
+
+        for (name, setting) in self.values.view() do values = s"${values} ${marked(name)}=${setting_text(setting)}"
+
+        s"script ${marked(self.name)} ${marked(self.source)}${values}"
+    end model
+end Script
+
+private marked(text: string) -> string = s"${text.len}:${text}"
+
+private setting_text(s: Setting) -> string =
+    s match
+        Number(n) -> s"${n}"
+        Flag(on) -> s"${on}"
+        Choice(text) -> marked(text)
+
+// A script with no run behind it.
+new_script(name: string, source: string, values: Buf[(string, Setting)]) -> &Script =
+    Script(name, source, values.freeze(), buf().freeze(), "", None)
+
+// The ids of the nodes under this one, each parent's before its parts'.
+private[document] ids_under(node: &Node) -> Buf[int]
+    var ids: Buf[int] = buf()
+
+    for child in node.children.view()
+        ids.push(child.id)
+        ids.extend(ids_under(child).view())
+
+    ids
+end ids_under
+
+// These parts with the ids `had`, in order, and new ones from `next` up once those are used, each parent's before its
+// parts'. All that was derived from them holds, since no solid knows an id.
+renumbered(parts: []const &Node, had: Buf[int], next: *int) -> Buf[&Node]
+    var used = 0usize
+
+    renumbered_from(parts, had, &used, next)
+
+private renumbered_from(parts: []const &Node, had: Buf[int], used: *usize, next: *int) -> Buf[&Node]
+    var out: Buf[&Node] = buf()
+
+    for n in parts
+        var id = *next
+
+        if *used < had.len()
+            id = had[*used]
+            *used += 1
+        else
+            *next += 1
+
+        out.push(Node(id, n.operation, n.transform, n.mirror, n.tint, n.hole, n.clearance, n.shell, n.script,
+                      renumbered_from(n.children.view(), had, used, next).freeze(), n.derived, n.solid, n.bounds))
+    end for
+
+    out
+end renumbered_from

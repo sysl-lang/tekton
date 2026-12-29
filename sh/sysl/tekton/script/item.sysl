@@ -1,0 +1,281 @@
+module sh.sysl.tekton.script
+
+import sh.sysl.tekton.document.{Document, Node, Parameter, Script, Setting, new_document, same_kind}
+import sysl.buf.{Buf, buf}
+
+// The commands of a scripted item: one thing on the ground whose parts a script made, and which holds the script.
+//
+// **Each is one undo step, and one that is refused changes nothing**: the item stands as it was, and what is answered
+// says why, with the line and what the script printed where it is the script that failed. Between `Document.begin_step`
+// and `Document.end_step`, any number of them are one step, so a drag of a slider is one.
+//
+// Giving the script up is the document's own (`Document.release_script`, and Ungroup), since it runs nothing.
+
+// Run a script and put what it makes on the ground as one item, selected, and answer its id. A value for a parameter the
+// script does not declare, or not of that kind, is left out.
+add_script(doc: &Document, name: string, source: string, values: []const (string, Setting) = []) -> Result[int, Failure]
+    val (run, parts) = built(doc, None, name, source, values)?
+
+    doc.add_script_item(script_of(name, source, kept_values(values, run.parameters), run), parts)
+        .map_err(why -> refused(name, why, run))
+end add_script
+
+// A document of one scripted item, standing where the script says, made of a run of it.
+script_item_document(run: &Run, name: string, source: string, values: []const (string, Setting)) -> Result[&Document, string]
+    val aside = script_document(run)?
+    val doc = new_document(aside.next_revision)
+    var parts: Buf[&Node] = buf()
+
+    parts.extend(aside.items())
+    doc.add_script_item(script_of(name, source, kept_values(values, run.parameters), run), parts, at_origin = true)?
+    doc.select(None)
+    Ok(doc)
+end script_item_document
+
+// Set one parameter of a scripted item and run its script again.
+//
+// **A number is held to its range**, as other fields hold theirs, and one that must be whole is rounded. A name the script
+// does not declare, a value of another kind and a choice that is not offered are refused. A parameter set to its default is
+// one that is not set, so a slider that is dragged out and back leaves no step.
+//
+// **With Rigid on, a number goes only as far as it can**, as a size does: to the last of its steps on the way at which the
+// item presses into no solid beside it.
+set_parameter(doc: &Document, id: int, name: string, setting: Setting) -> Result[unit, Failure] =
+    set_parameters(doc, id, [(name, setting)])
+
+// Set several parameters of a scripted item at once, for a script that fails until all of them are right. As
+// `set_parameter`, but with Rigid on what would press into a solid is refused, unless only one is given.
+set_parameters(doc: &Document, id: int, settings: []const (string, Setting)) -> Result[unit, Failure]
+    val (item, script) = script_item(doc, id)?
+    var wanted: Buf[(Parameter, Setting)] = buf()
+    var changes = false
+
+    for (name, setting) in settings
+        val p = script.parameter(name).ok_or(plain_failure(script.name, s"This script has no parameter \"${name}\""))?
+        val held = held_to(p, setting).map_err(why -> plain_failure(script.name, why))?
+
+        if held != p.value || (script.value(name).is_some() && held == p.default) then changes = true
+
+        wanted.push((p, held))
+    end for
+
+    if !changes && script.fault.is_none() then return Ok(())
+
+    val (run, ground) = remade(doc, item, script, wanted)?
+
+    val other = doc.pressed_by(ground) match
+        Some(shape) -> shape
+        None ->
+            doc.put_remade(ground)
+            return Ok(())
+
+    if wanted.len() == 1 && script.fault.is_none()
+        val (p, held) = wanted[0]
+
+        (p.value, run_value(run, p, held)) match
+            (Number(from), Number(to)) ->
+                farthest_clear(doc, item, script, p, from, to) match
+                    Some(clear) -> doc.put_remade(clear)
+                    None -> ()
+
+                return Ok(())
+            _ -> ()
+    end if
+
+    Err(refused(script.name, pressing(other), run))
+end set_parameters
+
+// Give a scripted item another source, and another name where one is given, and run it. **The values set for the
+// parameters are kept where the new source still declares them**, a number brought into its new range, and dropped where
+// it does not, or offers a choice no longer. The same source again is run only where the item has no parts.
+replace_source(doc: &Document, id: int, source: string, name: Option[string] = None) -> Result[unit, Failure]
+    val (item, script) = script_item(doc, id)?
+    val called = name.unwrap_or(script.name)
+
+    if source == script.source && called == script.name && script.fault.is_none() then return Ok(())
+
+    val (run, parts) = built(doc, Some(item), called, source, script.values.view())?
+    val made = script_of(called, source, kept_values(script.values.view(), run.parameters), run)
+    val ground = doc.remade_item(id, made, parts).map_err(why -> refused(called, why, run))?
+
+    doc.pressed_by(ground) match
+        Some(other) -> return Err(refused(called, pressing(other), run))
+        None -> ()
+
+    doc.put_remade(ground)
+    Ok(())
+end replace_source
+
+private pressing(other: int) -> string = s"This would press into shape ${other}: move one of them, or turn off Arrange → Rigid"
+
+// A scripted item and its script, or why there is none by this id.
+private script_item(doc: &Document, id: int) -> Result[(&Node, &Script), Failure]
+    val node = doc.find(id).ok_or(plain_failure("", "Nothing is selected"))?
+    val script = node.script.ok_or(plain_failure("", "Only a scripted item has a script"))?
+
+    Ok((node, script))
+end script_item
+
+private plain_failure(name: string, sentence: string) -> Failure = Failure(name, sentence, None, "", buf())
+
+// A failure of what a script made, after it ran.
+private refused(name: string, why: string, run: &Run) -> Failure = Failure(name, on_one_line(why), None, run.printed, run.parameters)
+
+// Run a script and have the kernel build its parts, which share what equal parts of `like` have derived. What the kernel
+// is asked for counts as asked for by `doc`, which is not changed otherwise.
+private built(doc: &Document, like: Option[&Node], name: string, source: string,
+              values: []const (string, Setting)) -> Result[(&Run, Buf[&Node]), Failure]
+    val run = run_script(source, name, values)?
+    val aside = parts_document(run, like, doc.next_revision)
+    val problem = parts_problem(run, aside)
+
+    doc.count_in(aside)
+
+    problem match
+        Some(why) -> Err(refused(name, why, run))
+        None ->
+            var parts: Buf[&Node] = buf()
+
+            parts.extend(aside.items())
+            Ok((run, parts))
+end built
+
+private script_of(name: string, source: string, values: Buf[(string, Setting)], run: &Run) -> &Script =
+    Script(name, source, values.freeze(), run.parameters.freeze(), run.printed, None)
+
+// The thing on the ground as it would be with these parameters set, and the run that made it.
+private remade(doc: &Document, item: &Node, script: &Script, wanted: Buf[(Parameter, Setting)]) -> Result[(&Run, &Node), Failure]
+    var values = script.values.view()
+    var given: Buf[(string, Setting)] = buf()
+
+    for (p, setting) in wanted.view()
+        given = with_value(values, p.name, Some(setting))
+        values = given.view()
+
+    val (run, parts) = built(doc, Some(item), script.name, script.source, values)?
+
+    // What is kept is what the run used: a range may rest on another parameter.
+    for (p, setting) in wanted.view()
+        val used = run_value(run, p, setting)
+        val usual = declared_in(run.parameters, p.name).map(q -> q.default).unwrap_or(p.default)
+
+        given = with_value(values, p.name, if used == usual then None else Some(used))
+        values = given.view()
+
+    val made = script_of(script.name, script.source, given, run)
+    val ground = doc.remade_item(item.id, made, parts).map_err(why -> refused(script.name, why, run))?
+
+    Ok((run, ground))
+end remade
+
+// What a run used for a parameter: its value there, or what was asked for where the run did not come to declare it.
+private run_value(run: &Run, p: Parameter, asked: Setting) -> Setting
+    declared_in(run.parameters, p.name) match
+        Some(q) -> if same_kind(q.value, asked) then q.value else asked
+        None -> asked
+end run_value
+
+private declared_in(all: Buf[Parameter], name: string) -> Option[Parameter]
+    for p in all.view() do if p.name == name then return Some(p)
+
+    None
+
+// These values with one of them set otherwise, in its place, or added after them, or taken out.
+private with_value(values: []const (string, Setting), name: string, to: Option[Setting]) -> Buf[(string, Setting)]
+    var out: Buf[(string, Setting)] = buf()
+    var left = to
+
+    for (n, setting) in values
+        if n != name
+            out.push((n, setting))
+        else
+            left.take() match
+                Some(s) -> out.push((n, s))
+                None -> ()
+
+    left match
+        Some(s) -> out.push((name, s))
+        None -> ()
+
+    out
+end with_value
+
+// What a parameter comes to when it is set to this, or why it cannot be.
+private held_to(p: Parameter, setting: Setting) -> Result[Setting, string]
+    if !same_kind(p.default, setting)
+        val kind = p.default match
+            Number(_) -> "a number"
+            Flag(_) -> "true or false"
+            Choice(_) -> "one of its choices"
+
+        return Err(s"\"${p.name}\" must be ${kind}")
+    end if
+
+    setting match
+        Number(n) ->
+            val held = within(if p.whole then n.round() else n, p.min, p.max)
+
+            if !n.is_nan() && held.is_finite() then Ok(Number(held)) else Err(s"\"${p.name}\" must be a number")
+        Flag(_) -> Ok(setting)
+        Choice(text) -> if p.choices.view().contains(text) then Ok(setting) else Err(s"\"${text}\" is not one of the choices of \"${p.name}\"")
+end held_to
+
+// The values among these that are for a parameter declared here, of its kind and, for a choice, still offered: each number
+// as the run used it.
+private kept_values(values: []const (string, Setting), declared: Buf[Parameter]) -> Buf[(string, Setting)]
+    var out: Buf[(string, Setting)] = buf()
+
+    for p in declared.view()
+        for (name, setting) in values
+            if name == p.name && same_kind(setting, p.default)
+                setting match
+                    Choice(text) -> if p.choices.view().contains(text) then out.push((name, setting))
+                    _ -> out.push((name, p.value))
+
+                break
+    end for
+
+    out
+end kept_values
+
+// How finely a number whose script gives no step is tried on the way to a contact, and the most places tried between.
+private const FINE_STEP: real = 0.01
+private const MOST_PLACES: real = 65536.0
+
+// The thing on the ground with this number as near `to` as leaves it clear of its neighbours, going from `from`, which is
+// where it stands; or nothing where the first step already presses. The places tried are whole steps short of `to`, found by
+// halving, so a value at which the script fails, or presses again further on, only ends the search sooner.
+private farthest_clear(doc: &Document, item: &Node, script: &Script, p: Parameter, from: real, to: real) -> Option[&Node]
+    val step = p.step.unwrap_or(FINE_STEP)
+    val apart = (to - from).abs()
+    val stride = step.max(apart / MOST_PLACES)
+    val back = if to > from then -stride else stride
+    var clear: Option[&Node] = None
+
+    // How many steps short of `to` it presses, and is clear, which at `from` or past it needs no asking.
+    var near = 0
+    var far = int((apart / stride - 1.0e-9).ceil())
+
+    while far - near > 1
+        val middle = near + (far - near) / 2
+        val at = settled(to + back * real(middle))
+        var set: Buf[(Parameter, Setting)] = buf()
+
+        set.push((p, Number(at)))
+
+        val found = remade(doc, item, script, set) match
+            Ok((_, ground)) -> if doc.pressed_by(ground).is_none() then Some(ground) else None
+            Err(_) -> None
+
+        if found.is_some()
+            clear = found
+            far = middle
+        else
+            near = middle
+    end while
+
+    clear
+end farthest_clear
+
+// A sum of steps without the last digits the adding left.
+private settled(x: real) -> real = (x * 1.0e9).round() / 1.0e9

@@ -1,0 +1,406 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Making, Node, Pattern, Primitive, Script, Setting, exact_tint, new_document}
+import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A scripted item in a document: adding one, setting its parameters, giving it another source, and what else is done to it.
+
+// A plate, a peg beside it, and a ball that never changes.
+private const PART: string =
+    raw"""
+    val width = param("width", 40, { min: 10, max: 200, step: 5 })
+    val lid = param("lid", true)
+    val top = param("top", "round", { choices: ["round", "flat"] })
+
+    print("width", width)
+    if width == 100 then box(0, 1, 1)
+    show(box(width, 20, 5).colored("#3a7bd5"))
+    show(cylinder(8, 30).at(0, 40, 0).colored("#ff0000"))
+    if lid then show(sphere(10).at(0, 80, 0))
+    """
+
+private with_part() -> (&Document, int)
+    val doc = new_document()
+    val id = add_script(doc, "part.sl", PART).unwrap()
+
+    (doc, id)
+end with_part
+
+private script_of_item(doc: &Document, id: int) -> &Script = doc.find(id).unwrap().script.unwrap()
+
+private volume(doc: &Document) -> real = doc.final_solid().unwrap().volume()
+
+private near(a: real, b: real) -> bool = (a - b).abs() < 1.0e-6 * b.abs().max(1.0)
+
+// That a command refused leaves the document, its history and its selection as they were, and answers this.
+private unchanged(doc: &Document, wanted: string, does: () -> Result[unit, string])
+    val before = doc.describe()
+    val steps = doc.undos.len()
+
+    assert_eq(does(), Err(wanted))
+    assert_eq(doc.describe(), before, wanted)
+    assert_eq(doc.undos.len(), steps, "no step")
+end unchanged
+
+private said(r: Result[unit, Failure]) -> Result[unit, string] = r.map_err(why -> s"${why}")
+
+@test
+adding_a_script_makes_one_item_selected_and_undo_takes_it_away()
+    val doc = new_document()
+    val other = doc.add_shape(Primitive.Box)
+    val before = doc.describe()
+    val id = add_script(doc, "part.sl", PART, [("width", Number(60.0)), ("gone", Number(1.0)), ("lid", Number(2.0))]).unwrap()
+    val item = doc.find(id).unwrap()
+    val script = item.script.unwrap()
+
+    assert_eq(doc.items().len, 2, "one item more")
+    assert(item.is_group && item.children.len() == 3, "of the parts it showed")
+    assert_eq(doc.selected, Some(id), "selected")
+    assert_eq((script.name, script.source, script.printed), ("part.sl", PART, "width 60\n"), "with its script")
+    assert_eq(script.values.view(), [("width", Setting.Number(60.0))], "and the values that are its parameters'")
+    assert_eq(script.parameters.len(), 3, "and what it declared")
+    assert_eq(script.parameter("width").unwrap().value, Setting.Number(60.0), "as it was used")
+    assert(doc.bounds_of(item).min.x >= doc.bounds_of(doc.find(other).unwrap()).max.x, "clear of what was there")
+    assert(doc.bounds_of(item).min.z.abs() < 1.0e-9, "on the ground")
+    assert_eq(item.tint, exact_tint(0x3a7bd5), "in the colour of its first part")
+
+    assert(doc.undo(), "one step")
+    assert_eq(doc.describe(), before, "gone")
+    assert(doc.redo() && doc.find(id).unwrap().script.is_some(), "and back")
+    assert(doc.add_shape(Primitive.Box) > item.children[2].id, "no id is given twice")
+end adding_a_script_makes_one_item_selected_and_undo_takes_it_away
+
+@test
+a_script_that_fails_or_cannot_be_built_adds_nothing()
+    val doc = new_document()
+    val before = doc.describe()
+    val why = add_script(doc, "bad.sl", "print(\"hm\")\nbox(0, 1, 1)").unwrap_err()
+
+    assert_eq(s"${why}", "bad.sl:2: the width of `box` must be more than 0, and this is 0")
+    assert_eq((why.line, why.printed), (Some(2), "hm\n"), "what it says of itself")
+
+    val gone = add_script(doc, "cut.sl", "print(1)\nshow(box(5, 5, 5) - box(9, 9, 20).at(0, 0, -5))").unwrap_err()
+
+    assert_eq(s"${gone}", "cut.sl: Part 1 cannot be made: The holes in this group cut away all of its solid")
+    assert_eq(gone.printed, "1\n", "and what it printed")
+    assert_eq(doc.describe(), before, "nothing is added")
+    assert(!doc.can_undo, "nor a step")
+end a_script_that_fails_or_cannot_be_built_adds_nothing
+
+@test
+setting_a_parameter_runs_the_script_again_as_one_step()
+    val (doc, id) = with_part()
+    val was = volume(doc)
+
+    said(set_parameter(doc, id, "width", Number(60.0))).unwrap()
+    assert(near(volume(doc) - was, 20.0 * 20.0 * 5.0), "wider")
+    assert_eq(script_of_item(doc, id).values.view(), [("width", Setting.Number(60.0))], "it is set")
+    said(set_parameter(doc, id, "lid", Flag(false))).unwrap()
+    assert_eq(doc.find(id).unwrap().children.len(), 2, "without the ball")
+    said(set_parameter(doc, id, "top", Choice("flat"))).unwrap()
+    assert_eq(script_of_item(doc, id).values.len(), 3, "each value stays")
+    assert_eq(doc.undos.len(), 4, "a step each")
+
+    for _ in 0..<3 do doc.undo()
+
+    assert(near(volume(doc), was) && script_of_item(doc, id).values.len() == 0, "undone")
+
+    for _ in 0..<3 do assert(doc.redo())
+
+    assert_eq(script_of_item(doc, id).value("top"), Some(Setting.Choice("flat")), "and done again")
+    assert_eq(doc.find(id).unwrap().children.len(), 2)
+end setting_a_parameter_runs_the_script_again_as_one_step
+
+@test
+a_parameter_is_held_to_its_range_and_what_it_cannot_be_is_refused()
+    val (doc, id) = with_part()
+
+    said(set_parameter(doc, id, "width", Number(900.0))).unwrap()
+    assert_eq(script_of_item(doc, id).value("width"), Some(Setting.Number(200.0)), "to the most it may be")
+    said(set_parameter(doc, id, "width", Number(32.4))).unwrap()
+    assert_eq(script_of_item(doc, id).value("width"), Some(Setting.Number(32.0)), "and whole")
+
+    val steps = doc.undos.len()
+
+    said(set_parameter(doc, id, "width", Number(31.9))).unwrap()
+    assert_eq(doc.undos.len(), steps, "what changes nothing is no step")
+
+    for (name, setting, why) in [("depth", Setting.Number(1.0), "This script has no parameter \"depth\""),
+                                 ("width", Setting.Choice("40"), "\"width\" must be a number"),
+                                 ("width", Setting.Number(real.nan()), "\"width\" must be a number"),
+                                 ("lid", Setting.Number(1.0), "\"lid\" must be true or false"),
+                                 ("top", Setting.Flag(true), "\"top\" must be one of its choices"),
+                                 ("top", Setting.Choice("oval"), "\"oval\" is not one of the choices of \"top\"")]
+        unchanged(doc, s"part.sl: ${why}", () -> said(set_parameter(doc, id, name, setting)))
+
+    val box = doc.add_shape(Primitive.Box)
+
+    unchanged(doc, ": Only a scripted item has a script", () -> said(set_parameter(doc, box, "width", Number(1.0))))
+    unchanged(doc, ": Nothing is selected", () -> said(replace_source(doc, 999, PART)))
+end a_parameter_is_held_to_its_range_and_what_it_cannot_be_is_refused
+
+@test
+a_run_that_fails_leaves_the_item_as_it_was_and_says_where_it_failed()
+    val (doc, id) = with_part()
+
+    said(set_parameter(doc, id, "width", Number(60.0))).unwrap()
+
+    val root = doc.root
+    val steps = doc.undos.len()
+    val why = set_parameter(doc, id, "width", Number(100.0)).unwrap_err()
+
+    assert_eq((why.name, why.line, why.printed), ("part.sl", Some(6), "width 100\n"), "what the script said")
+    assert_eq(why.sentence, "the width of `box` must be more than 0, and this is 0")
+
+    val gone = replace_source(doc, id, "show(box(5, 5, 5) - box(9, 9, 20).at(0, 0, -5))").unwrap_err()
+
+    assert(gone.sentence.starts_with("Part 1 cannot be made"), gone.sentence)
+    assert(replace_source(doc, id, "show(").is_err() && replace_source(doc, id, "").is_err(), "nor these")
+    assert(doc.root === root && doc.undos.len() == steps, "the very same document")
+    said(set_parameter(doc, id, "width", Number(70.0))).unwrap()
+    assert_eq(script_of_item(doc, id).value("width"), Some(Setting.Number(70.0)), "and it goes on from there")
+end a_run_that_fails_leaves_the_item_as_it_was_and_says_where_it_failed
+
+@test
+a_whole_drag_of_a_slider_is_one_step_and_one_that_comes_back_is_none()
+    val (doc, id) = with_part()
+    val before = doc.describe()
+    val steps = doc.undos.len()
+
+    doc.begin_step()
+
+    for w in [45.0, 60.0, 100.0, 120.0] do set_parameter(doc, id, "width", Number(w)).unwrap_or(())
+
+    doc.end_step()
+    assert_eq(doc.undos.len(), steps + 1, "one step, past a value the script fails at")
+    assert_eq(script_of_item(doc, id).value("width"), Some(Setting.Number(120.0)))
+    doc.undo()
+    assert_eq(doc.describe(), before, "undone at once")
+    assert_eq(doc.undos.len(), steps)
+
+    doc.begin_step()
+
+    for (w, lid) in [(60.0, false), (80.0, true), (40.0, true)]
+        said(set_parameter(doc, id, "width", Number(w))).unwrap()
+        said(set_parameter(doc, id, "lid", Flag(lid))).unwrap()
+
+    doc.end_step()
+    assert_eq(doc.undos.len(), steps, "back where it began")
+    assert_eq(script_of_item(doc, id).values.len(), 0, "a parameter at its default is not set")
+end a_whole_drag_of_a_slider_is_one_step_and_one_that_comes_back_is_none
+
+@test
+another_source_keeps_the_values_that_are_still_allowed()
+    val (doc, id) = with_part()
+
+    said(set_parameters(doc, id, [("width", Number(120.0)), ("lid", Flag(false)), ("top", Choice("flat"))])).unwrap()
+    assert_eq(doc.undos.len(), 2, "several at once are one step")
+
+    val next = "val w = param(\"width\", 10, { max: 90 })\nval t = param(\"top\", \"round\", { choices: [\"round\"] })\n" +
+               "val lid = param(\"lid\", false)\nshow(box(w, 4, 4))"
+
+    said(replace_source(doc, id, next, Some("next.sl"))).unwrap()
+
+    val script = script_of_item(doc, id)
+
+    assert_eq(script.values.view(), [("width", Setting.Number(90.0)), ("lid", Setting.Flag(false))],
+              "one brought into the new range, one kept, and the choice not offered now dropped")
+    assert_eq((script.name, script.source), ("next.sl", next))
+    assert(near(volume(doc), 90.0 * 16.0), "and it is made of them")
+    assert_eq(doc.undos.len(), 3, "one step")
+    said(replace_source(doc, id, next)).unwrap()
+    assert_eq(doc.undos.len(), 3, "the same again is none")
+    said(replace_source(doc, id, "show(box(1, 2, 3))")).unwrap()
+    assert_eq(script_of_item(doc, id).values.len(), 0, "a parameter that is gone takes its value with it")
+    assert_eq(script_of_item(doc, id).name, "next.sl", "and the name stays where none is given")
+    doc.undo()
+    doc.undo()
+    assert_eq(script_of_item(doc, id).source, PART, "back to the first")
+    assert_eq(script_of_item(doc, id).values.len(), 3, "with its values")
+end another_source_keeps_the_values_that_are_still_allowed
+
+@test
+a_value_for_a_parameter_that_comes_and_goes_waits_for_it()
+    val doc = new_document()
+    val source = "val feet = param(\"feet\", true)\nval h = if feet then param(\"height\", 5) else 1\nshow(box(10, 10, h))"
+    val id = add_script(doc, "feet.sl", source).unwrap()
+
+    said(set_parameter(doc, id, "height", Number(9.0))).unwrap()
+    said(set_parameter(doc, id, "feet", Flag(false))).unwrap()
+    assert(near(volume(doc), 100.0), "low")
+    said(set_parameter(doc, id, "feet", Flag(true))).unwrap()
+    assert(near(volume(doc), 900.0), "as high as it was set")
+end a_value_for_a_parameter_that_comes_and_goes_waits_for_it
+
+@test
+all_that_is_the_items_own_is_kept_through_a_run()
+    val (doc, id) = with_part()
+
+    doc.rotate_to(id, Quaternion.from_axis_angle([0.0, 0.0, 1.0], 0.5)).unwrap()
+    doc.move_to(id, Vec3(11.0, 12.0, 13.0)).unwrap()
+    doc.set_transform(id, scaled_by(doc.find(id).unwrap(), Vec3(2.0, 1.0, 0.5)))
+    doc.hollow_selected(1.0, false).unwrap()
+    doc.set_hole(true).unwrap()
+
+    val was = doc.find(id).unwrap()
+
+    said(set_parameter(doc, id, "width", Number(60.0))).unwrap()
+    said(replace_source(doc, id, "show(box(30, 30, 30).colored(\"#00ff00\"))\nshow(box(5, 5, 5).at(50, 0, 0))")).unwrap()
+
+    val now = doc.find(id).unwrap()
+
+    assert(now.transform == was.transform, "its place, turn and size")
+    assert_eq((now.tint, now.hole, now.shell, now.mirror), (was.tint, true, was.shell, was.mirror), "and the rest")
+    assert_eq(doc.selected, Some(id), "still selected")
+    assert_eq(now.children[0].id, was.children[0].id, "a part has the id of the one it takes the place of")
+end all_that_is_the_items_own_is_kept_through_a_run
+
+private scaled_by(node: &Node, by: Vec3) -> sh.sysl.tekton.document.Transform =
+    sh.sysl.tekton.document.Transform(node.transform.translation, node.transform.rotation, by)
+
+@test
+what_a_reflected_item_keeps_stays_where_it_stands()
+    val doc = new_document()
+    val source = "val w = param(\"w\", 0, { max: 50 })\nshow(box(10, 10, 10))\nif w > 0 then show(box(w, 5, 5).at(5 + w / 2, 0, 0))"
+    val id = add_script(doc, "a.sl", source).unwrap()
+
+    doc.mirror_selected(0).unwrap()
+
+    val was = doc.bounds_of(doc.find(id).unwrap())
+
+    said(set_parameter(doc, id, "w", Number(30.0))).unwrap()
+
+    val now = doc.bounds_of(doc.find(id).unwrap())
+
+    assert(near(now.max.x, was.max.x), "the block has not moved")
+    assert(near(now.min.x, was.min.x - 30.0), "and the arm grows the other way")
+end what_a_reflected_item_keeps_stays_where_it_stands
+
+// The parts of a script with this many balls beside one box of this width.
+private balls(count: int) -> string =
+    s"val w = param(\"w\", 10)\nshow(box(w, 5, 5))\nfor i in 1..${count} do show(sphere(3 + i).at(0, i * 40, 0))"
+
+@test
+a_run_that_changes_one_part_asks_the_kernel_for_that_part_only()
+    var counts: Buf[int] = buf()
+
+    for n in [3, 30]
+        val doc = new_document(1, false)
+        val id = add_script(doc, "balls.sl", balls(n)).unwrap()
+        val before = doc.builds
+        val ball = doc.find(id).unwrap().children[1]
+
+        said(set_parameter(doc, id, "w", Number(20.0))).unwrap()
+        counts.push(doc.builds - before)
+        assert(doc.find(id).unwrap().children[1].derived === ball.derived, "a ball is the one it was")
+    end for
+
+    // The box's solid and its triangles for its size, the box where it stands, and the item they are all joined in.
+    assert(counts[0] <= 5, s"${counts[0]} asked for")
+    assert_eq(counts[1], counts[0], "however many parts did not change")
+end a_run_that_changes_one_part_asks_the_kernel_for_that_part_only
+
+@test
+no_two_meshes_have_one_number()
+    val (doc, id) = with_part()
+
+    doc.mesh_of(doc.find(id).unwrap())
+
+    var seen: Buf[int] = buf()
+
+    // A run that fails in the kernel has numbered meshes too, and the parts it did build may be drawn later.
+    for source in ["show(box(9, 9, 9))", "show(sphere(7))\nshow(box(5, 5, 5) - box(9, 9, 20).at(0, 0, -5))",
+                   "show(cylinder(3, 9))\nshow(sphere(8))"]
+        replace_source(doc, id, source).unwrap_or(())
+
+        val item = doc.find(id).unwrap()
+
+        for node in [item, item.children[0], item.children[item.children.len() - 1]]
+            val number = doc.mesh_of(node).revision
+
+            if source.starts_with("show(c") then assert(!seen.view().contains(number), s"${number} was used before")
+
+            for other in [item, item.children[0], item.children[item.children.len() - 1]]
+                assert(node === other || doc.mesh_of(other).revision != number, s"${number} is two meshes")
+
+            seen.push(number)
+    end for
+end no_two_meshes_have_one_number
+
+@test
+a_part_a_script_made_is_not_edited()
+    val (doc, id) = with_part()
+
+    doc.release_script(id).unwrap()
+    doc.undo()
+
+    val part = doc.find(id).unwrap().children[0].id
+    val why = "This part is made by the script\npart.sl: ungroup it to change its parts"
+    val outline = read_profile("M 0 0 L 9 0 L 9 9 Z").unwrap()
+
+    unchanged(doc, why, () -> doc.move_to(part, Vec3(1.0, 2.0, 3.0)))
+    unchanged(doc, why, () -> doc.rotate_to(part, Quaternion.from_axis_angle([0.0, 0.0, 1.0], 1.0)))
+    unchanged(doc, why, () -> doc.resize_to(part, Vec3(30.0, 30.0, 30.0)))
+    unchanged(doc, why, () -> doc.set_segments(part, 12))
+    unchanged(doc, why, () -> doc.set_sides(part, 5))
+    unchanged(doc, why, () -> doc.set_tube_wall(part, 3.0))
+    unchanged(doc, why, () -> doc.set_clearance(part, 0.2))
+    unchanged(doc, why, () -> doc.set_edge_radius(part, 1.0))
+    unchanged(doc, why, () -> doc.set_edge_chamfer(part, true))
+    unchanged(doc, why, () -> doc.set_outline(part, outline))
+    unchanged(doc, why, () -> doc.set_top_outline(part, outline))
+    unchanged(doc, why, () -> doc.set_making(part, Making.Revolve(90.0)))
+    unchanged(doc, why, () -> doc.set_wall(part, 1.0))
+    unchanged(doc, why, () -> doc.set_open_top(part, true))
+    unchanged(doc, why, () -> doc.set_group_mode(part, true))
+
+    val before = doc.describe()
+
+    doc.select(Some(part))
+
+    val steps = doc.undos.len()
+
+    assert_eq(doc.set_hole(true), Err(why), "hole")
+    assert_eq(doc.nudge_selected(Vec3(1.0, 0.0, 0.0)), Err(why), "nudge")
+    doc.set_part_hole(part, true)
+    doc.set_transform(part, doc.find(id).unwrap().transform)
+    doc.move_together([(part, doc.find(id).unwrap().transform)], true)
+    doc.select(Some(id))
+    assert_eq(doc.describe(), before, "nor in passing")
+    assert_eq(doc.undos.len(), steps, "and no step")
+    unchanged(doc, "The script says how its parts\nare combined: change it there", () -> doc.set_group_mode(id, true))
+    assert_eq(doc.made_by(part).unwrap().id, id, "what made it can be asked")
+    assert(doc.made_by(id).is_none(), "nothing made the item")
+end a_part_a_script_made_is_not_edited
+
+@test
+giving_up_the_script_leaves_a_plain_group_of_the_same_parts()
+    val (doc, id) = with_part()
+    val item = doc.find(id).unwrap()
+
+    volume(doc)
+
+    val asked = doc.builds
+
+    doc.release_script(id).unwrap()
+
+    val group = doc.find(id).unwrap()
+
+    assert(group.script.is_none() && group.is_group, "no script")
+    assert(group.children === item.children && group.transform == item.transform, "the very same parts, ids and all")
+    doc.solid_of(group)
+    assert_eq(doc.builds, asked, "and nothing to build")
+    doc.move_to(group.children[1].id, Vec3(0.0, 60.0, 0.0)).unwrap()
+    assert_eq(doc.undos.len(), 3, "a step, and the parts are edited by hand now")
+    doc.undo()
+    doc.undo()
+    assert(doc.find(id).unwrap().script.is_some(), "undo brings the script back")
+
+    val box = doc.add_shape(Primitive.Box)
+
+    unchanged(doc, "Only a scripted item has a script", () -> doc.release_script(box))
+end giving_up_the_script_leaves_a_plain_group_of_the_same_parts

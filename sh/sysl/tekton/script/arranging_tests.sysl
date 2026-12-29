@@ -1,0 +1,243 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Edge, Node, Pattern, Primitive, Script, Setting, Transform, new_document, overlaps_any}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// What is done to things on the ground, done to a scripted item: it is a group to all of it. And how one stands among
+// solids it may not enter.
+
+private const BAR: string = "val w = param(\"w\", 10, { min: 1, max: 100, step: 1 })\nshow(box(w, 10, 10))\nshow(box(4, 4, 20))"
+
+private with_bar(rigid: bool = true) -> (&Document, int)
+    val doc = new_document(1, rigid)
+    val id = add_script(doc, "bar.sl", BAR).unwrap()
+
+    (doc, id)
+end with_bar
+
+private script_of_item(doc: &Document, id: int) -> &Script = doc.find(id).unwrap().script.unwrap()
+
+private set(doc: &Document, id: int, w: real) -> Result[unit, string] =
+    set_parameter(doc, id, "w", Number(w)).map_err(why -> s"${why}")
+
+private box_of(doc: &Document, id: int) -> Aabb = doc.bounds_of(doc.find(id).unwrap())
+
+private near(a: real, b: real) -> bool = (a - b).abs() < 1.0e-6
+
+@test
+each_copy_has_a_script_and_values_of_its_own()
+    val (doc, id) = with_bar()
+
+    set(doc, id, 12.0).unwrap()
+    doc.duplicate_selected(60.0).unwrap()
+
+    val copy = doc.selected.unwrap()
+
+    set(doc, copy, 20.0).unwrap()
+    assert_eq(script_of_item(doc, id).value("w"), Some(Setting.Number(12.0)), "the first as it was")
+    assert_eq(script_of_item(doc, copy).value("w"), Some(Setting.Number(20.0)), "the copy its own")
+    assert(doc.find(copy).unwrap().children[0].id != doc.find(id).unwrap().children[0].id, "and parts of its own")
+
+    val kept = doc.copy_selected().unwrap()
+
+    doc.paste(kept.view(), 1, 60.0).unwrap()
+    set(doc, doc.selected.unwrap(), 30.0).unwrap()
+    assert_eq(script_of_item(doc, copy).value("w"), Some(Setting.Number(20.0)), "pasting is a copy too")
+
+    doc.array_selected(3, Pattern.Line(1, 40.0)).unwrap()
+
+    for made in doc.selection.view() do assert_eq(script_of_item(doc, made).value("w"), Some(Setting.Number(30.0)), "and an array")
+
+    var ids: Buf[int] = buf()
+
+    collect(doc.root, &ids)
+
+    for i in 0..<ids.len() do for j in 0..<i do assert(ids[i] != ids[j], "no id is two nodes'")
+end each_copy_has_a_script_and_values_of_its_own
+
+private collect(node: &Node, ids: *Buf[int])
+    ids.push(node.id)
+
+    for child in node.children.view() do collect(child, ids)
+
+@test
+an_item_is_arranged_mirrored_and_split_as_a_group_is()
+    val (doc, id) = with_bar(false)
+    val other = doc.add_shape(Primitive.Box)
+
+    doc.select_all()
+    doc.align_selected(1, Edge.Min).unwrap()
+    assert(near(box_of(doc, id).min.y, box_of(doc, other).min.y), "aligned")
+    doc.select(Some(id))
+    doc.move_to(id, Vec3(0.0, 0.0, 30.0)).unwrap()
+    doc.drop_selected().unwrap()
+    assert(near(box_of(doc, id).min.z, 0.0), "dropped")
+    doc.mirror_selected(0).unwrap()
+    doc.nudge_selected(Vec3(1.0, 0.0, 0.0)).unwrap()
+    assert(doc.find(id).unwrap().script.is_some() && doc.find(id).unwrap().mirror.any, "mirrored, its script kept")
+    doc.resize_to(id, Vec3(30.0, 30.0, 30.0)).unwrap()
+    set(doc, id, 14.0).unwrap()
+
+    val whole = doc.solid_of(doc.find(id).unwrap()).volume()
+
+    doc.split_selected(0).unwrap()
+    assert_eq(doc.selection.len(), 2, "two halves")
+
+    var halves = 0.0
+
+    for half in doc.selection.view()
+        val group = doc.find(half).unwrap()
+
+        assert(group.script.is_none() && group.children[0].script.is_some(), "each a group of the item and what cuts it")
+        halves += doc.solid_of(group).volume()
+
+    assert((halves - whole).abs() < 1.0e-6 * whole, "together the whole")
+
+    // The item inside a half is still a scripted one, and is run inside it.
+    val inside = doc.find(doc.selection[0]).unwrap().children[0].id
+
+    set(doc, inside, 20.0).unwrap()
+    assert_eq(script_of_item(doc, inside).value("w"), Some(Setting.Number(20.0)))
+end an_item_is_arranged_mirrored_and_split_as_a_group_is
+
+@test
+an_item_that_is_a_hole_cuts_what_it_is_grouped_with_and_goes_on_cutting()
+    val doc = new_document(1, false)
+    val plate = doc.add_shape(Primitive.Box)
+    val id = add_script(doc, "pin.sl", "val d = param(\"d\", 4)\nshow(box(d, d, 100).at(0, 0, -50))").unwrap()
+
+    doc.set_transform(id, doc.find(plate).unwrap().transform)
+    doc.set_hole(true).unwrap()
+    doc.select_all()
+
+    val group = doc.group_selected().unwrap()
+
+    assert(near(doc.final_solid().unwrap().volume(), 8000.0 - 16.0 * 20.0), "it cuts")
+    set_parameter(doc, id, "d", Number(10.0)).map_err(why -> s"${why}").unwrap()
+    assert(near(doc.final_solid().unwrap().volume(), 8000.0 - 100.0 * 20.0), "a larger hole")
+    assert_eq(doc.selected, Some(group), "the group is still what is selected")
+
+    // One that would cut all of the plate away.
+    val before = doc.describe()
+    val why = set_parameter(doc, id, "d", Number(50.0)).unwrap_err()
+
+    assert_eq(why.sentence, "The holes in this group cut away all of its solid")
+    assert_eq(doc.describe(), before, "is refused")
+    doc.ungroup_selected().unwrap()
+    assert(doc.find(id).unwrap().script.is_some() && doc.find(id).unwrap().hole, "ungrouping the group leaves the item whole")
+end an_item_that_is_a_hole_cuts_what_it_is_grouped_with_and_goes_on_cutting
+
+@test
+an_item_in_a_group_in_an_array_is_run_where_it_is()
+    val (doc, id) = with_bar(false)
+
+    doc.add_shape(Primitive.Sphere)
+    doc.select_all()
+    doc.group_selected().unwrap()
+    doc.array_selected(2, Pattern.Line(1, 50.0)).unwrap()
+
+    val copy = doc.find(doc.selection[1]).unwrap()
+    val inner = copy.children[0].id
+    val first = doc.solid_of(doc.items()[0]).volume()
+
+    assert(copy.children[0].script.is_some() && inner != id, "an item of its own")
+    set(doc, inner, 14.0).unwrap()
+    assert_eq(script_of_item(doc, id).values.len(), 0, "the first is as it was")
+    assert(near(doc.solid_of(doc.items()[0]).volume(), first), "and as big")
+    assert(near(doc.solid_of(doc.items()[2]).volume() - first, 400.0), "and the copy larger, for its group to see")
+    doc.undo()
+    assert(near(doc.solid_of(doc.items()[2]).volume(), first), "undone")
+end an_item_in_a_group_in_an_array_is_run_where_it_is
+
+@test
+ungrouping_an_item_gives_up_its_script_for_its_parts_as_one_step()
+    val (doc, id) = with_bar()
+    val parts = [doc.find(id).unwrap().children[0].id, doc.find(id).unwrap().children[1].id]
+    val steps = doc.undos.len()
+    val before = doc.describe()
+
+    assert(doc.can_ungroup(), "it can be")
+    doc.ungroup_selected().unwrap()
+    assert_eq(doc.selection.view(), parts[..], "its parts, with the ids they had")
+    assert(doc.find(id).is_none() && doc.made_by(parts[0]).is_none(), "and no script")
+    assert_eq(doc.undos.len(), steps + 1, "one step")
+    doc.undo()
+    assert_eq(doc.describe(), before, "undone")
+    set(doc, id, 11.0).unwrap()
+end ungrouping_an_item_gives_up_its_script_for_its_parts_as_one_step
+
+// A single part that is stretched at an angle cannot stand alone, so the group stays, and it is the script that goes.
+@test
+ungrouping_one_sheared_part_gives_up_the_script_and_keeps_the_group()
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", "show(box(20, 20, 20).turned(0, 0, 30))").unwrap()
+    val t = doc.find(id).unwrap().transform
+
+    doc.set_transform(id, Transform(t.translation, t.rotation, Vec3(3.0, 1.0, 1.0)))
+
+    val volume = doc.final_solid().unwrap().volume()
+
+    assert(doc.can_ungroup())
+    doc.ungroup_selected().unwrap()
+    assert(doc.find(id).unwrap().is_group && doc.find(id).unwrap().script.is_none(), "a plain group")
+    assert(near(doc.final_solid().unwrap().volume(), volume), "of the same size")
+    assert(!doc.can_ungroup(), "with nothing further to give")
+end ungrouping_one_sheared_part_gives_up_the_script_and_keeps_the_group
+
+@test
+a_number_goes_only_as_far_as_the_solid_beside_it()
+    val (doc, id) = with_bar()
+    val wall = doc.add_shape(Primitive.Box)
+
+    doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+    doc.set_transform(wall, Transform(Vec3(32.5, 0.0, 0.0), doc.find(wall).unwrap().transform.rotation, Vec3(1.0, 1.0, 1.0)))
+
+    // The wall's near side is at 22.5, so 45 is the widest that touches and does not enter.
+    val steps = doc.undos.len()
+
+    set(doc, id, 90.0).unwrap()
+    assert_eq(script_of_item(doc, id).value("w"), Some(Setting.Number(45.0)), "to the last step that is clear")
+    assert_eq(doc.undos.len(), steps + 1, "one step")
+    set(doc, id, 90.0).unwrap()
+    assert_eq(doc.undos.len(), steps + 1, "and no further, which is no step")
+    set(doc, id, 20.0).unwrap()
+    assert_eq(script_of_item(doc, id).value("w"), Some(Setting.Number(20.0)), "back is free")
+
+    val before = doc.describe()
+    val why = replace_source(doc, id, "show(box(80, 10, 10))").unwrap_err()
+
+    assert_eq(s"${why}", s"bar.sl: This would press into shape ${wall}: move one of them, or turn off Arrange → Rigid")
+    assert_eq(doc.describe(), before, "a source that would press in changes nothing")
+
+    doc.set_rigid(false)
+    set(doc, id, 90.0).unwrap()
+    assert_eq(script_of_item(doc, id).value("w"), Some(Setting.Number(90.0)), "with Rigid off nothing stops it")
+    doc.set_rigid(true)
+    set(doc, id, 60.0).unwrap()
+    assert_eq(script_of_item(doc, id).value("w"), Some(Setting.Number(60.0)), "and what is in may come out by as much as it likes")
+end a_number_goes_only_as_far_as_the_solid_beside_it
+
+@test
+a_flag_or_a_number_with_no_step_meets_a_solid_beside_it()
+    val doc = new_document()
+    val source = "val r = param(\"r\", 10.0)\nval arm = param(\"arm\", false)\nshow(box(r * 2, 10, 10))\n" +
+                 "if arm then show(box(99, 4, 4))"
+    val id = add_script(doc, "a.sl", source).unwrap()
+    val wall = doc.add_shape(Primitive.Box)
+
+    doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+    doc.move_to(wall, Vec3(30.0, 0.0, 0.0)).unwrap()
+
+    val before = doc.describe()
+    val why = set_parameter(doc, id, "arm", Flag(true)).unwrap_err()
+
+    assert(why.sentence.starts_with("This would press into shape"), why.sentence)
+    assert(set_parameters(doc, id, [("r", Number(25.0)), ("arm", Flag(false))]).is_err(), "two at once are taken or left")
+    assert_eq(doc.describe(), before, "it is on or off, so it stays")
+
+    set_parameter(doc, id, "r", Number(25.0)).map_err(e -> s"${e}").unwrap()
+    assert_eq(script_of_item(doc, id).value("r"), Some(Setting.Number(20.0)), "found to a hundredth")
+    assert(!overlaps_any(doc, [], []), "clear")
+end a_flag_or_a_number_with_no_step_meets_a_solid_beside_it
