@@ -14,11 +14,13 @@ import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answe
 import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Stroke, drag_body, drag_grip, layout}
 import sh.sysl.tekton.measure.{Mark, Measures, measures}
 import sh.sysl.tekton.picking.{box_pick, pick, pick_hit}
+import sh.sysl.tekton.options.is_script
 import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.profile.{Loop, MAX_REACH, Profile, read_profile}
 import sh.sysl.tekton.glyphs.*
 import sh.sysl.tekton.renderer.{Renderer, new_renderer, next_color, shape_color}
+import sh.sysl.tekton.script.{add_script, run_script, script_item_document}
 import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJECTS_HEIGHT, MIN_INSPECTOR_WIDTH, MIN_LIBRARY_WIDTH,
                                 MIN_OBJECTS_HEIGHT, Scheme, Settings, default_settings, save_settings}
 import sh.sysl.tekton.sheet.write_picture
@@ -204,6 +206,8 @@ enum Asked
     ExportingStl
     Exporting3mf
     ExportingPicture(shadow: bool)
+    AddingScript
+    ReloadingScript(id: int)
 
 // What the window does between frames.
 enum Pace
@@ -290,6 +294,9 @@ struct Workspace
     overlay: &Layout
     fields: Buf[&NumberField]
 
+    // What the panel keeps of the selected scripted item.
+    scripts: &ScriptPanel
+
     // What the fields of the selected sketch's outline and of the one at its top show.
     written_outline: WrittenOutline
     written_top: WrittenOutline
@@ -341,6 +348,7 @@ struct Workspace
     ask_export_stl: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
     ask_export_3mf: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
     ask_export_picture: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
+    ask_script: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
 
     // Whether the next frame takes the keyboard from whichever field has it.
     release_keyboard: bool
@@ -418,7 +426,7 @@ struct Workspace
     // Whether the last `pace` let the window sleep.
     rested: bool
 
-    private changed(&self) = self.changes.set(self.changes.read() + 1)
+    private[interface] changed(&self) = self.changes.set(self.changes.read() + 1)
 
     // Whether something is over the viewport that the pointer belongs to instead.
     private covered(&self) -> bool =
@@ -448,6 +456,8 @@ struct Workspace
     next_frame(&self, seconds: real = 0.0)
         self.quit_asked = false
 
+        advance_slide(self)
+
         // After a rest the seconds hold the whole of the sleep, and a view that has only just set out has had one
         // frame of it at most.
         self.camera.advance(if self.rested then seconds.min(FRAME_SECONDS) else seconds)
@@ -469,7 +479,7 @@ struct Workspace
     end next_frame
 
     // What the window may do until the next frame, asked once `next_frame` has run. It goes on drawing while a
-    // view is on its way, while the pointer is at work over the viewport, and while a file dialog is up, whose
+    // view is on its way, while the pointer is at work over the viewport or on a parameter's slider, and while a file dialog is up, whose
     // answer is only heard from a frame. A dragged panel width still to be written asks for a frame when it is
     // due. Otherwise the window sleeps until something happens.
     pace(&self) -> Pace
@@ -521,7 +531,7 @@ struct Workspace
 
     private gesture_is_idle(&self) -> bool =
         self.gesture match
-            Idle -> !self.is_dragging_outline()
+            Idle -> !self.is_dragging_outline() && !self.scripts.is_sliding()
             _ -> false
 
     // The panels' sizes and the appearance as they stand.
@@ -609,6 +619,16 @@ struct Workspace
                     Stay -> ()
                     Report(why) -> self.problem.set(why)
                     Use(file) -> self.export_picture_to(file, shadow)
+            AddingScript ->
+                open_answer(r) match
+                    Stay -> ()
+                    Report(why) -> self.problem.set(why)
+                    Use(file) -> self.add_script_path(file)
+            ReloadingScript(id) ->
+                open_answer(r) match
+                    Stay -> ()
+                    Report(why) -> self.problem.set(why)
+                    Use(file) -> reload_from(self, id, file)
 
         self.changed()
     end dialog_answered
@@ -617,6 +637,7 @@ struct Workspace
     // drawn.
     private take_document(&self, doc: &Document, file: string)
         self.close_board()
+        forget_scripts(self)
         self.doc = doc
         self.file = file
         self.camera.frame(doc)
@@ -731,8 +752,11 @@ struct Workspace
             Ok(_) -> self.problem.set("")
             Err(why) -> self.problem.set(s"Could not export ${name_of(file)}: ${why}")
 
-    // Replace the document with this file's, or say why not and leave everything as it is.
+    // Replace the document with this file's, or say why not and leave everything as it is. A slate script opens as a new
+    // document that holds it, selected, which has no file yet: saving asks where, and never writes over the script.
     open_path(&self, file: string) -> bool
+        if is_script(file) then return self.open_script(file)
+
         val stamp = stamp_of(file)
 
         load_file(file, self.doc.next_revision) match
@@ -745,6 +769,51 @@ struct Workspace
                 self.changed()
                 false
     end open_path
+
+    private open_script(&self, file: string) -> bool
+        val name = name_of(file)
+        val made = source_of(file, "open").and_then(source ->
+            run_script(source, name).map_err(why -> s"Could not open ${why}")
+                .and_then(run -> script_item_document(run, name, source, [], self.doc.next_revision)
+                                     .map_err(why -> s"Could not open ${name}: ${why}")))
+
+        made match
+            Ok(doc) ->
+                self.take_document(doc, "")
+                doc.select(Some(doc.items()[0].id))
+                true
+            Err(why) ->
+                self.problem.set(why)
+                self.changed()
+                false
+    end open_script
+
+    // Ask for a slate script to add to the document.
+    add_script_file(&self)
+        if self.is_busy() || self.in_dialog.read() then return
+
+        self.open_menu.set(NO_MENU)
+        self.show_dialog(self.ask_script, Asked.AddingScript)
+
+    // Add a script to the document as one item, selected; or say why not and leave the document as it is.
+    add_script_path(&self, file: string)
+        if self.is_busy() then return
+
+        val added = source_of(file, "add").and_then(source ->
+            add_script(self.doc, name_of(file), source).map_err(why -> s"Could not add ${why}"))
+
+        if added.is_ok() then self.camera.frame_if_out_of_view(self.doc)
+
+        self.answer(added.map(id -> ()))
+    end add_script_path
+
+    // Ask for the script the selected item is to have from now on.
+    reload_script(&self)
+        if self.is_busy() || self.in_dialog.read() then return
+
+        self.doc.selected match
+            Some(id) -> self.show_dialog(self.ask_script, Asked.ReloadingScript(id))
+            None -> ()
 
     // The palette's command, and what the view does about it.
     add(&self, p: Primitive)
@@ -1050,6 +1119,8 @@ struct Workspace
     private finish_typing(&self)
         for field in self.fields.view()
             if field.typed then field.blur()
+
+        finish_typing_parameters(self)
 
     // Put an empty sheet on the drawing board, for the outline of a new shape. The document stays as it is until Done.
     draw_outline(&self)
@@ -1468,8 +1539,11 @@ struct Workspace
         self.changed()
     end follow
 
-    // Whether something is being dragged: a shape, or part of an outline.
-    is_editing(&self) -> bool =
+    // Whether something is being dragged: a shape, part of an outline, or the slider of a parameter.
+    is_editing(&self) -> bool = self.is_dragging() || self.scripts.is_sliding()
+
+    // The same for what is dragged in the view.
+    private is_dragging(&self) -> bool =
         self.gesture match
             Edit(_) -> true
             _ -> self.is_dragging_outline()
@@ -1544,7 +1618,7 @@ struct Workspace
                 Box(_, _) -> self.finish_box(real(r.w), real(r.h))
                 _ -> ()
 
-            if self.is_editing()
+            if self.is_dragging()
                 self.doc.end_step()
                 self.changed()
 
@@ -1629,7 +1703,7 @@ struct Workspace
                         split_row([sized(self.library(), self.library_width, MIN_LIBRARY_WIDTH, MAX_LIBRARY_WIDTH,
                                          default_settings().library_width),
                                    flexed(view, 300),
-                                   sized(self.sidebar(), self.inspector_width, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH,
+                                   sized(WatchedPanel(self, self.sidebar()), self.inspector_width, MIN_INSPECTOR_WIDTH, MAX_INSPECTOR_WIDTH,
                                          default_settings().inspector_width)]).flex(),
                         divider(), self.status_line()], 0).flex()], 0)
             .modal(self.array_open, self.array_panel())
@@ -1712,6 +1786,8 @@ struct Workspace
                                item("Open", () -> self.open_file(), "Cmd+O"),
                                item("Save", () -> self.save(), "Cmd+S"),
                                item("Save As", () -> self.save_as(), "Cmd+Shift+S"),
+                               separator(),
+                               item("Add Script…", () -> self.add_script_file(), enabled = free),
                                separator(),
                                item("Export STL…", () -> self.export_stl_file()),
                                item("Export 3MF…", () -> self.export_3mf_file()),
@@ -1999,6 +2075,8 @@ struct Workspace
 
     // The right-hand column: the object list over the selection's properties, the line between them dragged.
     private sidebar(&self) -> &View
+        sync_scripts(self)
+
         val heading = reactive((i, t) -> text("Objects").text_style(TextStyle.Caption).foreground(t.table.head_ink)).pad(left = 4)
         val listed = column([heading, scroll(self.objects(), self.objects_offset).flex()], 4).padding(8)
         val inspector = scroll(self.inspector().padding(12), self.inspector_offset)
@@ -2267,7 +2345,12 @@ struct Workspace
                     Sketch(_, _, making) -> making_name(making)
                 val fields = self.number_fields()
 
-                parts.push(text(name).font_size(16.0))
+                node.script match
+                    Some(script) ->
+                        parts.push(paragraph(script.name, max_lines = 2).font_size(16.0))
+                        parts.extend(script_parts(self, script).view())
+                    None -> parts.push(text(name).font_size(16.0))
+
                 parts.push(self.solid_or_hole())
 
                 for (i, label) in [(0, "Position, mm"), (3, "Size, mm"), (6, "Rotation, degrees")]
@@ -2337,14 +2420,19 @@ struct Workspace
                         parts.push(self.round_or_chamfer(e.chamfer))
                     None -> ()
 
-                if node.is_group then parts.push(self.union_or_intersect(node.intersects))
+                // A script says how its parts are combined.
+                if node.is_group && node.script.is_none() then parts.push(self.union_or_intersect(node.intersects))
 
                 if node.is_hollow
                     parts.push(text("Shell wall, mm").font_size(11.0))
                     parts.push(row([fields[14].view().named("panel.wall")], 3))
                     parts.push(self.closed_or_open(node.shell.open))
 
-                if node.is_group
+                if node.script.is_some()
+                    parts.push(button("Ungroup into its parts", () -> self.ungroup(), Role.Primary, Variant.Soft)
+                                   .tooltip("Give up the script and keep what it made, as shapes to edit").named("panel.ungroup"))
+                    parts.push(self.small_button("Delete", () -> self.delete(), "panel.delete", true))
+                elif node.is_group
                     parts.push(row([self.small_button("Ungroup", () -> self.ungroup(), "panel.ungroup", true).flex(),
                                     self.small_button("Delete", () -> self.delete(), "panel.delete", true).flex()], 6))
                 elif node.sketch.is_none() && has_outline(node)
@@ -3013,6 +3101,12 @@ private picture_filters() -> Buf[FileFilter]
     all.push(FileFilter("PNG picture", "png"))
     all
 
+private script_filters() -> Buf[FileFilter]
+    var all: Buf[FileFilter] = buf()
+
+    all.push(FileFilter("Slate script", "sl"))
+    all
+
 private three_mf_filters() -> Buf[FileFilter]
     var all: Buf[FileFilter] = buf()
 
@@ -3082,7 +3176,7 @@ end box_strokes
 
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
-              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), WrittenOutline(None, ""), WrittenOutline(None, ""),
+              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), new_script_panel(), WrittenOutline(None, ""), WrittenOutline(None, ""),
               signal(""), buf(), None, false, signal(NO_MENU), false,
               () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),
@@ -3091,7 +3185,8 @@ new_workspace() -> &Workspace =
               (answer, parent) -> ask_save_file(answer, parent, document_filters().view(), title = "Save As"),
               (answer, parent) -> ask_save_file(answer, parent, stl_filters().view(), title = "Export STL"),
               (answer, parent) -> ask_save_file(answer, parent, three_mf_filters().view(), title = "Export 3MF"),
-              (answer, parent) -> ask_save_file(answer, parent, picture_filters().view(), title = "Export Picture"), false,
+              (answer, parent) -> ask_save_file(answer, parent, picture_filters().view(), title = "Export Picture"),
+              (answer, parent) -> ask_open_file(answer, parent, script_filters().view(), title = "Choose a Script"), false,
               () -> window(), title -> set_title(title), "", false, CORE_ONE, true, signal(false), signal(0), signal("3"),
               signal("25"), signal("90"), true, Measures(buf(), buf()), buf(), 0, None, signal(false), signal("2"),
               signal(0),

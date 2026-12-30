@@ -1,0 +1,573 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.{Document, Parameter, Script, Setting, same_kind}
+import sh.sysl.tekton.script.{Failure, plain, replace_source, script_source, set_parameter}
+import sh.sysl.ui.*
+import sh.sysl.ui.Size as Room
+import sysl.buf.{Buf, buf}
+import sysl.fs.read_bytes
+import sysl.math.min
+import sysl.path.file_name
+import sysl.text.parse_real
+
+// The panel of a scripted item: its script's name, a control for each of its parameters, what is wrong with the last
+// value asked for, and what the script printed.
+//
+// **Every change runs the script, and a run may be slow.** A field, a check box and a choice run it once, when they are
+// answered. A slider asks for a value in every frame it is dragged, so what it asks for is kept (`Slide.wanted`) and run
+// by the next frame, once: a value that another overtook is never run, and the last one always is.
+//
+// **A drag of a slider is one undo step**, from the first value it is run at until the slider is no longer what the
+// pointer holds. That is seen in the painting and nowhere else, so it ends the same way whether the button came up, another
+// item was selected, or the slider went from the panel.
+//
+// **What stands above a slider keeps its height while it is dragged**, because a canvas knows what the pointer holds by
+// where it is. So a sentence that no longer holds leaves its room empty until the drag is over.
+
+// The keyboard id of the first parameter's field. Each control made has the next, so none ever answers for another.
+const FIRST_PARAMETER_ID: int = 1000
+
+// How high the box of what a script printed may be, in points, and how much of it is shown, in bytes.
+const PRINTED_HEIGHT: int = 88
+const PRINTED_SHOWN: usize = 4000
+
+// The most steps a slider's range is cut into, which is far more than a track has points.
+private const MOST_STEPS: real = 1.0e6
+
+// The slot a slider claims the pointer under, and the number no drag has.
+private const SLIDER_GRAB: int = 0
+private const NO_SLIDE: int = 0
+
+// Why the last value or source asked for was not taken.
+struct Refusal
+    // The script as it stood, which any change to the item replaces.
+    script: &Script
+
+    // The parameter it is about, or nothing for the source.
+    at: string
+    text: string
+
+    // What the run that failed printed, where there was a run.
+    printed: Option[string]
+end Refusal
+
+// A drag of a slider.
+struct Slide
+    // Which one it is, counted from 1.
+    number: int
+    control: &ParameterControl
+    doc: &Document
+
+    // The value the pointer is at, until it is run, and whether any has been.
+    wanted: Option[real]
+    stepping: bool
+
+    // What the panel said above the slider when the drag began: why the item had no parts, and what was refused.
+    fault: string
+    refusal: Option[Refusal]
+
+    // Whether the slider was painted with the pointer still holding it.
+    seen: bool
+end Slide
+
+// What the panel keeps of the selected scripted item.
+struct ScriptPanel
+    item: Option[int]
+    controls: Buf[&ParameterControl]
+    refusal: Option[Refusal]
+    slide: Option[&Slide]
+
+    // How many drags there have been, and the keyboard id of the next control.
+    slides: int
+    next_id: int
+    printed_offset: &Signal[int]
+
+    // Whether the pointer is dragging a slider.
+    is_sliding(&self) -> bool = self.slide.is_some()
+end ScriptPanel
+
+new_script_panel() -> &ScriptPanel = ScriptPanel(None, buf(), None, None, NO_SLIDE, FIRST_PARAMETER_ID, signal(0))
+
+// What one parameter's control shows, whichever kind it is of. Kept from one frame to the next, because it remembers what
+// is being typed.
+struct ParameterControl
+    owner: &Workspace
+    item: int
+    id: int
+    parameter: Parameter
+
+    text: &Signal[string]
+    number: &Signal[real]
+    flag: &Signal[bool]
+    chosen: &Signal[int]
+
+    // Whether what is in the field was typed there and is not sent, and whether the field has the keyboard.
+    typed: bool
+    focused: bool
+
+    // Whether the panel has let go of it: what the keyboard says of it from then on is nothing.
+    gone: bool
+
+    // The value its slider asked for in this frame.
+    asked: Option[real]
+
+    private is_slid(&self) -> bool =
+        self.owner.scripts.slide match
+            Some(s) -> s.control === self
+            None -> false
+
+    // Show what the item has. What is being typed stands, and so does a slider while the pointer has it.
+    follow(&self)
+        val p = self.owner.doc.find(self.item).and_then(n -> n.script).and_then(s -> s.parameter(self.parameter.name)) match
+            Some(p) -> p
+            None -> return
+
+        p.value match
+            Number(n) ->
+                if !self.typed && self.text.read() != number_text(n) then self.text.set(number_text(n))
+                if !self.is_slid() && self.number.read() != n then self.number.set(n)
+            Flag(on) -> if self.flag.read() != on then self.flag.set(on)
+            Choice(text) ->
+                val at = place_of(p.choices.view(), text)
+
+                if self.chosen.read() != at then self.chosen.set(at)
+    end follow
+
+    // Set the parameter, and show what came of it.
+    put(&self, setting: Setting)
+        if self.gone then return
+
+        put_parameter(self.owner, self.item, self.parameter.name, setting)
+        self.follow()
+
+    // Send what was typed, if anything was. Text that is no number, and a number the script refuses, give way to the one
+    // the item has.
+    send(&self)
+        if self.gone || !self.typed then return
+
+        val typed = self.text.read()
+
+        self.typed = false
+
+        parse_real(typed) match
+            Ok(n) -> self.put(Setting.Number(n))
+            Err(_) ->
+                refuse(self.owner, self.item, self.parameter.name,
+                       if typed == "" then "A number is needed here" else s"\"${typed}\" is not a number", None)
+                self.follow()
+    end send
+
+    // Escape: the text goes back, and the keyboard is let go.
+    give_up(&self)
+        self.typed = false
+        self.owner.scripts.refusal = None
+        self.owner.release_keyboard = true
+        self.follow()
+        self.owner.changed()
+end ParameterControl
+
+private new_control(w: &Workspace, item: int, p: Parameter) -> &ParameterControl
+    val id = w.scripts.next_id
+
+    w.scripts.next_id += 1
+
+    val control: &ParameterControl = ParameterControl(w, item, id, p, signal(""), signal(0.0), signal(false), signal(0), false,
+                                                      false, false, None)
+
+    control.follow()
+    control
+end new_control
+
+private place_of(all: []const string, text: string) -> int
+    for i in 0..<all.len do if all[i] == text then return int(i)
+
+    -1
+
+// A number as its field shows it: to a millionth, without the digits an addition leaves at the end.
+number_text(x: real) -> string
+    val rounded = (x * 1.0e6).round() / 1.0e6
+
+    plain(if rounded == 0.0 || !rounded.is_finite() then x else rounded)
+
+// A sum of steps without the last digits the adding left.
+private settled(x: real) -> real = (x * 1.0e9).round() / 1.0e9
+
+// How far apart the values of a slider are: the script's own step, or where it gives none, the round number that cuts the
+// range into a hundred or more.
+slide_step(step: Option[real], span: real) -> real
+    val wanted = step.unwrap_or(10.0.pow((span / 100.0).log10().floor()))
+
+    wanted * (span / wanted / MOST_STEPS).ceil().max(1.0)
+
+// ---- what the panel does
+
+// Set a parameter of an item, as one step or as part of the one a drag is making. One that is refused says why beside its
+// control.
+private put_parameter(w: &Workspace, item: int, name: string, setting: Setting)
+    if w.doc.find(item).is_none() then return
+
+    set_parameter(w.doc, item, name, setting) match
+        Ok(_) -> w.scripts.refusal = None
+        Err(why) -> refuse(w, item, name, said_at(why.sentence, why.line), Some(why.printed))
+
+    w.problem.set("")
+    w.changed()
+end put_parameter
+
+private refuse(w: &Workspace, item: int, at: string, text: string, printed: Option[string])
+    w.doc.find(item).and_then(n -> n.script) match
+        Some(script) -> w.scripts.refusal = Some(Refusal(script, at, text, printed))
+        None -> ()
+
+    w.changed()
+end refuse
+
+// What is wrong as the panel says it, under the script's name: "Line 3: the width of `box` must be more than 0".
+private said_at(sentence: string, line: Option[int]) -> string =
+    line match
+        Some(n) -> s"Line ${n}: ${sentence}"
+        None -> sentence
+
+// The text of a script file, or why there is none, as what `doing` it says.
+source_of(file: string, doing: string) -> Result[string, string]
+    val name = file_name(file).unwrap_or(file)
+    val bytes = read_bytes(file).map_err(why -> s"Could not ${doing} ${name}: ${why}")?
+
+    script_source(bytes, name).map_err(why -> s"Could not ${doing} ${why}")
+
+// Give this item the script in a file, with its values kept, or say in the panel why not.
+reload_from(w: &Workspace, item: int, file: string)
+    val name = file_name(file).unwrap_or(file)
+
+    source_of(file, "load") match
+        Ok(source) ->
+            replace_source(w.doc, item, source, Some(name)) match
+                Ok(_) -> w.scripts.refusal = None
+                Err(why) -> refuse(w, item, "", s"Could not load ${why}", Some(why.printed))
+        Err(why) -> refuse(w, item, "", why, None)
+
+    w.problem.set("")
+    w.changed()
+end reload_from
+
+// ---- a drag of a slider
+
+// Run the value a drag has come to since the last frame, if it has moved. Once a frame, and once more where it ends.
+advance_slide(w: &Workspace)
+    val s = w.scripts.slide match
+        Some(s) -> s
+        None -> return
+    val to = s.wanted.take() match
+        Some(n) -> n
+        None -> return
+
+    if !s.stepping
+        s.stepping = true
+        s.doc.begin_step()
+
+    put_parameter(w, s.control.item, s.control.parameter.name, Setting.Number(to))
+end advance_slide
+
+// The drag is over: its last value is run, and all of it is one step.
+finish_slide(w: &Workspace)
+    if !w.scripts.is_sliding() then return
+
+    advance_slide(w)
+    close_slide(w)
+    w.changed()
+end finish_slide
+
+private close_slide(w: &Workspace)
+    w.scripts.slide match
+        Some(s) -> if s.stepping then s.doc.end_step()
+        None -> ()
+
+    w.scripts.slide = None
+end close_slide
+
+private begin_slide(w: &Workspace, control: &ParameterControl) -> &Slide
+    val fault = w.doc.find(control.item).and_then(n -> n.script).and_then(s -> s.fault)
+
+    w.scripts.slides += 1
+
+    val s: &Slide = Slide(w.scripts.slides, control, w.doc, None, false,
+                          fault.map(f -> said_at(f.sentence, f.line)).unwrap_or(""), w.scripts.refusal, true)
+
+    w.scripts.slide = Some(s)
+    s
+end begin_slide
+
+// ---- what the panel keeps
+
+// Everything about the document goes, before another takes its place: a drag, what was typed and what was refused.
+forget_scripts(w: &Workspace)
+    close_slide(w)
+    keep_controls(w, None, buf())
+    w.scripts.refusal = None
+
+// What is half typed into a parameter's field is sent, as leaving the field sends it.
+finish_typing_parameters(w: &Workspace)
+    for c in w.scripts.controls.view() do c.send()
+
+// Make what the panel keeps that of the item selected now: a control for each parameter the last run declared, those that
+// were there before being the same ones. One whose parameter has gone lets go of the keyboard, and sends nothing.
+sync_scripts(w: &Workspace)
+    val panel = w.scripts
+    var next: Buf[&ParameterControl] = buf()
+    var item: Option[int] = None
+
+    w.doc.selected.and_then(id -> w.doc.find(id)).and_then(n -> n.script) match
+        Some(script) ->
+            item = w.doc.selected
+
+            val same = panel.item == item
+
+            if !same || panel.refusal.map(r -> r.script !== script).unwrap_or(false) then panel.refusal = None
+            if !same && panel.printed_offset.read() != 0 then panel.printed_offset.set(0)
+
+            for p in script.parameters.view()
+                val known = if same then control_for(panel, p) else None
+
+                known match
+                    Some(c) ->
+                        c.parameter = p
+                        next.push(c)
+                    None -> next.push(new_control(w, item.unwrap(), p))
+        None -> panel.refusal = None
+
+    keep_controls(w, item, next)
+end sync_scripts
+
+private control_for(panel: &ScriptPanel, p: Parameter) -> Option[&ParameterControl]
+    for c in panel.controls.view()
+        if c.parameter.name == p.name && same_kind(c.parameter.default, p.default) then return Some(c)
+
+    None
+
+private keep_controls(w: &Workspace, item: Option[int], next: Buf[&ParameterControl])
+    for c in w.scripts.controls.view()
+        var kept = false
+
+        for n in next.view() do if n === c then kept = true
+
+        if !kept
+            c.gone = true
+
+            if c.focused then w.release_keyboard = true
+    end for
+
+    w.scripts.item = item
+    w.scripts.controls = next
+end keep_controls
+
+// ---- what the panel shows
+
+// The parts of the panel that only a scripted item has, under its name.
+script_parts(w: &Workspace, script: &Script) -> Buf[&View]
+    val panel = w.scripts
+    var parts: Buf[&View] = buf()
+
+    script.fault match
+        Some(f) ->
+            parts.push(small("This script made no parts:"))
+            parts.push(wrong(w, said_at(f.sentence, f.line)).named("script.fault"))
+        None ->
+            panel.slide match
+                Some(s) ->
+                    if s.fault != ""
+                        parts.push(Blank(small("This script made no parts:")))
+                        parts.push(Blank(wrong(w, s.fault)))
+                None -> ()
+
+    for c in panel.controls.view()
+        parts.push(Following(c, control_view(c)))
+        push_refusal(w, &parts, c.parameter.name)
+
+    parts.push(button("Reload script…", () -> w.reload_script(), Role.Primary, Variant.Soft)
+                   .tooltip("Take the script from a file again, keeping these values").named("script.reload"))
+    push_refusal(w, &parts, "")
+
+    val printed = panel.refusal.and_then(r -> r.printed).unwrap_or(script.printed)
+
+    if printed != ""
+        parts.push(small("The script printed"))
+        parts.push(at_most(scroll(small(shortened(printed)).padding(6), panel.printed_offset), PRINTED_HEIGHT)
+                       .outline(t -> t.edge, 1, CHOICE_RADIUS).named("script.printed"))
+
+    parts
+end script_parts
+
+// Why what was asked of this parameter, or of the source, was refused, where it was. What was said of another before a
+// drag began keeps its room until the drag is over.
+private push_refusal(w: &Workspace, parts: *Buf[&View], at: string)
+    w.scripts.refusal.filter(r -> r.at == at) match
+        Some(r) -> return parts.push(wrong(w, r.text).named("script.refused"))
+        None -> ()
+
+    w.scripts.slide match
+        Some(s) ->
+            s.refusal match
+                Some(r) -> if r.at == at && s.control.parameter.name != at then parts.push(Blank(wrong(w, r.text)))
+                None -> ()
+        None -> ()
+end push_refusal
+
+private small(s: string) -> &View = paragraph(s).font_size(11.0)
+
+private wrong(w: &Workspace, s: string) -> &View = small(s).foreground(w.look().wrong)
+
+// What was printed, or as much of its beginning as is shown, cut between two characters.
+shortened(s: string) -> string
+    if s.len <= PRINTED_SHOWN then return s.trim_end()
+
+    var at = PRINTED_SHOWN
+
+    while (s[at] & 0xC0u8) == 0x80u8 do at -= 1
+
+    s"${s[0..<at]}…\n(only the beginning is shown)"
+end shortened
+
+// A parameter's label and its control: for a number a field, beside a slider where the script gives its whole range; for a
+// flag a check box; and for a choice one option under another.
+private control_view(c: &ParameterControl) -> &View
+    val p = c.parameter
+
+    p.default match
+        Number(_) ->
+            val field = text_field(c.text, c.id, NUMBER_WIDTH, on_enter = () -> c.send(), on_escape = () -> c.give_up(),
+                                   on_blur = () -> c.send(), on_change = s -> c.typed = true)
+                .font_size(11.0).named(s"script.value.${p.name}")
+
+            column([small(p.label), (p.min, p.max) match
+                (Some(low), Some(high)) if high > low && (high - low).is_finite() ->
+                    val track = slider(c.number, low, high, NUMBER_WIDTH, slide_step(p.step, high - low),
+                                       on_change = v -> c.asked = Some(settled(v))).named(s"script.slider.${p.name}")
+
+                    row([sliding(c, track).flex(), field], 8)
+                _ -> row([field], 3)
+            ], 4)
+        Flag(_) ->
+            answer_row(checkbox(c.flag, "", on_change = on -> c.put(Setting.Flag(on))).named(s"script.flag.${p.name}"), p.label,
+                       () -> c.put(Setting.Flag(!c.flag.read())))
+        Choice(_) ->
+            var rows: Buf[&View] = buf()
+
+            rows.push(small(p.label))
+
+            for i in 0..<p.choices.len()
+                val text = p.choices[i]
+                val pick: &Fn() -> unit = () -> c.put(Setting.Choice(text))
+
+                rows.push(answer_row(radio(c.chosen, int(i), "", on_change = n -> pick()).named(s"script.choice.${p.name}.${i}"),
+                                     text, pick))
+            end for
+
+            column(rows.view(), 4)
+end control_view
+
+// A check box or an option with its words, which are as many lines as they need, and answer a tap as it does.
+private answer_row(box: &View, words: string, tap: &Fn() -> unit) -> &View = row([box, small(words).on_tap(tap).flex()], 0)
+
+// ---- the views
+
+// The panel's column, which ends a drag whose slider was not painted in it with the pointer still holding it.
+struct WatchedPanel
+    owner: &Workspace
+    child: &View
+
+impl View for WatchedPanel
+    measure(&self, c: *Canvas, avail: Room) -> Room = self.child.measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect)
+        // A survey of the window asks where things are, and has no pointer.
+        if c.survey().is_some() then return self.child.paint(c, r)
+
+        self.owner.scripts.slide match
+            Some(s) -> s.seen = false
+            None -> ()
+
+        self.child.paint(c, r)
+
+        self.owner.scripts.slide match
+            Some(s) -> if !s.seen then finish_slide(self.owner)
+            None -> ()
+    end paint
+
+// A parameter's control, made to show what the item has before it is painted.
+private struct Following
+    control: &ParameterControl
+    child: &View
+
+impl View for Following
+    measure(&self, c: *Canvas, avail: Room) -> Room = self.child.measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect)
+        self.control.follow()
+        self.child.paint(c, r)
+        self.control.focused = c.focus() == self.control.id
+
+// A slider, whose drag is told to the panel. **A press works the slider it began on and no other**: the number of its drag
+// is kept with the press, so once that drag has ended, a slider that comes to stand in the same place does not take it up.
+private struct Sliding
+    control: &ParameterControl
+    child: &View
+
+    private is_live(&self, c: *Canvas) -> bool =
+        self.control.owner.scripts.slide match
+            Some(s) -> s.number == c.anchor() && s.control === self.control
+            None -> false
+end Sliding
+
+private sliding(control: &ParameterControl, child: &View) -> &View = Sliding(control, child)
+
+impl View for Sliding
+    measure(&self, c: *Canvas, avail: Room) -> Room = self.child.measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect)
+        if c.survey().is_some() then return self.child.paint(c, r)
+
+        val w = self.control.owner
+
+        // A point taller, it looks the same and is not what the pointer holds.
+        if c.owns(r, SLIDER_GRAB) && c.anchor() != NO_SLIDE && !self.is_live(c)
+            return self.child.paint(c, Rect(r.x, r.y, r.w, r.h + 1))
+
+        self.control.asked = None
+        self.child.paint(c, r)
+
+        if !c.owns(r, SLIDER_GRAB) then return
+
+        if c.anchor() == NO_SLIDE
+            finish_slide(w)
+            c.set_anchor(begin_slide(w, self.control).number)
+
+        w.scripts.slide match
+            Some(s) ->
+                s.seen = true
+
+                if self.control.asked.is_some()
+                    s.wanted = self.control.asked
+                    w.changed()
+            None -> ()
+    end paint
+
+// The room a view takes, with nothing in it.
+private struct Blank
+    child: &View
+
+impl View for Blank
+    measure(&self, c: *Canvas, avail: Room) -> Room = self.child.measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect) = ()
+
+// A view offered no more than this height, however much there is.
+private struct AtMost
+    child: &View
+    height: int
+
+private at_most(child: &View, height: int) -> &View = AtMost(child, height)
+
+impl View for AtMost
+    measure(&self, c: *Canvas, avail: Room) -> Room = self.child.measure(c, Room(avail.w, min(avail.h, self.height)))
+
+    paint(&self, c: *Canvas, r: Rect) = self.child.paint(c, r)
