@@ -185,7 +185,7 @@ group. Undo gives the palette shape back.
 - A wedge, a box with finished edges and a group have no outline to edit.
 - A hole with a clearance is refused until it is 0, since a sketched shape has none. So is a shape with an open top that a
   sketched one would open less widely: a sphere, half sphere, cone, torus or pyramid, or a cylinder whose rims are rounded
-  past its wall.
+  or chamfered.
 
 The solid is the same but for the facets of a sphere (0.2% of its volume at 64 segments) and of a torus (1%, its tube
 having all the segments and not three eighths of them), and a shell's wall, which is exact where the palette's half sphere,
@@ -284,7 +284,12 @@ are as smooth inside as outside. The others are eroded by a ball, their wall up 
 faces: a tapered extrusion or a loft with a dent or an opening, and a turned shape with a dent made oval (up to two seconds).
 
 **Hollowed with an open top, a sketched shape opens only by what its cavity is at its own top**: its topmost
-section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck. A dome
+section is carried up, not the whole cavity, so a bottle keeps its shoulders and its neck.
+**Sides that lean in over the mouth narrow it, so the wall is as asked up to and including the rim** (`document/mouth.sysl`):
+the mouth is what the cavity would be if the solid went on straight up from its own level top, and at the rim it is the
+top's outline moved in by the wall. A step or a groove in the top is a side too. It is exact where the cavity is, cut by a ball elsewhere, and adds
+some hundredths of a second for a loft, up to about a tenth for one with a dent. Sides that stand upright or flare leave the mouth straight. A top no
+wider than its two walls stays closed. A top that is not level, a dome's or one a little crowned, has no rim to stand a wall beside: its sides are its top. A dome
 has no section at its very top and opens by the one a tenth of the wall lower, a small hole. Of several necks only the
 highest opens. Nothing standing more than a twentieth higher above the cavity's top than the wall is thick is cut away: over a neck too
 thin to be hollow, a sharp point or a ridge the shell stays closed, and the commands that would open it refuse with a
@@ -637,8 +642,9 @@ their own tests, so most changes never need the whole application linked or a wi
      pyramid, tube, half sphere, polygon prism or group is eroded by a ball (Minkowski difference; about a second for
      a torus), whose wall is nowhere thinner than asked and at most 4.8% thicker, as it is at a level face; a sketched
      shape's cavity is exact but for the few kinds listed under Sketched shapes; a tube's shell is made inside its own wall,
-     which stays the tube's. Open carries the cavity straight up
-     through the node's own top (a sketched shape's only by its topmost section: see
+     which stays the tube's. Open carries the whole cavity straight up
+     through the node's own top, so a shape that narrows upward (a cone, a sphere, a rounded box) is cut to a sharp rim
+     (a sketched shape's only by its topmost section, with its wall kept to the rim: see
      Sketched shapes). A wall that leaves no room is refused. Each command is one undo step; the file says `mode =
      intersect`, `wall` and `open_top` (format 3, written only when used); `/tekton/state` reports `mode`, `wall` and
      `open_top`.

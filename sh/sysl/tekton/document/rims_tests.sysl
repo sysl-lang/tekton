@@ -1,0 +1,243 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.space.Vec3
+
+// How thick the wall of an open hollow sketch is at its rim, where its sides lean in, and what else its mouth keeps to.
+
+private near(a: real, b: real, within: real = 1.0e-6) -> bool = (a - b).abs() <= within
+
+private solid(doc: &Document, id: int) -> &Manifold = doc.solid_of(doc.find(id).unwrap())
+
+private hollowed_open(text: string, making: Making, wall: real) -> (&Document, int)
+    val doc = new_document(rigid = false)
+    val id = doc.add_sketch(read_profile(text).unwrap(), making).unwrap()
+
+    doc.hollow_selected(wall, true).unwrap()
+    (doc, id)
+
+private loft_to(top: string, height: real) -> Making = Making.Loft(height, read_profile(top).unwrap())
+
+private val TURN = Making.Revolve(360.0)
+
+private const BLOCK: string = "M -20 -15 L 20 -15 L 20 15 L -20 15 Z"
+private const SQUARE: string = "M -10 -10 L 10 -10 L 10 10 L -10 10 Z"
+private const ROUND: string = "M 6 0 A 6 6 0 0 1 -6 0 A 6 6 0 0 1 6 0 Z"
+private const WIDE_ROUND: string = "M 18 0 A 18 18 0 0 1 -18 0 A 18 18 0 0 1 18 0 Z"
+private const STAR: string = "M 30 0 L 14 14 L 0 30 L -14 14 L -30 0 L -14 -14 L 0 -30 L 14 -14 Z"
+private const PIERCED: string = "M -25 -25 L 25 -25 L 25 25 L -25 25 Z M 8 0 A 8 8 0 0 1 -8 0 A 8 8 0 0 1 8 0 Z"
+private const OVAL: string = "M 25 0 C 25 7 14 12 0 12 C -14 12 -25 7 -25 0 C -25 -7 -14 -12 0 -12 C 14 -12 25 -7 25 0 Z"
+private const BOTTLE: string = "M 0 0 L 22 0 C 28 0 28 8 28 20 C 28 42 10 42 9 58 L 9 75 L 0 75 Z"
+private const LAMPSHADE: string = "M 0 0 L 25 0 L 12 45 L 0 45 Z"
+private const LEANING_GOBLET: string = "M 0 0 L 25 0 L 25 14 L 8 22 L 8 40 C 30 45 30 60 18 80 L 0 80 Z"
+private const LEANING_RING: string = "M 10 0 L 40 0 L 34 20 L 16 20 Z"
+private const DOME: string = "M 0 0 L 20 0 A 20 20 0 0 1 0 20 Z"
+
+// The area of a regular polygon of 64 sides in a circle of this radius, and the radius of a turned mouth a wall inside one.
+private disc(r: real) -> real = 32.0 * r * r * (real.pi() / 32.0).sin()
+
+private inside(r: real, wall: real) -> real = r - wall / (real.pi() / 64.0).cos()
+
+// How much of its solid a shell leaves open at this height.
+private opening_at(text: string, making: Making, wall: real, z: real) -> real
+    val (doc, id) = hollowed_open(text, making, wall)
+    val open = solid(doc, id).slice(z).area()
+
+    doc.set_wall(id, 0.0).unwrap()
+    solid(doc, id).slice(z).area() - open
+
+private assert_rim(text: string, making: Making, what: string, size: Option[Vec3] = None)
+    for wall in [0.8, 2.0, 5.0]
+        val least = open_wall(text, making, wall, size)
+
+        assert(near(least, wall), s"${what}: ${least} for ${wall}")
+
+@test
+the_wall_is_as_asked_up_to_a_rim_that_leans_in()
+    assert_rim(BLOCK, Making.Extrude(30.0, 0.6), "a tapered box")
+    assert_rim(SQUARE, loft_to(ROUND, 20.0), "the default loft")
+    assert_rim(OVAL, loft_to(WIDE_ROUND, 30.0), "an oval to a circle")
+    assert_rim(LAMPSHADE, TURN, "a lampshade")
+    assert_rim(LAMPSHADE, Making.Revolve(180.0), "half a lampshade")
+    assert_rim(LEANING_GOBLET, TURN, "a goblet that closes in")
+    assert_rim(LEANING_RING, TURN, "a ring narrower at its top")
+end the_wall_is_as_asked_up_to_a_rim_that_leans_in
+
+@test
+a_rim_that_leans_in_over_a_dent_is_as_thick_as_asked()
+    assert_rim(PIERCED, Making.Extrude(30.0, 0.8), "a tapered block with an opening")
+    assert_rim(STAR, loft_to(WIDE_ROUND, 30.0), "a star to a circle")
+    assert_rim(STAR, Making.Extrude(30.0, 0.7), "a tapered star")
+
+@test
+a_rim_is_as_thick_as_asked_however_the_shape_is_stretched()
+    val stretched = Some(Vec3(80.0, 50.0, 45.0))
+
+    assert_rim(BLOCK, Making.Extrude(30.0, 0.6), "a tapered box", stretched)
+    assert_rim(SQUARE, loft_to(ROUND, 20.0), "the default loft", stretched)
+    assert_rim(LAMPSHADE, TURN, "an oval lampshade", stretched)
+    assert_rim(LAMPSHADE, TURN, "a squat lampshade", Some(Vec3(90.0, 90.0, 20.0)))
+    assert(near(open_wall(LEANING_GOBLET, TURN, 2.0, Some(Vec3(80.0, 50.0, 80.0))), 2.0), "an oval goblet that closes in")
+end a_rim_is_as_thick_as_asked_however_the_shape_is_stretched
+
+@test
+a_mouth_is_the_top_moved_in_by_the_wall()
+    // The rim's own section, a hair under it, whatever the sides lean.
+    for wall in [0.8, 2.0, 5.0]
+        val turned = opening_at(LAMPSHADE, TURN, wall, 45.0 - 1.0e-5)
+        val lofted = opening_at(SQUARE, loft_to(ROUND, 20.0), wall, 20.0 - 1.0e-5)
+        val tapered = opening_at(BLOCK, Making.Extrude(30.0, 0.6), wall, 30.0 - 1.0e-5)
+
+        assert(near(turned, disc(inside(12.0, wall)), 1.0e-3), s"a lampshade: ${turned}")
+        // A loft's top has corners of its own between the circle's 64.
+        assert(near(lofted, disc(inside(6.0, wall)), 0.03), s"the default loft: ${lofted}")
+        assert(near(tapered, (24.0 - 2.0 * wall) * (18.0 - 2.0 * wall), 0.05 * wall), s"a tapered box: ${tapered}")
+end a_mouth_is_the_top_moved_in_by_the_wall
+
+@test
+sides_that_do_not_lean_in_leave_the_mouth_as_it_was()
+    // Volumes under walls of 0.8, 2 and 5, from when every mouth was its cavity's top carried straight up.
+    for (text, making, what, wanted) in [
+        (BLOCK, Making.Extrude(30.0, 1.4), "a flared box", [4950.719712761381, 11835.176429473451, 26343.59730582113]),
+        (BLOCK, Making.Extrude(30.0, 1.0), "a box", [4155.647988373756, 9792.0, 21000.0]),
+        (BOTTLE, TURN, "a bottle", [9100.516347756724, 21815.608714833827, 48821.425923052695]),
+        ("M 0 0 L 10 0 L 25 45 L 0 45 Z", TURN, "a vase", [4302.338926856639, 10315.458745890048, 23109.9231312319]),
+        (DOME, TURN, "a dome", [2843.5002860614327, 6510.2986652231975, 12822.964001440338])]
+        for i in 0..<3
+            val (doc, id) = hollowed_open(text, making, [0.8, 2.0, 5.0][i])
+
+            assert_eq(solid(doc, id).volume(), wanted[i], what)
+
+    // A thin collar round a neck, a little lower and out of reach of its mouth.
+    val (doc, id) = hollowed_open("M 0 0 L 40 0 L 40 39 L 38 39 L 38 20 L 8 20 L 8 40 L 0 40 Z", TURN, 2.0)
+
+    assert_eq(solid(doc, id).volume(), 38706.65680622158, "a neck in a collar")
+end sides_that_do_not_lean_in_leave_the_mouth_as_it_was
+
+@test
+steps_and_grooves_beside_a_mouth_have_a_wall_of_their_own()
+    // A shoulder 1 below the top, nearer than the wall: the mouth is a wall in from the raised part.
+    val shoulder = "M 0 0 L 15 0 L 15 29 L 12 29 L 12 30 L 0 30 Z"
+
+    assert_rim(shoulder, TURN, "a shoulder")
+    assert(near(opening_at(shoulder, TURN, 2.0, 29.9999), disc(inside(12.0, 2.0)), 1.0e-3), "inside the shoulder")
+
+    // A groove round the top opens it on both its sides.
+    val groove = "M 0 0 L 20 0 L 20 30 L 14 30 L 14 29 L 10 29 L 10 30 L 0 30 Z"
+    val both = opening_at(groove, TURN, 2.0, 29.9999)
+    val outer = disc(inside(20.0, 2.0)) - disc(14.0 + 2.0 / (real.pi() / 64.0).cos())
+
+    assert_rim(groove, TURN, "a groove")
+    assert(near(both, disc(inside(10.0, 2.0)) + outer, 1.0e-2), s"${both}")
+
+    // An opening with a wider mouth of its own, 1 deep, and a notch round a neck.
+    assert_rim("M 10 0 L 30 0 L 30 20 L 12 20 L 12 19 L 10 19 Z", TURN, "a stepped opening")
+    assert_rim("M 0 0 L 12 0 L 12 28 L 9 28.5 L 12 29 L 12 30 L 0 30 Z", TURN, "a notched neck")
+end steps_and_grooves_beside_a_mouth_have_a_wall_of_their_own
+
+@test
+of_several_tops_the_highest_opens_with_its_wall()
+    val tank = "M 0 0 L 40 0 L 40 30 L 28 30 L 28 20 L 10 20 L 7 40 L 0 40 Z"
+
+    assert(near(open_wall(tank, TURN, 2.0), 2.0), "a neck that leans in over a lower collar")
+
+    val (doc, id) = hollowed_open(tank, TURN, 2.0)
+    val collar = solid(doc, id).slice(29.0)
+
+    assert(collar.area() > disc(40.0) - disc(28.0), "the collar is shut")
+end of_several_tops_the_highest_opens_with_its_wall
+
+@test
+a_dome_beside_a_level_ridge_as_high_opens_as_a_dome()
+    // The ridge is too thin to be hollow, and its level top is none of the dome's.
+    val (doc, id) = hollowed_open("M 0 0 L 23 0 L 23 30 L 20 30 L 20 20 L 10 20 A 10 10 0 0 1 0 30 Z", TURN, 2.0)
+    val made = solid(doc, id)
+
+    assert_eq(made.decompose().len(), 1, "open")
+    assert(made.slice(29.7).num_contour() == 4, "a hole in its crown, inside the ridge")
+end a_dome_beside_a_level_ridge_as_high_opens_as_a_dome
+
+@test
+a_top_no_wider_than_its_two_walls_stays_shut()
+    assert_shut("M 0 0 L 10 0 L 1.9 30 L 0 30 Z", TURN, "a spire cut off")
+    assert_shut("M 0 0 L 10 0 L 2 30 L 0 30 Z", TURN, "one cut off just as wide as two walls")
+    assert_shut(SQUARE, Making.Extrude(40.0, 0.19), "a pyramid cut off")
+    assert_shut(SQUARE, loft_to("M 1.9 0 A 1.9 1.9 0 0 1 -1.9 0 A 1.9 1.9 0 0 1 1.9 0 Z", 40.0), "a square to a small circle")
+    assert_shut(STAR, Making.Extrude(200.0, 0.09), "a star cut off")
+
+    // Closed in by a notch under its rim, the way out is shut there, and nothing is dug from above it.
+    assert_shut("M 0 0 L 12 0 L 12 28 L 1.9 29 L 12 29.9 L 12 30 L 0 30 Z", TURN, "a neck all but cut through")
+end a_top_no_wider_than_its_two_walls_stays_shut
+
+@test
+a_top_a_little_wider_than_its_two_walls_opens_and_a_thicker_wall_is_refused()
+    for (text, making, what) in [("M 0 0 L 10 0 L 3 30 L 0 30 Z", TURN, "a spire cut off"),
+                                 (SQUARE, Making.Extrude(40.0, 0.3), "a pyramid cut off")]
+        val (doc, id) = hollowed_open(text, making, 2.0)
+        val before = solid(doc, id).volume()
+
+        assert_eq(solid(doc, id).decompose().len(), 1, s"${what} opens")
+        assert(doc.set_wall(id, 3.05).is_err(), s"${what} is not shut by its wall")
+        assert_eq(doc.find(id).unwrap().shell, Shell(2.0, true), what)
+        assert_eq(solid(doc, id).volume(), before, what)
+end a_top_a_little_wider_than_its_two_walls_opens_and_a_thicker_wall_is_refused
+
+@test
+a_leaning_rim_is_the_same_mirrored_turned_and_grouped()
+    val (doc, id) = hollowed_open(SQUARE, loft_to(ROUND, 20.0), 2.0)
+    val whole = solid(doc, id).volume()
+
+    for axis in 0..2
+        doc.mirror_selected(axis).unwrap()
+        assert(near(solid(doc, id).volume(), whole), s"mirrored ${axis}")
+        assert(doc.problem().is_none(), "sound")
+
+    val other = doc.add_shape(Primitive.Box)
+
+    doc.move_to(other, Vec3(100.0, 0.0, 0.0)).unwrap()
+
+    val box = solid(doc, other).volume()
+
+    doc.toggle_selected(id)
+
+    val group = doc.group_selected().unwrap()
+
+    assert(near(solid(doc, group).volume(), whole + box), "in a group")
+end a_leaning_rim_is_the_same_mirrored_turned_and_grouped
+
+@test
+rims_of_steep_shallow_rounded_and_parted_tops_are_as_thick_as_asked()
+    let_rim("M 0 0 L 30 0 L 10 5 L 0 5 Z", TURN, [0.4, 0.8, 2.0], None, "a shallow cone cut off")
+    let_rim(BLOCK, Making.Extrude(5.0, 0.4), [0.8, 1.5], None, "a shallow pyramid cut off")
+    let_rim(BLOCK, Making.Extrude(30.0, 0.999), [0.8, 2.0, 5.0], None, "a box all but upright")
+    let_rim(BLOCK, Making.Extrude(300.0, 0.5), [2.0, 5.0], Some(Vec3(3000.0, 2000.0, 1500.0)), "a hall")
+    let_rim("M 0 0 L 20 0 L 20 27 A 3 3 0 0 1 17 30 L 0 30 Z", TURN, [0.8, 2.0, 5.0], None, "a post with a rounded rim")
+    let_rim("M 0 0 L 20 0 L 20 27 L 17 30 L 0 30 Z", TURN, [0.8, 2.0, 5.0], Some(Vec3(60.0, 40.0, 30.0)), "an oval one, chamfered")
+    let_rim("M -20 -10 L -4 -10 L -4 10 L -20 10 Z M 4 -10 L 20 -10 L 20 10 L 4 10 Z", Making.Extrude(20.0, 0.8), [0.8, 2.0], None, "a pair")
+    let_rim(LAMPSHADE, Making.Revolve(90.0), [0.8, 2.0], None, "a quarter of a lampshade")
+    let_rim(LAMPSHADE, Making.Revolve(270.0), [2.0], Some(Vec3(80.0, 50.0, 45.0)), "most of an oval lampshade")
+end rims_of_steep_shallow_rounded_and_parted_tops_are_as_thick_as_asked
+
+private let_rim(text: string, making: Making, thicknesses: []const real, size: Option[Vec3], what: string)
+    for wall in thicknesses
+        val least = open_wall(text, making, wall, size)
+
+        assert(least >= wall - 1.0e-6 && least <= wall * 1.003, s"${what}: ${least} for ${wall}")
+
+@test
+a_leaning_rim_is_as_thick_as_asked_however_few_or_many_sides_it_has()
+    for sides in [3, 5, 8, 128]
+        for (text, making, size, what) in [(LAMPSHADE, TURN, None, "a lampshade"), (SQUARE, loft_to(ROUND, 20.0), None, "a loft"),
+                                           (LAMPSHADE, TURN, Some(Vec3(80.0, 50.0, 45.0)), "an oval lampshade")]
+            val doc = new_document(rigid = false)
+            val id = doc.add_sketch(read_profile(text).unwrap(), making).unwrap()
+
+            doc.set_segments(id, sides).unwrap()
+            if size is Some(s) then doc.resize_to(id, s).unwrap()
+
+            val least = open_wall_of(doc, id, 1.0)
+
+            assert(least >= 1.0 - 1.0e-6, s"${what} of ${sides} sides: ${least}")
+end a_leaning_rim_is_as_thick_as_asked_however_few_or_many_sides_it_has
