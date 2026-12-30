@@ -78,13 +78,13 @@ drag is one between `begin_step` and `end_step`, as a drag of a shape is.
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item), the format version, read by itself before anything else, so a
-newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last` (what the next shape is placed
-beside). Meshes are derived, and the selection and the history belong to a session. Every number is written as the
-shortest text that reads back as the same value, so a saved document comes back bit for bit. A round shape writes its
-`segments`; format 2 added them, and a format 1 file still opens, its round shapes at the default 64. A shape with a
-hole clearance writes `clearance` in millimetres, and one without says nothing. A box or cylinder with finished edges
-writes `edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with Rigid off writes `rigid
-= false`; format 3 added it, and a file that does not say opens with Rigid on.
+newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
+(what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
+number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
+round shape writes its `segments`; format 2 added them, and a format 1 file still opens, its round shapes at the default
+64. A shape with a hole clearance writes `clearance` in millimetres, and one without says nothing. A box or cylinder
+with finished edges writes `edge_radius` in millimetres and, when chamfered, `edge_style = chamfer`. A document with
+Rigid off writes `rigid = false`; format 3 added it, and a file that does not say opens with Rigid on.
 
 **A scripted item is written as its script, not as its parts**, and opening the file runs it, in the same restricted
 interpreter as any script:
@@ -302,8 +302,8 @@ not saved are never replaced; the panel says the file changed, and Save or Open 
 changes nothing and says why. A drag, a field being typed in or a dialog puts the look off.
 
 Nodes read from a file are new, so they share what the kernel derived for equal nodes, among themselves and in the
-document they replace (`shared_items` in `sharing.sysl`): only what changed is built again. A scripted item's
-next run uses the same. A script another program put a mistake in is a change like any other: the item says why.
+document they replace (`shared_items` in `sharing.sysl`): only what changed is built again. A scripted item's next run
+uses the same. A script another program put a mistake in is a change like any other: the item says why.
 
 ## Export
 
@@ -477,8 +477,8 @@ tekton --save hook.tekton hook.sl
 - **Standard output is one line of JSON or nothing**: `--report` alone is the facts as they are for a document,
   `--parameters` alone is `{"parameters":[...]}`, and both are `{"parameters":[...],"report":{...}}`.
 - **`--save part.tekton`** writes a document that holds the script as one scripted item with the values `--set` gave it,
-  standing where the script put it, so the window can open it and go on. Ungroup gives its plain parts. Like an export it replaces what is there. No option may write over the
-  script itself, by any name or link it has.
+  standing where the script put it, so the window can open it and go on. Ungroup gives its plain parts. Like an export
+  it replaces what is there. No option may write over the script itself, by any name or link it has.
 - **What the script prints goes to standard error**, and so does a failure, after it, as one line with status 1:
   ``error: hook.sl:3: the width of `box` must be more than 0, and this is 0``. Nothing is written then: everything is
   built, measured and drawn before the first file is.
@@ -511,17 +511,17 @@ Everything runs without a window, so a test or an agent can use the application 
     for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its `edge_radius` and
     (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
-    `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, and for a scripted item also
-    `script`: its `name`, `parameters` as `--parameters` prints them, `values`, and `failure`, which is `null` or the
-    `sentence`, `line` and `printed` of the run that left it with no parts), `selection` (ids, in the order chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or
-    `orthographic`, and `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`),
-    `dirty`, `rigid` and `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a
-    new one, which has a `making`, `extrude` or `revolve`), its `end` as `bottom` or `top` for a loft's or for an
-    extrusion's new top, the `tool` (`select`, `pen`, `rectangle` or `circle`), the
-    `selection` (`part` as `corner`, `edge` or `loop`, with its `loop` and `index`), whether it is `usable` as an
-    outline now and if not the `problem`, and where the sheet is: its `scale` in points a millimetre, the `center` of
-    the view in millimetres and the outline's `origin` in the window, so (x, y) is at `origin` + (x, -y) times `scale`.
-    A number JSON cannot spell is `null`.
+    `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, and for a scripted
+    item also `script`: its `name`, `parameters` as `--parameters` prints them, `values`, and `failure`, which is `null`
+    or the `sentence`, `line` and `printed` of the run that left it with no parts), `selection` (ids, in the order
+    chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or `orthographic`, and
+    `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`), `dirty`, `rigid` and
+    `drawing`: `null`, or the outline on the drawing board as the `id` of its shape (`null` for a new one, which has a
+    `making`, `extrude` or `revolve`), its `end` as `bottom` or `top` for a loft's or for an extrusion's new top, the
+    `tool` (`select`, `pen`, `rectangle` or `circle`), the `selection` (`part` as `corner`, `edge` or `loop`, with its
+    `loop` and `index`), whether it is `usable` as an outline now and if not the `problem`, and where the sheet is: its
+    `scale` in points a millimetre, the `center` of the view in millimetres and the outline's `origin` in the window, so
+    (x, y) is at `origin` + (x, -y) times `scale`. A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
