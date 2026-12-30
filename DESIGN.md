@@ -87,7 +87,7 @@ takes what `read_model` answers and the file's name, as one undo step, and answe
 - **Every command works on it but those about what it has not**: segments, sides, a tube's wall, a clearance, finished
   edges and an outline are refused with the sentence any other shape without them gets.
 - **It is hollowed as a torus is**, by rolling a ball inside it, whose time grows with the triangles, so a mesh, or a
-  group whose meshes together hold more than 5000 of them, is refused.
+  group whose meshes together hold more than 5000 of them, is refused. That many take about 3.5 seconds.
 - A side may be from 0.1 mm to 20 m, and a model past that is refused with its size, since it was likely drawn in
   another unit. A document holds at most 20 million triangles of meshes, counting every copy.
 
@@ -158,6 +158,8 @@ meshes = [
   not finite or is past 1000 km, a corner that is not there or that no triangle has, a surface that is open or encloses
   nothing, more triangles than a model file may hold, a mesh made of a shape that is not there and a shape nothing is made
   of are each refused with their line.
+- A ball of a million triangles is 24 MB, written in 0.05 seconds and opened in 0.9; one of a hundred thousand is 2.4 MB
+  and opens in 0.1.
 
 A bad file is refused with its line and the problem, and whatever is open stays as it was. That covers more than
 syntax: an id used twice, a transform no edit could make, groups nested past 128, a group the kernel cannot
