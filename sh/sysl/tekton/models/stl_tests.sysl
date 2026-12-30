@@ -1,0 +1,182 @@
+module sh.sysl.tekton.models
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.replace
+
+private a_box() -> &Piece = box_at(1.0, 2.0, 3.0, 10.0)
+
+private assert_the_box(m: &Model)
+    assert_eq(m.parts.len(), 1)
+    assert(close_to(m.parts[0].shape.volume, 1000.0), s"${m.parts[0].shape.volume}")
+    assert_eq((m.parts[0].shape.vertex_count(), m.parts[0].shape.triangle_count()), (8, 12))
+    assert(same_box(m.bounds, box_of(a_box())), s"${m.bounds.min.x}")
+    assert(m.parts[0].place == ORIGIN && m.parts[0].color.is_none())
+end assert_the_box
+
+@test
+a_binary_stl_is_read_whatever_its_normals_are()
+    val m = read("a.stl", stl(a_box()))
+
+    assert_the_box(m)
+    assert_eq(m.notes.len(), 0)
+    assert(m.format == Format.Stl)
+end a_binary_stl_is_read_whatever_its_normals_are
+
+@test
+a_binary_stl_that_begins_with_solid_is_binary()
+    assert_the_box(read("a.STL", stl_with_header(a_box(), "solid part made by a program", 12)))
+
+    // One with bytes after its triangles does not have the length its count says, and is still not text.
+    var out = stl_with_header(a_box(), "solid part", 12)
+
+    out.extend([1, 2, 3])
+
+    val m = read("a.stl", out)
+
+    assert_the_box(m)
+    assert_eq(m.notes[0], "Ignored 3 bytes after the last triangle")
+end a_binary_stl_that_begins_with_solid_is_binary
+
+@test
+a_binary_stl_with_no_count_or_too_large_a_one_is_read_to_its_end()
+    for count in [0u32, 0xffffffff, 13]
+        val m = read("a.stl", stl_with_header(a_box(), "", count))
+
+        assert_the_box(m)
+        assert(says(m.notes, s"The file says it holds ${count} triangles and holds 12"), s"${m.notes}")
+end a_binary_stl_with_no_count_or_too_large_a_one_is_read_to_its_end
+
+@test
+a_text_stl_is_read_in_any_case_with_any_line_ends()
+    val text = text_stl(a_box(), "a box")
+
+    for t in [text, text_stl(a_box(), "a box", "\r\n"), text_stl(a_box(), "a box", "\r"), "\n  " + text,
+              replace(replace(replace(text, "vertex", "VERTEX"), "facet", "FACET"), "solid", "SOLID"),
+              replace(text, "normal 0 0 0", "normal nan -nan(ind) inf"), replace(text, "facet normal 0 0 0", "facet"),
+              "\u{FEFF}" + text]
+        val m = read("a.stl", bytes_of(t))
+
+        assert_the_box(m)
+        assert_eq((m.parts[0].name, m.notes.len()), ("a box", 0))
+end a_text_stl_is_read_in_any_case_with_any_line_ends
+
+@test
+numbers_are_read_however_they_are_written()
+    val text = replace(replace(text_stl(a_box(), "x"), " 11 ", " +1.1E+01 "), " 1 ", " 1.000000e+000 ")
+
+    assert(text.contains("1.1E+01"))
+    assert_the_box(read("a.stl", bytes_of(text)))
+end numbers_are_read_however_they_are_written
+
+@test
+several_solids_in_one_text_are_several_parts()
+    val m = read("a.stl", bytes_of(text_stl(a_box(), "one") + "\n" + text_stl(box_at(50.0, 0.0, 0.0, 2.0), "two")))
+
+    assert_eq((m.parts.len(), m.parts[0].name, m.parts[1].name), (2, "one", "two"))
+    assert(close_to(m.parts[1].shape.volume, 8.0))
+    assert_eq((m.parts[0].item, m.parts[1].item), (0, 1))
+end several_solids_in_one_text_are_several_parts
+
+@test
+solids_that_only_close_together_are_one_part()
+    val top = less(a_box(), [0, 1, 2])
+    val rest = less(a_box(), [3, 4, 5, 6, 7, 8, 9, 10, 11])
+    val m = read("a.stl", bytes_of(text_stl(top, "top") + text_stl(rest, "rest")))
+
+    assert_the_box(m)
+    assert_eq(m.notes[0], "2 pieces of the file only close together, so they were read as one part")
+end solids_that_only_close_together_are_one_part
+
+@test
+a_part_that_cannot_be_read_is_left_out_loudly_beside_one_that_can()
+    val m = read("a.stl", bytes_of(text_stl(a_box(), "good") + text_stl(less(box_at(50.0, 0.0, 0.0, 2.0), [0]), "bad")))
+
+    assert_the_box(m)
+    assert(m.notes[0].starts_with("LEFT OUT 1 part of the file. “bad”: The surface is not closed"), m.notes[0])
+end a_part_that_cannot_be_read_is_left_out_loudly_beside_one_that_can
+
+@test
+what_is_wrong_with_a_text_is_said_with_its_line()
+    val text = text_stl(a_box(), "x")
+
+    for (from, to, want) in [("vertex 1 2 3", "vertex 1 2", "Line 4 should hold a corner's three numbers"),
+                             ("vertex 1 2 3", "vertex 1,5 2 3", "Line 4 should hold a corner's three numbers"),
+                             ("vertex 1 2 3", "vertex nan 2 3", "The corner on line 4 is not a number"),
+                             ("vertex 1 2 3", "vertex 1e400 2 3", "The corner on line 4 is not a number"),
+                             ("vertex 1 2 3", "vertex 1e12 2 3", "The corner on line 4 is more than 1000 km from the origin"),
+                             ("vertex 1 2 3", "vertez 1 2 3", "Line 4 has “vertez”, which a text STL does not")]
+        assert_eq(refusal("a.stl", bytes_of(replace(text, from, to))), want)
+
+    assert(refusal("a.stl", bytes_of(replace(text, "    endloop\n", ""))).contains("Line") == false)
+end what_is_wrong_with_a_text_is_said_with_its_line
+
+@test
+a_triangle_of_four_corners_or_two_is_refused()
+    val text = text_stl(a_box(), "x")
+
+    assert(refusal("a.stl", bytes_of(replace(text, "    endloop", "vertex 0 0 0\n    endloop"))).contains("not one of a triangle's three"))
+    assert_eq(refusal("a.stl", bytes_of("solid\nfacet\nvertex 0 0 0\nvertex 1 0 0\nendfacet\nendsolid")),
+              "The triangle that ends on line 5 has 2 corners, not three")
+end a_triangle_of_four_corners_or_two_is_refused
+
+@test
+numbers_that_are_not_numbers_are_refused_in_a_binary()
+    for bits in [0x7fc00000u32, 0x7f800000, 0xff800000]
+        val bytes = stl(a_box())
+
+        for k in 0..<4 do bytes[84 + 12 + k] = u8(bits >> u32(8 * k) & 0xff)
+
+        assert_eq(refusal("a.stl", bytes), "A corner of triangle 1 is not a number, so this is a damaged file or not an STL")
+end numbers_that_are_not_numbers_are_refused_in_a_binary
+
+@test
+files_that_hold_nothing_are_refused()
+    assert_eq(refusal("a.stl", buf()), "The file is empty")
+    assert_eq(refusal("a.stl", bytes_of("solid x\nendsolid x\n")), "The file holds no triangles")
+    assert_eq(refusal("a.stl", bytes_of("hello")), "This is not an STL file: it is too short to be one")
+    assert_eq(refusal("a.stl", stl(less(a_box(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]))), "The file holds no triangles")
+    assert_eq(refusal("a.step", bytes_of("hello")), "Tekton reads models from .stl, .obj and .3mf files")
+    assert(refusal("a.3mf", bytes_of("hello")).starts_with("This is not a 3MF file"))
+end files_that_hold_nothing_are_refused
+
+// Read or refused, whichever: what matters is that there is an answer, and that no part of it is a wrong solid.
+private[models] assert_answers_cut_anywhere(file: string, bytes: Buf[u8], volume: real)
+    for n in 0..<bytes.len()
+        read_model(file, bytes.view()[0..<n]) match
+            Ok(m) ->
+                for p in m.parts.view() do assert(close_to(p.shape.volume, volume, 1.0e-4), s"cut at ${n}: ${p.shape.volume}")
+            Err(why) -> assert(why.len > 10, s"cut at ${n}: ${why}")
+end assert_answers_cut_anywhere
+
+@test
+an_stl_cut_short_anywhere_is_answered()
+    assert_answers_cut_anywhere("a.stl", stl(a_box()), 1000.0)
+    assert_answers_cut_anywhere("a.stl", bytes_of(text_stl(a_box(), "solid")), 1000.0)
+
+    var short = stl(a_box())
+
+    short.truncate(84 + 50 * 7)
+    assert(refusal("a.stl", short).starts_with("The file was probably cut short"))
+    assert_eq(refusal("a.stl", bytes_of("solid x\nfacet normal 0 0 1\nouter loop\nvertex 0 0")), "The file ends in the middle of triangle 1, so it was cut short")
+end an_stl_cut_short_anywhere_is_answered
+
+// Bytes with no meaning, begun as each kind of file begins.
+@test
+noise_is_answered()
+    var seed = 12345u64
+
+    for round in 0..<300
+        for start in ["", "solid ", "v 1 2 3\nf ", "PK\x03\x04"]
+            var b = bytes_of(start)
+
+            for _ in 0..<200
+                seed = seed *% 6364136223846793005 +% 1442695040888963407
+                b.push(if round % 2 == 0 then u8(seed >> 56) else " \n0123456789.-/ef vo"[usize(seed >> 33) % 20..].bytes[0])
+
+            for file in ["a.stl", "a.obj", "a.3mf"]
+                read_model(file, b.view()) match
+                    Ok(m) -> for p in m.parts.view() do assert(p.shape.volume > 0.0)
+                    Err(why) -> assert(why.len > 10)
+end noise_is_answered

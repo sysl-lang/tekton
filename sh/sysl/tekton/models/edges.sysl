@@ -1,0 +1,257 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+import sysl.slices.sort
+
+// A half-edge is one side of a triangle, `3 * t + k`, running from the triangle's corner `k` to the one after it. A
+// closed surface has the half-edges of its edges in pairs that run opposite ways.
+
+private[models] after(h: usize) -> usize = if h % 3 == 2 then h - 2 else h + 1
+
+private[models] before(h: usize) -> usize = if h % 3 == 0 then h + 2 else h - 1
+
+// Every half-edge of some triangles, those along one edge together: each entry is the edge's higher corner in the top
+// half and the half-edge in the bottom one, in order of the lower corner and then the higher.
+//
+// Gathering by the lower corner is a counting sort, so the time goes with the triangles however they are arranged,
+// and only a corner's own few edges are sorted by comparing.
+private[models] gather_edges(triangles: []const u32, corners: usize) -> []u64
+    val starts: []u32 = [0; corners + 1]
+    val out: []u64 = [0; triangles.len]
+
+    for h in 0..<triangles.len
+        starts[usize(lower(triangles, h)) + 1] += 1
+
+    for i in 0..<corners do starts[i + 1] += starts[i]
+
+    val next: []u32 = [0; corners]
+
+    for i in 0..<corners do next[i] = starts[i]
+
+    for h in 0..<triangles.len
+        val a = triangles[h]
+        val b = triangles[after(h)]
+        val low = usize(if a < b then a else b)
+
+        out[usize(next[low])] = u64(if a < b then b else a) << 32 | u64(h)
+        next[low] += 1
+
+    for i in 0..<corners
+        val run = out[usize(starts[i])..<usize(starts[i + 1])]
+
+        if run.len > 24 then sort(run) else insertion_sort(run)
+
+    out
+end gather_edges
+
+private lower(triangles: []const u32, h: usize) -> u32
+    val a = triangles[h]
+    val b = triangles[after(h)]
+
+    if a < b then a else b
+
+private insertion_sort(xs: []u64)
+    for i in 1..<xs.len
+        val x = xs[i]
+        var j = i
+
+        while j > 0 && xs[j - 1] > x
+            xs[j] = xs[j - 1]
+            j -= 1
+
+        xs[j] = x
+end insertion_sort
+
+private[models] half_edge(entry: u64) -> usize = usize(entry & 0xffffffff)
+
+// Where the entries of the edge at `at` end.
+private[models] edge_end(edges: []const u64, triangles: []const u32, at: usize) -> usize
+    val high = edges[at] >> 32
+    val low = lower(triangles, half_edge(edges[at]))
+    var end_ = at + 1
+
+    while end_ < edges.len && edges[end_] >> 32 == high && lower(triangles, half_edge(edges[end_])) == low do end_ += 1
+
+    end_
+end edge_end
+
+// How the edges of some triangles stand: how many have one triangle, how many have two that run the same way, and how
+// many have three or more.
+private[models] struct Tally
+    open: usize = 0
+    turned: usize = 0
+    crowded: usize = 0
+
+    clean(self) -> bool = self.open == 0 && self.turned == 0 && self.crowded == 0
+
+private[models] tally(edges: []const u64, triangles: []const u32) -> Tally
+    var out = Tally()
+    var at = 0usize
+
+    while at < edges.len
+        val end_ = edge_end(edges, triangles, at)
+
+        if end_ - at == 1 then
+            out.open += 1
+        elif end_ - at > 2 then
+            out.crowded += 1
+        elif triangles[half_edge(edges[at])] == triangles[half_edge(edges[at + 1])] then
+            out.turned += 1
+
+        at = end_
+
+    out
+end tally
+
+// Each half-edge's partner, `NONE` for one along an open edge, or a point on an edge whose triangles cannot be paired.
+//
+// **Where four or more triangles meet at an edge, the solid between them says which belong together.** Going round the
+// edge, each triangle is where solid begins or where it ends, and an ending is paired with the beginning before it: two
+// boxes that touch along an edge, or that stand face to face, come apart into two closed boxes. That needs as many
+// beginnings as endings, so three triangles at an edge are never paired.
+private[models] pair_edges(edges: []const u64, triangles: []const u32, positions: []const real) -> Result[[]u32, Vec3]
+    val twin: []u32 = [NONE; triangles.len]
+    var at = 0usize
+
+    while at < edges.len
+        val end_ = edge_end(edges, triangles, at)
+        val g = half_edge(edges[at])
+
+        if end_ - at == 2 then
+            val h = half_edge(edges[at + 1])
+
+            if triangles[g] == triangles[h] then return Err(middle(positions, triangles, g))
+
+            twin[g] = u32(h)
+            twin[h] = u32(g)
+        elif end_ - at > 2 && !pair_round(edges[at..<end_], triangles, positions, twin) then
+            return Err(middle(positions, triangles, g))
+
+        at = end_
+
+    Ok(twin)
+end pair_edges
+
+private[models] middle(positions: []const real, triangles: []const u32, h: usize) -> Vec3 =
+    (point(positions, usize(triangles[h])) + point(positions, usize(triangles[after(h)]))) * 0.5
+
+private struct Spoke derives Eq
+    angle: real
+    h: usize
+    begins: bool
+
+// Spokes in order round an edge. At one angle an ending goes before a beginning, so that solids standing face to face
+// are two solids.
+impl Ord for Spoke
+    lt(self, o: Spoke) -> bool =
+        if self.angle != o.angle then self.angle < o.angle
+        elif self.begins != o.begins then o.begins
+        else self.h < o.h
+
+// Two directions round an edge are one if they are this close, in radians.
+private const SAME_ANGLE: real = 1.0e-7
+
+private pair_round(edge: []const u64, triangles: []const u32, positions: []const real, twin: []u32) -> bool
+    val first = half_edge(edge[0])
+    val low = lower(triangles, first)
+    val high = u32(edge[0] >> 32)
+    val origin = point(positions, usize(low))
+    val u = (point(positions, usize(high)) - origin).unit()
+    val e1 = across(u)
+    val e2 = u.cross(e1)
+    var spokes: Buf[Spoke] = buf()
+
+    for entry in edge
+        val h = half_edge(entry)
+        val d = point(positions, usize(triangles[before(h)])) - origin
+        val turn = d.dot(e2).atan2(d.dot(e1))
+
+        // Straight back is one direction, whichever side of it rounding falls.
+        spokes.push(Spoke(if turn > pi - SAME_ANGLE then -pi else turn, h, triangles[h] == high))
+
+    sort(spokes.view_mut())
+
+    // Angles that rounding alone keeps apart are made one, and the order within them is taken again.
+    for i in 1..<spokes.len()
+        if spokes[i].angle - spokes[i - 1].angle < SAME_ANGLE then
+            spokes[i] = Spoke(spokes[i - 1].angle, spokes[i].h, spokes[i].begins)
+
+    sort(spokes.view_mut())
+
+    val open: Buf[usize] = buf()
+    var left = spokes.len()
+
+    // Twice round, since the first ending's beginning may be the last of all.
+    for i in 0..<2 * spokes.len()
+        val s = spokes[i % spokes.len()]
+
+        if twin[s.h] != NONE then continue
+
+        if s.begins then
+            if i < spokes.len() then open.push(s.h)
+        else
+            open.pop() match
+                Some(b) ->
+                    twin[b] = u32(s.h)
+                    twin[s.h] = u32(b)
+                    left -= 2
+                None -> ()
+
+    left == 0
+end pair_round
+
+// Some direction square to `u`.
+private[models] across(u: Vec3) -> Vec3
+    val a = if u.x.abs() < 0.6 then Vec3(1.0, 0.0, 0.0) else Vec3(0.0, 1.0, 0.0)
+
+    u.cross(a).unit()
+
+// Give each fan of triangles round a corner a corner of its own, so that surfaces that only touch there share nothing.
+// The triangles' corners are renumbered in place and the new corners are added to the positions.
+private[models] part_corners(triangles: []u32, twin: []const u32, positions: Buf[real])
+    val taken: []bool = [false; positions.len() / 3]
+    val seen: []bool = [false; triangles.len]
+
+    for start in 0..<triangles.len
+        if seen[start] then continue
+
+        val v = usize(triangles[start])
+        var name = u32(v)
+
+        if taken[v] then
+            val p = point(positions.view(), v)
+
+            name = u32(positions.len() / 3)
+            positions.extend([p.x, p.y, p.z])
+
+        taken[v] = true
+
+        var h = start
+
+        // One way round, and where that meets an open edge, the other way from the start.
+        loop
+            seen[h] = true
+            triangles[h] = name
+
+            val t = twin[before(h)]
+
+            if t == NONE then break
+
+            h = usize(t)
+
+            if h == start then break
+
+        var t = twin[start]
+
+        while t != NONE
+            h = after(usize(t))
+
+            if seen[h] then break
+
+            seen[h] = true
+            triangles[h] = name
+            t = twin[h]
+    end for
+end part_corners

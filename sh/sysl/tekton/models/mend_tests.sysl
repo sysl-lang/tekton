@@ -1,0 +1,521 @@
+module sh.sysl.tekton.models
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+@test
+a_mesh_that_is_right_is_left_exactly_as_it_was()
+    val p = box_at(1.0, 2.0, 3.0, 10.0)
+    val (shape, notes) = mended(p)
+
+    assert_eq(notes.len(), 0)
+    assert_eq(shape.positions, p.positions)
+    assert_eq(shape.triangles, p.triangles)
+    assert(close_to(shape.volume, 1000.0))
+    assert_eq(shape.surfaces, 1)
+end a_mesh_that_is_right_is_left_exactly_as_it_was
+
+// Every triangle of a piece with three corners of its own, as an STL has them.
+private loose(p: &Piece) -> &Piece
+    val positions: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+
+    for c in p.triangles.view()
+        triangles.push(u32(positions.len() / 3))
+        positions.extend(p.positions.view()[3 * usize(c)..<3 * usize(c) + 3])
+
+    Piece("", positions, triangles)
+end loose
+
+@test
+corners_at_one_place_are_one_and_that_needs_no_note()
+    val (shape, notes) = mended(loose(ball(10.0, 32)))
+    val whole = ball(10.0, 32)
+
+    assert_eq(notes.len(), 0)
+    assert_eq(shape.vertex_count(), whole.positions.len() / 3)
+    assert_eq(shape.triangle_count(), whole.triangle_count())
+end corners_at_one_place_are_one_and_that_needs_no_note
+
+@test
+negative_zero_is_the_same_place_as_zero()
+    val p = loose(box_at(0.0, 0.0, 0.0, 10.0))
+
+    for i in 0..<p.positions.len() / 2 do if p.positions[i] == 0.0 then p.positions[i] = -0.0
+
+    val (shape, notes) = mended(p)
+
+    assert_eq((shape.vertex_count(), notes.len()), (8, 0))
+end negative_zero_is_the_same_place_as_zero
+
+@test
+corners_that_nearly_meet_are_joined_along_open_edges_only()
+    val p = loose(box_at(0.0, 0.0, 0.0, 100.0))
+
+    p.positions[0] = 0.0005
+    p.positions[39] = 100.0003
+
+    val (shape, notes) = mended(p)
+
+    assert(says(notes, "that nearly met"), s"${notes}")
+    assert_eq((shape.vertex_count(), shape.triangle_count()), (8, 12))
+    assert(close_to(shape.volume, 1.0e6, 1.0e-4))
+end corners_that_nearly_meet_are_joined_along_open_edges_only
+
+// A slab thinner than the distance corners are joined over keeps its two faces, since no edge of it is open.
+@test
+a_thin_wall_that_is_closed_is_never_joined_up()
+    val (shape, notes) = mended(loose(box_piece(Vec3(0.0, 0.0, 0.0), Vec3(100.0, 100.0, 0.001))))
+
+    assert_eq(notes.len(), 0)
+    assert_eq(shape.vertex_count(), 8)
+    assert(close_to(shape.volume, 10.0))
+end a_thin_wall_that_is_closed_is_never_joined_up
+
+@test
+corners_too_far_apart_are_not_joined()
+    val p = loose(box_at(0.0, 0.0, 0.0, 100.0))
+
+    p.positions[0] = 1.0
+    assert(unmendable(p).contains("not closed"), unmendable(p))
+end corners_too_far_apart_are_not_joined
+
+@test
+a_triangle_with_a_corner_twice_goes()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+
+    p.triangles.extend([3, 3, 5])
+
+    val (shape, notes) = mended(p)
+
+    assert_eq(shape.triangle_count(), 12)
+    assert_eq(notes[0], "Left out 1 triangle with no area")
+end a_triangle_with_a_corner_twice_goes
+
+// A stray triangle along an edge, all three of its corners in line.
+@test
+a_stray_triangle_with_no_width_goes()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+
+    p.positions.extend([5.0, 0.0, 0.0])
+    p.triangles.extend([0, 1, 8])
+
+    val (shape, notes) = mended(p)
+
+    assert_eq((shape.triangle_count(), shape.vertex_count()), (12, 8))
+    assert(says(notes, "with no width"), s"${notes}")
+end a_stray_triangle_with_no_width_goes
+
+@test
+a_triangle_there_twice_goes()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+
+    p.triangles.extend([2, 3, 0, 4, 5, 7, 4, 5, 7])
+
+    val (shape, notes) = mended(p)
+
+    assert_eq(shape.triangle_count(), 12)
+    assert_eq(notes[0], "Left out 3 triangles that were there twice")
+end a_triangle_there_twice_goes
+
+@test
+a_surface_given_once_facing_each_way_is_one_solid()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+    val (shape, notes) = mended(both(p, inside_out(p)))
+
+    assert_eq((shape.triangle_count(), shape.surfaces), (12, 1))
+    assert(close_to(shape.volume, 1000.0))
+    assert(says(notes, "once facing each way"), s"${notes}")
+end a_surface_given_once_facing_each_way_is_one_solid
+
+@test
+a_piece_there_twice_is_taken_once()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+    val (shape, notes) = mended(both(p, p))
+
+    assert_eq(shape.surfaces, 1)
+    assert(close_to(shape.volume, 1000.0))
+    assert_eq(notes[0], "Left out 12 triangles that were there twice")
+end a_piece_there_twice_is_taken_once
+
+// The same box with its sides cut across the other way, so no triangle is there twice.
+@test
+a_piece_over_itself_with_other_triangles_is_taken_once()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+    val q = Piece("", p.positions, buf())
+
+    q.triangles.extend([0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5])
+
+    val (shape, notes) = mended(both(p, q))
+
+    assert_eq((shape.surfaces, notes.len()), (1, 1))
+    assert(close_to(shape.volume, 1000.0))
+end a_piece_over_itself_with_other_triangles_is_taken_once
+
+@test
+a_solid_and_a_hollow_of_the_same_size_are_nothing()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+    val q = both(p, box_at(50.0, 0.0, 0.0, 1.0))
+    val (shape, _) = mended(both(q, inside_out(p)))
+
+    assert(close_to(shape.volume, 1.0), s"${shape.volume}")
+end a_solid_and_a_hollow_of_the_same_size_are_nothing
+
+@test
+triangles_facing_the_wrong_way_are_turned()
+    val p = ball(10.0, 16)
+    val right = p.triangles.copy()
+
+    for t in [0usize, 7, 20, 21]
+        val b = p.triangles[3 * t + 1]
+
+        p.triangles[3 * t + 1] = p.triangles[3 * t + 2]
+        p.triangles[3 * t + 2] = b
+
+    val (shape, notes) = mended(p)
+
+    assert_eq(notes[0], "Turned 4 triangles that faced the wrong way")
+    assert_eq(notes.len(), 1)
+    assert_eq(shape.triangles, right)
+end triangles_facing_the_wrong_way_are_turned
+
+@test
+a_part_written_inside_out_is_turned()
+    val (shape, notes) = mended(inside_out(box_at(0.0, 0.0, 0.0, 10.0)))
+
+    assert(close_to(shape.volume, 1000.0))
+    assert(says(notes, "every triangle faced inwards"), s"${notes}")
+end a_part_written_inside_out_is_turned
+
+@test
+a_strip_joined_with_a_twist_has_no_inside()
+    val positions: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+    val n = 12
+
+    for i in 0..<n
+        val a = real(i) * 6.283185307179586 / real(n)
+
+        for side in [-1.0, 1.0]
+            val r = 10.0 + side * (a * 0.5).cos()
+
+            positions.extend([r * a.cos(), r * a.sin(), side * (a * 0.5).sin()])
+
+    for i in 0..<n
+        val a = u32(2 * i)
+        val twisted = i == n - 1
+        val c = if twisted then 1u32 else a + 2
+        val d = if twisted then 0u32 else a + 3
+
+        triangles.extend([a, c, a + 1, a + 1, c, d])
+
+    val why = unmendable(Piece("", positions, triangles))
+
+    assert(why.contains("only one side"), why)
+end a_strip_joined_with_a_twist_has_no_inside
+
+// -- Edges where more than two triangles meet -----------------------------------------------------------------------
+
+@test
+boxes_that_share_an_edge_stay_two_boxes()
+    val p = joined([box_at(0.0, 0.0, 0.0, 10.0), box_at(10.0, 10.0, 0.0, 10.0)], "")
+
+    assert_eq(p.positions.len() / 3, 14)
+
+    val (shape, notes) = mended(p)
+
+    assert_eq((shape.surfaces, shape.vertex_count(), notes.len()), (2, 16, 0))
+    assert(close_to(shape.volume, 2000.0))
+    assert_closed(shape)
+end boxes_that_share_an_edge_stay_two_boxes
+
+@test
+boxes_that_share_a_face_stay_two_boxes()
+    val p = joined([box_at(0.0, 0.0, 0.0, 10.0), box_at(0.0, 0.0, 10.0, 10.0)], "")
+    val (shape, notes) = mended(p)
+
+    assert_eq((shape.surfaces, notes.len()), (2, 0))
+    assert(close_to(shape.volume, 2000.0))
+end boxes_that_share_a_face_stay_two_boxes
+
+// Four boxes round one edge, two of them missing nothing between: eight triangles at the edge.
+@test
+four_boxes_round_an_edge_stay_four()
+    val p = joined([box_at(0.0, 0.0, 0.0, 10.0), box_at(-10.0, 0.0, 0.0, 10.0), box_at(-10.0, -10.0, 0.0, 10.0),
+                    box_at(0.0, -10.0, 0.0, 10.0)], "")
+    val (shape, _) = mended(p)
+
+    assert_eq(shape.surfaces, 4)
+    assert(close_to(shape.volume, 4000.0))
+end four_boxes_round_an_edge_stay_four
+
+@test
+boxes_that_share_a_corner_stay_two_boxes()
+    val (shape, notes) = mended(joined([box_at(0.0, 0.0, 0.0, 10.0), box_at(10.0, 10.0, 10.0, 10.0)], ""))
+
+    assert_eq((shape.surfaces, shape.vertex_count(), notes.len()), (2, 16, 0))
+end boxes_that_share_a_corner_stay_two_boxes
+
+@test
+a_wall_across_the_inside_of_a_box_is_refused_with_where_it_is()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+
+    p.triangles.extend([0, 1, 7, 0, 7, 6])
+
+    val why = unmendable(p)
+
+    assert(why.starts_with("Three or more surfaces meet at one edge near ("), why)
+end a_wall_across_the_inside_of_a_box_is_refused_with_where_it_is
+
+// -- Holes ----------------------------------------------------------------------------------------------------------
+
+@test
+a_small_hole_is_closed_and_said()
+    val whole = ball(50.0, 64)
+    val (shape, notes) = mended(less(whole, [100]))
+
+    assert_eq(shape.triangle_count(), whole.triangle_count())
+    assert_eq(notes.len(), 1)
+    assert(notes[0].starts_with("Closed 1 small hole with flat patches, "), notes[0])
+    assert_closed(shape)
+    assert(close_to(shape.volume, mended(whole).0.volume, 1.0e-9))
+end a_small_hole_is_closed_and_said
+
+// Two triangles that share an edge leave one hole of four sides; two far apart leave two holes.
+@test
+a_hole_of_several_sides_and_two_holes_are_closed()
+    val whole = ball(50.0, 128)
+    var beside = 0usize
+
+    for t in 1..<whole.triangle_count()
+        var shared = 0
+
+        for c in whole.triangles.view()[0..<3]
+            for d in whole.triangles.view()[3 * t..<3 * t + 3] do if c == d then shared += 1
+
+        if shared == 2 then beside = t
+
+    val (one, said) = mended(less(whole, [0, beside]))
+
+    assert(said[0].starts_with("Closed 1 small hole"), said[0])
+    assert_eq(one.triangle_count(), whole.triangle_count())
+    assert_closed(one)
+
+    val (two, notes) = mended(less(whole, [0, 300]))
+
+    assert(notes[0].starts_with("Closed 2 small holes"), notes[0])
+    assert_eq(two.triangle_count(), whole.triangle_count())
+end a_hole_of_several_sides_and_two_holes_are_closed
+
+@test
+a_large_hole_is_refused_with_its_size_and_place()
+    val why = unmendable(less(box_at(0.0, 0.0, 0.0, 10.0), [2]))
+
+    assert_eq(why, "The surface is not closed: it has a hole 14.14 mm across near (5, 5, 10), too large to close without guessing what was there")
+end a_large_hole_is_refused_with_its_size_and_place
+
+// Small beside the part's length, but the part is so thin that the ends decide what it is: a tube drawn as a sheet
+// would become a rod.
+@test
+the_open_ends_of_a_tube_drawn_as_a_sheet_are_not_closed()
+    val rod = box_piece(Vec3(0.0, 0.0, 0.0), Vec3(4.0, 4.0, 200.0))
+    val why = unmendable(less(rod, [0, 1, 2, 3]))
+
+    assert(why.contains("too large to close"), why)
+end the_open_ends_of_a_tube_drawn_as_a_sheet_are_not_closed
+
+// A corner on one side of an edge that the other side's triangle does not know.
+@test
+a_crack_with_no_width_is_closed_however_long()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+
+    // Triangle 0 is 0, 2, 3 along the edge from 0 to 2 that triangle 9 also has: triangle 0 is cut in two there.
+    p.positions.extend([0.0, 5.0, 0.0])
+    p.triangles[1] = 8
+    p.triangles.extend([8, 2, 3])
+    p.triangles[2] = 3
+
+    val (shape, notes) = mended(p)
+
+    assert(says(notes, "Closed 1 crack with no width"), s"${notes}")
+    assert(close_to(shape.volume, 1000.0))
+    assert_closed(shape)
+end a_crack_with_no_width_is_closed_however_long
+
+@test
+a_flat_sheet_is_refused()
+    val p = box_at(0.0, 0.0, 0.0, 10.0)
+
+    assert_eq(unmendable(less(p, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])), "This is a flat sheet with no thickness, not a solid")
+end a_flat_sheet_is_refused
+
+@test
+a_sheet_with_two_sides_is_refused()
+    val sheet = less(box_at(0.0, 0.0, 0.0, 10.0), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+
+    assert(unmendable(both(sheet, inside_out(sheet))).contains("flat sheet"))
+end a_sheet_with_two_sides_is_refused
+
+@test
+no_triangles_and_triangles_of_no_size_are_refused()
+    assert_eq(unmendable(Piece("", buf(), buf())), "There are no triangles")
+
+    assert_eq(unmendable(loose(box_at(5.0, 5.0, 5.0, 0.0))), "Every triangle has no area")
+    assert_eq(unmendable(box_at(5.0, 5.0, 5.0, 0.0)), "The surface encloses nothing: it has no thickness")
+end no_triangles_and_triangles_of_no_size_are_refused
+
+// -- Several surfaces -----------------------------------------------------------------------------------------------
+
+@test
+a_surface_inside_that_faces_inwards_is_a_hollow()
+    val (shape, notes) = mended(both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(3.0, 3.0, 3.0, 4.0))))
+
+    assert_eq((shape.surfaces, notes.len()), (2, 0))
+    assert(close_to(shape.volume, 936.0))
+end a_surface_inside_that_faces_inwards_is_a_hollow
+
+@test
+a_solid_in_a_hollow_stands_in_it()
+    val shell = both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(2.0, 2.0, 2.0, 6.0)))
+    val (shape, notes) = mended(both(shell, box_at(4.0, 4.0, 4.0, 2.0)))
+
+    assert_eq((shape.surfaces, notes.len()), (3, 0))
+    assert(close_to(shape.volume, 1000.0 - 216.0 + 8.0))
+end a_solid_in_a_hollow_stands_in_it
+
+@test
+a_hollow_part_written_inside_out_is_turned_whole()
+    val part = both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(3.0, 3.0, 3.0, 4.0)))
+    val (shape, notes) = mended(inside_out(part))
+
+    assert(close_to(shape.volume, 936.0))
+    assert(says(notes, "every triangle faced inwards"), s"${notes}")
+end a_hollow_part_written_inside_out_is_turned_whole
+
+@test
+one_piece_of_two_written_inside_out_is_turned()
+    val (shape, notes) = mended(both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(20.0, 0.0, 0.0, 10.0))))
+
+    assert(close_to(shape.volume, 2000.0))
+    assert_eq(notes[0], "Turned 1 piece the right way out")
+end one_piece_of_two_written_inside_out_is_turned
+
+@test
+a_solid_inside_a_solid_adds_nothing_and_is_said()
+    val (shape, notes) = mended(both(box_at(0.0, 0.0, 0.0, 10.0), box_at(3.0, 3.0, 3.0, 4.0)))
+
+    assert_eq(shape.surfaces, 1)
+    assert(close_to(shape.volume, 1000.0))
+    assert(says(notes, "facing outwards, which adds nothing"), s"${notes}")
+end a_solid_inside_a_solid_adds_nothing_and_is_said
+
+@test
+a_hollow_in_a_hollow_is_left_out()
+    val shell = both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(2.0, 2.0, 2.0, 6.0)))
+    val (shape, notes) = mended(both(shell, inside_out(box_at(4.0, 4.0, 4.0, 2.0))))
+
+    assert(close_to(shape.volume, 784.0))
+    assert(says(notes, "Left out 1 hollow where nothing was solid"), s"${notes}")
+end a_hollow_in_a_hollow_is_left_out
+
+@test
+solids_that_overlap_are_joined_and_counted_once()
+    for at in [(5.0, 5.0, 5.0, 125.0), (5.0, 0.0, 0.0, 500.0), (3.0, 4.0, 1.0, 378.0)]
+        val (shape, notes) = mended(both(box_at(0.0, 0.0, 0.0, 10.0), box_at(at.0, at.1, at.2, 10.0)))
+
+        assert(close_to(shape.volume, 2000.0 - at.3), s"${shape.volume} at ${at}")
+        assert_eq(notes[0], "Joined 2 pieces that overlapped into one solid")
+        assert_closed(shape)
+end solids_that_overlap_are_joined_and_counted_once
+
+@test
+overlapping_solids_keep_their_hollows()
+    val hollow = both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(1.0, 1.0, 1.0, 2.0)))
+    val (shape, _) = mended(both(hollow, box_at(5.0, 5.0, 5.0, 10.0)))
+
+    assert(close_to(shape.volume, 2000.0 - 125.0 - 8.0), s"${shape.volume}")
+end overlapping_solids_keep_their_hollows
+
+// Where the second solid fills part of the first one's hollow, that part is solid.
+@test
+a_solid_through_anothers_hollow_fills_it()
+    val hollow = both(box_at(0.0, 0.0, 0.0, 10.0), inside_out(box_at(2.0, 2.0, 2.0, 6.0)))
+    val rod = box_piece(Vec3(4.0, 4.0, -5.0), Vec3(6.0, 6.0, 15.0))
+    val (shape, _) = mended(both(hollow, rod))
+
+    assert(close_to(shape.volume, 1000.0 - 216.0 + 4.0 * 6.0 + 4.0 * 10.0), s"${shape.volume}")
+end a_solid_through_anothers_hollow_fills_it
+
+// Crossed edge to edge, sharing one point and no space.
+@test
+solids_that_only_touch_are_left_as_they_were()
+    val a = box_piece(Vec3(0.0, 0.0, 0.0), Vec3(10.0, 10.0, 10.0))
+    val b = box_piece(Vec3(5.0, 5.0, 10.0), Vec3(20.0, 20.0, 20.0))
+    val (shape, notes) = mended(both(a, b))
+
+    assert_eq((shape.triangle_count(), shape.surfaces, notes.len()), (24, 2, 0))
+end solids_that_only_touch_are_left_as_they_were
+
+@test
+a_surface_with_no_thickness_beside_a_solid_is_left_out()
+    val sheet = box_piece(Vec3(20.0, 0.0, 0.0), Vec3(30.0, 10.0, 0.0))
+    val p = both(box_at(0.0, 0.0, 0.0, 10.0), sheet)
+    val (shape, notes) = mended(p)
+
+    assert(close_to(shape.volume, 1000.0))
+    assert(says(notes, "with no"), s"${notes}")
+end a_surface_with_no_thickness_beside_a_solid_is_left_out
+
+// One closed surface whose two ends pass through each other: a bar bent so that one leg goes through the other.
+@test
+a_surface_that_passes_through_itself_is_kept_with_a_warning()
+    val p = box_piece(Vec3(0.0, 0.0, 0.0), Vec3(10.0, 10.0, 10.0))
+
+    // The corner at (10, 10, 10) is pushed out through the bottom.
+    p.positions[21] = 2.0
+    p.positions[22] = 3.0
+    p.positions[23] = -2.0
+
+    val (_, notes) = mended(p)
+
+    assert(says(notes, "passes through itself near ("), s"${notes}")
+end a_surface_that_passes_through_itself_is_kept_with_a_warning
+
+@test
+a_part_far_from_the_origin_is_as_good_as_one_near_it()
+    val (shape, notes) = mended(both(box_at(1.0e6, 1.0e6, 0.0, 10.0), box_at(1.0e6 + 5.0, 1.0e6 + 5.0, 5.0, 10.0)))
+
+    assert(close_to(shape.volume, 1875.0, 1.0e-5), s"${shape.volume}")
+    assert_eq(notes.len(), 1)
+end a_part_far_from_the_origin_is_as_good_as_one_near_it
+
+// The area of a face as it is filled, no triangle of it facing down.
+private filled(outline: []const real) -> real
+    val corners: Buf[Vec3] = buf()
+
+    for i in 0..<outline.len / 2 do corners.push(Vec3(outline[2 * i], outline[2 * i + 1], 3.0))
+
+    val fill = fill_face(corners.view())
+    var sum = 0.0
+
+    assert_eq(fill.len(), 3 * (corners.len() - 2))
+
+    for t in 0..<fill.len() / 3
+        val a = corners[usize(fill[3 * t])]
+        val n = (corners[usize(fill[3 * t + 1])] - a).cross(corners[usize(fill[3 * t + 2])] - a)
+
+        assert(n.z >= 0.0, "a triangle faces down")
+        sum += n.z * 0.5
+
+    sum
+end filled
+
+// An L, a U, and an arrowhead begun at two of its corners.
+@test
+concave_faces_are_filled_the_way_they_are_wound()
+    assert(close_to(filled([0.0, 0.0, 10.0, 0.0, 10.0, 4.0, 4.0, 4.0, 4.0, 10.0, 0.0, 10.0]), 64.0))
+    assert(close_to(filled([0.0, 0.0, 9.0, 0.0, 9.0, 9.0, 6.0, 9.0, 6.0, 3.0, 3.0, 3.0, 3.0, 9.0, 0.0, 9.0]), 63.0))
+    assert(close_to(filled([0.0, 0.0, 5.0, 2.0, 10.0, 0.0, 5.0, 10.0]), 40.0))
+    assert(close_to(filled([5.0, 2.0, 10.0, 0.0, 5.0, 10.0, 0.0, 0.0]), 40.0))
+end concave_faces_are_filled_the_way_they_are_wound

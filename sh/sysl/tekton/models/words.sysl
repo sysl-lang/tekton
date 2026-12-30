@@ -1,0 +1,121 @@
+module sh.sysl.tekton.models
+
+import sysl.text.{from_utf8_lossy, real_prefix}
+
+// A text file read a word at a time, by the two formats that are text.
+private[models] struct Words
+    bytes: []const u8
+    at: usize
+    line: int
+
+    // Whether a line goes on after a backslash at its end, as an OBJ's does.
+    joins_lines: bool
+
+    private peek(self, ahead: usize) -> u8 = if self.at + ahead < self.bytes.len then self.bytes[self.at + ahead] else 0
+
+    ended(self) -> bool = self.at >= self.bytes.len
+
+    // Whether nothing but blanks is left on the line. A `#` begins a comment in an OBJ.
+    line_ended(*self) -> bool
+        self.skip_blanks()
+        self.ended() || is_line_end(self.bytes[self.at]) || (self.joins_lines && self.bytes[self.at] == u8('#'))
+
+    skip_blanks(*self)
+        while !self.ended()
+            val b = self.bytes[self.at]
+
+            if b == u8(' ') || b == u8('\t') || b == 11 || b == 12 then
+                self.at += 1
+            elif self.joins_lines && b == u8('\\') && is_line_end(self.peek(1)) then
+                self.at += if self.peek(1) == u8('\r') && self.peek(2) == u8('\n') then 3 else 2
+                self.line += 1
+            else
+                return
+    end skip_blanks
+
+    // Past the end of the line, whatever is left on it.
+    next_line(*self)
+        while !self.ended() && !is_line_end(self.bytes[self.at])
+            // A comment goes on over a joined line too.
+            if self.joins_lines && self.bytes[self.at] == u8('\\') && is_line_end(self.peek(1)) then
+                self.skip_blanks()
+            else
+                self.at += 1
+
+        if self.ended() then return
+
+        self.at += if self.bytes[self.at] == u8('\r') && self.peek(1) == u8('\n') then 2 else 1
+        self.line += 1
+    end next_line
+
+    // Past blanks and the ends of lines.
+    skip_space(*self)
+        loop
+            self.skip_blanks()
+
+            if self.ended() || !is_line_end(self.bytes[self.at]) then return
+
+            self.next_line()
+    end skip_space
+
+    // The next word on this line, empty at its end.
+    word(*self) -> []const u8
+        self.skip_blanks()
+
+        val from = self.at
+
+        while !self.ended() && !is_space(self.bytes[self.at]) &&
+            !(self.joins_lines && self.bytes[self.at] == u8('\\') && is_line_end(self.peek(1))) do self.at += 1
+
+        self.bytes[from..<self.at]
+    end word
+
+    // The rest of the line without the blanks round it, as text.
+    rest(*self) -> string
+        self.skip_blanks()
+
+        val from = self.at
+
+        while !self.ended() && !is_line_end(self.bytes[self.at]) do self.at += 1
+
+        from_utf8_lossy(self.bytes[from..<self.at]).trim()
+    end rest
+
+    // The next word on this line as a number, or `None` where it is not one.
+    number(*self) -> Option[real]
+        self.skip_blanks()
+
+        if self.ended() || is_line_end(self.bytes[self.at]) then return None
+
+        val (x, used) = real_prefix(self.bytes[self.at..])
+
+        if used == 0 then return None
+
+        self.at += used
+
+        // A number that runs on into something else, such as the comma of `1,5`, is not one.
+        if self.ended() || is_space(self.bytes[self.at]) || self.line_ended() || self.at_join() then Some(x) else None
+    end number
+
+    private at_join(self) -> bool = self.joins_lines && self.peek(0) == u8('\\') && is_line_end(self.peek(1))
+end Words
+
+private is_line_end(b: u8) -> bool = b == u8('\n') || b == u8('\r')
+
+private is_space(b: u8) -> bool = b == u8(' ') || (b >= 9 && b <= 13)
+
+// Whether a word is `what`, a word in small letters, in any case.
+private[models] is_word(word: []const u8, what: string) -> bool
+    if word.len != what.len then return false
+
+    for i in 0..<word.len
+        val b = word[i]
+
+        if (if b >= u8('A') && b <= u8('Z') then b + 32 else b) != what.bytes[i] then return false
+
+    true
+end is_word
+
+// A word as a sentence quotes it, cut where it is long.
+private[models] quoted(word: []const u8) -> string =
+    if word.len > 24 then s"“${from_utf8_lossy(word[0..<24])}…”" else s"“${from_utf8_lossy(word)}”"

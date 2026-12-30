@@ -1,0 +1,180 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.get_u32_le
+
+// STL: triangles and nothing else, as fifty bytes each after an 80-byte header and a count, or as text.
+//
+// **Which of the two it is, is read from the length and not from the first word**, since many programs begin a binary
+// file with `solid`. A file exactly as long as its count says is binary. Any other is text if it begins with `solid`
+// and holds nothing a text would not, and is binary if not.
+//
+// The normals are not read. Every reader goes by the order of the corners, and many files have normals that are zero
+// or not numbers.
+
+private const HEADER: usize = 80
+private const RECORD: usize = 50
+
+private[models] read_stl(bytes: []const u8) -> Result[&Model, string]
+    val fits = bytes.len >= HEADER + 4 &&
+               u64(bytes.len) == 84 + 50 * u64(get_u32_le(bytes[HEADER..]).unwrap_or(0))
+
+    if !fits && is_text(bytes) then read_text_stl(bytes) else read_binary_stl(bytes)
+end read_stl
+
+private is_text(bytes: []const u8) -> bool
+    var w = Words(without_mark(bytes), 0, 1, false)
+
+    w.skip_space()
+
+    if !is_word(w.word(), "solid") then return false
+
+    for b in bytes[0..<bytes.len.min(1024)] do if b == 0 then return false
+
+    true
+end is_text
+
+// The bytes after a UTF-8 byte order mark, where there is one.
+private[models] without_mark(bytes: []const u8) -> []const u8 =
+    if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF then bytes[3..] else bytes
+
+private too_many(n: usize) -> string = s"The file holds ${n} triangles, and Tekton reads up to ${MAX_TRIANGLES}"
+
+private[models] past_limit() -> string = s"The file holds more than ${MAX_TRIANGLES} triangles, which is the most Tekton reads"
+
+private f32_at(bytes: []const u8, at: usize) -> real = real(f32.from_bits(get_u32_le(bytes[at..]).unwrap_or(0)))
+
+private read_binary_stl(bytes: []const u8) -> Result[&Model, string]
+    if bytes.len < HEADER + 4 then return Err("This is not an STL file: it is too short to be one")
+
+    val said = usize(get_u32_le(bytes[HEADER..]).unwrap_or(0))
+    val held = (bytes.len - HEADER - 4) / RECORD
+    val count = if said == 0 || said > held then held else said
+    val notes: Buf[string] = buf()
+
+    if held == 0 then return Err("The file holds no triangles")
+    if count > MAX_TRIANGLES then return Err(too_many(count))
+
+    if said != count then
+        notes.push(s"The file says it holds ${counted(said, "triangle", "triangles")} and holds ${count}, so it may have been cut short")
+    elif bytes.len > HEADER + 4 + count * RECORD then
+        notes.push(s"Ignored ${counted(bytes.len - HEADER - 4 - count * RECORD, "byte", "bytes")} after the last triangle")
+
+    var w = welder()
+    val triangles: Buf[u32] = buf()
+
+    triangles.reserve(3 * count)
+
+    for t in 0..<count
+        val from = HEADER + 4 + RECORD * t + 12
+
+        for k in 0..<3
+            val p = Vec3(f32_at(bytes, from + 12 * k), f32_at(bytes, from + 12 * k + 4), f32_at(bytes, from + 12 * k + 8))
+
+            usable(p.x, p.y, p.z) match
+                Some(why) -> return Err(s"A corner of triangle ${t + 1} ${why}, so this is a damaged file or not an STL")
+                None -> ()
+
+            triangles.push(w.corner(p))
+
+    model_of_pieces(Format.Stl, [Piece("", w.positions, triangles)], notes, said > count)
+end read_binary_stl
+
+private read_text_stl(bytes: []const u8) -> Result[&Model, string]
+    var w = Words(without_mark(bytes), 0, 1, false)
+    val pieces: Buf[&Piece] = buf()
+    val notes: Buf[string] = buf()
+    var corners = welder()
+    var triangles: Buf[u32] = buf()
+    var name = ""
+    var total = 0usize
+    var in_facet = 0
+    var in_solid = false
+
+    // The corners of the facet being read.
+    var held = 0usize
+
+    loop
+        w.skip_space()
+
+        if w.ended() then break
+
+        val word = w.word()
+
+        if is_word(word, "vertex") then
+            val x = w.number()
+            val y = w.number()
+            val z = w.number()
+
+            if x.is_none() || y.is_none() || z.is_none() then
+                if w.ended() then return Err(cut_short(total))
+
+                return Err(s"Line ${w.line} should hold a corner's three numbers")
+
+            val p = Vec3(x.unwrap(), y.unwrap(), z.unwrap())
+
+            usable(p.x, p.y, p.z) match
+                Some(why) -> return Err(s"The corner on line ${w.line} ${why}")
+                None -> ()
+
+            if in_facet == 0 || held == 3 then return Err(s"Line ${w.line} has a corner that is not one of a triangle's three")
+
+            triangles.push(corners.corner(p))
+            held += 1
+        elif is_word(word, "facet") then
+            if in_facet != 0 then return Err(s"Line ${w.line} begins a triangle inside another")
+
+            in_facet = w.line
+            held = 0
+            skip_normal(&w)
+        elif is_word(word, "outer") || is_word(word, "loop") || is_word(word, "endloop") then
+            ()
+        elif is_word(word, "endfacet") then
+            if in_facet == 0 || held != 3 then return Err(s"The triangle that ends on line ${w.line} has ${held} corners, not three")
+
+            in_facet = 0
+            total += 1
+
+            if total > MAX_TRIANGLES then return Err(past_limit())
+        elif is_word(word, "solid") && in_facet == 0 then
+            take_solid(pieces, name, corners, triangles)
+            corners = welder()
+            triangles = buf()
+            name = w.rest()
+            in_solid = true
+        elif is_word(word, "endsolid") && in_facet == 0 then
+            w.next_line()
+            in_solid = false
+        elif w.ended() then
+            return Err(cut_short(total))
+        else
+            return Err(s"Line ${w.line} has ${quoted(word)}, which a text STL does not")
+    end loop
+
+    if in_facet != 0 then return Err(cut_short(total))
+    if in_solid then notes.push("The file has no end mark, so it may have been cut short")
+
+    take_solid(pieces, name, corners, triangles)
+
+    if pieces.is_empty() then return Err("The file holds no triangles")
+
+    model_of_pieces(Format.Stl, pieces.view(), notes, in_solid)
+end read_text_stl
+
+private cut_short(total: usize) -> string =
+    s"The file ends in the middle of triangle ${total + 1}, so it was cut short"
+
+// The normal after `facet`: its word and its three numbers, whatever they are, but no more than its line holds.
+private skip_normal(w: *Words)
+    for _ in 0..<4
+        val from = w.at
+        val word = w.word()
+
+        if is_word(word, "outer") then
+            w.at = from
+            return
+end skip_normal
+
+private take_solid(pieces: Buf[&Piece], name: string, corners: Welder, triangles: Buf[u32])
+    if triangles.len() > 0 then pieces.push(Piece(name, corners.positions, triangles))

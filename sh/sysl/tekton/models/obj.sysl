@@ -1,0 +1,195 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// OBJ: corners by number, and faces of any number of sides, in lines of text.
+//
+// A file's `o` lines name its parts, or its `g` lines where it has no `o`; lines that name one again go on with it.
+// Texture and normal numbers, colours written after a corner, and the weight of a curve's corner are all passed over.
+
+private struct Group
+    name: string
+
+    // Each face as the count of its corners and then their numbers, from 0.
+    faces: Buf[u32]
+    triangles: usize
+
+private struct Groups
+    list: Buf[&Group]
+    names: Map[string, usize]
+
+    named(*self, name: string) -> &Group
+        self.names.get(name) match
+            Some(i) -> return self.list[i]
+            None -> ()
+
+        val g: &Group = Group(name, buf(), 0)
+
+        self.names.put(name, self.list.len())
+        self.list.push(g)
+        g
+    end named
+end Groups
+
+private[models] read_obj(bytes: []const u8) -> Result[&Model, string]
+    var w = Words(without_mark(bytes), 0, 1, true)
+    val positions: Buf[real] = buf()
+    val face: Buf[u32] = buf()
+    val notes: Buf[string] = buf()
+    var by_object = Groups(buf(), map())
+    var by_group = Groups(buf(), map())
+    var object = by_object.named("")
+    var group = by_group.named("")
+    var objects = false
+    var total = 0usize
+    var farthest = 0usize
+    var farthest_line = 0
+    var materials = false
+    var curves = false
+    var lines = false
+
+    while !w.ended()
+        if w.line_ended() then
+            w.next_line()
+            continue
+
+        val line = w.line
+        val word = w.word()
+
+        if is_word(word, "v") then
+            val x = w.number()
+            val y = w.number()
+            val z = w.number()
+
+            if x.is_none() || y.is_none() || z.is_none() then return Err(s"Line ${line} should hold a corner's three numbers")
+
+            usable(x.unwrap(), y.unwrap(), z.unwrap()) match
+                Some(why) -> return Err(s"The corner on line ${line} ${why}")
+                None -> ()
+
+            positions.extend([x.unwrap(), y.unwrap(), z.unwrap()])
+        elif is_word(word, "f") || is_word(word, "fo") then
+            face.clear()
+
+            while !w.line_ended()
+                val said = w.word()
+                val i = corner_number(said, positions.len() / 3) match
+                    Some(i) -> i
+                    None -> return Err(s"Line ${line} has ${quoted(said)}, which is not the number of a corner")
+
+                if i >= farthest then
+                    farthest = i + 1
+                    farthest_line = line
+
+                // A corner given twice running is given once.
+                if face.is_empty() || face[face.len() - 1] != u32(i) then face.push(u32(i))
+
+            if face.len() > 1 && face[0] == face[face.len() - 1] then face.pop()
+
+            if face.len() >= 3 then
+                total += face.len() - 2
+
+                if total > MAX_TRIANGLES then return Err(past_limit())
+
+                add_face(object, face)
+                add_face(group, face)
+        elif is_word(word, "o") then
+            objects = true
+            object = by_object.named(w.rest())
+        elif is_word(word, "g") then
+            group = by_group.named(w.rest())
+        elif is_word(word, "usemtl") || is_word(word, "mtllib") then
+            materials = true
+        elif is_word(word, "curv") || is_word(word, "curv2") || is_word(word, "surf") then
+            curves = true
+        elif is_word(word, "l") || is_word(word, "p") then
+            lines = true
+
+        w.next_line()
+    end while
+
+    if total == 0 then
+        return Err(if curves then "The file holds curved surfaces and no triangles, and Tekton reads only triangles" else "The file holds no faces")
+
+    if farthest > positions.len() / 3 then
+        return Err(s"Line ${farthest_line} names corner ${farthest}, and the file has ${positions.len() / 3}")
+
+    if materials then notes.push("Materials were ignored")
+    if curves then notes.push("Curved surfaces were ignored; only triangles are read")
+    if lines then notes.push("Loose lines and points were ignored")
+
+    val pieces: Buf[&Piece] = buf()
+    val name: []u32 = [NONE; positions.len() / 3]
+
+    for g in (if objects then by_object else by_group).list.view()
+        if g.triangles > 0 then pieces.push(piece_of(g, positions.view(), name))
+
+    model_of_pieces(Format.Obj, pieces.view(), notes, false)
+end read_obj
+
+private add_face(g: &Group, face: Buf[u32])
+    g.faces.push(u32(face.len()))
+    g.faces.extend(face.view())
+    g.triangles += face.len() - 2
+
+// The corner a face's word names, from 0: `7`, `7/2`, `7//3` or `7/2/3`, where a number below zero counts back from
+// the `known` corners before the line. `None` where it names none.
+private corner_number(word: []const u8, known: usize) -> Option[usize]
+    val back = word.len > 0 && word[0] == u8('-')
+    var at = if back then 1usize else 0usize
+    val from = at
+    var n = 0usize
+
+    while at < word.len && word[at] >= u8('0') && word[at] <= u8('9')
+        n = n * 10 + usize(word[at] - u8('0'))
+        at += 1
+
+        if n > 0xfffffff0 then return None
+
+    if at == from || n == 0 || (back && n > known) then return None
+
+    for b in word[at..]
+        if b != u8('/') && b != u8('-') && !(b >= u8('0') && b <= u8('9')) then return None
+
+    if at < word.len && word[at] != u8('/') then None else Some(if back then known - n else n - 1)
+end corner_number
+
+// The triangles of one group, with only the corners it uses. `name` is all `NONE`, and is left so.
+private piece_of(g: &Group, all: []const real, name: []u32) -> &Piece
+    val positions: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+    val faces = g.faces.view()
+    val corners: Buf[Vec3] = buf()
+    var at = 0usize
+
+    triangles.reserve(3 * g.triangles)
+
+    while at < faces.len
+        val n = usize(faces[at])
+        val face = faces[at + 1..<at + 1 + n]
+
+        at += n + 1
+
+        if n == 3 then
+            for c in face do triangles.push(renamed(all, usize(c), positions, name))
+
+            continue
+
+        corners.clear()
+
+        for c in face do corners.push(point(all, usize(c)))
+
+        for i in fill_face(corners.view()).view() do triangles.push(renamed(all, usize(face[usize(i)]), positions, name))
+    end while
+
+    at = 0
+
+    while at < faces.len
+        for c in faces[at + 1..<at + 1 + usize(faces[at])] do name[usize(c)] = NONE
+
+        at += usize(faces[at]) + 1
+
+    Piece(g.name, positions, triangles)
+end piece_of

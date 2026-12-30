@@ -1,0 +1,98 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Triangles as a file gave them, before anything is mended: three numbers a corner, three corners a triangle. Every
+// index is in range and every number is usable; nothing else is promised.
+private[models] struct Piece
+    name: string
+    positions: Buf[real]
+    triangles: Buf[u32]
+
+    triangle_count(&self) -> usize = self.triangles.len() / 3
+end Piece
+
+private[models] const NONE: u32 = 0xffffffff
+
+// Corners gathered so that those at exactly the same place are one. Negative zero is the same place as zero.
+//
+// **Only equal numbers are one corner here.** An STL repeats a corner in every triangle that has it, and a program
+// writes the same number each time, so equality joins what was joined and never closes a gap that was meant. The files
+// it does not serve, whose corners differ in the last digit, are met by `mend`, and only along edges that are open.
+private[models] struct Welder
+    positions: Buf[real]
+
+    // Open addressing: the number of a corner, or `NONE`. The length is a power of two, at least twice the corners.
+    slots: []u32
+
+    // The number of the corner at a place, a new one where there is none.
+    corner(*self, p: Vec3) -> u32
+        val count = self.positions.len() / 3
+
+        if (count + 1) * 2 > self.slots.len then self.grow()
+
+        val x = p.x + 0.0
+        val y = p.y + 0.0
+        val z = p.z + 0.0
+        val mask = self.slots.len - 1
+        val known = self.positions.view()
+        var at = usize(place_hash(x, y, z)) & mask
+
+        loop
+            val i = self.slots[at]
+
+            if i == NONE then break
+
+            val k = usize(i) * 3
+
+            if known[k] == x && known[k + 1] == y && known[k + 2] == z then return i
+
+            at = (at + 1) & mask
+
+        self.slots[at] = u32(count)
+        self.positions.extend([x, y, z])
+        u32(count)
+    end corner
+
+    private grow(*self)
+        val size = self.slots.len * 2
+        val slots: []u32 = [NONE; size]
+        val known = self.positions.view()
+
+        for i in 0..<known.len / 3
+            var at = usize(place_hash(known[3 * i], known[3 * i + 1], known[3 * i + 2])) & (size - 1)
+
+            while slots[at] != NONE do at = (at + 1) & (size - 1)
+
+            slots[at] = u32(i)
+
+        self.slots = slots
+    end grow
+end Welder
+
+private[models] welder() -> Welder
+    val slots: []u32 = [NONE; 1024]
+
+    Welder(buf(), slots)
+
+private place_hash(x: real, y: real, z: real) -> u64
+    var h = x.bits() *% 0x9e3779b97f4a7c15
+
+    h = (h ^ (h >> 32) ^ y.bits()) *% 0xd6e8feb86659fd93
+    h = (h ^ (h >> 32) ^ z.bits()) *% 0xa0761d6478bd642f
+    h ^ (h >> 29)
+end place_hash
+
+// Some pieces as one, corners at the same place joined.
+private[models] joined(pieces: []const &Piece, name: string) -> &Piece
+    var w = welder()
+    val triangles: Buf[u32] = buf()
+
+    for piece in pieces
+        val ps = piece.positions.view()
+
+        for c in piece.triangles.view() do triangles.push(w.corner(point(ps, usize(c))))
+
+    Piece(name, w.positions, triangles)
+end joined

@@ -1,0 +1,116 @@
+module sh.sysl.tekton.models
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.replace
+
+private const BOX_CORNERS: string = "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n"
+
+private const BOX_FACES: string = "f 4 3 2 1\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+
+private read_text(text: string) -> &Model = read("a.obj", bytes_of(text))
+
+private refused(text: string) -> string = refusal("a.obj", bytes_of(text))
+
+private assert_box(m: &Model)
+    assert_eq(m.parts.len(), 1)
+    assert(close_to(m.parts[0].shape.volume, 1000.0), s"${m.parts[0].shape.volume}")
+    assert_eq((m.parts[0].shape.vertex_count(), m.parts[0].shape.triangle_count()), (8, 12))
+end assert_box
+
+@test
+an_obj_of_triangles_and_one_of_squares_are_read()
+    val m = read_text(BOX_CORNERS + BOX_FACES)
+
+    assert_box(m)
+    assert_eq(m.notes.len(), 0)
+    assert(m.format == Format.Obj)
+    assert_box(read_text(obj(box_at(3.0, 4.0, 5.0, 10.0))))
+end an_obj_of_triangles_and_one_of_squares_are_read
+
+@test
+every_way_of_naming_a_corner_is_read()
+    val faces = "f 4/1 3/2 2/3 1/4\nf 5//1 6//1 7//1 8//1\nf 1/1/1 2/1/1 6/1/1 5/1/1\nf -7 -6 -2 -3\nf -6/1 -5/1 -1/1 -2/1\nf 4/ 1/ 5/ 8/\n"
+
+    assert_box(read_text(BOX_CORNERS + "vt 0 0\nvn 0 0 1\n" + faces))
+end every_way_of_naming_a_corner_is_read
+
+// A number below zero counts back from its own line, not from the end of the file.
+@test
+a_number_below_zero_counts_from_its_own_line()
+    val lifted = replace(replace(BOX_CORNERS, "v 0 ", "v 100 "), "v 10 ", "v 110 ")
+    val faces = "f -5 -6 -7 -8\nf -4 -3 -2 -1\nf -8 -7 -3 -4\nf -7 -6 -2 -3\nf -6 -5 -1 -2\nf -5 -8 -4 -1\n"
+    val m = read_text("o a\n" + BOX_CORNERS + faces + "o b\n" + lifted + faces)
+
+    assert_eq(m.parts.len(), 2)
+    assert_eq((m.parts[0].shape.bounds.max.x, m.parts[1].shape.bounds.min.x), (10.0, 100.0))
+end a_number_below_zero_counts_from_its_own_line
+
+@test
+colours_comments_joined_lines_and_blanks_are_passed_over()
+    val text = "# a box\n\n" + replace(BOX_CORNERS, "v 10 10 0\n", "v 10 \\\n 10 0 0.5 0.25 1 # red\n") + "s off\n" +
+               replace(BOX_FACES, "f 5 6 7 8\n", "  f 5 6 \\\r\n\t7 8  \r\n")
+
+    assert_box(read_text(text))
+    assert_box(read_text(replace(text, "\n", "\r\n")))
+end colours_comments_joined_lines_and_blanks_are_passed_over
+
+// An L stood up, its two ends concave faces of six sides.
+@test
+a_concave_face_is_filled_inside_its_outline()
+    val m = read_text("v 0 0 0\nv 10 0 0\nv 10 4 0\nv 4 4 0\nv 4 10 0\nv 0 10 0\nv 0 0 5\nv 10 0 5\nv 10 4 5\nv 4 4 5\nv 4 10 5\nv 0 10 5\n" +
+                      "f 6 5 4 3 2 1\nf 7 8 9 10 11 12\nf 1 2 8 7\nf 2 3 9 8\nf 3 4 10 9\nf 4 5 11 10\nf 5 6 12 11\nf 6 1 7 12\n")
+
+    assert(close_to(m.parts[0].shape.volume, 320.0))
+    assert_eq(m.notes.len(), 0)
+end a_concave_face_is_filled_inside_its_outline
+
+@test
+objects_are_parts_and_groups_are_where_there_are_none()
+    val faces = "f 12 11 10 9\nf 13 14 15 16\nf 9 10 14 13\nf 10 11 15 14\nf 11 12 16 15\nf 12 9 13 16\n"
+    val shifted = "v 50 0 0\nv 52 0 0\nv 52 2 0\nv 50 2 0\nv 50 0 2\nv 52 0 2\nv 52 2 2\nv 50 2 2\n" + faces
+    val by_object = read_text("o Base plate\ng x\n" + BOX_CORNERS + BOX_FACES + "o Lid\n" + shifted)
+
+    assert_eq((by_object.parts.len(), by_object.parts[0].name, by_object.parts[1].name), (2, "Base plate", "Lid"))
+    assert(close_to(by_object.parts[1].shape.volume, 8.0))
+
+    val by_group = read_text("g one\n" + BOX_CORNERS + BOX_FACES + "g two\n" + shifted)
+
+    assert_eq((by_group.parts.len(), by_group.parts[1].name), (2, "two"))
+end objects_are_parts_and_groups_are_where_there_are_none
+
+// A group for each side, which is how some programs carry materials.
+@test
+groups_that_only_close_together_are_one_part()
+    var n = 0
+    var text = BOX_CORNERS + "mtllib a.mtl\n"
+
+    for face in ["f 4 3 2 1\n", "f 5 6 7 8\n", "f 1 2 6 5\n", "f 2 3 7 6\n", "f 3 4 8 7\n", "f 4 1 5 8\n"]
+        n += 1
+        text = text + s"g side${n}\nusemtl m${n}\n" + face
+
+    val m = read_text(text)
+
+    assert_box(m)
+    assert_eq((m.notes[0], m.notes[1]), ("Materials were ignored", "6 pieces of the file only close together, so they were read as one part"))
+end groups_that_only_close_together_are_one_part
+
+@test
+what_is_wrong_with_an_obj_is_said_with_its_line()
+    for (from, to, want) in [("f 5 6 7 8", "f 5 6 7 9", "Line 10 names corner 9, and the file has 8"),
+                             ("f 5 6 7 8", "f 5 6 7 0", "Line 10 has “0”, which is not the number of a corner"),
+                             ("f 5 6 7 8", "f 5 6 7 -9", "Line 10 has “-9”, which is not the number of a corner"),
+                             ("f 5 6 7 8", "f 5 6 7 8.5", "Line 10 has “8.5”, which is not the number of a corner"),
+                             ("f 5 6 7 8", "f 5 6 7 99999999999999999999999", "Line 10 has “99999999999999999999999”, which is not the number of a corner"),
+                             ("v 10 0 0", "v 10 0", "Line 2 should hold a corner's three numbers"),
+                             ("v 10 0 0", "v inf 0 0", "The corner on line 2 is not a number")]
+        assert_eq(refused(replace(BOX_CORNERS + BOX_FACES, from, to)), want)
+
+    assert_eq(refused(BOX_CORNERS), "The file holds no faces")
+    assert(refused(BOX_CORNERS + "surf 0 1 0 1 1 2 3 4\n").contains("curved surfaces"))
+end what_is_wrong_with_an_obj_is_said_with_its_line
+
+@test
+an_obj_cut_short_anywhere_is_answered() =
+    assert_answers_cut_anywhere("a.obj", bytes_of("o box\n" + BOX_CORNERS + BOX_FACES), 1000.0)

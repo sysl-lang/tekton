@@ -1,0 +1,114 @@
+module sh.sysl.tekton.models
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, new_document}
+import sh.sysl.tekton.export.{export_3mf, export_stl, bed_offset}
+import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.tekton.scenes.add_demo_scene
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_temp_dir, read_bytes, remove_dir_all, write_bytes}
+import sysl.process.capture
+import sysl.text.{parse_real, split}
+
+private const PRUSA_SLICER: string = "/Applications/PrusaSlicer.app/Contents/MacOS/PrusaSlicer"
+
+private demo() -> &Document
+    val doc = new_document()
+
+    add_demo_scene(doc)
+    doc
+
+// Tekton's own exports come back as the solid that went out.
+@test
+what_tekton_exports_is_read_back_the_same()
+    val doc = demo()
+    val solid = doc.final_solid().unwrap()
+    val bounds = doc.solid_bounds().unwrap()
+    val dir = make_temp_dir("tekton-models").unwrap()
+
+    export_stl(doc, s"${dir}/demo.stl").unwrap()
+    export_3mf(doc, s"${dir}/demo.3mf", CORE_ONE).unwrap()
+
+    val a = read_model("demo.stl", read_bytes(s"${dir}/demo.stl").unwrap().view()).unwrap()
+    val b = read_model("demo.3mf", read_bytes(s"${dir}/demo.3mf").unwrap().view()).unwrap()
+
+    for m in [a, b]
+        assert_eq((m.parts.len(), m.notes.len()), (1, 0))
+        assert_eq(m.parts[0].shape.surfaces, int(solid.decompose().len()))
+        assert(close_to(m.parts[0].shape.volume, solid.volume(), 1.0e-5), s"${m.parts[0].shape.volume} and ${solid.volume()}")
+        assert(close_to(m.parts[0].shape.solid.volume(), solid.volume(), 1.0e-5))
+
+    val o = bed_offset(CORE_ONE)
+
+    assert(same_box(a.bounds, bounds))
+    assert((b.bounds.min - bounds.min - o).length() < 1.0e-4 && (b.bounds.max - bounds.max - o).length() < 1.0e-4)
+    assert_eq((b.parts[0].name, b.parts[0].place.translation), ("demo", o))
+    remove_dir_all(dir).unwrap()
+end what_tekton_exports_is_read_back_the_same
+
+// What is kept of a shape makes the same solid again.
+@test
+a_shapes_triangles_make_its_solid_again()
+    val (shape, _) = mended(both(ball(20.0, 48), inside_out(ball(5.0, 24))))
+    val again = solid_of(shape.positions.view(), shape.triangles.view()).unwrap()
+
+    assert_eq(again.volume(), shape.solid.volume())
+    assert_eq(again.num_tri(), shape.solid.num_tri())
+
+    val (twice, notes) = mended(Piece("", shape.positions, shape.triangles))
+
+    assert_eq((twice.triangles == shape.triangles, twice.positions == shape.positions, notes.len()), (true, true, 0))
+end a_shapes_triangles_make_its_solid_again
+
+private info(text: string, key: string) -> real
+    for line in split(text, "\n")
+        if line.starts_with(key + " = ") then return parse_real(line[key.len + 3..<line.len].trim()).unwrap()
+
+    panic(s"PrusaSlicer printed no ${key}:\n${text}")
+end info
+
+// Files another program wrote, and its own account of what is in them: PrusaSlicer turns a ball with a hollow and a
+// box beside it into each kind of file, and says their size and volume.
+@test
+what_prusa_slicer_writes_is_read_as_prusa_slicer_reads_it()
+    if !exists(PRUSA_SLICER) then skip(s"PrusaSlicer is not installed at ${PRUSA_SLICER}, so there are no files of its to read")
+
+    val dir = make_temp_dir("tekton-models").unwrap()
+    val p = both(both(ball(20.0, 48), inside_out(ball(5.0, 24))), box_at(30.0, 5.0, 0.0, 12.5))
+
+    write_bytes(s"${dir}/in.stl", stl(p).view()).unwrap()
+
+    for e in ["stl", "obj", "3mf"]
+        val file = s"${dir}/out.${e}"
+
+        assert(capture(PRUSA_SLICER, [s"--export-${e}", "-o", file, s"${dir}/in.stl"]).unwrap().status.ok(), e)
+
+        val text = capture(PRUSA_SLICER, ["--info", file]).unwrap().text
+        val m = read_model(file, read_bytes(file).unwrap().view()).unwrap()
+
+        // Its STL and OBJ are written as they stand on the plate, and the ball's hollow is one of three surfaces.
+        assert_eq((m.parts.len(), m.parts[0].shape.surfaces), (1, 3))
+        assert_eq(real(m.parts[0].shape.triangle_count()), info(text, "number_of_facets"))
+        assert(close_to(m.parts[0].shape.volume, info(text, "volume"), 1.0e-4), s"${e}: ${m.parts[0].shape.volume}\n${text}")
+
+        val size = m.bounds.max - m.bounds.min
+
+        assert((size - Vec3(info(text, "size_x"), info(text, "size_y"), info(text, "size_z"))).length() < 1.0e-3, s"${e}: ${text}")
+
+    remove_dir_all(dir).unwrap()
+end what_prusa_slicer_writes_is_read_as_prusa_slicer_reads_it
+
+// A part turned any way comes back through a 3MF's twelve numbers.
+@test
+a_place_is_what_its_twelve_numbers_said()
+    val q = Quaternion(0.8, 0.2, -0.4, 0.4)
+    val p = Place(Vec3(1.0, 2.0, 3.0), q, Vec3(1.5, 0.5, 2.0))
+    val x = p.apply(Vec3(1.0, 0.0, 0.0)) - p.translation
+    val y = p.apply(Vec3(0.0, 1.0, 0.0)) - p.translation
+    val z = p.apply(Vec3(0.0, 0.0, 1.0)) - p.translation
+    val back = affine_of(s"${x.x} ${x.y} ${x.z} ${y.x} ${y.y} ${y.z} ${z.x} ${z.y} ${z.z} 1 2 3", 1.0).unwrap().place().unwrap()
+
+    for v in [Vec3(1.0, 0.0, 0.0), Vec3(3.0, -4.0, 5.0)] do assert((back.apply(v) - p.apply(v)).length() < 1.0e-9)
+end a_place_is_what_its_twelve_numbers_said

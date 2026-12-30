@@ -1,0 +1,353 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.slices.sort
+
+// Where the surfaces of a mesh pass through each other, and which lie inside which.
+//
+// The triangles are held in a tree of boxes, made by sorting their middles along a curve that keeps near things near,
+// so finding what a triangle or a ray meets looks at a few dozen boxes and not at every triangle.
+
+private[models] struct Boxes
+    // The triangles in the order of the curve, and `LEAF` of them to each leaf.
+    order: []u32
+
+    // Six numbers a node, low corner and high: the children of node `i` are `2i` and `2i + 1`, and the leaves begin at
+    // `leaves`, a power of two.
+    boxes: []real
+    leaves: usize
+end Boxes
+
+private const LEAF: usize = 4
+
+// Bits of the curve for each axis.
+private const CURVE_BITS: u32 = 10
+
+private corner_of(positions: []const real, triangles: []const u32, t: usize, k: usize) -> Vec3 =
+    point(positions, usize(triangles[3 * t + k]))
+
+private[models] boxes_of(positions: []const real, triangles: []const u32) -> Boxes
+    val count = triangles.len / 3
+    var all = Extent()
+
+    for i in 0..<positions.len / 3 do all.add(point(positions, i))
+
+    val size = all.high - all.low
+    val cells = real(1 << CURVE_BITS) - 1.0
+    val widest = size.x.max(size.y).max(size.z)
+    val k = if widest > 0.0 then cells / widest else 0.0
+    val keys: []u64 = [0; count]
+
+    for t in 0..<count
+        val m = (corner_of(positions, triangles, t, 0) + corner_of(positions, triangles, t, 1) +
+                 corner_of(positions, triangles, t, 2)) * (1.0 / 3.0) - all.low
+        val key = spread(u64(m.x * k)) | spread(u64(m.y * k)) << 1 | spread(u64(m.z * k)) << 2
+
+        keys[t] = key << 32 | u64(t)
+
+    sort(keys)
+
+    val order: []u32 = [0; count]
+
+    for i in 0..<count do order[i] = u32(keys[i] & 0xffffffff)
+
+    var leaves = 1usize
+
+    while leaves * LEAF < count do leaves *= 2
+
+    val boxes: []real = [0.0; 12 * leaves]
+
+    for leaf in 0..<leaves
+        var e = Extent()
+
+        for i in leaf * LEAF..<(leaf * LEAF + LEAF).min(count)
+            for c in 0..<3 do e.add(corner_of(positions, triangles, usize(order[i]), c))
+
+        put_box(boxes, leaves + leaf, e.low, e.high)
+
+    for i in 1..<leaves
+        val node = leaves - i
+        val a = 12 * node
+        val b = a + 6
+
+        put_box(boxes, node, Vec3(boxes[a].min(boxes[b]), boxes[a + 1].min(boxes[b + 1]), boxes[a + 2].min(boxes[b + 2])),
+                Vec3(boxes[a + 3].max(boxes[b + 3]), boxes[a + 4].max(boxes[b + 4]), boxes[a + 5].max(boxes[b + 5])))
+
+    Boxes(order, boxes, leaves)
+end boxes_of
+
+private put_box(boxes: []real, node: usize, low: Vec3, high: Vec3)
+    val at = 6 * node
+
+    boxes[at] = low.x
+    boxes[at + 1] = low.y
+    boxes[at + 2] = low.z
+    boxes[at + 3] = high.x
+    boxes[at + 4] = high.y
+    boxes[at + 5] = high.z
+end put_box
+
+// The low ten bits of `x`, two places left between each.
+private spread(x: u64) -> u64
+    var v = x & 0x3ff
+
+    v = (v | v << 16) & 0x30000ff
+    v = (v | v << 8) & 0x300f00f
+    v = (v | v << 4) & 0x30c30c3
+    (v | v << 2) & 0x9249249
+end spread
+
+// What was found of surfaces passing through each other.
+private[models] struct Crossings
+    // One place for each surface that passes through itself.
+    through_itself: Map[u32, Vec3]
+
+    // The pairs of surfaces that pass through each other, the lower number in the top half.
+    pairs: Buf[u64]
+
+    // Whether the triangles lay across each other so much that the search was stopped.
+    unfinished: bool
+end Crossings
+
+// The steps a search may take. A mesh of a million triangles takes about a twentieth of them.
+private const MAX_STEPS: usize = 1000000000
+
+// Which surfaces pass through each other or themselves. `surface` numbers each triangle's own; a crossing no deeper
+// than `depth` is rounding and is not one.
+//
+// Two surfaces that touch along an edge may be answered as a pair here: the caller has the kernel join a pair, which
+// shows whether they shared any space. A surface is answered as crossing itself only where an edge goes through the
+// inside of a triangle, since there is nothing more to ask.
+private[models] find_crossings(tree: &Boxes, positions: []const real, triangles: []const u32, surface: []const u32,
+                               depth: real) -> Crossings
+    var itself: Map[u32, Vec3] = map()
+    var known: Map[u64, bool] = map()
+    val pairs: Buf[u64] = buf()
+    val stack: []usize = [0; 128]
+    val sizes: []usize = [0; 128]
+    val count = tree.order.len
+    val boxes = tree.boxes
+    var steps = 0usize
+
+    for i in 0..<count
+        val t = usize(tree.order[i])
+        val a = corner_of(positions, triangles, t, 0)
+        val b = corner_of(positions, triangles, t, 1)
+        val c = corner_of(positions, triangles, t, 2)
+        val lx = a.x.min(b.x).min(c.x)
+        val ly = a.y.min(b.y).min(c.y)
+        val lz = a.z.min(b.z).min(c.z)
+        val hx = a.x.max(b.x).max(c.x)
+        val hy = a.y.max(b.y).max(c.y)
+        val hz = a.z.max(b.z).max(c.z)
+        var top = 1usize
+
+        stack[0] = 1
+        sizes[0] = tree.leaves
+
+        while top > 0
+            top -= 1
+            steps += 1
+
+            val node = stack[top]
+            val span = sizes[top]
+
+            // The last triangle under this node; a pair is looked at once, from its earlier triangle.
+            if ((node + 1) * span - tree.leaves) * LEAF <= i + 1 then continue
+
+            val at = 6 * node
+
+            if boxes[at] > hx || boxes[at + 3] < lx || boxes[at + 1] > hy || boxes[at + 4] < ly ||
+                boxes[at + 2] > hz || boxes[at + 5] < lz then continue
+
+            if span > 1 then
+                stack[top] = 2 * node + 1
+                sizes[top] = span / 2
+                stack[top + 1] = 2 * node
+                sizes[top + 1] = span / 2
+                top += 2
+                continue
+
+            val from = (node - tree.leaves) * LEAF
+
+            for j in from.max(i + 1)..<(from + LEAF).min(count)
+                val s = usize(tree.order[j])
+
+                steps += 1
+
+                if share_a_corner(triangles, t, s) then continue
+
+                val same = surface[t] == surface[s]
+
+                if same && itself.has(surface[t]) then continue
+
+                val p = corner_of(positions, triangles, s, 0)
+                val q = corner_of(positions, triangles, s, 1)
+                val r = corner_of(positions, triangles, s, 2)
+
+                if p.x.min(q.x).min(r.x) > hx || p.x.max(q.x).max(r.x) < lx || p.y.min(q.y).min(r.y) > hy ||
+                    p.y.max(q.y).max(r.y) < ly || p.z.min(q.z).min(r.z) > hz || p.z.max(q.z).max(r.z) < lz then continue
+
+                crossing_of([a, b, c], [p, q, r], depth, if same then INSIDE else ON_THE_EDGE) match
+                    Some(place) ->
+                        if same then
+                            itself.put(surface[t], place)
+                        else
+                            val key = pair_key(surface[t], surface[s])
+
+                            if !known.has(key) then
+                                known.put(key, true)
+                                pairs.push(key)
+                    None -> ()
+        end while
+
+        if steps > MAX_STEPS then return Crossings(itself, pairs, true)
+    end for
+
+    Crossings(itself, pairs, false)
+end find_crossings
+
+private[models] pair_key(a: u32, b: u32) -> u64 = if a < b then u64(a) << 32 | u64(b) else u64(b) << 32 | u64(a)
+
+private share_a_corner(triangles: []const u32, t: usize, s: usize) -> bool
+    for i in 0..<3
+        val v = triangles[3 * t + i]
+
+        if v == triangles[3 * s] || v == triangles[3 * s + 1] || v == triangles[3 * s + 2] then return true
+
+    false
+end share_a_corner
+
+// How far inside a triangle, as a share of it, an edge must go through: a little inside, or anywhere up to its rim.
+private const INSIDE: real = 1.0e-6
+private const ON_THE_EDGE: real = -1.0e-9
+
+// Where an edge of one triangle goes through the other.
+private crossing_of(a: [3]Vec3, b: [3]Vec3, depth: real, margin: real) -> Option[Vec3] = pierced(a, b, depth, margin) match
+    Some(p) -> Some(p)
+    None -> pierced(b, a, depth, margin)
+
+// Where an edge of `b` goes through `a`, its ends lying more than `depth` on either side.
+private pierced(a: [3]Vec3, b: [3]Vec3, depth: real, margin: real) -> Option[Vec3]
+    val n = (a[1] - a[0]).cross(a[2] - a[0])
+    val size = n.dot(n)
+
+    if size == 0.0 then return None
+
+    val deep = depth * size.sqrt()
+    val d0 = (b[0] - a[0]).dot(n)
+    val d1 = (b[1] - a[0]).dot(n)
+    val d2 = (b[2] - a[0]).dot(n)
+    val d = [d0, d1, d2]
+
+    if (d0 >= -deep && d1 >= -deep && d2 >= -deep) || (d0 <= deep && d1 <= deep && d2 <= deep) then return None
+
+    for i in 0..<3
+        val j = (i + 1) % 3
+
+        if (d[i] > deep && d[j] < -deep) || (d[i] < -deep && d[j] > deep) then
+            val p = b[i] + (b[j] - b[i]) * (d[i] / (d[i] - d[j]))
+            val u = (a[2] - a[1]).cross(p - a[1]).dot(n) / size
+            val v = (a[0] - a[2]).cross(p - a[2]).dot(n) / size
+            val w = (a[1] - a[0]).cross(p - a[0]).dot(n) / size
+
+            if u > margin && v > margin && w > margin then return Some(p)
+
+    None
+end pierced
+
+// Three directions along no axis and no usual slope, so that a ray seldom runs along a face or through an edge.
+private val DIRECTIONS: [3]Vec3 = [Vec3(0.5377, 0.2619, 0.8015), Vec3(-0.7213, 0.6127, 0.3229), Vec3(0.1931, -0.8887, 0.4159)]
+
+// The surfaces a point is inside. Two of three rays must agree, since one may graze an edge.
+private[models] surfaces_round(tree: &Boxes, positions: []const real, triangles: []const u32, surface: []const u32,
+                               from: Vec3) -> Buf[u32]
+    var votes: Map[u32, int] = map()
+    val out: Buf[u32] = buf()
+
+    for direction in DIRECTIONS
+        var turns: Map[u32, int] = map()
+        val met: Buf[u32] = buf()
+
+        cast(tree, positions, triangles, from, direction, (t, forward) ->
+            val s = surface[t]
+
+            turns.get(s) match
+                Some(n) -> turns.put(s, n + (if forward then 1 else -1))
+                None ->
+                    met.push(s)
+                    turns.put(s, if forward then 1 else -1)
+        )
+
+        for s in met.view()
+            if turns.get(s).unwrap_or(0) == 0 then continue
+
+            val n = votes.get(s).unwrap_or(0) + 1
+
+            votes.put(s, n)
+
+            if n == 2 then out.push(s)
+
+    out
+end surfaces_round
+
+// Every triangle a ray goes through, and whether it leaves by it, from the inside of the triangle's surface.
+private cast(tree: &Boxes, positions: []const real, triangles: []const u32, from: Vec3, direction: Vec3,
+             meet: (usize, bool) -> unit)
+    val stack: []usize = [0; 128]
+    var top = 1usize
+
+    stack[0] = 1
+
+    while top > 0
+        top -= 1
+
+        val node = stack[top]
+
+        if !ray_meets(tree.boxes, node, from, direction) then continue
+
+        if node < tree.leaves then
+            stack[top] = 2 * node
+            stack[top + 1] = 2 * node + 1
+            top += 2
+            continue
+
+        val first = (node - tree.leaves) * LEAF
+
+        for i in first..<(first + LEAF).min(tree.order.len)
+            val t = usize(tree.order[i])
+            val a = corner_of(positions, triangles, t, 0)
+            val e1 = corner_of(positions, triangles, t, 1) - a
+            val e2 = corner_of(positions, triangles, t, 2) - a
+            val p = direction.cross(e2)
+            val det = e1.dot(p)
+
+            if det == 0.0 then continue
+
+            val s = from - a
+            val u = s.dot(p) / det
+            val q = s.cross(e1)
+            val v = direction.dot(q) / det
+
+            // A determinant above zero is a ray that runs against the triangle's own side.
+            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && e2.dot(q) / det > 0.0 then meet(t, det < 0.0)
+    end while
+end cast
+
+private ray_meets(boxes: []const real, node: usize, from: Vec3, direction: Vec3) -> bool
+    val at = 6 * node
+    var near_ = 0.0
+    var far_ = real.infinity()
+
+    for (lo, hi, o, d) in [(boxes[at], boxes[at + 3], from.x, direction.x), (boxes[at + 1], boxes[at + 4], from.y, direction.y),
+                           (boxes[at + 2], boxes[at + 5], from.z, direction.z)]
+        val a = (lo - o) / d
+        val b = (hi - o) / d
+
+        near_ = near_.max(a.min(b))
+        far_ = far_.min(a.max(b))
+
+    near_ <= far_
+end ray_meets

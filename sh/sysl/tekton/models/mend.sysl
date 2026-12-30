@@ -1,0 +1,561 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.slices.sort
+
+// What a file's triangles become: one closed surface or several, every triangle seen counter-clockwise from outside.
+//
+// **A mesh that is already right is left alone.** If every edge has two triangles running opposite ways, no corner is
+// joined and no triangle is dropped, so a good file is read as it was written. Only what is wrong is mended, in this
+// order, and each step says so in a note:
+//
+// 1. Corners at the same place become one, and a triangle with a corner twice goes.
+// 2. A triangle that is there twice goes; a surface given once facing each way is taken once.
+// 3. Along open edges only, corners nearer than `SNAP` of the part's size become one.
+// 4. Triangles are turned to agree with their neighbours, the fewer to the more.
+// 5. Triangles that meet four or more at an edge are paired by the solid between them (`pair_edges`).
+// 6. Small holes are closed (`close_holes`), and nothing else is ever added.
+//
+// Then `solids.sysl` says what the closed surfaces mean together.
+
+// How near two corners of open edges are to be one, as a share of the part's diagonal: 2 micrometres in a part 200 mm
+// across. That is coarser than a file's own rounding and finer than anything that is printed or drawn.
+private const SNAP: real = 1.0e-5
+
+// A hole is a crack if it is no wider than this share of the part's diagonal. Closing one moves nothing.
+private const CRACK: real = 1.0e-5
+
+// A hole wider across than this share of the part's diagonal is never closed.
+private const WIDEST_HOLE: real = 0.05
+
+// The most that the holes together may leave unknown, as a share of the part's volume. What was in a hole is not
+// known, but a surface seldom leaves the flat patch over it by more than half its width, so a hole of area `a` and
+// width `w` leaves `a * w / 2` unknown. A note is enough while that is a thousandth: it is less than a printer's own
+// error. A cup drawn as a sheet, or a box with no lid, is far past it, and closing those would make something else.
+private const UNKNOWN_VOLUME: real = 0.001
+
+private const MAX_HOLE_CORNERS: usize = 10000
+
+// A mesh being mended. The corners are numbered into the positions.
+private[models] struct Mending
+    positions: Buf[real]
+    triangles: Buf[u32]
+    notes: Buf[string]
+
+    corners(&self) -> usize = self.positions.len() / 3
+
+    edges(&self) -> []u64 = gather_edges(self.triangles.view(), self.corners())
+end Mending
+
+// The solid a piece holds and what was done to it, or why it holds none.
+private[models] mend(piece: &Piece) -> Result[(&Shape, Buf[string]), string]
+    val m: &Mending = Mending(piece.positions, buf(), buf())
+    var flat = 0usize
+
+    if piece.triangle_count() == 0 then return Err("There are no triangles")
+
+    flat = keep_whole(m, piece.triangles.view())
+
+    var edges = m.edges()
+    var twin: []u32 = []
+
+    // Corners at the same place are joined only where the file's own numbers do not close the surface, or where they hide
+    // that a triangle is there twice.
+    if !tally(edges, m.triangles.view()).clean() || hides_repeats(m) then
+        val one = joined([piece], "")
+
+        m.positions = one.positions
+        flat = keep_whole(m, one.triangles.view())
+        edges = m.edges()
+
+    if m.triangles.len() == 0 then return Err("Every triangle has no area")
+    if flat > 0 then m.notes.push(s"Left out ${counted(flat, "triangle", "triangles")} with no area")
+
+    if tally(edges, m.triangles.view()).clean() then
+        twin = pair_edges(edges, m.triangles.view(), m.positions.view()).unwrap_or([])
+        m.positions = m.positions.copy()
+        part_corners(m.triangles.view_mut(), twin, m.positions)
+    else
+        twin = close(m)?
+
+    solid_shape(m, twin).map(shape -> (shape, m.notes))
+end mend
+
+private hides_repeats(m: &Mending) -> bool
+    val one: &Piece = joined([Piece("", m.positions, m.triangles)], "")
+
+    if one.positions.len() == m.positions.len() then return false
+
+    val trial: &Mending = Mending(one.positions, one.triangles, buf())
+
+    drop_repeats(trial)
+    trial.notes.len() > 0
+end hides_repeats
+
+// Take the triangles whose three corners are different, and answer how many were not.
+private keep_whole(m: &Mending, from: []const u32) -> usize
+    val kept: Buf[u32] = buf()
+
+    kept.reserve(from.len)
+
+    for t in 0..<from.len / 3
+        val a = from[3 * t]
+        val b = from[3 * t + 1]
+        val c = from[3 * t + 2]
+
+        if a != b && b != c && a != c then kept.extend([a, b, c])
+
+    m.triangles = kept
+    (from.len - kept.len()) / 3
+end keep_whole
+
+// Mend a surface whose edges do not all pair, and answer its half-edges' partners.
+private close(m: &Mending) -> Result[[]u32, string]
+    drop_repeats(m)
+    drop_slivers(m)
+    snap(m)
+    turn_to_agree(m)?
+
+    if m.triangles.len() == 0 then return Err("Every triangle has no area")
+
+    var twin = paired(m)?
+
+    part_corners(m.triangles.view_mut(), twin, m.positions)
+
+    if close_holes(m, twin)? then
+        twin = paired(m)?
+        part_corners(m.triangles.view_mut(), twin, m.positions)
+
+    Ok(twin)
+end close
+
+private paired(m: &Mending) -> Result[[]u32, string] =
+    pair_edges(m.edges(), m.triangles.view(), m.positions.view()).map_err(p ->
+        s"Three or more surfaces meet at one edge ${near(p)}, so which side of them is solid cannot be told")
+
+// -- Triangles that are there twice ---------------------------------------------------------------------------------
+
+private struct Corners derives Eq
+    a: u32
+    b: u32
+    c: u32
+    turned: bool
+    t: u32
+
+impl Ord for Corners
+    lt(self, o: Corners) -> bool =
+        if self.a != o.a then self.a < o.a
+        elif self.b != o.b then self.b < o.b
+        elif self.c != o.c then self.c < o.c
+        elif self.turned != o.turned then o.turned
+        else self.t < o.t
+
+// A triangle by its corners in order, and whether putting them in order turned it over.
+private sorted_corners(a: u32, b: u32, c: u32, t: usize) -> Corners
+    val low = a.min(b).min(c)
+    val high = a.max(b).max(c)
+    val mid = a ^ b ^ c ^ low ^ high
+    val next = if a == low then b elif b == low then c else a
+
+    Corners(low, mid, high, next != mid, u32(t))
+end sorted_corners
+
+private drop_repeats(m: &Mending)
+    val from = m.triangles.view()
+    val count = from.len / 3
+    var all: Buf[Corners] = buf()
+
+    all.reserve(count)
+
+    for t in 0..<count do all.push(sorted_corners(from[3 * t], from[3 * t + 1], from[3 * t + 2], t))
+
+    sort(all.view_mut())
+
+    val gone: []bool = [false; count]
+    var repeats = 0usize
+    var single = 0usize
+    var i = 0usize
+
+    while i < count
+        val x = all[i]
+        var end_ = i + 1
+
+        while end_ < count && all[end_].a == x.a && all[end_].b == x.b && all[end_].c == x.c
+            val y = all[end_]
+
+            if y.turned == all[end_ - 1].turned then
+                gone[usize(y.t)] = true
+                repeats += 1
+
+            end_ += 1
+
+        if all[end_ - 1].turned == x.turned then single += 1
+
+        i = end_
+
+    val both_ways = single == 0
+
+    // Of a triangle there facing each way, the one the file gave first stays; the neighbours settle its side later.
+    if both_ways then
+        for k in 1..<count
+            val x = all[k - 1]
+            val y = all[k]
+
+            if x.a == y.a && x.b == y.b && x.c == y.c && x.turned != y.turned then
+                var first = k - 1
+
+                while first > 0 && all[first - 1].a == x.a && all[first - 1].b == x.b && all[first - 1].c == x.c do first -= 1
+
+                gone[usize(all[first].t.max(y.t))] = true
+
+    if repeats == 0 && !both_ways then return
+
+    if repeats > 0 then m.notes.push(s"Left out ${counted(repeats, "triangle that was", "triangles that were")} there twice")
+    if both_ways then m.notes.push("Every triangle was there twice, once facing each way, and was taken once")
+
+    keep(m, gone)
+end drop_repeats
+
+private keep(m: &Mending, gone: []const bool)
+    val from = m.triangles.view()
+    val kept: Buf[u32] = buf()
+
+    for t in 0..<gone.len
+        if !gone[t] then kept.extend(from[3 * t..<3 * t + 3])
+
+    m.triangles = kept
+end keep
+
+// Leave out triangles with no area that stand at an edge that does not pair. One whose edges all pair holds its
+// neighbours together, and the kernel folds it away without moving them.
+private drop_slivers(m: &Mending)
+    val edges = m.edges()
+    val from = m.triangles.view()
+    val ps = m.positions.view()
+    val gone: []bool = [false; from.len / 3]
+    var dropped = 0usize
+    var at = 0usize
+
+    while at < edges.len
+        val end_ = edge_end(edges, from, at)
+
+        if end_ - at != 2 then
+            for entry in edges[at..<end_]
+                val t = half_edge(entry) / 3
+
+                if !gone[t] && has_no_area(ps, from, t) then
+                    gone[t] = true
+                    dropped += 1
+
+        at = end_
+
+    if dropped > 0 then
+        m.notes.push(s"Left out ${counted(dropped, "triangle", "triangles")} with no width")
+        keep(m, gone)
+end drop_slivers
+
+private has_no_area(ps: []const real, triangles: []const u32, t: usize) -> bool
+    val a = point(ps, usize(triangles[3 * t]))
+    val b = point(ps, usize(triangles[3 * t + 1]))
+    val c = point(ps, usize(triangles[3 * t + 2]))
+    val longest = (b - a).length().max((c - b).length()).max((a - c).length())
+
+    (b - a).cross(c - a).length() <= 1.0e-10 * longest * longest
+end has_no_area
+
+// -- Corners that nearly meet ---------------------------------------------------------------------------------------
+
+// Make corners of open edges one where they are nearer than `SNAP`, if that leaves fewer edges open.
+//
+// The corners are put in cells as wide as the distance, so one looks only at the cells round its own.
+private snap(m: &Mending)
+    val edges = m.edges()
+    val from = m.triangles.view()
+    val before_ = tally(edges, from)
+
+    if before_.open == 0 then return
+
+    val ps = m.positions.view()
+    var all = Extent()
+
+    for c in from do all.add(point(ps, usize(c)))
+
+    val reach = SNAP * all.diagonal()
+
+    if reach == 0.0 then return
+
+    val name: []u32 = [NONE; m.corners()]
+    val following: []u32 = [NONE; m.corners()]
+    var cells: Map[u64, u32] = map()
+    var at = 0usize
+    var moved = 0usize
+
+    while at < edges.len
+        val end_ = edge_end(edges, from, at)
+
+        if end_ - at == 1 then
+            val h = half_edge(edges[at])
+
+            for c in [from[h], from[after(h)]]
+                if name[usize(c)] != NONE then continue
+
+                val p = point(ps, usize(c))
+                val home = (p - all.low) * (1.0 / reach)
+
+                name[usize(c)] = nearest(cells, following, ps, p, home, reach).unwrap_or(c)
+
+                if name[usize(c)] != c then
+                    moved += 1
+                    continue
+
+                val key = cell(i64(home.x), i64(home.y), i64(home.z))
+
+                following[usize(c)] = cells.get(key).unwrap_or(NONE)
+                cells.put(key, c)
+
+        at = end_
+
+    if moved == 0 then return
+
+    val trial: &Mending = Mending(m.positions, buf(), buf())
+    val renamed: Buf[u32] = buf()
+
+    for c in from do renamed.push(if name[usize(c)] == NONE then c else name[usize(c)])
+
+    keep_whole(trial, renamed.view())
+
+    if tally(trial.edges(), trial.triangles.view()).open >= before_.open then return
+
+    m.triangles = trial.triangles
+    m.notes.push(s"Joined ${counted(moved, "corner", "corners")} that nearly met, less than ${figure(reach)} mm apart")
+end snap
+
+// The cells along an axis are at most the diagonal over the distance, 100 thousand, so three numbers fit in one.
+private cell(x: i64, y: i64, z: i64) -> u64 = u64(x + 1) << 40 | u64(y + 1) << 20 | u64(z + 1)
+
+private nearest(cells: Map[u64, u32], following: []const u32, ps: []const real, p: Vec3, home: Vec3,
+                reach: real) -> Option[u32]
+    for dx in -1..1
+        for dy in -1..1
+            for dz in -1..1
+                var c = cells.get(cell(i64(home.x) + dx, i64(home.y) + dy, i64(home.z) + dz)).unwrap_or(NONE)
+
+                while c != NONE
+                    if (point(ps, usize(c)) - p).length() < reach then return Some(c)
+
+                    c = following[usize(c)]
+
+    None
+end nearest
+
+// -- Triangles that face the wrong way ------------------------------------------------------------------------------
+
+// Turn triangles until those that share an edge run opposite ways along it. Across an edge with three or more
+// triangles nothing is concluded. In each stretch of surface the fewer are turned, and which way the whole faces is
+// settled later, by its volume.
+private turn_to_agree(m: &Mending) -> Result[unit, string]
+    val edges = m.edges()
+    val triangles = m.triangles.view_mut()
+
+    if tally(edges, triangles).turned == 0 then return Ok(())
+
+    val mate: []u32 = [NONE; triangles.len]
+    var at = 0usize
+
+    while at < edges.len
+        val end_ = edge_end(edges, triangles, at)
+
+        if end_ - at == 2 then
+            mate[half_edge(edges[at])] = u32(half_edge(edges[at + 1]))
+            mate[half_edge(edges[at + 1])] = u32(half_edge(edges[at]))
+
+        at = end_
+
+    // 0 is not reached yet, 1 is left as it is and 2 is turned.
+    val state: []u8 = [0; triangles.len / 3]
+    var turned = 0usize
+
+    for start in 0..<state.len
+        if state[start] != 0 then continue
+
+        val patch: Buf[usize] = buf()
+        var next = 0usize
+        var over = 0usize
+
+        state[start] = 1
+        patch.push(start)
+
+        while next < patch.len()
+            val t = patch[next]
+
+            next += 1
+
+            if state[t] == 2 then over += 1
+
+            for h in 3 * t..<3 * t + 3
+                if mate[h] == NONE then continue
+
+                val g = usize(mate[h])
+                val want: u8 = if triangles[h] == triangles[g] then 3 - state[t] else state[t]
+
+                if state[g / 3] == 0 then
+                    state[g / 3] = want
+                    patch.push(g / 3)
+                elif state[g / 3] != want then
+                    return Err(s"The surface has only one side, like a strip joined with a twist, ${near(middle(m.positions.view(), triangles, h))}")
+        end while
+
+        val wrong: u8 = if 2 * over > patch.len() then 1 else 2
+
+        for t in patch.view()
+            if state[t] == wrong then
+                turned += 1
+
+                val b = triangles[3 * t + 1]
+
+                triangles[3 * t + 1] = triangles[3 * t + 2]
+                triangles[3 * t + 2] = b
+    end for
+
+    m.notes.push(s"Turned ${counted(turned, "triangle", "triangles")} that faced the wrong way")
+    Ok(())
+end turn_to_agree
+
+// -- Holes ----------------------------------------------------------------------------------------------------------
+
+private struct Hole
+    corners: Buf[u32]
+    fill: Buf[u32]
+    across: real
+    area: real
+    place: Vec3
+
+// Close every hole, if all are small, and answer whether there were any. A hole is followed from triangle to triangle
+// round each corner, so two holes that touch at a corner are two.
+private close_holes(m: &Mending, twin: []const u32) -> Result[bool, string]
+    val triangles = m.triangles.view()
+    val ps = m.positions.view()
+    val seen: []bool = [false; twin.len]
+    val holes: Buf[Hole] = buf()
+    var all = Extent()
+
+    for c in triangles do all.add(point(ps, usize(c)))
+
+    for start in 0..<twin.len
+        if twin[start] != NONE || seen[start] then continue
+
+        val rim: Buf[u32] = buf()
+        var h = start
+
+        while !seen[h]
+            seen[h] = true
+            rim.push(triangles[after(h)])
+            h = before(h)
+
+            while twin[h] != NONE do h = before(usize(twin[h]))
+
+        holes.push(hole_of(ps, rim))
+
+    if holes.is_empty() then return Ok(false)
+
+    if is_flat(ps, triangles) then return Err("This is a flat sheet with no thickness, not a solid")
+
+    val size = all.diagonal()
+    var largest = holes[0]
+    var unknown = 0.0
+    var cracks = 0usize
+
+    for hole in holes.view()
+        if hole.across > largest.across then largest = hole
+
+        if hole.corners.len() > MAX_HOLE_CORNERS || (hole.across > WIDEST_HOLE * size && !is_crack(hole, size)) then
+            return Err(too_large(hole))
+
+        if is_crack(hole, size) then cracks += 1 else unknown += hole.area * hole.across * 0.5
+
+    val closed: Buf[u32] = buf()
+
+    closed.extend(triangles)
+
+    for hole in holes.view()
+        for i in hole.fill.view() do closed.push(hole.corners[usize(i)])
+
+    if unknown > UNKNOWN_VOLUME * signed_volume(ps, closed.view()).abs() then
+        var widest = holes[0]
+
+        for hole in holes.view() do if hole.area > widest.area then widest = hole
+
+        return Err(too_large(widest))
+
+    m.triangles = closed
+
+    if cracks > 0 then m.notes.push(s"Closed ${counted(cracks, "crack", "cracks")} with no width")
+
+    val small = holes.len() - cracks
+
+    if small > 0 then
+        for hole in holes.view()
+            if is_crack(largest, size) || (!is_crack(hole, size) && hole.across > largest.across) then largest = hole
+
+        m.notes.push(s"Closed ${counted(small, "small hole", "small holes")} with flat patches, ${if small == 1 then "" else "the largest "}${figure(largest.across)} mm across ${near(largest.place)}")
+
+    Ok(true)
+end close_holes
+
+private too_large(hole: Hole) -> string =
+    s"The surface is not closed: it has a hole ${figure(hole.across)} mm across ${near(hole.place)}, too large to close without guessing what was there"
+
+private is_crack(hole: Hole, size: real) -> bool = hole.area <= CRACK * size * hole.across
+
+private hole_of(ps: []const real, rim: Buf[u32]) -> Hole
+    val corners: Buf[Vec3] = buf()
+    var box = Extent()
+
+    for c in rim.view()
+        corners.push(point(ps, usize(c)))
+        box.add(point(ps, usize(c)))
+
+    val fill = if rim.len() > MAX_HOLE_CORNERS then buf() else fill_face(corners.view())
+    var area = 0.0
+
+    for t in 0..<fill.len() / 3
+        val a = corners[usize(fill[3 * t])]
+
+        area += (corners[usize(fill[3 * t + 1])] - a).cross(corners[usize(fill[3 * t + 2])] - a).length() * 0.5
+
+    Hole(rim, fill, box.diagonal(), area, box.box().center())
+end hole_of
+
+// Whether every triangle faces the same way or its opposite, which no closed surface does.
+private is_flat(ps: []const real, triangles: []const u32) -> bool
+    var normal = Vec3(0.0, 0.0, 0.0)
+    var area = 0.0
+
+    for t in 0..<triangles.len / 3
+        val a = point(ps, usize(triangles[3 * t]))
+        val n = (point(ps, usize(triangles[3 * t + 1])) - a).cross(point(ps, usize(triangles[3 * t + 2])) - a)
+
+        normal = normal + (if n.dot(normal) < 0.0 then n * -1.0 else n)
+        area += n.length()
+
+    normal.length() >= area * (1.0 - 1.0e-9)
+end is_flat
+
+// What the triangles enclose, counted from one of their own corners so that a part far from the origin loses nothing.
+private[models] signed_volume(ps: []const real, triangles: []const u32) -> real
+    if triangles.len == 0 then return 0.0
+
+    val o = point(ps, usize(triangles[0]))
+    var sum = 0.0
+
+    for t in 0..<triangles.len / 3
+        val a = point(ps, usize(triangles[3 * t])) - o
+        val b = point(ps, usize(triangles[3 * t + 1])) - o
+        val c = point(ps, usize(triangles[3 * t + 2])) - o
+
+        sum += a.dot(b.cross(c))
+
+    sum / 6.0
+end signed_volume

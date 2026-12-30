@@ -344,6 +344,62 @@ moves the solid by half the printer's width and depth (`bed_offset`), so a 3MF o
 is the bed's front-left corner, exactly where the parts sat on Tekton's centred bed; an STL has no placement and
 is written unmoved, since a slicer centres it.
 
+## Reading model files
+
+`sh.sysl.tekton.models` reads the files other programs write, STL, OBJ and 3MF, into solids the kernel can use.
+`read_model(name, bytes)` answers a `Model` or one plain sentence saying why not. It touches no disk and no document:
+putting what it answers on the ground is for whoever asked, and so are which way is up, centring, and asking about a
+part of 0.05 mm or 25 m, for which the model answers its `bounds`.
+
+**A shape it answers is always a closed solid the kernel took, and nothing was done to it that a note does not say.**
+A mesh whose edges already pair is not touched, down to the numbers of its corners.
+
+**What is read.** Everything becomes millimetres. An STL and an OBJ have no unit, and theirs are taken as millimetres.
+
+- **STL**, binary or text. Which it is goes by the length and not by the word `solid`, which many binary files begin
+  with. Normals and the two spare bytes are ignored. Each `solid` of a text is a part.
+- **OBJ**: corners, and faces of any number of sides, concave ones too. Each `o` is a part, or each `g` where there is
+  no `o`. Texture and normal numbers are passed over; materials are ignored with a note.
+- **3MF**: every unit, build items with their transforms, components inside components, names, a base material's or a
+  colour group's colour where a whole object has one, and models in several files (the production extension). Each mesh
+  a build item reaches is a part with a `Place` (scaled, turned, moved, as a document's transform is), and copies share
+  one shape. A copy that is mirrored or slanted, which a place does not hold, gets a shape of its own. Supports,
+  surfaces, and the modifiers PrusaSlicer adds to a mesh are left out with a note. A file that says it needs an
+  extension that is not read (lattices, slices, encryption) is refused.
+
+**What is mended**, each with its note:
+
+| what is wrong | what is done | how much |
+|---|---|---|
+| corners at the same place | made one, with no note, since an STL has nothing else | equal numbers only |
+| corners that nearly meet, at open edges | made one, if fewer edges are then open | 0.00001 of the part's diagonal |
+| triangles with no area, or there twice | left out | |
+| triangles facing against their neighbours | turned, the fewer to the more | |
+| a part, or a piece of one, inside out | turned | |
+| a crack with no width | closed | no wider than 0.00001 of the diagonal, however long |
+| a small hole | closed with a flat patch | up to 0.05 of the diagonal across, and all holes together leaving no more than 0.001 of the volume unknown |
+| pieces that pass through each other | joined by the kernel, so nothing is counted twice | |
+| pieces that only close together (a group for each face) | read as one part | |
+
+The volume a hole leaves unknown is its area times half its width, since a surface seldom leaves the patch over it by
+more. That second limit is what keeps a tube or a cup drawn as a sheet from being made a rod or a block, and it is why
+a note is enough for what is closed.
+
+**What surfaces mean together.** One facing outwards is solid inside and one facing inwards is a hollow, and a place
+is solid if more make it so than take it away, as a slicer has it. Pieces that touch at a corner, an edge or a face
+stay as many pieces: where four or more triangles meet at an edge they are paired by the solid between them.
+
+**What is refused**, with what is wrong and about where: a flat sheet, a hole too large to close, three surfaces at one
+edge, a surface with one side, a surface that encloses nothing. Where a file has other parts that are good, the bad
+one is left out and the first note says so, in capitals. **One wrong thing is kept with a warning**: a surface that
+passes through itself, whose volume may then be wrong, since no rule says what was meant and most such files are used
+as they are.
+
+**Limits.** 1 GB of file, or of what a 3MF unpacks to; 5 million triangles read and 20 million placed; 10 thousand
+parts; 20 thousand separate surfaces in a part; 1000 km from the origin. The file is never trusted: numbers that are
+not finite, indices out of range, sizes that lie, objects made of each other, and a file cut short at any byte are
+answered with a sentence, and an XML entity is neither expanded nor fetched.
+
 ## The layers
 
 | layer | what |
@@ -572,11 +628,14 @@ their own tests, so most changes never need the whole application linked or a wi
 
 **The order of what is left** is by use, not by the numbers below, which say what each item is:
 
-1. In slate: stopping a run, and the restricted mode.
+1. In slate: stopping a run, and the restricted mode. **Done**, since slate 0.6.0 (§ Scripting).
 2. The loop in § Modelling with an AI, over the shapes there are now.
-3. Sketching (in item 7), by mouse and from slate alike.
-4. Text, importing models, and threads.
-5. The rest of item 7, with Edit Mesh and Smooth last: they are for sculpted shapes that sketches cannot describe.
+3. Sketching (in item 7), by mouse and from slate alike. **By mouse it is done** (§ Sketched shapes); a script has no
+   outlines yet.
+4. Importing models as mesh shapes. The files are read (§ Reading model files); a mesh in the document is next.
+5. Edit Mesh and Smooth, on what was imported and on any other item.
+6. Text and threads.
+7. The rest of item 7.
 
 1. SDL_GPU in the sdl3 binding, proved by rendering offscreen and reading the pixels back.
 2. A viewport in syslUI and syslui-sdl: a view whose rectangle the application draws 3D into, plus the

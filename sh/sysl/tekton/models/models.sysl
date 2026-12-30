@@ -1,0 +1,217 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.manifold.{Manifold, mesh64, of_mesh64}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.{Aabb, Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.path.extension
+import sysl.text.to_lower
+
+// The model files other programs write, read into solids the kernel can use: STL, OBJ and 3MF.
+//
+// `read_model` takes a file's bytes and its name, and answers the parts the file holds or one plain sentence saying
+// why not. It touches no disk and no document. Everything it answers is in millimetres, in the file's own axes and at
+// the file's own place: which way is up, and where a part goes, are for whoever asked.
+//
+// **A shape answered here is always a closed solid the kernel took.** What could be put right was (`mend`), and
+// `Model.notes` says each thing that was done and each thing in the file that was ignored. What could not be put right
+// is refused, or, in a file of several parts with others that are good, left out with the first note saying so.
+//
+// The file is not trusted. Numbers that are not finite, indices past the end, a file cut short, an archive that
+// unpacks to more than it should and components that hold themselves all have their sentence, and the limits below
+// bound the time and the memory whatever a file says about itself.
+
+// The most bytes a file may have, and the most that the parts of a 3MF read here may unpack to.
+const MAX_FILE_BYTES: usize = 1073741824
+
+// The most triangles a file may hold, and the most it may place, counting a shape once for each place it stands.
+const MAX_TRIANGLES: usize = 5000000
+const MAX_PLACED_TRIANGLES: usize = 20000000
+
+// The most parts a file may place.
+const MAX_PARTS: usize = 10000
+
+// The farthest a corner may lie from the origin along an axis, in millimetres.
+const MAX_COORDINATE: real = 1.0e9
+
+enum Format
+    Stl
+    Obj
+    ThreeMf
+
+// A closed solid, as triangles over shared corners. Two parts that are copies hold the same `Shape`.
+//
+// `positions` and `triangles` are all there is to keep: `solid_of` makes the same solid from them again.
+struct Shape
+    // Three numbers a corner, in millimetres.
+    positions: Buf[real]
+
+    // Three corners a triangle, counter-clockwise seen from outside.
+    triangles: Buf[u32]
+    bounds: Aabb
+    volume: real
+
+    // How many closed surfaces it is made of: a ball with a hollow in it has two.
+    surfaces: int
+    solid: &Manifold
+
+    vertex_count(&self) -> usize = self.positions.len() / 3
+
+    triangle_count(&self) -> usize = self.triangles.len() / 3
+end Shape
+
+// Where a part stands: its shape scaled along its own axes, then turned, then moved, which is the order the document's
+// own transforms go in. The scale is never negative; a file's mirrored copy has a mirrored shape of its own.
+struct Place derives Eq
+    translation: Vec3
+    rotation: Quaternion[real]
+    scale: Vec3
+
+    apply(self, p: Vec3) -> Vec3 = self.translation + vec3(self.rotation.rotate(p.times(self.scale).array()))
+
+val ORIGIN: Place = Place(Vec3(0.0, 0.0, 0.0), Quaternion(1.0, 0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0))
+
+struct Part
+    // As the file gives it, or empty.
+    name: string
+
+    // Six hexadecimal digits, as a document's `color` is written.
+    color: Option[string]
+    shape: &Shape
+    place: Place
+
+    // Which of the file's own things this belongs to, from 0: parts with one number are one 3MF build item, whose
+    // components they are. An STL's and an OBJ's parts each have their own.
+    item: int
+end Part
+
+struct Model
+    format: Format
+    parts: Buf[Part]
+
+    // What was mended and what was ignored, a sentence each, the most serious first.
+    notes: Buf[string]
+
+    // The box round every part where it stands. A part of 0.05 mm or of 25 m is answered like any other, since only a
+    // person can say that the file was in inches.
+    bounds: Aabb
+
+    // The different shapes among the parts, in the order they are first used.
+    shapes(&self) -> Buf[&Shape]
+        val out: Buf[&Shape] = buf()
+
+        for p in self.parts.view()
+            var known = false
+
+            for s in out.view() do if s === p.shape then known = true
+
+            if !known then out.push(p.shape)
+
+        out
+    end shapes
+end Model
+
+// The parts of a model file, or why it cannot be read. The name's extension says whether it is an STL or an OBJ; a
+// zip is read as 3MF whatever it is called.
+read_model(file: string, bytes: []const u8) -> Result[&Model, string]
+    if bytes.len > MAX_FILE_BYTES then return Err("The file is larger than 1 GB, which is more than Tekton reads")
+    if bytes.len == 0 then return Err("The file is empty")
+
+    if bytes.len >= 4 && bytes[0..<4] == "PK\x03\x04".bytes then return read_three_mf(bytes)
+
+    to_lower(extension(file).unwrap_or("")) match
+        "stl" -> read_stl(bytes)
+        "obj" -> read_obj(bytes)
+        "3mf" -> Err("This is not a 3MF file: a 3MF is a zip archive, and this is not one")
+        _ -> Err("Tekton reads models from .stl, .obj and .3mf files")
+end read_model
+
+// The solid of a shape's positions and triangles, exactly as `read_model` made it, or why there is none.
+solid_of(positions: []const real, triangles: []const u32) -> Result[&Manifold, string]
+    val corners: Buf[u64] = buf()
+
+    corners.reserve(triangles.len)
+
+    for c in triangles do corners.push(u64(c))
+
+    val made = mesh64(3, positions, corners.view()) match
+        Ok(m) -> of_mesh64(m)
+        Err(status) -> Err(status)
+
+    made.map_err(status -> s"The kernel cannot use this shape: ${status.describe()}")
+end solid_of
+
+// The part's own box where it stands.
+private[models] placed_bounds(part: Part) -> Aabb
+    val ps = part.shape.positions.view()
+    var box = Extent()
+
+    if part.place == ORIGIN then return part.shape.bounds
+
+    for i in 0..<ps.len / 3 do box.add(part.place.apply(point(ps, i)))
+
+    box.box()
+end placed_bounds
+
+// The model of some parts, or why there are too many.
+private[models] model_of(format: Format, parts: Buf[Part], notes: Buf[string]) -> Result[&Model, string]
+    var box = Extent()
+    var placed = 0usize
+
+    for p in parts.view() do placed += p.shape.triangle_count()
+
+    if placed > MAX_PLACED_TRIANGLES then
+        return Err(s"The file places ${placed} triangles, counting every copy, and Tekton takes ${MAX_PLACED_TRIANGLES}")
+
+    for p in parts.view()
+        val b = placed_bounds(p)
+
+        box.add(b.min)
+        box.add(b.max)
+
+    Ok(Model(format, parts, notes, box.box()))
+end model_of
+
+// A box grown a point at a time.
+private[models] struct Extent
+    low: Vec3 = Vec3(real.infinity(), real.infinity(), real.infinity())
+    high: Vec3 = Vec3(-real.infinity(), -real.infinity(), -real.infinity())
+
+    add(*self, p: Vec3)
+        self.low = Vec3(self.low.x.min(p.x), self.low.y.min(p.y), self.low.z.min(p.z))
+        self.high = Vec3(self.high.x.max(p.x), self.high.y.max(p.y), self.high.z.max(p.z))
+
+    box(self) -> Aabb = Aabb(self.low, self.high)
+
+    diagonal(self) -> real = if self.high.x < self.low.x then 0.0 else (self.high - self.low).length()
+
+    contains(self, p: Vec3) -> bool =
+        p.x >= self.low.x && p.x <= self.high.x && p.y >= self.low.y && p.y <= self.high.y &&
+        p.z >= self.low.z && p.z <= self.high.z
+end Extent
+
+// The `i`th corner of positions held three numbers each.
+private[models] point(ps: []const real, i: usize) -> Vec3 = Vec3(ps[3 * i], ps[3 * i + 1], ps[3 * i + 2])
+
+// A length or a coordinate as a sentence gives it, to a hundredth of a millimetre, or finer where that would be 0.
+private[models] figure(x: real) -> string
+    val step = if x.abs() >= 0.1 || x.abs() < 1.0e-6 then 100.0 else 1000000.0
+    val r = (x * step).round() / step
+
+    if r == r.trunc() && r.abs() < 1.0e15 then s"${i64(r)}" else s"${r}"
+end figure
+
+// Where in the file's own coordinates something is.
+private[models] near(p: Vec3) -> string = s"near (${figure(p.x)}, ${figure(p.y)}, ${figure(p.z)})"
+
+private[models] counted(n: usize, one: string, many: string) -> string = if n == 1 then s"1 ${one}" else s"${n} ${many}"
+
+// What a coordinate must be to be used, or what is wrong with it.
+private[models] usable(x: real, y: real, z: real) -> Option[string]
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) then return Some("is not a number")
+
+    if x.abs() > MAX_COORDINATE || y.abs() > MAX_COORDINATE || z.abs() > MAX_COORDINATE then
+        return Some("is more than 1000 km from the origin")
+
+    None
+end usable

@@ -1,0 +1,451 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.manifold.{Manifold, Op, batch}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// What closed surfaces mean together.
+//
+// **A surface that faces outwards is solid inside, and one that faces inwards is a hollow.** A place is solid if more
+// surfaces make it so than take it away, which is how a slicer reads the same file. So:
+//
+// - Surfaces apart, or only touching, are all kept as they are.
+// - One that faces inwards inside a solid is its hollow, and a solid inside a hollow stands in it.
+// - An outermost surface that faces inwards encloses nothing the other way round, so it was written inside out: it is
+//   turned, with everything inside it.
+// - A surface that changes nothing, such as a solid inside a solid, is left out.
+// - Solids that pass through each other are joined by the kernel, since their overlap would be counted twice.
+//
+// **A surface that passes through itself is the one thing kept that may be wrong**, and it always has a note. Its
+// volume counts some space twice or as less than nothing, and no rule says what was meant.
+
+// A surface whose volume is no more than this share of its area times its own size has no thickness.
+private const THIN: real = 1.0e-7
+
+// Surfaces that meet no deeper than this share of the part's size only touch.
+private const TOUCHING: real = 1.0e-6
+
+private const MAX_SURFACES: usize = 20000
+
+// The volumes of two solids that are the same but for rounding, as a share.
+private const SAME_VOLUME: real = 1.0e-7
+
+private struct Surfaces
+    // The surface each triangle is of.
+    of_triangle: []u32
+
+    // The triangles of surface `i` are `members[starts[i]..<starts[i + 1]]`, in the file's order.
+    members: []u32
+    starts: []u32
+
+    count(self) -> usize = self.starts.len - 1
+
+    triangles(&self, i: usize) -> []const u32 = self.members[usize(self.starts[i])..<usize(self.starts[i + 1])]
+end Surfaces
+
+private[models] solid_shape(m: &Mending, twin: []const u32) -> Result[&Shape, string]
+    val ps = m.positions.view()
+    val triangles = m.triangles.view()
+    val parts = surfaces_of(twin)?
+    val n = parts.count()
+    val volumes: []real = [0.0; n]
+    val samples: Buf[Vec3] = buf()
+    val out: []bool = [false; n]
+    var all = Extent()
+    var thin = 0usize
+
+    for c in triangles do all.add(point(ps, usize(c)))
+
+    val depth = TOUCHING * all.diagonal()
+
+    for i in 0..<n
+        val (volume, sample, has_thickness) = measured(ps, triangles, parts.triangles(i), depth)
+
+        volumes[i] = volume
+        samples.push(sample)
+
+        if !has_thickness then
+            out[i] = true
+            thin += 1
+
+    if thin == n then return Err("The surface encloses nothing: it has no thickness")
+    if thin > 0 then m.notes.push(s"Left out ${counted(thin, "closed surface", "closed surfaces")} with no thickness")
+
+    val tree: &Boxes = boxes_of(ps, triangles)
+    val found = find_crossings(tree, ps, triangles, parts.of_triangle, depth)
+    val turn: []bool = [false; n]
+
+    if found.unfinished then m.notes.push("The triangles lie across each other too much to check that the surface never passes through itself")
+
+    for i in 0..<n
+        if !out[i] then
+            found.through_itself.get(u32(i)) match
+                Some(p) ->
+                    m.notes.push(s"The surface passes through itself ${near(p)}, so its volume may be wrong there")
+                    break
+                None -> ()
+
+    if n == 1 then
+        if volumes[0] < 0.0 then
+            turn[0] = true
+            m.notes.push("Turned the part the right way out: every triangle faced inwards")
+    else
+        val round: Buf[Buf[u32]] = buf()
+
+        for i in 0..<n
+            val inside: Buf[u32] = buf()
+
+            if !out[i] then
+                for s in surfaces_round(tree, ps, triangles, parts.of_triangle, samples[i]).view()
+                    if usize(s) != i && !out[usize(s)] then inside.push(s)
+
+            round.push(inside)
+
+        one_way_round(round)
+        turn_outermost(m, volumes, round, out, turn)
+
+        val crossing: Buf[u64] = buf()
+
+        for pair in found.pairs.view()
+            if !out[usize(pair >> 32)] && !out[usize(pair & 0xffffffff)] then crossing.push(pair)
+
+        drop_idle(m, volumes, round, out, turn, crossing)
+
+        if crossing.len() > 0 || found.unfinished then
+            overlapped(ps, triangles, parts, volumes, round, out, turn, crossing)? match
+                Some(solid) ->
+                    m.notes.push(s"Joined ${counted(touched(crossing), "piece", "pieces")} that overlapped into one solid")
+                    return shape_from(solid)
+                None -> ()
+
+    val kept: Buf[u32] = buf()
+    var surfaces = 0
+
+    for i in 0..<n do if !out[i] then surfaces += 1
+
+    for t in 0..<triangles.len / 3
+        val s = usize(parts.of_triangle[t])
+
+        if out[s] then continue
+
+        kept.push(triangles[3 * t])
+        kept.push(triangles[3 * t + (if turn[s] then 2 else 1)])
+        kept.push(triangles[3 * t + (if turn[s] then 1 else 2)])
+
+    shape_of(ps, kept.view(), surfaces)
+end solid_shape
+
+// Number the surfaces that are joined edge to edge.
+private surfaces_of(twin: []const u32) -> Result[&Surfaces, string]
+    val count = twin.len / 3
+    val of_triangle: []u32 = [NONE; count]
+    val waiting: Buf[usize] = buf()
+    val sizes: Buf[u32] = buf()
+
+    for start in 0..<count
+        if of_triangle[start] != NONE then continue
+
+        val name = u32(sizes.len())
+        var size = 0u32
+
+        if sizes.len() == MAX_SURFACES then
+            return Err(s"It is made of more than ${MAX_SURFACES} separate surfaces, which is more than Tekton takes in one part")
+
+        of_triangle[start] = name
+        waiting.push(start)
+
+        loop
+            val t = waiting.pop() match
+                Some(t) -> t
+                None -> break
+
+            size += 1
+
+            for h in 3 * t..<3 * t + 3
+                val o = usize(twin[h]) / 3
+
+                if of_triangle[o] == NONE then
+                    of_triangle[o] = name
+                    waiting.push(o)
+
+        sizes.push(size)
+    end for
+
+    val starts: []u32 = [0; sizes.len() + 1]
+
+    for i in 0..<sizes.len() do starts[i + 1] = starts[i] + sizes[i]
+
+    val next: []u32 = [0; sizes.len()]
+    val members: []u32 = [0; count]
+
+    for i in 0..<sizes.len() do next[i] = starts[i]
+
+    for t in 0..<count
+        val s = usize(of_triangle[t])
+
+        members[usize(next[s])] = u32(t)
+        next[s] += 1
+
+    Ok(Surfaces(of_triangle, members, starts))
+end surfaces_of
+
+// A surface's volume, below zero where it faces inwards; a point just inside it; and whether it has any thickness.
+private measured(ps: []const real, triangles: []const u32, members: []const u32, depth: real) -> (real, Vec3, bool)
+    val o = point(ps, usize(triangles[3 * usize(members[0])]))
+    var box = Extent()
+    var sum = 0.0
+    var area = 0.0
+    var largest = -1.0
+    var middle_ = o
+    var normal = Vec3(0.0, 0.0, 0.0)
+
+    for t in members
+        val a = point(ps, usize(triangles[3 * usize(t)]))
+        val b = point(ps, usize(triangles[3 * usize(t) + 1]))
+        val c = point(ps, usize(triangles[3 * usize(t) + 2]))
+        val n = (b - a).cross(c - a)
+        val size = n.length()
+
+        box.add(a)
+        box.add(b)
+        box.add(c)
+        sum += (a - o).dot((b - o).cross(c - o))
+        area += size * 0.5
+
+        if size > largest then
+            largest = size
+            middle_ = (a + b + c) * (1.0 / 3.0)
+            normal = n
+    end for
+
+    val volume = sum / 6.0
+    val inwards = normal.unit() * (if volume > 0.0 then -2.0 * depth else 2.0 * depth)
+
+    (volume, middle_ + inwards, volume.abs() > THIN * area * box.diagonal())
+end measured
+
+// Two surfaces that are each inside the other lie over each other, or cross: the first is then taken as the outer one.
+private one_way_round(round: Buf[Buf[u32]])
+    for i in 0..<round.len()
+        val kept: Buf[u32] = buf()
+
+        for s in round[i].view()
+            var mutual = false
+
+            if usize(s) > i then
+                for o in round[usize(s)].view() do if usize(o) == i then mutual = true
+
+            if !mutual then kept.push(s)
+
+        round[i] = kept
+end one_way_round
+
+// Turn each outermost surface that faces inwards, and what is inside it.
+private turn_outermost(m: &Mending, volumes: []real, round: Buf[Buf[u32]], out: []const bool, turn: []bool)
+    val wrong: []bool = [false; out.len]
+    var outermost = 0usize
+    var turned = 0usize
+
+    for i in 0..<out.len
+        if !out[i] && round[i].is_empty() then
+            outermost += 1
+
+            if volumes[i] < 0.0 then
+                wrong[i] = true
+                turned += 1
+
+    if turned == 0 then return
+
+    for i in 0..<out.len
+        turn[i] = wrong[i]
+
+        for s in round[i].view() do if wrong[usize(s)] then turn[i] = true
+
+        if turn[i] then volumes[i] = -volumes[i]
+
+    m.notes.push(if turned == outermost then "Turned the part the right way out: every triangle faced inwards"
+                 else s"Turned ${counted(turned, "piece", "pieces")} the right way out")
+end turn_outermost
+
+// Leave out the surfaces that change nothing, being solid in what is solid or hollow in what is hollow. One that
+// crosses another is left for the kernel.
+private drop_idle(m: &Mending, volumes: []const real, round: Buf[Buf[u32]], out: []bool, turn: []const bool,
+                  crossing: Buf[u64])
+    val busy: []bool = [false; out.len]
+    var solids = 0usize
+    var hollows = 0usize
+
+    for pair in crossing.view()
+        busy[usize(pair >> 32)] = true
+        busy[usize(pair & 0xffffffff)] = true
+
+    for i in 0..<out.len
+        if out[i] || busy[i] then continue
+
+        var depth = 0
+
+        for s in round[i].view() do depth += if volumes[usize(s)] > 0.0 then 1 else -1
+
+        val inside = depth + (if volumes[i] > 0.0 then 1 else -1)
+
+        if (depth > 0) == (inside > 0) then
+            out[i] = true
+
+            if volumes[i] > 0.0 then solids += 1 else hollows += 1
+
+    if solids > 0 then
+        m.notes.push(s"Left out ${counted(solids, "closed surface", "closed surfaces")} inside a solid piece and facing outwards, which adds nothing; if a hollow was meant, it was written facing the wrong way")
+
+    if hollows > 0 then m.notes.push(s"Left out ${counted(hollows, "hollow", "hollows")} where nothing was solid")
+end drop_idle
+
+private touched(pairs: Buf[u64]) -> usize
+    var seen: Map[u64, bool] = map()
+
+    for p in pairs.view()
+        seen.put(p >> 32, true)
+        seen.put(p & 0xffffffff, true)
+
+    seen.len()
+end touched
+
+// The solid of surfaces some of which cross, or `None` where they turn out only to touch.
+//
+// Each hollow is cut from the smallest solid round it, or from one it crosses, and then the solids are joined.
+private overlapped(ps: []const real, triangles: []const u32, parts: &Surfaces, volumes: []const real,
+                   round: Buf[Buf[u32]], out: []const bool, turn: []const bool,
+                   crossing: Buf[u64]) -> Result[Option[&Manifold], string]
+    val hollows: Buf[Buf[&Manifold]] = buf()
+    val name: []u32 = [NONE; ps.len / 3]
+    var expected = 0.0
+
+    for i in 0..<out.len do hollows.push(buf())
+
+    for i in 0..<out.len
+        if out[i] then continue
+
+        expected += volumes[i]
+
+        if volumes[i] > 0.0 then continue
+
+        var owner: Option[usize] = None
+
+        for s in round[i].view()
+            val o = usize(s)
+
+            if volumes[o] > 0.0 && (owner.is_none() || volumes[o] < volumes[owner.unwrap()]) then owner = Some(o)
+
+        if owner.is_none() then
+            for pair in crossing.view()
+                val a = usize(pair >> 32)
+                val b = usize(pair & 0xffffffff)
+                val o = if a == i then b else a
+
+                if (a == i || b == i) && volumes[o] > 0.0 then owner = Some(o)
+
+        owner match
+            Some(o) -> hollows[o].push(one_surface(ps, triangles, parts.triangles(i), !turn[i], name)?)
+            None -> ()
+    end for
+
+    val solids: Buf[&Manifold] = buf()
+
+    for i in 0..<out.len
+        if out[i] || volumes[i] < 0.0 then continue
+
+        val whole = one_surface(ps, triangles, parts.triangles(i), turn[i], name)?
+
+        solids.push(if hollows[i].is_empty() then whole else whole.difference(batch(hollows[i].view(), Op.Add)))
+
+    val all = batch(solids.view(), Op.Add)
+
+    if (all.volume() - expected).abs() <= SAME_VOLUME * expected.abs() then return Ok(None)
+
+    Ok(Some(all))
+end overlapped
+
+// One surface as a solid of its own, turned over or not. `name` is all `NONE`, and is left so.
+private one_surface(ps: []const real, triangles: []const u32, members: []const u32, turned: bool,
+                    name: []u32) -> Result[&Manifold, string]
+    val positions: Buf[real] = buf()
+    val corners: Buf[u32] = buf()
+
+    for t in members
+        for k in (if turned then [0usize, 2, 1] else [0usize, 1, 2])
+            corners.push(renamed(ps, usize(triangles[3 * usize(t) + k]), positions, name))
+
+    for t in members
+        for k in 0..<3 do name[usize(triangles[3 * usize(t) + k])] = NONE
+
+    solid_of(positions.view(), corners.view())
+end one_surface
+
+private[models] renamed(ps: []const real, c: usize, positions: Buf[real], name: []u32) -> u32
+    if name[c] == NONE then
+        name[c] = u32(positions.len() / 3)
+        positions.extend(ps[3 * c..<3 * c + 3])
+
+    name[c]
+end renamed
+
+// A shape of some closed surfaces, with only the corners they use.
+private shape_of(ps: []const real, triangles: []const u32, surfaces: int) -> Result[&Shape, string]
+    val name: []u32 = [NONE; ps.len / 3]
+    val positions: Buf[real] = buf()
+    val corners: Buf[u32] = buf()
+    var box = Extent()
+
+    // The corners keep their order, so a mesh that needed nothing done has the numbers its file gave it.
+    for c in triangles do name[usize(c)] = 0
+
+    for i in 0..<name.len
+        if name[i] == 0 then
+            name[i] = u32(positions.len() / 3)
+            positions.extend(ps[3 * i..<3 * i + 3])
+
+    corners.reserve(triangles.len)
+
+    for c in triangles do corners.push(name[usize(c)])
+
+    for i in 0..<positions.len() / 3 do box.add(point(positions.view(), i))
+
+    val volume = signed_volume(positions.view(), corners.view())
+
+    if volume <= 0.0 then return Err("The surface encloses nothing: its hollows take away as much as its solids hold")
+
+    val solid = solid_of(positions.view(), corners.view())?
+
+    // The kernel folds away what is thinner than its rounding, and nothing more.
+    if solid.is_empty() || (solid.volume() - volume).abs() > 1.0e-4 * volume.abs() then
+        return Err("The kernel makes a different solid of this surface, so it was not used")
+
+    Ok(Shape(positions, corners, box.box(), volume, surfaces, solid))
+end shape_of
+
+// The shape of a solid the kernel made.
+private shape_from(solid: &Manifold) -> Result[&Shape, string]
+    val mesh = solid.to_mesh64()
+    val ps = mesh.vert_properties()
+    val wide = mesh.num_prop()
+    val name: Buf[u32] = buf()
+    val positions: Buf[real] = buf()
+    val corners: Buf[u32] = buf()
+
+    for i in 0..<mesh.num_vert()
+        name.push(u32(i))
+        positions.extend(ps.view()[wide * i..<wide * i + 3])
+
+    val from = mesh.merge_from_vert()
+    val to = mesh.merge_to_vert()
+
+    for i in 0..<from.len() do name[usize(from[i])] = u32(to[i])
+
+    for c in mesh.tri_verts().view() do corners.push(name[usize(c)])
+
+    val twin = pair_edges(gather_edges(corners.view(), positions.len() / 3), corners.view(), positions.view()) match
+        Ok(t) -> t
+        Err(p) -> return Err(s"Its pieces overlap in a way that cannot be joined ${near(p)}")
+
+    shape_of(positions.view(), corners.view(), int(surfaces_of(twin)?.count()))
+end shape_from

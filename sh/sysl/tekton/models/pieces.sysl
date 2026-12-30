@@ -1,0 +1,56 @@
+module sh.sysl.tekton.models
+
+import sysl.buf.{Buf, buf}
+
+// The model of a file whose pieces have no places: each piece that closes is a part.
+//
+// **Pieces that do not close alone are tried together**, because some programs write one solid as several pieces, a
+// piece for each face or each material. If they close together they are one part. If not, they are left out where
+// other pieces are good, with a note that comes first, and the file is refused where none is.
+//
+// `short` is whether the file held less than it said it would, which is then likely to be why a surface is open.
+private[models] model_of_pieces(format: Format, pieces: []const &Piece, notes: Buf[string],
+                                short: bool) -> Result[&Model, string]
+    val parts: Buf[Part] = buf()
+    val open: Buf[&Piece] = buf()
+    val said: Buf[string] = buf()
+    var why = ""
+
+    if pieces.len > MAX_PARTS then return Err(s"The file holds more than ${MAX_PARTS} parts, which is the most Tekton reads")
+
+    for piece in pieces
+        mend(piece) match
+            Ok((shape, mended)) ->
+                for note in mended.view() do said.push(if pieces.len == 1 then note else about(piece.name, note))
+
+                parts.push(Part(piece.name, None, shape, ORIGIN, int(parts.len())))
+            Err(e) ->
+                if open.is_empty() then why = e
+
+                open.push(piece)
+
+    if open.len() > 1 then
+        mend(joined(open.view(), "")) match
+            Ok((shape, mended)) ->
+                said.push(s"${open.len()} pieces of the file only close together, so they were read as one part")
+                said.extend(mended.view())
+                parts.push(Part("", None, shape, ORIGIN, int(parts.len())))
+                open.clear()
+            Err(e) -> if parts.is_empty() then why = e
+
+    if parts.is_empty() then
+        return Err(if short then s"The file was probably cut short, since it holds less than it says or has no end. ${why}" else why)
+
+    val all: Buf[string] = buf()
+
+    if open.len() > 0 then
+        all.push(s"LEFT OUT ${counted(open.len(), "part", "parts")} of the file. ${about(open[0].name, why)}")
+
+    all.extend(notes.view())
+    all.extend(said.view())
+    model_of(format, parts, all)
+end model_of_pieces
+
+// A sentence about one part of several.
+private[models] about(name: string, sentence: string) -> string =
+    if name.is_empty() then s"A part with no name: ${sentence}" else s"${quoted(name.bytes)}: ${sentence}"

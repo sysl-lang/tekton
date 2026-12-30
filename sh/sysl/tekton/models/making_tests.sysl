@@ -1,0 +1,217 @@
+module sh.sysl.tekton.models
+@tests
+
+import sh.sysl.manifold.{Manifold, sphere}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sh.sysl.zip.writer
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{push_u16_le, push_u32_le}
+import sysl.text.{StrBuilder, str_builder}
+
+// The small files the tests of this module read, and what they ask of what comes back.
+
+// A box as eight shared corners and twelve triangles that face outwards.
+private[models] box_piece(low: Vec3, high: Vec3) -> &Piece
+    val positions: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+
+    for z in [low.z, high.z]
+        for y in [low.y, high.y]
+            for x in [low.x, high.x] do positions.extend([x, y, z])
+
+    triangles.extend([0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5])
+    Piece("", positions, triangles)
+end box_piece
+
+private[models] box_at(x: real, y: real, z: real, size: real) -> &Piece =
+    box_piece(Vec3(x, y, z), Vec3(x + size, y + size, z + size))
+
+private[models] piece_of_solid(solid: &Manifold) -> &Piece
+    val mesh = solid.to_mesh64()
+    val triangles: Buf[u32] = buf()
+
+    for c in mesh.tri_verts().view() do triangles.push(u32(c))
+
+    Piece("", mesh.vert_properties(), triangles)
+end piece_of_solid
+
+private[models] ball(radius: real, segments: int) -> &Piece = piece_of_solid(sphere(radius, segments))
+
+// Every triangle turned over.
+private[models] inside_out(p: &Piece) -> &Piece
+    val triangles: Buf[u32] = buf()
+
+    for t in 0..<p.triangle_count() do triangles.extend([p.triangles[3 * t], p.triangles[3 * t + 2], p.triangles[3 * t + 1]])
+
+    Piece(p.name, p.positions, triangles)
+end inside_out
+
+// Without some triangles.
+private[models] less(p: &Piece, gone: []const usize) -> &Piece
+    val triangles: Buf[u32] = buf()
+
+    for t in 0..<p.triangle_count()
+        var kept = true
+
+        for g in gone do if g == t then kept = false
+
+        if kept then triangles.extend(p.triangles.view()[3 * t..<3 * t + 3])
+
+    Piece(p.name, p.positions, triangles)
+end less
+
+// One after another in one piece, no corner shared between them.
+private[models] both(a: &Piece, b: &Piece) -> &Piece
+    val positions = a.positions.copy()
+    val triangles = a.triangles.copy()
+    val from = u32(a.positions.len() / 3)
+
+    positions.extend(b.positions.view())
+
+    for c in b.triangles.view() do triangles.push(from + c)
+
+    Piece(a.name, positions, triangles)
+end both
+
+private[models] stl_with_header(p: &Piece, header: string, count: u32) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(header.bytes)
+
+    while out.len() < 80 do out.push(0)
+
+    push_u32_le(out, count)
+
+    for t in 0..<p.triangle_count()
+        for _ in 0..<3 do push_u32_le(out, 0x7fc00000)
+
+        for k in 0..<3
+            val v = point(p.positions.view(), usize(p.triangles[3 * t + k]))
+
+            push_u32_le(out, f32(v.x).bits())
+            push_u32_le(out, f32(v.y).bits())
+            push_u32_le(out, f32(v.z).bits())
+
+        push_u16_le(out, 0)
+
+    out
+end stl_with_header
+
+// A binary STL, its normals not numbers, as some programs write them.
+private[models] stl(p: &Piece) -> Buf[u8] = stl_with_header(p, "", u32(p.triangle_count()))
+
+private[models] text_stl(p: &Piece, name: string, line_end: string = "\n") -> string
+    val b: &StrBuilder = str_builder()
+
+    b.push(s"solid ${name}${line_end}")
+
+    for t in 0..<p.triangle_count()
+        b.push(s"  facet normal 0 0 0${line_end}    outer loop${line_end}")
+
+        for k in 0..<3
+            val v = point(p.positions.view(), usize(p.triangles[3 * t + k]))
+
+            b.push(s"      vertex ${v.x} ${v.y} ${v.z}${line_end}")
+
+        b.push(s"    endloop${line_end}  endfacet${line_end}")
+
+    b.push(s"endsolid ${name}${line_end}")
+    b.finish()
+end text_stl
+
+private[models] obj(p: &Piece) -> string
+    val b: &StrBuilder = str_builder()
+
+    for i in 0..<p.positions.len() / 3
+        val v = point(p.positions.view(), i)
+
+        b.push(s"v ${v.x} ${v.y} ${v.z}\n")
+
+    for t in 0..<p.triangle_count()
+        b.push(s"f ${p.triangles[3 * t] + 1} ${p.triangles[3 * t + 1] + 1} ${p.triangles[3 * t + 2] + 1}\n")
+
+    b.finish()
+end obj
+
+// The `<mesh>` of a 3MF object.
+private[models] mesh_xml(p: &Piece) -> string
+    val b: &StrBuilder = str_builder()
+
+    b.push("<mesh><vertices>")
+
+    for i in 0..<p.positions.len() / 3
+        val v = point(p.positions.view(), i)
+
+        b.push(s"<vertex x=\"${v.x}\" y=\"${v.y}\" z=\"${v.z}\"/>")
+
+    b.push("</vertices><triangles>")
+
+    for t in 0..<p.triangle_count()
+        b.push(s"<triangle v1=\"${p.triangles[3 * t]}\" v2=\"${p.triangles[3 * t + 1]}\" v3=\"${p.triangles[3 * t + 2]}\"/>")
+
+    b.push("</triangles></mesh>")
+    b.finish()
+end mesh_xml
+
+// A model file: what is in `<resources>` and what is in `<build>`.
+private[models] model_xml(resources: string, build: string, more: string = "unit=\"millimeter\"") -> string =
+    s"<?xml version=\"1.0\" encoding=\"UTF-8\"?><model ${more} xmlns=\"${CORE}\" xmlns:m=\"${MATERIAL}\" xmlns:p=\"${PRODUCTION}\"><resources>${resources}</resources><build>${build}</build></model>"
+
+private[models] zipped(entries: []const (string, string)) -> Buf[u8]
+    var w = writer()
+
+    for (name, text) in entries do w.add(name, text.bytes).unwrap()
+
+    w.finish()
+end zipped
+
+private[models] three_mf(xml: string) -> Buf[u8] = zipped([("3D/3dmodel.model", xml)])
+
+private[models] close_to(a: real, b: real, share: real = 1.0e-6) -> bool = (a - b).abs() <= share * b.abs().max(1.0)
+
+private[models] same_box(a: Aabb, b: Aabb) -> bool =
+    (a.min - b.min).length() < 1.0e-4 && (a.max - b.max).length() < 1.0e-4
+
+private[models] box_of(p: &Piece) -> Aabb
+    var e = Extent()
+
+    for i in 0..<p.positions.len() / 3 do e.add(point(p.positions.view(), i))
+
+    e.box()
+end box_of
+
+private[models] read(file: string, bytes: Buf[u8]) -> &Model = read_model(file, bytes.view()).unwrap()
+
+private[models] refusal(file: string, bytes: Buf[u8]) -> string
+    read_model(file, bytes.view()) match
+        Ok(m) -> panic(s"read as ${m.parts.len()} parts, with notes ${m.notes}")
+        Err(why) -> why
+
+private[models] bytes_of(text: string) -> Buf[u8]
+    val out: Buf[u8] = buf()
+
+    out.extend(text.bytes)
+    out
+end bytes_of
+
+// The one shape a piece mends to, and what was said of it.
+private[models] mended(p: &Piece) -> (&Shape, Buf[string]) = mend(p).unwrap()
+
+private[models] unmendable(p: &Piece) -> string
+    mend(p) match
+        Ok((shape, _)) -> panic(s"mended to a volume of ${shape.volume}")
+        Err(why) -> why
+
+private[models] says(notes: Buf[string], what: string) -> bool
+    for n in notes.view() do if n.contains(what) then return true
+
+    false
+end says
+
+// Every edge of a shape has two triangles running opposite ways, or an even number that pair.
+private[models] assert_closed(s: &Shape)
+    val edges = gather_edges(s.triangles.view(), s.vertex_count())
+
+    assert(pair_edges(edges, s.triangles.view(), s.positions.view()).is_ok(), "the shape is not closed")
+    assert(solid_of(s.positions.view(), s.triangles.view()).unwrap().volume() > 0.0, "the shape has no volume")
+end assert_closed

@@ -1,0 +1,479 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.xml.Attr
+import sh.sysl.zip.open
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{split, to_lower}
+
+// 3MF: a zip of XML, with objects that are meshes or are made of other objects, and a list of what is placed where.
+//
+// **Each mesh a build item reaches is a part of its own**, with the item's number, so that an object made of
+// components keeps them apart with their own names and colours. Copies of one object hold one `Shape`; an object
+// placed by a map that mirrors or slants, which a `Place` cannot hold, gets a shape with the map worked into it.
+//
+// Objects that are not models (supports, surfaces) are left out, and so are the volumes PrusaSlicer adds to a mesh
+// that are not part of it (modifiers, and supports it is told to add or leave off).
+
+private struct Component
+    path_: string
+    object: string
+    map_: Affine
+
+private struct Object
+    name: string
+    kind: string
+    color: Option[string]
+
+    // The mesh, in millimetres, or `None` for an object made of components.
+    piece: Option[&Piece]
+    components: Buf[Component]
+
+    // The mesh mended, once it has been asked for.
+    mended: Option[Result[&Shape, string]]
+end Object
+
+private struct Loaded
+    objects: Map[string, &Object]
+
+    // The objects in the file's order.
+    order: Buf[string]
+    items: Buf[Component]
+
+private struct Leaf
+    object: &Object
+    name: string
+    color: Option[string]
+    map_: Affine
+    item: int
+
+private struct Collector
+    package_: &Package
+    files: Map[string, &Loaded]
+    notes: Buf[string]
+    leaves: Buf[Leaf]
+    left_out: usize
+
+    // The triangles read and the objects visited, over every file.
+    triangles: usize
+    visits: usize
+    textures: bool
+    extras: bool
+end Collector
+
+private const MAX_NESTING: int = 32
+private const MAX_VISITS: usize = 100000
+
+private[models] read_three_mf(bytes: []const u8) -> Result[&Model, string]
+    val archive = open(bytes).map_err(why -> damaged(why))?
+    val c: &Collector = Collector(Package(archive, 0), map(), buf(), buf(), 0, 0, 0, false, false)
+    val start = plain_path(start_part(c.package_)?)
+    val root = load(c, start)?
+    var items = root.items
+
+    if items.is_empty() then
+        items = unplaced(root, start)
+
+        if items.is_empty() then return Err("The file holds no objects")
+
+        c.notes.push("The file places nothing on the plate, so its objects stand where they were drawn")
+
+    leave_out_extras(c, root)?
+
+    for i in 0..<items.len() do collect(c, items[i], UNMOVED, "", None, int(i), 0)?
+
+    if c.leaves.is_empty() then return Err("The file places no solid objects, only supports, surfaces or nothing at all")
+    if c.left_out > 0 then c.notes.push(s"Left out ${counted(c.left_out, "object that is a support or a surface", "objects that are supports or surfaces")}")
+    if c.textures then c.notes.push("Colours that change over a part, and textures, were ignored")
+    if c.extras then c.notes.push("Lattices, slices and other additions to the mesh were ignored")
+
+    placed_model(c)
+end read_three_mf
+
+// The parts of everything the build reaches.
+private placed_model(c: &Collector) -> Result[&Model, string]
+    val parts: Buf[Part] = buf()
+    val bad: Buf[string] = buf()
+    val said: Buf[string] = buf()
+    var worked = 0usize
+
+    for leaf in c.leaves.view()
+        val place = leaf.map_.place()
+        val made = if place.is_some() then mended_once(leaf, said, c.leaves.len() > 1)
+                   else mapped(leaf, said, c.leaves.len() > 1)
+
+        if place.is_none() then worked += leaf.object.piece.map(p -> p.triangle_count()).unwrap_or(0)
+
+        if worked > MAX_PLACED_TRIANGLES then return Err("The file has too many mirrored or slanted copies to read")
+
+        made match
+            Ok(shape) -> parts.push(Part(leaf.name, leaf.color, shape, place.unwrap_or(ORIGIN), leaf.item))
+            Err(why) -> bad.push(if c.leaves.len() == 1 then why else about(leaf.name, why))
+
+    if parts.is_empty() then return Err(bad[0])
+
+    val all: Buf[string] = buf()
+
+    if bad.len() > 0 then
+        all.push(s"LEFT OUT ${counted(bad.len(), "part", "parts")} of the file. ${bad[0]}")
+
+    all.extend(c.notes.view())
+    all.extend(said.view())
+    model_of(Format.ThreeMf, parts, all)
+end placed_model
+
+private mended_once(leaf: Leaf, said: Buf[string], several: bool) -> Result[&Shape, string]
+    leaf.object.mended match
+        Some(known) -> return known
+        None -> ()
+
+    val made = noted(leaf, mend(leaf.object.piece.unwrap()), said, several)
+
+    leaf.object.mended = Some(made)
+    made
+end mended_once
+
+// The leaf's mesh with its map worked into the corners. One that mirrors turns every triangle over, to face outwards
+// again.
+private mapped(leaf: Leaf, said: Buf[string], several: bool) -> Result[&Shape, string]
+    val piece = leaf.object.piece.unwrap()
+    val positions: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+    val mirrors = leaf.map_.determinant() < 0.0
+
+    if leaf.map_.determinant() == 0.0 then return Err("The file places it squashed flat")
+
+    for i in 0..<piece.positions.len() / 3
+        val p = leaf.map_.apply(point(piece.positions.view(), i))
+
+        usable(p.x, p.y, p.z) match
+            Some(why) -> return Err(s"A corner, where the file places it, ${why}")
+            None -> ()
+
+        positions.extend([p.x, p.y, p.z])
+
+    for t in 0..<piece.triangle_count()
+        triangles.push(piece.triangles[3 * t])
+        triangles.push(piece.triangles[3 * t + (if mirrors then 2 else 1)])
+        triangles.push(piece.triangles[3 * t + (if mirrors then 1 else 2)])
+
+    noted(leaf, mend(Piece(piece.name, positions, triangles)), said, several)
+end mapped
+
+private noted(leaf: Leaf, made: Result[(&Shape, Buf[string]), string], said: Buf[string],
+              several: bool) -> Result[&Shape, string]
+    val (shape, notes) = made?
+
+    for note in notes.view() do said.push(if several then about(leaf.name, note) else note)
+
+    Ok(shape)
+end noted
+
+private plain_path(name: string) -> string = to_lower(if name.starts_with("/") then name[1..<name.len] else name)
+
+// Every model object that no other is made of, where it was drawn.
+private unplaced(root: &Loaded, path_: string) -> Buf[Component]
+    var used: Map[string, bool] = map()
+    val out: Buf[Component] = buf()
+
+    for id in root.order.view()
+        for part in root.objects.get(id).unwrap().components.view() do used.put(part.object, true)
+
+    for id in root.order.view()
+        if !used.has(id) then out.push(Component(path_, id, UNMOVED))
+
+    out
+end unplaced
+
+// Add the meshes an object comes to, wherever it is reached from. `depth` is how many objects this one is inside, and
+// one inside itself is refused when it has gone too deep to be meant.
+private collect(c: &Collector, at: Component, outer: Affine, name: string, color: Option[string], item: int,
+                depth: int) -> Result[unit, string]
+    c.visits += 1
+
+    if depth > MAX_NESTING then return Err("The file's objects are made of each other in a circle, or nested too deeply")
+    if c.visits > MAX_VISITS then return Err(s"The file places more than ${MAX_VISITS} objects, which is more than Tekton reads")
+
+    val o = load(c, at.path_)?.objects.get(at.object) match
+        Some(o) -> o
+        None -> return Err(s"The file places an object ${quoted(at.object.bytes)} that it does not hold")
+
+    if o.kind != "model" then
+        c.left_out += 1
+        return Ok(())
+
+    val map_ = outer.after(at.map_)
+    val called = if o.name.is_empty() then name else o.name
+    val painted = if o.color.is_some() then o.color else color
+
+    if o.piece.is_some() then
+        if c.leaves.len() == MAX_PARTS then return Err(s"The file places more than ${MAX_PARTS} parts, which is the most Tekton reads")
+
+        c.leaves.push(Leaf(o, called, painted, map_, item))
+
+    for part in o.components.view() do collect(c, part, map_, called, painted, item, depth + 1)?
+
+    Ok(())
+end collect
+
+// -- One model file -------------------------------------------------------------------------------------------------
+
+private unit_of(name: string) -> Option[real] = name match
+    "micron" -> Some(0.001)
+    "millimeter" -> Some(1.0)
+    "centimeter" -> Some(10.0)
+    "inch" -> Some(25.4)
+    "foot" -> Some(304.8)
+    "meter" -> Some(1000.0)
+    _ -> None
+
+// What an extension a file says it needs is, where Tekton cannot do without it.
+private check_needs(attrs: Buf[Attr], declared: Map[string, string]) -> Result[unit, string]
+    for prefix in split(value(attrs, "requiredextensions").unwrap_or(""), " ")
+        if prefix.is_empty() then continue
+
+        val space = declared.get(prefix).unwrap_or(prefix)
+
+        if space != CORE && space != MATERIAL && space != PRODUCTION then
+            return Err(s"The file needs a part of 3MF that Tekton does not read (${prefix})")
+
+    Ok(())
+end check_needs
+
+// Read a model file of the package, once.
+private load(c: &Collector, path_: string) -> Result[&Loaded, string]
+    c.files.get(path_) match
+        Some(known) -> return Ok(known)
+        None -> ()
+
+    val text = c.package_.text(path_)? match
+        Some(t) -> t
+        None -> return Err(s"The 3MF has no model in it: ${quoted(path_.bytes)} is missing")
+
+    val out: &Loaded = Loaded(map(), buf(), buf())
+    var r = elements(text)
+    var unit = 1.0
+    var colors: Map[string, Buf[string]] = map()
+    var group: Buf[string] = buf()
+    var object: Option[&Object] = None
+    var seen_model = false
+
+    c.files.put(path_, out)
+
+    loop
+        r.next()? match
+            Open("model", _, attrs) ->
+                seen_model = true
+                check_needs(attrs, r.declared())?
+
+                val said = value(attrs, "unit").unwrap_or("millimeter")
+
+                unit = unit_of(said) match
+                    Some(u) -> u
+                    None -> return Err(s"The file's unit is ${quoted(said.bytes)}, which is not one 3MF has")
+            Open("basematerials", _, attrs) | Open("colorgroup", _, attrs) ->
+                group = buf()
+                colors.put(value(attrs, "id").unwrap_or(""), group)
+            Open("base", _, attrs) -> group.push(value(attrs, "displaycolor").unwrap_or(""))
+            Open("color", _, attrs) -> group.push(value(attrs, "color").unwrap_or(""))
+            Open("texture2dgroup", _, _) | Open("compositematerials", _, _) | Open("multiproperties", _, _) -> c.textures = true
+            Open("beamlattice", _, _) | Open("slicestack", _, _) | Open("displacementmesh", _, _) -> c.extras = true
+            Open("booleans", _, _) -> return Err("The file cuts objects out of each other, a part of 3MF that Tekton does not read")
+            Open("object", _, attrs) ->
+                val id = value(attrs, "id").unwrap_or("")
+                val o: &Object = Object(value(attrs, "name").unwrap_or(""), value(attrs, "type").unwrap_or("model"),
+                                        color_of(colors, value(attrs, "pid"), value(attrs, "pindex")), None, buf(), None)
+
+                if out.objects.has(id) then return Err(s"The file has two objects numbered ${quoted(id.bytes)}")
+
+                out.objects.put(id, o)
+                out.order.push(id)
+                object = Some(o)
+            Open("mesh", _, _) ->
+                object match
+                    Some(o) -> read_mesh(c, &r, o, unit, colors)?
+                    None -> return Err("The file has a mesh that is not in an object")
+            Open("component", _, attrs) ->
+                object match
+                    Some(o) -> o.components.push(placed(attrs, path_, unit)?)
+                    None -> return Err("The file has a component that is not in an object")
+            Open("item", _, attrs) -> out.items.push(placed(attrs, path_, unit)?)
+            Shut("object") -> object = None
+            Finished -> break
+            _ -> ()
+    end loop
+
+    if !seen_model then return Err("The 3MF's model file does not hold a model")
+
+    Ok(out)
+end load
+
+private placed(attrs: Buf[Attr], path_: string, unit: real) -> Result[Component, string]
+    val where_ = value_in(attrs, PRODUCTION, "path").map(p -> plain_path(p)).unwrap_or(path_)
+    val object = value(attrs, "objectid").unwrap_or("")
+
+    value(attrs, "transform") match
+        None -> Ok(Component(where_, object, UNMOVED))
+        Some(text) -> affine_of(text, unit) match
+            Some(m) -> Ok(Component(where_, object, m))
+            None -> Err(s"The place of object ${quoted(object.bytes)} is not twelve usable numbers")
+end placed
+
+// The colour of an object as a document writes one, without how clear it is.
+private color_of(colors: Map[string, Buf[string]], group: Option[string], index: Option[string]) -> Option[string]
+    val list = colors.get(group?)?
+    val text = list.get(index_of(index.unwrap_or("0"))?)?.trim()
+
+    if (text.len != 7 && text.len != 9) || text.bytes[0] != u8('#') then return None
+
+    for b in text.bytes[1..]
+        if !((b >= u8('0') && b <= u8('9')) || (b >= u8('a') && b <= u8('f')) || (b >= u8('A') && b <= u8('F'))) then return None
+
+    Some(to_lower(text[1..<7]))
+end color_of
+
+// The corners and triangles after `<mesh>`, up to its end.
+private read_mesh(c: &Collector, r: *Elements, o: &Object, unit: real, colors: Map[string, Buf[string]]) -> Result[unit, string]
+    val positions: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+
+    // The colour every triangle so far has given, and whether they have all given the same.
+    var group: Option[string] = None
+    var index: Option[string] = None
+    var alike = true
+
+    loop
+        r.next()? match
+            Open("vertex", _, attrs) ->
+                val x = value(attrs, "x").and_then(t -> number_of(t))
+                val y = value(attrs, "y").and_then(t -> number_of(t))
+                val z = value(attrs, "z").and_then(t -> number_of(t))
+
+                if x.is_none() || y.is_none() || z.is_none() then
+                    return Err(s"Corner ${positions.len() / 3} of an object does not have three numbers")
+
+                val p = Vec3(x.unwrap(), y.unwrap(), z.unwrap()) * unit
+
+                usable(p.x, p.y, p.z) match
+                    Some(why) -> return Err(s"Corner ${positions.len() / 3} of an object ${why}")
+                    None -> ()
+
+                positions.extend([p.x, p.y, p.z])
+            Open("triangle", _, attrs) ->
+                c.triangles += 1
+
+                if c.triangles > MAX_TRIANGLES then return Err(past_limit())
+
+                for name in ["v1", "v2", "v3"]
+                    val v = value(attrs, name).and_then(t -> index_of(t)) match
+                        Some(v) -> v
+                        None -> return Err(s"Triangle ${triangles.len() / 3 + 1} of an object does not name three corners")
+
+                    if v >= positions.len() / 3 then
+                        return Err(s"Triangle ${triangles.len() / 3 + 1} of an object names corner ${v}, and the object has ${positions.len() / 3}")
+
+                    triangles.push(u32(v))
+
+                val pid = value(attrs, "pid")
+                val p1 = value(attrs, "p1")
+
+                if value(attrs, "p2").unwrap_or(p1.unwrap_or("")) != p1.unwrap_or("") then alike = false
+
+                if triangles.len() == 3 then
+                    group = pid
+                    index = p1
+                elif pid != group || p1 != index then
+                    alike = false
+            Open("beamlattice", _, _) | Open("displacementmesh", _, _) -> c.extras = true
+            Shut("mesh") -> break
+            Finished -> break
+            _ -> ()
+    end loop
+
+    if !alike then
+        c.textures = true
+    elif group.is_some() then
+        o.color = color_of(colors, group, index)
+
+    o.piece = Some(Piece(o.name, positions, triangles))
+    Ok(())
+end read_mesh
+
+// -- What a slicer adds ---------------------------------------------------------------------------------------------
+
+private struct Stretch
+    first: usize
+    last: usize
+    extra: bool
+
+// Take out of the root file's meshes the triangles that PrusaSlicer's own list says are not the part: modifiers,
+// volumes to be cut away, and places to support or not. A file from anything else has no such list.
+private leave_out_extras(c: &Collector, root: &Loaded) -> Result[unit, string]
+    val text = c.package_.text("Metadata/Slic3r_PE_model.config")? match
+        Some(t) -> t
+        None -> return Ok(())
+
+    var r = elements(text)
+    var id = ""
+    var stretches: Buf[Stretch] = buf()
+    var dropped = 0usize
+
+    loop
+        r.next()? match
+            Open("object", _, attrs) ->
+                id = value(attrs, "id").unwrap_or("")
+                stretches = buf()
+            Open("volume", _, attrs) ->
+                val first = value(attrs, "firstid").and_then(t -> index_of(t))
+                val last = value(attrs, "lastid").and_then(t -> index_of(t))
+
+                stretches.push(Stretch(first.unwrap_or(1), last.unwrap_or(0), false))
+            Open("metadata", _, attrs) ->
+                val key = value(attrs, "key").unwrap_or("")
+                val said = value(attrs, "value").unwrap_or("")
+
+                if stretches.len() > 0 && value(attrs, "type").unwrap_or("") == "volume" then
+                    if (key == "volume_type" && said != "ModelPart") || (key == "modifier" && said == "1") then
+                        val s = stretches[stretches.len() - 1]
+
+                        stretches[stretches.len() - 1] = Stretch(s.first, s.last, true)
+            Shut("object") ->
+                root.objects.get(id) match
+                    Some(o) -> dropped += without(o, stretches)
+                    None -> ()
+            Finished -> break
+            _ -> ()
+    end loop
+
+    if dropped > 0 then
+        c.notes.push(s"Left out ${counted(dropped, "volume", "volumes")} the slicer uses to change or support the part, which ${if dropped == 1 then "is" else "are"} not the part itself")
+
+    Ok(())
+end leave_out_extras
+
+private without(o: &Object, stretches: Buf[Stretch]) -> usize
+    val piece = o.piece match
+        Some(p) -> p
+        None -> return 0
+
+    val count = piece.triangle_count()
+    val gone: []bool = [false; count]
+    var dropped = 0usize
+
+    for s in stretches.view()
+        if s.extra && s.first <= s.last && s.last < count then
+            dropped += 1
+
+            for t in s.first..s.last do gone[t] = true
+
+    if dropped == 0 then return 0
+
+    val kept: Buf[u32] = buf()
+
+    for t in 0..<count
+        if !gone[t] then kept.extend(piece.triangles.view()[3 * t..<3 * t + 3])
+
+    o.piece = Some(Piece(piece.name, piece.positions, kept))
+    dropped
+end without

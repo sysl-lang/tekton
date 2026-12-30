@@ -1,0 +1,216 @@
+module sh.sysl.tekton.models
+
+import sh.sysl.tekton.space.{Vec3, vec3}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.xml.{Attr, Event, Reader, XmlError, reader}
+import sh.sysl.zip.{Archive, Entry, ZipError}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{eq_fold, from_utf8, real_prefix}
+
+// The archive a 3MF file is, and the numbers in its XML.
+
+private[models] const CORE: string = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+private[models] const MATERIAL: string = "http://schemas.microsoft.com/3dmanufacturing/material/2015/02"
+private[models] const PRODUCTION: string = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+
+private const MODEL_RELATIONSHIP: string = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
+
+// How deep one element may stand in another. The deepest a model needs is five.
+private const MAX_DEPTH: usize = 100
+
+// The parts of the archive read so far come to `unpacked` bytes, and may come to `MAX_FILE_BYTES`.
+private[models] struct Package
+    archive: Archive
+    unpacked: usize
+
+    // The text of a part, or `None` where the archive has none of that name. Names are the same in any case.
+    text(&self, name: string) -> Result[Option[string], string]
+        val e = self.entry(name) match
+            Some(e) -> e
+            None -> return Ok(None)
+
+        // The size an entry says is all that is ever allocated or unpacked for it, so it is enough to look at that.
+        if e.size > MAX_FILE_BYTES - self.unpacked then
+            return Err("The file unpacks to more than 1 GB, which is more than Tekton reads")
+
+        self.unpacked += e.size
+
+        val bytes = self.archive.read(e).map_err(why -> damaged(why))?
+
+        from_utf8(without_mark(bytes.view())) match
+            Ok(text) -> Ok(Some(text))
+            Err(_) -> Err(s"${quoted(name.bytes)} inside the file is not UTF-8 text, which is all Tekton reads")
+    end text
+
+    private entry(&self, name: string) -> Option[Entry]
+        val plain = if name.starts_with("/") then name[1..<name.len] else name
+
+        for e in self.archive.entries.view()
+            if e.name.len == plain.len && eq_fold(e.name, plain) then return Some(e)
+
+        None
+    end entry
+end Package
+
+private[models] damaged(why: ZipError) -> string = s"The 3MF archive is damaged or of a kind Tekton does not read: ${why}"
+
+// The name of the model the package starts with.
+private[models] start_part(package_: &Package) -> Result[string, string]
+    val usual = "3D/3dmodel.model"
+    val text = package_.text("_rels/.rels")? match
+        Some(t) -> t
+        None -> return Ok(usual)
+
+    var r = elements(text)
+
+    loop
+        r.next()? match
+            Open(name, _, attrs) ->
+                if name == "Relationship" && value(attrs, "Type").unwrap_or("") == MODEL_RELATIONSHIP then
+                    return Ok(value(attrs, "Target").unwrap_or(usual))
+            Shut(_) -> ()
+            Finished -> return Ok(usual)
+end start_part
+
+private[models] enum Element
+    // An element's own name, its namespace and its attributes.
+    Open(name: string, space: string, attrs: Buf[Attr])
+    Shut(name: string)
+    Finished
+end Element
+
+// The elements of an XML document, without what stands between them. Nothing outside the document is ever fetched: the
+// reader expands no entity but XML's own five, and refuses a document that uses another.
+private[models] struct Elements
+    r: Reader
+
+    // The namespaces the last element declared, by their prefixes.
+    spaces: Map[string, string]
+
+    declared(*self) -> Map[string, string] = self.spaces
+
+    next(*self) -> Result[Element, string]
+        loop
+            self.r.next() match
+                Ok(Start(name, attrs, decls)) ->
+                    if decls.len() > 0 then
+                        self.spaces = map()
+
+                        for d in decls.view() do self.spaces.put(d.prefix, d.uri)
+
+                    if self.r.depth > MAX_DEPTH then return Err("The file's XML is nested too deeply to be a model")
+
+                    return Ok(Open(name.local, name.ns, attrs))
+                Ok(End(name)) -> return Ok(Shut(name.local))
+                Ok(Eof) -> return Ok(Finished)
+                Ok(_) -> ()
+                Err(e) -> return Err(s"The XML inside the file is damaged: ${e}")
+    end next
+end Elements
+
+private[models] elements(text: string) -> Elements = Elements(reader(text), map())
+
+private[models] value(attrs: Buf[Attr], name: string) -> Option[string]
+    for a in attrs.view()
+        if a.name.local == name && a.name.ns.is_empty() then return Some(a.value)
+
+    None
+end value
+
+private[models] value_in(attrs: Buf[Attr], space: string, name: string) -> Option[string]
+    for a in attrs.view()
+        if a.name.local == name && a.name.ns == space then return Some(a.value)
+
+    None
+end value_in
+
+private[models] number_of(text: string) -> Option[real]
+    val t = text.trim()
+    val (x, used) = real_prefix(t.bytes)
+
+    if used == 0 || used != t.len then None else Some(x)
+
+private[models] index_of(text: string) -> Option[usize]
+    var n = 0usize
+
+    if text.is_empty() then return None
+
+    for b in text.bytes
+        if b < u8('0') || b > u8('9') then return None
+
+        n = n * 10 + usize(b - u8('0'))
+
+        if n > 0xffffffff then return None
+
+    Some(n)
+end index_of
+
+// An affine map as 3MF writes one: where the three axes go, and the move.
+private[models] struct Affine derives Eq
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    t: Vec3
+
+    turned(self, p: Vec3) -> Vec3 = self.x * p.x + self.y * p.y + self.z * p.z
+
+    apply(self, p: Vec3) -> Vec3 = self.turned(p) + self.t
+
+    // This map after `inner`.
+    after(self, inner: Affine) -> Affine =
+        Affine(self.turned(inner.x), self.turned(inner.y), self.turned(inner.z), self.apply(inner.t))
+
+    // How much larger it makes a volume, below zero where it mirrors.
+    determinant(self) -> real = self.x.dot(self.y.cross(self.z))
+
+    // The map as a place, or `None` where it mirrors or slants, which a place does not hold.
+    place(self) -> Option[Place]
+        val sx = self.x.length()
+        val sy = self.y.length()
+        val sz = self.z.length()
+
+        if self.determinant() <= 0.0 then return None
+
+        val x = self.x * (1.0 / sx)
+        val y = self.y * (1.0 / sy)
+        val z = self.z * (1.0 / sz)
+
+        if x.dot(y).abs() > SQUARE || y.dot(z).abs() > SQUARE || z.dot(x).abs() > SQUARE then return None
+
+        // A file's six digits leave lengths like 0.9999997, which mean 1.
+        Some(Place(self.t, Quaternion.from_matrix([[x.x, y.x, z.x], [x.y, y.y, z.y], [x.z, y.z, z.z]]),
+                   Vec3(whole(sx), whole(sy), whole(sz))))
+    end place
+end Affine
+
+// How far from square two axes may be and still be taken as square: 2 micrometres at the far end of 200 mm.
+private const SQUARE: real = 1.0e-5
+
+private whole(x: real) -> real = if (x - 1.0).abs() < 1.0e-5 then 1.0 else x
+
+private[models] val UNMOVED: Affine =
+    Affine(Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0))
+
+// A `transform`'s twelve numbers, its move made millimetres, or `None` where it is not one.
+private[models] affine_of(text: string, unit: real) -> Option[Affine]
+    val n: Buf[real] = buf()
+    var w = Words(text.bytes, 0, 1, false)
+
+    w.skip_space()
+
+    while !w.ended()
+        w.number() match
+            Some(x) -> n.push(x)
+            None -> return None
+
+        w.skip_space()
+
+        if n.len() > 12 then return None
+
+    if n.len() != 12 then return None
+
+    for i in 0..<4 do if usable(n[3 * i], n[3 * i + 1], n[3 * i + 2]).is_some() then return None
+
+    Some(Affine(point(n.view(), 0), point(n.view(), 1), point(n.view(), 2), point(n.view(), 3) * unit))
+end affine_of

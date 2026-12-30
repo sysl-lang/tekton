@@ -1,0 +1,254 @@
+module sh.sysl.tekton.models
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.replace
+
+private object(id: int, p: &Piece, more: string = "") -> string = s"<object id=\"${id}\" ${more}>${mesh_xml(p)}</object>"
+
+private item(id: int, transform: string = "") -> string =
+    if transform.is_empty() then s"<item objectid=\"${id}\"/>" else s"<item objectid=\"${id}\" transform=\"${transform}\"/>"
+
+private a_box() -> &Piece = box_at(0.0, 0.0, 0.0, 10.0)
+
+private read_xml(xml: string) -> &Model = read("a.3mf", three_mf(xml))
+
+private refused(xml: string) -> string = refusal("a.3mf", three_mf(xml))
+
+private near_to(a: Vec3, b: Vec3) -> bool = (a - b).length() < 1.0e-6
+
+@test
+a_3mf_with_one_object_is_read_with_its_name()
+    val m = read_xml(model_xml(object(1, a_box(), "name=\"Lid &amp; base\" type=\"model\""), item(1)))
+
+    assert_eq((m.parts.len(), m.notes.len(), m.parts[0].name), (1, 0, "Lid & base"))
+    assert(close_to(m.parts[0].shape.volume, 1000.0))
+    assert(m.parts[0].place == ORIGIN && m.format == Format.ThreeMf)
+end a_3mf_with_one_object_is_read_with_its_name
+
+@test
+every_unit_becomes_millimetres()
+    for (unit, size) in [("micron", 0.01), ("millimeter", 10.0), ("centimeter", 100.0), ("inch", 254.0), ("foot", 3048.0), ("meter", 10000.0)]
+        val m = read_xml(model_xml(object(1, a_box()), item(1, "1 0 0 0 1 0 0 0 1 10 0 0"), s"unit=\"${unit}\""))
+
+        assert(close_to(m.bounds.max.y, size, 1.0e-9), s"${unit}: ${m.bounds.max.y}")
+        assert(close_to(m.bounds.min.x, size, 1.0e-9), s"${unit}: ${m.bounds.min.x}")
+
+    assert(close_to(read_xml(model_xml(object(1, a_box()), item(1), "")).bounds.max.x, 10.0))
+    assert_eq(refused(model_xml(object(1, a_box()), item(1), "unit=\"parsec\"")), "The file's unit is “parsec”, which is not one 3MF has")
+end every_unit_becomes_millimetres
+
+@test
+copies_of_an_object_share_a_shape_and_have_their_own_places()
+    // A quarter turn about z with x doubled first, then a move: x goes to y.
+    val m = read_xml(model_xml(object(1, a_box()), item(1) + item(1, "0 2 0 -1 0 0 0 0 1 30 40 5")))
+
+    assert_eq((m.parts.len(), m.shapes().len()), (2, 1))
+    assert(m.parts[0].shape === m.parts[1].shape)
+    assert_eq((m.parts[0].item, m.parts[1].item), (0, 1))
+
+    val p = m.parts[1].place
+
+    assert(near_to(p.scale, Vec3(2.0, 1.0, 1.0)), s"${p.scale.x}")
+    assert(near_to(p.apply(Vec3(1.0, 0.0, 0.0)), Vec3(30.0, 42.0, 5.0)))
+    assert(near_to(p.apply(Vec3(0.0, 1.0, 0.0)), Vec3(29.0, 40.0, 5.0)))
+    assert(near_to(m.bounds.min, Vec3(0.0, 0.0, 0.0)) && near_to(m.bounds.max, Vec3(30.0, 60.0, 15.0)), s"${m.bounds.max.x}")
+end copies_of_an_object_share_a_shape_and_have_their_own_places
+
+@test
+a_mirrored_copy_has_a_mirrored_shape_that_faces_outwards()
+    val lopsided = box_piece(Vec3(1.0, 0.0, 0.0), Vec3(3.0, 5.0, 7.0))
+    val m = read_xml(model_xml(object(1, lopsided), item(1) + item(1, "-1 0 0 0 1 0 0 0 1 0 0 0")))
+
+    assert_eq((m.shapes().len(), m.notes.len()), (2, 0))
+    assert(m.parts[1].place == ORIGIN)
+    assert(close_to(m.parts[1].shape.volume, 70.0))
+    assert_eq((m.parts[1].shape.bounds.min.x, m.parts[1].shape.bounds.max.x), (-3.0, -1.0))
+end a_mirrored_copy_has_a_mirrored_shape_that_faces_outwards
+
+@test
+a_slanted_copy_has_a_slanted_shape_and_a_squashed_one_is_refused()
+    val m = read_xml(model_xml(object(1, a_box()), item(1, "1 0 0 1 1 0 0 0 1 0 0 0")))
+
+    assert(close_to(m.parts[0].shape.volume, 1000.0))
+    assert_eq(m.bounds.max.x, 20.0)
+    assert_eq(refused(model_xml(object(1, a_box()), item(1, "1 0 0 0 1 0 0 0 0 0 0 0"))), "The file places it squashed flat")
+end a_slanted_copy_has_a_slanted_shape_and_a_squashed_one_is_refused
+
+private parts_xml(objects: string) -> string =
+    object(1, a_box(), "name=\"leg\"") + object(2, box_at(0.0, 0.0, 0.0, 2.0)) + objects
+
+@test
+components_are_parts_of_one_item_each_where_all_its_places_put_it()
+    val pair = "<object id=\"3\" name=\"pair\"><components><component objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 100 0 0\"/><component objectid=\"2\"/></components></object>"
+    val table = "<object id=\"4\" name=\"table\"><components><component objectid=\"3\" transform=\"0 1 0 -1 0 0 0 0 1 0 0 7\"/></components></object>"
+    val m = read_xml(model_xml(parts_xml(pair + table), item(4, "1 0 0 0 1 0 0 0 1 1000 0 0") + item(2)))
+
+    assert_eq(m.parts.len(), 3)
+    assert_eq((m.parts[0].name, m.parts[1].name, m.parts[2].name), ("leg", "pair", ""))
+    assert_eq((m.parts[0].item, m.parts[1].item, m.parts[2].item), (0, 0, 1))
+    assert(near_to(m.parts[0].place.translation, Vec3(1000.0, 100.0, 7.0)), s"${m.parts[0].place.translation.x}")
+    assert(m.parts[1].shape === m.parts[2].shape)
+end components_are_parts_of_one_item_each_where_all_its_places_put_it
+
+@test
+objects_made_of_each_other_are_refused()
+    val a = "<object id=\"3\"><components><component objectid=\"4\"/></components></object>"
+    val b = "<object id=\"4\"><components><component objectid=\"3\"/></components></object>"
+
+    assert(refused(model_xml(a + b, item(3))).contains("in a circle"))
+    assert(refused(model_xml("<object id=\"3\"><components><component objectid=\"3\"/></components></object>", item(3))).contains("in a circle"))
+end objects_made_of_each_other_are_refused
+
+// Each object is two of the one before, so thirty of them are a thousand million boxes.
+@test
+objects_that_double_and_double_are_refused_soon()
+    var text = object(1, a_box())
+
+    for i in 2..31 do text = text + s"<object id=\"${i}\"><components><component objectid=\"${i - 1}\"/><component objectid=\"${i - 1}\"/></components></object>"
+
+    assert(refused(model_xml(text, item(31))).contains("more than"))
+end objects_that_double_and_double_are_refused_soon
+
+@test
+a_colour_is_read_from_a_base_material_a_colour_group_or_every_triangle_alike()
+    val base = "<basematerials id=\"5\"><base name=\"a\" displaycolor=\"#112233\"/><base name=\"b\" displaycolor=\"#AABBCCFF\"/></basematerials>"
+    val group = "<m:colorgroup id=\"6\"><m:color color=\"#0a0B0c\"/></m:colorgroup>"
+    val by_triangle = replace(object(3, a_box()), "<triangle ", "<triangle pid=\"5\" p1=\"0\" ")
+    val m = read_xml(model_xml(base + group + object(1, a_box(), "pid=\"5\" pindex=\"1\"") + object(2, a_box(), "pid=\"6\" pindex=\"0\"") + by_triangle +
+                               object(4, a_box()), item(1) + item(2) + item(3) + item(4)))
+
+    assert_eq((m.parts[0].color, m.parts[1].color), (Some("aabbcc"), Some("0a0b0c")))
+    assert_eq((m.parts[2].color, m.parts[3].color), (Some("112233"), None))
+    assert_eq(m.notes.len(), 0)
+
+    val mixed = replace(by_triangle, "<triangle pid=\"5\" p1=\"0\" v1=\"0\" v2=\"2\"", "<triangle pid=\"5\" p1=\"1\" v1=\"0\" v2=\"2\"")
+    val n = read_xml(model_xml(base + mixed, item(3)))
+
+    assert_eq((n.parts[0].color, n.notes[0]), (None, "Colours that change over a part, and textures, were ignored"))
+end a_colour_is_read_from_a_base_material_a_colour_group_or_every_triangle_alike
+
+@test
+supports_and_surfaces_are_left_out()
+    val m = read_xml(model_xml(object(1, a_box()) + object(2, a_box(), "type=\"support\"") + object(3, a_box(), "type=\"surface\""), item(1) + item(2) + item(3)))
+
+    assert_eq((m.parts.len(), m.notes[0]), (1, "Left out 2 objects that are supports or surfaces"))
+    assert(refused(model_xml(object(2, a_box(), "type=\"support\""), item(2))).contains("only supports"))
+end supports_and_surfaces_are_left_out
+
+@test
+what_prusa_slicer_adds_to_a_mesh_is_left_out()
+    val xml = model_xml(object(7, both(a_box(), box_at(4.0, 4.0, 4.0, 20.0))), item(7))
+    val part = "<volume firstid=\"0\" lastid=\"11\"><metadata type=\"volume\" key=\"volume_type\" value=\"ModelPart\"/></volume>"
+    val extra = "<volume firstid=\"12\" lastid=\"23\"><metadata type=\"volume\" key=\"volume_type\" value=\"ParameterModifier\"/></volume>"
+    val m = read("a.3mf", zipped([("3D/3dmodel.model", xml), ("Metadata/Slic3r_PE_model.config", s"<config><object id=\"7\">${part}${extra}</object></config>")]))
+
+    assert(close_to(m.parts[0].shape.volume, 1000.0))
+    assert_eq((m.parts[0].shape.triangle_count(), m.notes.len()), (12, 1))
+    assert(m.notes[0].starts_with("Left out 1 volume the slicer uses"), m.notes[0])
+end what_prusa_slicer_adds_to_a_mesh_is_left_out
+
+@test
+a_model_in_several_files_is_read()
+    val root = model_xml("<object id=\"1\"><components><component p:path=\"/3D/Objects/a.model\" objectid=\"1\" transform=\"1 0 0 0 1 0 0 0 1 5 0 0\"/></components></object>",
+                         item(1), "unit=\"millimeter\" requiredextensions=\"p\"")
+    val other = model_xml(object(1, a_box(), "name=\"inner\""), "", "unit=\"centimeter\"")
+    val m = read("a.3mf", zipped([("3D/3dmodel.model", root), ("3D/Objects/a.model", other)]))
+
+    assert_eq(m.parts[0].name, "inner")
+    assert_eq((m.bounds.min.x, m.bounds.max.x), (5.0, 105.0))
+    assert_eq(refusal("a.3mf", three_mf(root)), "The 3MF has no model in it: “3d/objects/a.model” is missing")
+end a_model_in_several_files_is_read
+
+@test
+the_model_is_where_the_relationships_say()
+    val rels = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/other/thing.model\" Id=\"r\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"
+    val m = read("a.3mf", zipped([("_rels/.rels", rels), ("other/thing.model", model_xml(object(1, a_box()), item(1)))]))
+
+    assert_eq(m.parts.len(), 1)
+end the_model_is_where_the_relationships_say
+
+@test
+a_file_that_places_nothing_has_its_objects_where_they_were_drawn()
+    val inner = "<object id=\"3\"><components><component objectid=\"1\"/></components></object>"
+    val m = read_xml(model_xml(object(1, a_box()) + object(2, a_box()) + inner, ""))
+
+    assert_eq(m.parts.len(), 2)
+    assert(m.notes[0].contains("places nothing"), m.notes[0])
+end a_file_that_places_nothing_has_its_objects_where_they_were_drawn
+
+@test
+an_extension_that_is_needed_and_not_read_is_refused_by_name()
+    val more = "unit=\"millimeter\" requiredextensions=\"b\" xmlns:b=\"http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02\""
+
+    assert_eq(refused(model_xml(object(1, a_box()), item(1), more)), "The file needs a part of 3MF that Tekton does not read (b)")
+    assert_eq(read_xml(model_xml(object(1, a_box()), item(1), "requiredextensions=\"m\"")).parts.len(), 1)
+end an_extension_that_is_needed_and_not_read_is_refused_by_name
+
+@test
+what_is_wrong_with_a_3mf_is_said()
+    val good = model_xml(object(1, a_box()), item(1))
+
+    for (from, to, want) in [("v2=\"2\"", "v2=\"8\"", "Triangle 1 of an object names corner 8, and the object has 8"),
+                             ("v2=\"2\"", "v2=\"-1\"", "Triangle 1 of an object does not name three corners"),
+                             ("v2=\"2\"", "", "Triangle 1 of an object does not name three corners"),
+                             ("x=\"0\"", "x=\"nan\"", "Corner 0 of an object is not a number"),
+                             ("x=\"0\"", "x=\"1e30\"", "Corner 0 of an object is more than 1000 km from the origin"),
+                             ("x=\"0\"", "x=\"1mm\"", "Corner 0 of an object does not have three numbers"),
+                             ("<item objectid=\"1\"", "<item objectid=\"2\"", "The file places an object “2” that it does not hold"),
+                             ("<item objectid=\"1\"", "<item objectid=\"1\" transform=\"1 0 0\"", "The place of object “1” is not twelve usable numbers")]
+        assert_eq(refused(replace(good, from, to)), want)
+
+    assert(refused("<model>").starts_with("The XML inside the file is damaged"), refused("<model>"))
+    assert_eq(refused("<html></html>"), "The 3MF's model file does not hold a model")
+    assert_eq(refused(model_xml(object(1, a_box()) + object(1, a_box()), item(1))), "The file has two objects numbered “1”")
+end what_is_wrong_with_a_3mf_is_said
+
+@test
+an_entity_is_never_fetched_or_expanded()
+    val good = model_xml(object(1, a_box(), "name=\"&x;\""), item(1))
+
+    for declared in ["<!ENTITY x SYSTEM \"file:///etc/passwd\">", "<!ENTITY x \"yyyyyyyy\">"]
+        val text = replace(good, "<model ", s"<!DOCTYPE model [${declared}]><model ")
+
+        assert(refused(text).contains("damaged"), refused(text))
+end an_entity_is_never_fetched_or_expanded
+
+@test
+xml_nested_without_end_is_refused()
+    var deep = "<a>"
+
+    for _ in 0..<12 do deep = deep + deep
+
+    assert_eq(refused(replace(model_xml("@", ""), "@", deep)), "The file's XML is nested too deeply to be a model")
+end xml_nested_without_end_is_refused
+
+// An entry that says it unpacks to nearly 4 GB, over data that could not.
+@test
+sizes_that_lie_are_refused()
+    val bytes = three_mf(model_xml(object(1, a_box()), item(1)))
+    val directory = bytes.len() - 22 - 46 - "3D/3dmodel.model".len
+
+    assert_eq((bytes[directory], bytes[directory + 1]), (80u8, 75u8))
+
+    for k in 0..<4 do bytes[directory + 24 + k] = 0xf0
+
+    assert_eq(refusal("a.3mf", bytes), "The file unpacks to more than 1 GB, which is more than Tekton reads")
+
+    bytes[directory + 27] = 0
+    assert(refusal("a.3mf", bytes).contains("damaged"), refusal("a.3mf", bytes))
+end sizes_that_lie_are_refused
+
+@test
+a_3mf_cut_short_anywhere_is_answered()
+    assert_answers_cut_anywhere("a.3mf", three_mf(model_xml(object(1, a_box()), item(1))), 1000.0)
+
+    // The XML cut short inside an archive that is whole.
+    val xml = model_xml(object(1, a_box()), item(1))
+    var n = 0usize
+
+    while n < xml.len
+        assert(refused(xml[0..<n]).len > 10)
+        n += 1
+end a_3mf_cut_short_anywhere_is_answered
