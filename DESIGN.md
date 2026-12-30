@@ -30,7 +30,7 @@ panel for the selection. Undo reaches everything. There are no modes in the mode
 of a mesh's vertices. The one other view is the drawing board, where a sketched shape's outline is edited until Done or
 Cancel (§ Sketched shapes).
 
-The bar holds File, Edit and View. File has New, Open, Save, Save As, Export STL… and Quit, with Cmd+N, Cmd+O,
+The bar holds File, Edit and View. File has New, Open, Save, Save As, Add Script…, Export STL… and Quit, with Cmd+N, Cmd+O,
 Cmd+S and Cmd+Shift+S. Every other row is a command the palette, the panel or a key already reaches. Edit has Undo, Redo, Delete, Group, Ungroup, Intersect, Solid and Hole. View has Frame All, the named
 views Home, Top, Front, Right, Back and Left (Cmd+0 to Cmd+5, each turning there over a quarter second and
 keeping the target and distance), Orthographic (Cmd+P, keeping the scale at the target) and the Build Volume and
@@ -362,8 +362,8 @@ and the 3D pass, so the interface and the viewport share a window.
 The scripting language is [slate](https://github.com/slate-language/slate), as it is: Tekton adds words to it, not
 syntax. **What is built is `script/`: a function that runs a script and answers the parts it describes, or why there are
 none, and the commands that keep its result in a document as a scripted item** (§ The document), which a file holds
-(§ Files). The command line runs one (§ Modelling with an AI). The window opens, draws, moves and saves such an item, but
-has nothing yet to add one or to set its parameters with: **the panel is not built**.
+(§ Files). The command line runs one (§ Modelling with an AI), and the window adds one, sets its
+parameters and takes its source from a file again (The panel, below).
 
 ```slate
 // A box for screws with a lid that drops in.
@@ -431,13 +431,35 @@ near what a real part needs: the hook takes under 2 ms, and the slowest endless 
 What slate needed first it has had since 0.6.0: a way to stop a run (a step limit and a cancel), a restricted mode, and
 a build without OpenSSL. Tekton carries libuv, which slate cannot be built without.
 
-**Not built yet:**
+**The panel** (`interface/script_panel.sysl`). With one scripted item selected, the panel is headed by the script's name
+and has a control for each parameter, in the order declared, above the fields every item has:
 
-- **The panel**: a way to add a script to the window's document, its parameters as sliders and fields, one drag of a
-  slider being one undo step, and its source replaced. A failed run changes nothing: the last good parts stay, and the
-  panel shows the sentence with its line, and what the script printed. Dragging the item never rewrites source. Until
-  then an item whose script failed on opening shows in the window only as a selection with no parts, and `/tekton/state`
-  says why.
+- a number with a `min` and a `max` is a slider beside a field, any other number a field, a flag a check box, and a choice
+  one option under another. A slider moves by the script's `step`, or where there is none by a round number that cuts the
+  range into a hundred or more. What is typed is held to the range;
+- **a drag of a slider is live and one undo step.** A frame runs the script once at most, at the value the pointer is at
+  then, so a slow script lags and never queues, and the last value is always run. The drag ends when the slider is no
+  longer what the pointer holds: the button came up, another item was selected, or the slider went. The slider that comes
+  to stand in its place does not take the drag up. While it lasts, no other command is taken;
+- **a change that is refused changes nothing.** The control goes back to what the item has, and under it stands the
+  sentence with its line, until a change is taken or something else is selected. A slider under the pointer stays with it,
+  and goes back when it is let go;
+- an item whose script failed on opening says why under its name, with the line, and is brought back by a change that works;
+- what the last run printed is in a box that scrolls, of at most 88 points, and shows the first 4000 bytes;
+- **Reload script…** takes the source from a file, keeping the values (`replace_source`), and **Ungroup into its parts**
+  gives the script up. There is no Union / Intersect pair, since the script says how its parts are combined.
+
+What stands above a slider keeps its height during a drag, because a canvas knows what the pointer holds by where it is: a
+sentence that no longer holds leaves its room empty until the drag is over.
+
+File → Add Script… adds a script to the document as an item, and one that fails leaves the document alone and says why in
+the status line. A `.sl` file named on the command line with no batch option, or chosen in File → Open, opens as a new
+document that holds it, selected. That document has no file, so saving asks where and never writes over the script.
+Dragging the item never rewrites source, and the window has no editor for it.
+
+**Known gap:** syslui's slider reads the pointer only while it is held, so where the button is let go is not seen if the
+pointer moved since the last frame. With a script that takes long, a quick drag ends at the last value a frame saw. An
+ignored test in `script_panel_tests.sysl` waits for it.
 
 ## Modelling with an AI
 
@@ -555,7 +577,7 @@ their own tests, so most changes never need the whole application linked or a wi
 **The order of what is left** is by use, not by the numbers below, which say what each item is:
 
 1. In slate: stopping a run, and the restricted mode.
-2. The panel of a scripted item (item 8) and the loop in § Modelling with an AI, over the shapes there are now.
+2. The loop in § Modelling with an AI, over the shapes there are now.
 3. Sketching (in item 7), by mouse and from slate alike.
 4. Text, importing models, and threads.
 5. The rest of item 7, with Edit Mesh and Smooth last: they are for sculpted shapes that sketches cannot describe.
@@ -689,5 +711,4 @@ their own tests, so most changes never need the whole application linked or a wi
    - **Smooth**: an editable mesh can be smoothed by subdivision (levels 0–4), its edited cage staying the
      thing that is edited, so organic shapes, a grip that fits a hand, are made by shaping a rough cage. Edges
      can be marked sharp so a smooth body keeps a crisp rim.
-8. slate scripting (§ Scripting). Built: scripted items in the document, in files and on the command line. Not built:
-   their parameters in the panel.
+8. slate scripting (§ Scripting). Built: scripted items in the document, in files, on the command line and in the panel.
