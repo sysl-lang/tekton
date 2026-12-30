@@ -61,7 +61,7 @@ sysl build . && ./tekton
   describes a part and does the same with what it makes; all four options take a script. `--set width=40` sets one of its
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
-  script has are in [DESIGN.md](DESIGN.md#scripting).
+  script has are in [DESIGN.md](DESIGN.md#scripting): shapes, outlines pulled up, spun or lofted, rows and rings.
 
 ## Tests
 

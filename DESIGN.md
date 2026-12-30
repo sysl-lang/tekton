@@ -378,10 +378,14 @@ show(body.colored("#3a7bd5"))
 show(lid.at(0, 50, 0))
 ```
 
-`script/hook.sl` is a longer one, a wall hook with countersunk screw holes, and the tests run it.
+`script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
+made of an outline, with its holes in a row. The tests run both.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
-triangle passes through slate, and the kernel does not run until the script has ended. `run_script` answers the parts,
+triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
+sooner**: whether an outline makes a solid, so that one that makes none is refused at its line, and where the middle of a
+combination is, to turn it in place. What was built for that is kept with the solid, and the outlines of the last run are
+not made into solids again. `run_script` answers the parts,
 the declared parameters and what was printed; `script_document` then puts the parts in a document of their own and has
 the kernel build them, which is where a cut that leaves nothing, or a wall with no room inside it, is refused.
 
@@ -399,6 +403,9 @@ measure.
 | `{ sides: n }` last | for every round shape and the prism, as in `cylinder(5, 20, { sides: 128 })` |
 | `.at(x, y)`, `.at(x, y, z)` | moved by that much |
 | `.turned(x, y, z)` | turned about x, then y, then z, as the panel shows a rotation |
+| `.turned_in_place(x, y, z)` | the same turn, about its own middle, so it stays where it stands |
+| `.in_row(n, x, y)`, `.in_row(n, x, y, z)` | `n` of it, each moved by that much from the one before, as one solid |
+| `.in_ring(n)` | `n` of it, evenly round the z axis, as one solid |
 | `.scaled(f)`, `.scaled(x, y, z)` | sized from the origin |
 | `.mirrored("x")` | reflected through the plane where that axis is 0 |
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
@@ -406,12 +413,32 @@ measure.
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
 | `a + b`, `a - b`, `a * b` | joined, cut, and what both share |
 | `joined(list)`, `shared(list)` | the same for a list, so a loop can make the parts |
+| `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
+| `circle(d)` | a round outline about the origin |
+| `.at(x, y)` of an outline, `a - b` of two | moved by that much; an opening cut in it |
+| `.pulled_up(h)` | a solid of an outline, straight up |
+| `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
+| `.lofted(top, h)` | from this outline on the ground to another at that height |
 | `param(name, default, options)` | a parameter's value |
 | `show(solid)` | hand over a part; a script calls it at least once |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
 of its wall in millimetres, as one resized by hand does; inside a combination they are scaled with it. A stretch across a
 turned solid shears it, by way of a group.
+
+**The middle a solid turns about in place** is half way up the axis of a shape, so a triangular prism turns as a knob does,
+and the middle of the box, along its own axes, of anything else. A cut is part of that: what is left of a half cut plate
+turns about the middle of what is left. Another turn in place is about the same point.
+
+**A row and a ring** are at least one and at most 2000, the first being the solid itself, and one is that solid and no
+combination. A row whose spacing is nothing is refused, unless it is of one. A row of a row is a grid. Each copy keeps its
+place as a part of the combination, and all of them share one solid.
+
+**An outline is the document's own** (§ Sketched shapes), and so is the solid made of it: after Ungroup it opens on the
+drawing board. It may be drawn either way round. Its sides may not cross or touch each other, though the board allows that,
+since from a script it is a mistake; and what is cut out of one must lie wholly inside it. A rounded corner is an arc, and
+one with no room for its radius is refused. An outline is flat, and what else a solid can do it does once it is one.
+`{ sides: n }` goes last here too.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
@@ -510,7 +537,12 @@ tekton --save hook.tekton hook.sl
   ``error: hook.sl:3: the width of `box` must be more than 0, and this is 0``. Nothing is written then: everything is
   built, measured and drawn before the first file is.
 
-One thing is not built yet:
+Not built yet:
+
+- **Edges finished after combining.** `.rounded` and `.chamfered` are for a box or a cylinder before it is combined. The
+  kernel has no operation for the edges of any other solid, and nothing that says which edges a person means. Taking a
+  faceted ball off a solid and putting it back (its Minkowski operations) would round every outward edge at once and none
+  exactly, and its smoothing bends the flat faces too.
 
 - **A shared model**: when a script's file changes on disk, the open window runs it again, so one side writes while the
   other watches, moves the sliders and says what is wrong. Slider values the person set are kept where the parameter
