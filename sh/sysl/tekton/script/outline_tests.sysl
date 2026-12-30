@@ -1,0 +1,303 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Making, Node, new_document}
+import sh.sysl.tekton.profile.Profile
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.math.pi
+import sysl.text.repeat
+
+// Outlines, and the solids that are made of them: the document's own sketches, measured on what the kernel builds.
+
+private const L: string = "outline([[0, 0], [30, 0], [30, 10], [10, 10], [10, 20], [0, 20]])"
+private const SQUARE: string = "outline([[-5, -5], [5, -5], [5, 5], [-5, 5]])"
+
+private sketch_from(source: string) -> (&Profile, Making) = run_script(source, "a.sl").unwrap().parts[0].sketch.unwrap()
+
+private text_from(outline: string) -> string = sketch_from(s"show(${outline}.pulled_up(5))").0.text()
+
+// The area of a circle this far across with 64 sides, and of a quarter of one with this radius.
+private disc(d: real) -> real = 32.0 * d * d / 4.0 * (pi / 32.0).sin()
+private quarter(r: real) -> real = disc(2.0 * r) / 4.0
+
+// ## Drawing
+
+@test
+an_outline_is_drawn_through_its_points()
+    val wanted = "M 0 0 L 30 0 L 30 10 L 10 10 L 10 20 L 0 20 Z"
+
+    assert_eq(text_from(L), wanted, "and back to the first")
+    assert_eq(text_from("outline([[0, 0], [30, 0], [30, 10], [10, 10], [10, 20], [0, 20], [0, 0]])"), wanted, "said again or not")
+    assert_eq(text_from("outline([[0, 0], [30, 0], [30, 0], [30, 10], [10, 10], [10, 20], [0, 20]])"), wanted, "a point said twice is one")
+    assert_near(volume_from("show(outline([[0, 0], [0, 4], [6, 4], [6, 0]]).pulled_up(5))"), 120.0, 1.0e-6, "clockwise as well")
+end an_outline_is_drawn_through_its_points
+
+@test
+a_third_number_rounds_a_corner()
+    assert_eq(text_from("outline([[0, 0], [30, 0, 3], [30, 10], [0, 10]])"), "M 0 0 L 27 0 A 3 3 0 0 1 30 3 L 30 10 L 0 10 Z", "outwards")
+    assert_eq(text_from("outline([[0, 0, 2], [30, 0], [30, 10], [0, 10]])"), "M 2 0 L 30 0 L 30 10 L 0 10 L 0 2 A 2 2 0 0 1 2 0 Z", "the first")
+    assert_eq(text_from("outline([[0, 0], [30, 0], [30, 10], [10, 10, 4], [10, 20], [0, 20]])"),
+              "M 0 0 L 30 0 L 30 10 L 14 10 A 4 4 0 0 0 10 14 L 10 20 L 0 20 Z", "inwards")
+    assert_near(volume_from("show(outline([[0, 0, 3], [20, 0, 3], [20, 10, 3], [0, 10, 3]]).pulled_up(5))"),
+                (200.0 - 4.0 * (9.0 - quarter(3.0))) * 5.0, 1.0e-3, "all four")
+    assert_near(volume_from("show(outline([[0, 10, 3], [20, 10, 3], [20, 0, 3], [0, 0, 3]]).pulled_up(5))"),
+                (200.0 - 4.0 * (9.0 - quarter(3.0))) * 5.0, 1.0e-3, "and clockwise")
+end a_third_number_rounds_a_corner
+
+@test
+two_round_corners_may_share_a_whole_side()
+    assert_eq(text_from("outline([[0, 0], [30, 0, 5], [30, 10, 5], [0, 10]])"), "M 0 0 L 25 0 A 5 5 0 0 1 30 5 A 5 5 0 0 1 25 10 L 0 10 Z", "half a circle")
+    assert_near(volume_from("show(outline([[0, 0, 5], [10, 0, 5], [10, 10, 5], [0, 10, 5]]).pulled_up(5))"), disc(10.0) * 5.0, 1.0e-3, "a whole one")
+
+    // Sides at no neat angle, whose rounding ends where its neighbour's begins but for the last bits of the numbers.
+    val r = 10.0 / 2.0 * (pi / 6.0).tan()
+
+    assert_near(volume_from(s"val c = i -> [10 * cos(i * 2 * PI / 3 + 0.3) / sqrt(3), 10 * sin(i * 2 * PI / 3 + 0.3) / sqrt(3), ${r}]\nshow(outline([c(0), c(1), c(2)]).pulled_up(5))"),
+                pi * r * r * 5.0, 0.5, "a triangle rounded until it is a circle")
+end two_round_corners_may_share_a_whole_side
+
+@test
+a_corner_that_goes_straight_on_has_nothing_to_round()
+    assert_eq(text_from("outline([[0, 0], [15, 0, 4], [30, 0], [30, 10], [0, 10]])"), "M 0 0 L 15 0 L 30 0 L 30 10 L 0 10 Z")
+
+@test
+an_outline_cut_out_of_another_is_an_opening()
+    assert_near(volume_from(s"show((${L} - circle(4).at(5, 5)).pulled_up(10))"), (400.0 - disc(4.0)) * 10.0, 1.0e-3, "one")
+    assert_near(volume_from(s"show((${L} - circle(4).at(5, 5) - circle(4).at(20, 5)).pulled_up(10))"), (400.0 - 2.0 * disc(4.0)) * 10.0, 1.0e-3, "two")
+    assert_near(volume_from("show((circle(20) - (circle(16) - circle(8))).pulled_up(1))"), disc(20.0) - disc(16.0) + disc(8.0), 1.0e-3, "a ring cut out leaves its middle")
+    assert_eq(document_from(s"show((${L} - circle(4).at(5, 5)).pulled_up(10))").items()[0].sketch.unwrap().0.loops.len(), 2, "a loop of the same outline")
+end an_outline_cut_out_of_another_is_an_opening
+
+@test
+an_outline_is_moved_and_the_first_stays()
+    assert_eq(text_from("circle(10).at(3, 4)"), text_from("circle(10).at(1, 5).at(2, -1)"), "by as much, each time")
+    assert_box(box_from(s"val a = ${SQUARE}\na.at(20, 0)\nshow(a.pulled_up(5))"), Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 5.0), "as it was")
+
+// ## Making solids
+
+@test
+an_outline_pulled_up_stands_where_it_was_drawn()
+    assert_near(volume_from(s"show(${L}.pulled_up(7))"), 2800.0, 1.0e-6, "straight up")
+    assert_box(box_from(s"show(${L}.pulled_up(7))"), Vec3(0.0, 0.0, 0.0), Vec3(30.0, 20.0, 7.0), "from the ground")
+
+@test
+an_outline_spun_goes_round_the_height_axis()
+    val source = "outline([[4, 0], [10, 0], [10, 3], [4, 3]])"
+
+    assert_near(volume_from(s"show(${source}.spun())"), (disc(20.0) - disc(8.0)) * 3.0, 1.0e-3, "x is how far out and y how high")
+    assert_near(volume_from(s"show(${source}.spun(90))"), (disc(20.0) - disc(8.0)) * 0.75, 1.0e-3, "a quarter")
+    assert_box(box_from(s"show(${source}.spun(90))"), Vec3(0.0, 0.0, 0.0), Vec3(10.0, 10.0, 3.0), "counter-clockwise from x")
+end an_outline_spun_goes_round_the_height_axis
+
+@test
+an_outline_is_lofted_to_another()
+    assert_near(volume_from(s"show(${SQUARE}.lofted(${SQUARE}, 8))"), 800.0, 1.0e-6, "to itself")
+    assert_near(volume_from(s"show(${SQUARE}.lofted(outline([[-10, -10], [10, -10], [10, 10], [-10, 10]]), 6))"),
+                2.0 * (100.0 + 400.0 + 200.0), 1.0e-6, "to one twice as big")
+
+    val c = box_from(s"show(${SQUARE}.lofted(circle(20).at(30, 0), 8))")
+
+    assert_box(c, Vec3(-5.0, -10.0, 0.0), Vec3(40.0, 10.0, 8.0), "a square to a circle that stands beside it")
+end an_outline_is_lofted_to_another
+
+@test
+sides_are_for_every_solid_of_an_outline()
+    assert_near(volume_from("show(circle(10).pulled_up(2, { sides: 4 }))"), 100.0, 1.0e-6, "pulled up")
+    assert_near(volume_from("show(circle(10).lofted(circle(10), 2, { sides: 4 }))"), 100.0, 1.0e-6, "lofted")
+    assert_near(volume_from("show(outline([[0, 0], [5, 0], [5, 2], [0, 2]]).spun(360, { sides: 4 }))"), 100.0, 1.0e-6, "spun")
+    assert_near(volume_from("show(outline([[0, 0], [5, 0], [5, 2], [0, 2]]).spun({ sides: 4 }))"), 100.0, 1.0e-6, "with no angle")
+end sides_are_for_every_solid_of_an_outline
+
+// ## As a solid like any other
+
+// Three that are not their own reflection, one of each making.
+private val LOPSIDED = [s"${L}.pulled_up(5)", "outline([[4, 0], [10, 0], [6, 9], [4, 3]]).spun(100)",
+                        "outline([[0, 0], [20, 0], [0, 9]]).lofted(outline([[0, 2], [7, 2], [0, 9]]), 12)"]
+
+@test
+what_an_outline_makes_is_reflected_exactly()
+    for plain_one in LOPSIDED
+        for solid in [plain_one, plain_one + ".scaled(1, 2, 3).turned(20, 30, 40).at(5, 6, 7)", s"(box(3, 3, 30) + ${plain_one}).turned(10, 0, 0)",
+                      plain_one + ".mirrored(\"y\")", plain_one + ".hollow(0.5)"]
+            for axis in 0..<3
+                val name = ["x", "y", "z"][axis]
+                val doc = document_from(s"show(${solid})\nshow(${solid}.mirrored(\"${name}\"))\nshow(${solid}.mirrored(\"${name}\").mirrored(\"${name}\"))")
+                val v = Vec3(0.0, 0.0, 0.0).with_axis(axis, 1.0)
+                val whole = doc.solid_of(doc.items()[0])
+                val got = doc.solid_of(doc.items()[1])
+
+                assert_near(whole.mirror(v.x, v.y, v.z).difference(got).volume(), 0.0, whole.volume() * 1.0e-3, s"${solid} along ${name}")
+                assert_near(got.volume(), whole.volume(), whole.volume() * 1.0e-6, "all of it")
+                assert_near(whole.difference(doc.solid_of(doc.items()[2])).volume(), 0.0, whole.volume() * 1.0e-3, "and back")
+            end for
+        end for
+    end for
+end what_an_outline_makes_is_reflected_exactly
+
+@test
+what_an_outline_makes_is_moved_coloured_cut_and_joined()
+    val plate = s"${L}.pulled_up(5)"
+
+    assert_box(box_from(s"show(${plate}.at(1, 2, 3).turned(0, 0, 90))"), Vec3(-22.0, 1.0, 3.0), Vec3(-2.0, 31.0, 8.0), "moved and turned")
+    assert_box(box_from(s"show(${plate}.at(100, 0, 0).turned_in_place(0, 0, 90))"), Vec3(105.0, -5.0, 0.0), Vec3(125.0, 25.0, 5.0), "turned in place")
+    assert_near(volume_from(s"show(${plate}.scaled(2, 1, 3))"), 12000.0, 1.0e-3, "stretched")
+    assert_near(volume_from(s"show(box(100, 100, 5) - ${plate})"), 48000.0, 1.0e-3, "cut out")
+    assert_near(volume_from(s"show(${plate}.in_row(3, 40, 0))"), 6000.0, 1.0e-3, "in a row")
+    assert(document_from(s"show(${plate}.colored(\"#123456\"))").items()[0].tint == document_from("show(box(1, 1, 1).colored(\"#123456\"))").items()[0].tint, "coloured")
+end what_an_outline_makes_is_moved_coloured_cut_and_joined
+
+@test
+what_an_outline_makes_is_hollowed()
+    assert_near(volume_from(s"show(${SQUARE}.pulled_up(10).hollow(1))"), 1000.0 - 512.0, 1.0e-3, "closed")
+    assert_near(volume_from(s"show(${SQUARE}.pulled_up(10).hollow(1, { open: true }))"), 1000.0 - 576.0, 1.0e-3, "open at the top")
+end what_an_outline_makes_is_hollowed
+
+@test
+an_outline_and_what_it_makes_print_as_what_they_are()
+    assert_eq(run_script(s"print(${L})\nval b = ${L}.pulled_up(5)\nprint(b)\nprint(circle(8).at(9, 0).spun())\nshow(b)", "a.sl").unwrap().printed,
+              "Outline 30 x 20 mm\nExtrusion 30 x 20 x 5 mm\nRevolved shape 26 x 26 x 8 mm\n")
+
+// ## In a document
+
+@test
+an_outline_s_solid_is_the_document_s_own_sketch()
+    val doc = new_document()
+    val source = s"show(${L}.pulled_up(5).at(40, 0, 0))\nshow(circle(9).lofted(${SQUARE}, 8) + box(4, 4, 20))"
+    val id = add_script(doc, "a.sl", source).unwrap()
+
+    doc.ungroup_selected().unwrap()
+
+    val plate = doc.items()[0]
+    val (profile, making) = plate.sketch.unwrap()
+
+    assert(plate.script.is_none() && doc.find(id).is_none(), "the script given up")
+    assert_eq(making, Making.Extrude(5.0, 1.0), "pulled up, as one drawn by hand is")
+    doc.set_making(plate.id, Making.Extrude(8.0, 1.0)).unwrap()
+    assert_near(doc.solid_of(doc.find(plate.id).unwrap()).volume(), 3200.0, 1.0e-6, "and made otherwise")
+    doc.set_outline(plate.id, profile_of("circle(10)")).unwrap()
+    assert_near(doc.solid_of(doc.find(plate.id).unwrap()).volume(), disc(10.0) * 8.0, 1.0e-3, "and drawn otherwise")
+    assert(doc.items()[1].children[0].sketch.is_some(), "one in a combination too")
+end an_outline_s_solid_is_the_document_s_own_sketch
+
+private profile_of(outline: string) -> &Profile = sketch_from(s"show(${outline}.pulled_up(5))").0
+
+// Joining two outlines can take a second, and a slider runs the script every frame.
+@test
+a_run_makes_again_only_the_outlines_that_changed()
+    val source = "val h = param(\"h\", 5, { min: 1, max: 9 })\n" +
+                 s"show(circle(9).lofted(${SQUARE}, 8))\nshow(circle(9).lofted(${SQUARE}, 8).at(20, 0, 0))\nshow(${L}.pulled_up(h).at(0, 50, 0))"
+    val doc = new_document(1, false)
+    val id = add_script(doc, "a.sl", source).unwrap()
+
+    assert_eq(doc.outlines_made, 2, "equal ones once, and none again when the script has ended")
+    set_parameter(doc, id, "h", Number(7.0)).map_err(why -> s"${why}").unwrap()
+    assert_eq(doc.outlines_made, 3, "the one that changed")
+end a_run_makes_again_only_the_outlines_that_changed
+
+// ## What is refused
+
+@test
+an_outline_that_is_none_is_refused()
+    assert_refused("outline()", "`outline` takes a list of points, and this gives it nothing")
+    assert_refused("outline(3)", "`outline` takes a list of points, and this is 3")
+    assert_refused("outline([])", "an `outline` needs at least 3 different points, and this has 0")
+    assert_refused("outline([[0, 0], [9, 0], [9, 0], [0, 0]])", "an `outline` needs at least 3 different points, and this has 2")
+    assert_refused("outline([[0, 0], [9, 0], [18, 0]])", "`outline` cannot be drawn: this loop encloses no area")
+    assert_refused("outline([[0, 0], [0.0001, 0], [0, 0.0001]])", "`outline` cannot be drawn: this loop encloses no area")
+    assert_refused("outline([[0, 0], [9, 9], [9, 0], [0, 9]])", "the sides of this outline cross or touch each other")
+    assert_refused("outline([[0, 0], [10, 0], [10, 10], [5, 0], [0, 10]])", "the sides of this outline cross or touch each other")
+    assert_refused("outline(map(array(0..6000), i -> [i, i % 2]))", "an `outline` may have at most 5000 points")
+end an_outline_that_is_none_is_refused
+
+@test
+a_point_that_is_none_is_refused()
+    val shape = "`outline` takes points written `[x, y]`, or `[x, y, radius]` for a round corner, and item 1 of this list"
+
+    assert_refused("outline([[0, 0], 9, [0, 9]])", s"${shape} is 9")
+    assert_refused("outline([[0, 0], [9], [0, 9]])", s"${shape} has 1 value")
+    assert_refused("outline([[0, 0], [9, 0, 1, 1], [0, 9]])", s"${shape} has 4 values")
+    assert_refused("outline([[0, 0], [9, \"a\"], [0, 9]])", "y in item 1 of `outline` must be a number, and this is the text \"a\"")
+    assert_refused("outline([[0, 0], [0.0 / 0.0, 0], [0, 9]])", "x in item 1 of `outline` must be a finite number, and this is not a number")
+    assert_refused("outline([[0, 0], [9, 0, 0.0 / 0.0], [0, 9]])", "the radius in item 1 of `outline` must be a finite number, and this is not a number")
+    assert_refused("outline([[0, 0], [9, 0, -1], [0, 9]])", "the radius in item 1 of `outline` must be 0 or more, and this is -1")
+    assert_refused("outline([[0, 0], [20000, 0], [0, 9]])", "an outline may reach at most 10000 mm from the origin, and item 1 is at (20000, 0)")
+end a_point_that_is_none_is_refused
+
+@test
+a_corner_with_no_room_for_its_radius_is_refused()
+    assert_refused("outline([[0, 0], [30, 0, 11], [30, 10], [0, 10]])", "the corner of `outline` at (30, 0) has no room for a radius of 11 mm")
+    assert_refused("outline([[0, 0], [30, 0, 4], [30, 10, 7], [0, 10]])", "the corner of `outline` at (30, 10) has no room for a radius of 7 mm")
+    assert_refused("outline([[0, 0], [9, 0, 1], [5, 0], [5, 9]])", "the corner of `outline` at (9, 0) has no room for a radius of 1 mm")
+end a_corner_with_no_room_for_its_radius_is_refused
+
+@test
+a_cut_that_is_not_inside_is_refused()
+    val outside = "an outline cut out of another must lie wholly inside it and touch none of its sides"
+
+    assert_refused("circle(10) - circle(10)", outside)
+    assert_refused("circle(10) - circle(20)", outside)
+    assert_refused("circle(10) - circle(4).at(20, 0)", outside)
+    assert_refused("circle(10) - circle(4).at(4, 0)", outside)
+    assert_refused("circle(10) - circle(4) - circle(2)", outside)
+    assert_refused("circle(10) - circle(2) - circle(4)", outside)
+    assert_refused("circle(10) - b", "`-` cuts one outline from another, and one of these is a solid")
+    assert_refused("b - circle(10)", "`-` cuts one solid from another, and one of these is an outline")
+    assert_refused("circle(10) + circle(4)", "outlines can only be cut, with `-`: make solids of them first to join them")
+end a_cut_that_is_not_inside_is_refused
+
+@test
+a_circle_or_a_move_that_cannot_be_is_refused()
+    assert_refused("circle(0)", "the diameter of `circle` must be more than 0, and this is 0")
+    assert_refused("circle(0.001)", "the diameter of `circle` must be from 0.01 to 20000 mm, and this is 0.001")
+    assert_refused("circle(30000)", "the diameter of `circle` must be from 0.01 to 20000 mm, and this is 30000")
+    assert_refused("circle(5).at(1)", "`.at` of an outline takes how far to move along x and y, and this gives it 1 value")
+    assert_refused("circle(5).at(9999, 0)", "an outline may reach at most 10000 mm from the origin")
+end a_circle_or_a_move_that_cannot_be_is_refused
+
+@test
+a_solid_an_outline_cannot_make_is_refused_at_its_line()
+    assert_refused("circle(5).pulled_up()", "`.pulled_up` takes a height, and this gives it nothing")
+    assert_refused("circle(5).pulled_up(0)", "the height of `.pulled_up` must be more than 0, and this is 0")
+    assert_refused("circle(5).pulled_up(0.05)", "the height of `.pulled_up` must be from 0.1 to 10000 mm, and this is 0.05")
+    assert_refused("circle(5).pulled_up(5, { sides: 2 })", "`sides` of `.pulled_up` must be a whole number from 3 to 512, and this is 2")
+    assert_refused("circle(5).spun()", "`.spun` turns an outline about the line where x is 0, and this one reaches 2.5 mm to the left of it")
+    assert_refused("circle(5).at(9, 0).spun(0)", "the angle of `.spun` must be from 1 to 360 degrees, and this is 0")
+    assert_refused("circle(5).at(9, 0).spun(-90)", "the angle of `.spun` must be from 1 to 360 degrees, and this is -90")
+    assert_refused("circle(5).at(9, 0).spun(361)", "the angle of `.spun` must be from 1 to 360 degrees, and this is 361")
+    assert_refused("circle(5).lofted(circle(6))", "`.lofted` takes the outline at the top and a height, and this gives it 1 value")
+    assert_refused("circle(5).lofted(b, 6)", "`.lofted` takes the outline at the top first, and this is a solid")
+    assert_refused("circle(5).lofted(circle(6), 0.0 / 0.0)", "the height of `.lofted` must be a finite number, and this is not a number")
+    assert_refused("(circle(5) - circle(2)).lofted(circle(6), 9)",
+                   "`.lofted` makes no solid of this: The bottom outline has 1 opening and the top has 0 openings: both need the same number")
+end a_solid_an_outline_cannot_make_is_refused_at_its_line
+
+@test
+an_outline_is_not_a_solid()
+    assert_refused("show(circle(5))", "`show` takes one solid, and this is an outline")
+    assert_refused("circle(5).rounded(1)", "`.rounded` is for a solid: a corner of an outline is rounded by a third number, as in `[10, 0, 2]`")
+    assert_refused("circle(5).turned(0, 0, 9)", "`.turned` is for a solid: make one of this outline first, with `.pulled_up`, `.spun` or `.lofted`")
+    assert_refused("circle(5).pulled_up(5).rounded(1)", "`.rounded` is for a box or a cylinder, before it is combined with anything")
+    assert_eq(failure("val up = circle(5).pulled_up\nup(1, 2)").sentence, "`.pulled_up` belongs after an outline and a dot", "taken off it")
+end an_outline_is_not_a_solid
+
+@test
+a_sketch_too_thin_to_stand_alone_or_hollowed_away_is_refused()
+    assert_refused("show(outline([[0, 0], [9, 0], [9, 0.05], [0, 0.05]]).pulled_up(5))",
+                   "a shape shown by itself must be at least 0.1 mm along every side, and this one is 0.05")
+    assert_refused("circle(5).pulled_up(9).hollow(2.5)", "a wall of 2.5 mm leaves no room inside a shape 5 mm across")
+
+    val why = script_document(run_script("show(outline([[0, 0], [20, 0], [20, 5], [5, 5], [5, 20], [0, 20]]).pulled_up(20).hollow(3))", "a.sl").unwrap())
+
+    assert_eq(why.map(_ -> ()), Err("A wall of 3 mm leaves no room inside a solid of part 1"), "known once it is built")
+
+    val shut = script_document(run_script("show(outline([[0, 0], [20, 0], [0, 20]]).spun().hollow(2, { open: true }))", "a.sl").unwrap())
+
+    assert_eq(shut.map(_ -> ()), Err("The top of a solid of part 1 is too thin to open"), "a point stays closed")
+end a_sketch_too_thin_to_stand_alone_or_hollowed_away_is_refused
+
+// Outlines whose sides must all be compared with each other are the slowest there are.
+@test
+a_script_may_not_draw_outlines_without_end()
+    val why = failure("val comb = map(array(0..<2000), i -> [i % 2, i / 100])\nfor i in 0..100000 do outline([...comb, [-1, 20]])")
+
+    assert_eq(why.sentence, "this script makes too many solids")

@@ -1,0 +1,173 @@
+module sh.sysl.tekton.script
+
+import sh.sysl.tekton.draft.surrounds
+import sh.sysl.tekton.loft.crosses_itself
+import sh.sysl.tekton.profile.{DEFAULT_SEGMENTS, Edge, Loop, MAX_REACH, Profile, from_loops}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+
+// The flat outlines a script draws, which its words pull up, spin and loft into solids.
+//
+// **An outline here is the document's own `Profile`**, so what is made of one is edited on the drawing board like any other.
+// It holds more than a profile must: none of its sides crosses or touches another. So what is inside is what is drawn
+// around, whatever it is made into, and a loop cut out of it is an opening.
+
+// The most points an outline may come to with its arcs flattened, which is the most a loft joins.
+const MAX_OUTLINE_POINTS: usize = 5000
+
+// Two points nearer than this are one, in millimetres: the rounding of where a round corner begins.
+private const SAME_POINT: real = 1.0e-8
+
+// A corner of an outline, rounded where its radius is more than nothing.
+private[script] struct Corner
+    at: Vec2
+    radius: real
+
+// Where the rounding of a corner begins and ends, and whether it turns to the left.
+private struct Bend
+    begins: Vec2
+    ends: Vec2
+    left: bool
+
+// The outline through these corners and back to the first, which may be said again at the end or not. It may go round
+// either way.
+private[script] outline_through(corners: []const Corner) -> Result[&Profile, string]
+    val those = distinct(corners)
+    val n = those.len()
+
+    if n < 3 then return Err(s"an `outline` needs at least 3 different points, and this has ${n}")
+
+    // How far from each corner its rounding begins.
+    var reach: Buf[real] = buf()
+
+    for i in 0..<n
+        val c = those[i]
+        val share = if c.radius == 0.0 then 0.0 else reach_of(those[(i + n - 1) % n].at, c.at, those[(i + 1) % n].at)
+
+        reach.push(c.radius * share)
+
+    for i in 0..<n
+        val j = (i + 1) % n
+
+        if !(reach[i] + reach[j] <= (those[j].at - those[i].at).length() + SAME_POINT)
+            val c = those[if reach[i] >= reach[j] then i else j]
+
+            return Err(s"the corner of `outline` at (${plain(c.at.x)}, ${plain(c.at.y)}) has no room for a radius of ${plain(c.radius)} mm")
+    end for
+
+    val start = bend_at(those, reach, 0).ends
+    var edges: Buf[Edge] = buf()
+    var at = start
+
+    for k in 1..n
+        val bend = bend_at(those, reach, k % n)
+
+        // Two roundings that share a whole side meet in one point.
+        if (bend.begins - at).length() > SAME_POINT then edges.push(Edge.Line(bend.begins))
+        if reach[k % n] > 0.0 then edges.push(Edge.Arc(bend.ends, those[k % n].radius, false, bend.left))
+
+        at = bend.ends
+    end for
+
+    val made = from_loops([Loop(start, edges.freeze())]).map_err(why -> s"`outline` cannot be drawn: ${why}")?
+
+    checked_outline(made)
+end outline_through
+
+// These corners without those that are where the one before them is.
+private distinct(corners: []const Corner) -> Buf[Corner]
+    var out: Buf[Corner] = buf()
+
+    for c in corners do if out.len() == 0 || out[out.len() - 1].at != c.at then out.push(c)
+
+    while out.len() > 1 && out[out.len() - 1].at == out[0].at do out.pop()
+
+    out
+end distinct
+
+// How far from corner `b`, between `a` and `c`, a rounding of radius 1 begins: nothing where the way goes straight on, and
+// without end where it goes straight back.
+private reach_of(a: Vec2, b: Vec2, c: Vec2) -> real
+    val u = (a - b) * (1.0 / (a - b).length())
+    val v = (c - b) * (1.0 / (c - b).length())
+    val across = u.cross(v).abs()
+
+    if u.dot(v) < 0.0 then across / (1.0 - u.dot(v)) else (1.0 + u.dot(v)) / across
+end reach_of
+
+private bend_at(corners: Buf[Corner], reach: Buf[real], i: usize) -> Bend
+    val n = corners.len()
+    val b = corners[i].at
+    val back = corners[(i + n - 1) % n].at - b
+    val on = corners[(i + 1) % n].at - b
+
+    if reach[i] == 0.0 then return Bend(b, b, false)
+
+    Bend(settled_point(b + back * (reach[i] / back.length())), settled_point(b + on * (reach[i] / on.length())), back.cross(on) < 0.0)
+end bend_at
+
+// A point to the nearest millionth of a thousandth of a millimetre, so that what should be 3 reads as 3.
+private settled_point(p: Vec2) -> Vec2 = Vec2((p.x * 1.0e9).round() / 1.0e9 + 0.0, (p.y * 1.0e9).round() / 1.0e9 + 0.0)
+
+// How many points an outline comes to with its arcs flattened.
+private[script] outline_points(profile: &Profile) -> long
+    var n: usize = 0
+
+    for points in profile.polygons().view() do n += points.len()
+
+    long(n)
+end outline_points
+
+private checked_outline(profile: &Profile) -> Result[&Profile, string]
+    if outline_points(profile) > long(MAX_OUTLINE_POINTS)
+        return Err(s"an outline may come to at most ${MAX_OUTLINE_POINTS} points, its curves flattened")
+
+    if crosses_itself(profile, DEFAULT_SEGMENTS) then Err("the sides of this outline cross or touch each other") else Ok(profile)
+end checked_outline
+
+// This outline with another cut out of it, which must lie wholly inside.
+private[script] outline_cut(a: &Profile, b: &Profile) -> Result[&Profile, string]
+    var loops: Buf[Loop] = buf()
+
+    loops.extend(a.loops.view())
+    loops.extend(b.loops.view())
+
+    val outside = "an outline cut out of another must lie wholly inside it and touch none of its sides"
+    val (ours, theirs) = (a.polygons(), b.polygons())
+
+    // Loops that do not meet are each wholly inside or outside every other, so one point of each tells.
+    for points in theirs.view() do if !encloses_point(ours, points[0]) then return Err(outside)
+    for points in ours.view() do if encloses_point(theirs, points[0]) then return Err(outside)
+
+    val made = from_loops(loops.view())?
+
+    if outline_points(made) <= long(MAX_OUTLINE_POINTS) && crosses_itself(made, DEFAULT_SEGMENTS) then Err(outside)
+    else checked_outline(made)
+end outline_cut
+
+private encloses_point(loops: Buf[Buf[Vec2]], p: Vec2) -> bool
+    var inside = false
+
+    for points in loops.view() do if surrounds(points, p) then inside = !inside
+
+    inside
+end encloses_point
+
+// This outline drawn elsewhere.
+private[script] outline_moved(profile: &Profile, by: Vec2) -> Result[&Profile, string]
+    var loops: Buf[Loop] = buf()
+
+    for loop_ in profile.loops.view()
+        var edges: Buf[Edge] = buf()
+
+        for edge in loop_.edges.view()
+            edges.push(edge match
+                Line(to) -> Edge.Line(settled_point(to + by))
+                Arc(to, radius, large, ccw) -> Edge.Arc(settled_point(to + by), radius, large, ccw)
+                Curve(c1, c2, to) -> Edge.Curve(settled_point(c1 + by), settled_point(c2 + by), settled_point(to + by)))
+
+        loops.push(Loop(settled_point(loop_.start + by), edges.freeze()))
+    end for
+
+    from_loops(loops.view()).map_err(_ -> s"an outline may reach at most ${MAX_REACH.round()} mm from the origin")
+end outline_moved

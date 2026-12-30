@@ -701,17 +701,9 @@ struct Document
                     Some(why) -> return Some((node.id, why))
                     None -> ()
 
-                self.drawn_by(node, profile, segments, making) match
-                    Err(why) -> return Some((node.id, why))
-                    Ok(_) -> ()
-
-                val made = self.local_of(node)
-
-                made.status() match
-                    NoError -> ()
-                    _ -> return Some((node.id, "The kernel could not make this outline into a solid"))
-
-                if made.is_empty() then return Some((node.id, "This outline makes no solid"))
+                self.unmade_why(node, profile, segments, making) match
+                    Some(why) -> return Some((node.id, why))
+                    None -> ()
             _ -> ()
 
         if node.is_group
@@ -752,6 +744,35 @@ struct Document
 
         None
     end node_problem
+
+    // Why the kernel makes no solid of this sketch, if it makes none.
+    private unmade_why(&self, node: &Node, profile: &Profile, segments: int, making: Making) -> Option[string]
+        self.drawn_by(node, profile, segments, making) match
+            Err(why) -> return Some(why)
+            Ok(_) -> ()
+
+        val made = self.local_of(node)
+
+        made.status() match
+            NoError -> ()
+            _ -> return Some("The kernel could not make this outline into a solid")
+
+        if made.is_empty() then Some("This outline makes no solid") else None
+    end unmade_why
+
+    // Why a sketch that is in no document cannot be made, if it cannot. What is made of it is kept with the node.
+    sketch_problem(&self, node: &Node) -> Option[string] =
+        node.operation match
+            Sketch(profile, segments, making) ->
+                making_problem(profile, making).or_else(() -> self.unmade_why(node, profile, segments, making))
+            _ -> None
+
+    // The box of a node's own solid, before its transform, asked of the kernel without making triangles of it; or nothing
+    // where the solid is empty. The node may be in no document.
+    solid_box(&self, node: &Node) -> Option[Aabb]
+        val solid = self.local_of(node)
+
+        if solid.is_empty() then None else Some(bounds_of_solid(solid))
 
     // The one selected node, if exactly one is. What a panel's numbers and a shape's handles work on.
     selected -> Option[int] = if self.selection.len() == 1 then Some(self.selection[0]) else None
@@ -1660,7 +1681,7 @@ struct Document
     // Whether a sketched shell that is to be open at the top is closed all the same, because all that stands over its
     // cavity is a neck or a point too thin to be hollow. A document may hold one, read from a file or resized to it.
     // A closed shell's outer skin holds as much as the solid it was made from; its cavities are pieces of less than nothing.
-    private stays_shut(&self, shelled: &Node) -> bool
+    stays_shut(&self, shelled: &Node) -> bool
         shelled.operation match
             Sketch(_, _, _) -> if !shelled.is_hollow || !shelled.shell.open then return false
             _ -> return false
@@ -2451,6 +2472,24 @@ restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: 
                 segments: int = ROUND_SEGMENTS, mirror: Mirror = NO_MIRROR, shell: Shell = NO_SHELL) -> &Node =
     Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, None, buf().freeze(),
          underived(), None, None)
+
+// This node standing, coloured, cut out or hollowed otherwise, with all that was derived from it that still holds.
+altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node
+    val shelled = if shell == node.shell then node else node.with_shell(shell)
+    val n = shelled.with_transform(t).with_hole(hole)
+
+    Node(n.id, n.operation, n.transform, n.mirror, tint, n.hole, n.clearance, n.shell, n.script, n.children, n.derived,
+         n.solid, n.bounds)
+end altered
+
+// This node reflected once more along its own y axis, through the middle of its own box, and placed by `t`.
+turned_back(node: &Node, t: Transform) -> &Node = node.with_mirror(t, node.mirror.flipped(1))
+
+// This node with another id and colour, and these in place of the parts it has, each of them the same solid as the one it
+// stands for. So all that was derived holds.
+relabeled(node: &Node, id: int, tint: int, parts: Buf[&Node]) -> &Node =
+    Node(id, node.operation, node.transform, node.mirror, tint, node.hole, node.clearance, node.shell, node.script,
+         parts.freeze(), node.derived, node.solid, node.bounds)
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
 // pulled up and as wide as one reaches.

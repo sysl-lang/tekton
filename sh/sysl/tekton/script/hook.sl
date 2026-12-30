@@ -20,7 +20,7 @@ val lip = box(width, thick * 3, thick).rounded(thick * 0.4).at(0, thick * 1.5 - 
 // The screws share out the plate above the arm.
 val room = height - 2 * thick
 val apart = room / (screws + 1)
-val holes = map(array(1..screws), i -> screw_hole().at(0, i * apart - height / 2 + 2 * thick))
+val holes = screw_hole().at(0, 2 * thick - height / 2 + apart).in_row(screws, 0, apart)
 
 print("the screws are", apart, "mm apart")
-show((plate + arm + lip - joined(holes)).colored("#3a7bd5"))
+show((plate + arm + lip - holes).colored("#3a7bd5"))

@@ -1,10 +1,12 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Args, HostValue, Slate}
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Edges, MAX_SEGMENTS, MAX_SIDES, MAX_TUBE_WALL, MAX_WALL, MIN_SEGMENTS, MIN_SIDES,
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Edges, FULL_TURN, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_TUBE_WALL, MAX_WALL,
+                                MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, Making,
                                 MIN_TUBE_WALL, MIN_WALL, PALETTE_SIDE, Primitive, ROUND_SEGMENTS, Shell, TORUS_TUBE,
-                                TUBE_WALL, exact_tint, is_round, primitive_key, primitive_name, size_limits}
-import sh.sysl.tekton.space.Vec3
+                                TUBE_WALL, exact_tint, is_round, making_name, primitive_key, primitive_name, size_limits}
+import sh.sysl.tekton.profile.{AXIS_TOLERANCE, MAX_REACH, Profile, circle}
+import sh.sysl.tekton.space.{Vec2, Vec3}
 import sysl.buf.{Buf, buf}
 
 // The words a script models with, each a function of slate's that answers a solid.
@@ -18,6 +20,9 @@ private[script] const WRAPPING: string = raw"""
     val solid_methods = freeze({
         at: solid_at,
         turned: solid_turned,
+        turned_in_place: solid_turned_in_place,
+        in_row: solid_in_row,
+        in_ring: solid_in_ring,
         scaled: solid_scaled,
         mirrored: solid_mirrored,
         colored: solid_colored,
@@ -31,8 +36,32 @@ private[script] const WRAPPING: string = raw"""
         toString: solid_described
     })
 
+    val outline_methods = freeze({
+        at: outline_at,
+        pulled_up: outline_pulled_up,
+        spun: outline_spun,
+        lofted: outline_lofted,
+        turned: outline_turned,
+        turned_in_place: outline_turned_in_place,
+        in_row: outline_in_row,
+        in_ring: outline_in_ring,
+        scaled: outline_scaled,
+        mirrored: outline_mirrored,
+        colored: outline_colored,
+        rounded: outline_rounded,
+        chamfered: outline_chamfered,
+        hollow: outline_hollow,
+        "+": outline_joined,
+        "-": outline_minus,
+        "*": outline_joined,
+        "unary_-": outline_joined,
+        toString: outline_described
+    })
+
     solid_wrapped(n) = freeze({ solid: n, proto: solid_methods })
     solid_number(v) = if v is { solid: n } then n else null
+    outline_wrapped(n) = freeze({ outline: n, proto: outline_methods })
+    outline_number(v) = if v is { outline: n } then n else null
     """
 
 // Define one word, which counts each call of it.
@@ -46,12 +75,13 @@ private[script] define_words(s: &Slate, session: &Session) -> Result[unit, strin
     define_shapes(s, session)?
     define_methods(s, session)?
     define_operators(s, session)?
+    define_outlines(s, session)?
 
     define(s, session, "show", args ->
         val c = call(session, "`show`", args, 0, 1, 1, "one solid", [])?
         val solid = solid_at(c, 0)?
 
-        standing_problem(solid) match
+        standing_problem(session, solid)? match
             Some(why) -> return Err(why)
             None -> ()
 
@@ -70,17 +100,24 @@ private solid_at(c: Call, i: usize) -> Result[&Solid, string] =
     c.session.solid_of(c.at(i)).ok_or(s"${c.spoken} takes one solid, and this is ${c.given(i)}")
 
 // Why a shape could not stand in a document by itself. A combination is as large as it is.
-private standing_problem(s: &Solid) -> Option[string]
-    val size = shape_size(s)?
+private standing_problem(session: &Session, s: &Solid) -> Result[Option[string], string]
+    val size = size_of(session, s)? match
+        Some(size) -> size
+        None -> return Ok(None)
     val (least, most) = size_limits(s.node)
 
     for i in 0..<3
         if size.axis(i) < least
-            return Some(s"a shape shown by itself must be at least ${plain(least)} mm along every side, and this one is ${plain(size.axis(i))}")
-        if size.axis(i) > most then return Some(s"a shape may be at most ${plain(most)} mm along a side, and this one is ${plain(size.axis(i))}")
+            return Ok(Some(s"a shape shown by itself must be at least ${plain(least)} mm along every side, and this one is ${plain(size.axis(i))}"))
+        if size.axis(i) > most then return Ok(Some(s"a shape may be at most ${plain(most)} mm along a side, and this one is ${plain(size.axis(i))}"))
 
-    None
+    Ok(None)
 end standing_problem
+
+// The sides of a shape or of what an outline makes, or nothing for a combination.
+private size_of(session: &Session, s: &Solid) -> Result[Option[Vec3], string] =
+    if s.node.sketch.is_some() then Ok(Some(session.box_of(s.node, 1)?.unwrap().size().times(s.node.transform.scale)))
+    else Ok(shape_size(s))
 
 // ## The shapes
 
@@ -161,6 +198,36 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
         session.charge(1, solid.parts)?
         session.kept(turned(solid, c.axes()?)?))?
 
+    define(s, session, "solid_turned_in_place", args ->
+        val c = call(session, "`.turned_in_place`", args, 1, 3, 3, "the degrees to turn about x, y and z", [])?
+        val solid = c.subject()?
+        val angles = c.axes()?
+        val middle = shape_middle(solid) match
+            Some(p) -> p
+            None -> session.box_of(solid.node, solid.nodes)?.ok_or("`.turned_in_place` found nothing left of this solid to turn")?.center()
+
+        session.charge(1, solid.parts)?
+        session.kept(turned_in_place(solid, angles, middle)?))?
+
+    define(s, session, "solid_in_row", args ->
+        val c = call(session, "`.in_row`", args, 1, 3, 4, "how many, and how far each is from the one before along x, y and z", [])?
+        val solid = c.subject()?
+        val count = c.whole(0, "count", 1, MAX_NODES)?
+        val by = Vec3(c.number(1, "x")?, c.number(2, "y")?, if c.count == 4 then c.number(3, "z")? else 0.0)
+
+        if count > 1 && by == Vec3(0.0, 0.0, 0.0) then return Err("the solids of `.in_row` must be some way apart, and this is 0 along x, y and z")
+
+        session.charge(count + 1, solid.parts)?
+        session.kept(repeated(solid, count, i -> moved(solid, by * real(i)))?))?
+
+    define(s, session, "solid_in_ring", args ->
+        val c = call(session, "`.in_ring`", args, 1, 1, 1, "how many", [])?
+        val solid = c.subject()?
+        val count = c.whole(0, "count", 1, MAX_NODES)?
+
+        session.charge(count + 1, solid.parts)?
+        session.kept(repeated(solid, count, i -> turned(solid, Vec3(0.0, 0.0, FULL_TURN * real(i) / real(count))))?))?
+
     define(s, session, "solid_scaled", args ->
         val c = call(session, "`.scaled`", args, 1, 1, 3, "one factor, or one each for x, y and z", [])?
         val solid = c.subject()?
@@ -184,7 +251,10 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
             _ -> None
 
         session.charge(solid.nodes + 1, solid.parts)?
-        session.kept(mirrored(solid, int(axis.ok_or(s"`.mirrored` takes \"x\", \"y\" or \"z\", and this is ${c.given(0)}")?))?))?
+
+        val axis_ = int(axis.ok_or(s"`.mirrored` takes \"x\", \"y\" or \"z\", and this is ${c.given(0)}")?)
+
+        session.kept(mirrored(solid, axis_, n -> Ok(session.box_of(n, 1)?.unwrap().center()))?))?
 
     define(s, session, "solid_colored", args ->
         val c = call(session, "`.colored`", args, 1, 1, 1, "a colour such as \"#ff8800\"", [])?
@@ -207,7 +277,7 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
         if wall < MIN_WALL || wall > MAX_WALL
             return Err(s"the wall of `.hollow` must be from ${plain(MIN_WALL)} to ${plain(MAX_WALL)} mm, and this is ${plain(wall)}")
 
-        shape_size(solid) match
+        size_of(session, solid)? match
             Some(size) ->
                 if 2.0 * wall >= smallest(size)
                     return Err(s"a wall of ${plain(wall)} mm leaves no room inside a shape ${plain(smallest(size))} mm across")
@@ -220,7 +290,7 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
 
     define(s, session, "solid_described", args ->
         session.solid_of(args.at(0)) match
-            Some(solid) -> Ok(Text(described(solid)))
+            Some(solid) -> Ok(Text(described(session, solid)?))
             None -> Ok(Text("a solid")))?
 
     Ok(())
@@ -256,13 +326,149 @@ private color_of(text: string) -> Option[int]
 end color_of
 
 // A solid as `print` says it.
-private described(s: &Solid) -> string =
-    s.node.operation match
-        Shape(p, _, _, _) ->
-            val size = shape_size(s).unwrap()
+private described(session: &Session, s: &Solid) -> Result[string, string]
+    val name = s.node.operation match
+        Shape(p, _, _, _) -> primitive_name(p)
+        Sketch(_, _, making) -> making_name(making)
+        Group(_) -> return Ok(s"Solid of ${s.node.children.len()} parts")
+    val size = size_of(session, s)?.unwrap()
 
-            s"${primitive_name(p)} ${plain(size.x)} x ${plain(size.y)} x ${plain(size.z)} mm"
-        _ -> s"Solid of ${s.node.children.len()} parts"
+    Ok(s"${name} ${short(size.x)} x ${short(size.y)} x ${short(size.z)} mm")
+end described
+
+// A length to print, without the rounding the kernel leaves in it.
+private short(x: real) -> string = plain((x * 1.0e6).round() / 1.0e6)
+
+// ## Outlines
+
+private define_outlines(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "outline", args ->
+        val c = call(session, "`outline`", args, 0, 1, 1, "a list of points", [])?
+        val items = c.at(0).as_list().ok_or(s"`outline` takes a list of points, and this is ${c.given(0)}")?
+        var corners: Buf[Corner] = buf()
+
+        if items.len() > MAX_OUTLINE_POINTS then return Err(s"an `outline` may have at most ${MAX_OUTLINE_POINTS} points")
+
+        for i in 0..<items.len() do corners.push(corner_at(session, items[i], i)?)
+
+        kept_outline(session, outline_through(corners.view())?))?
+
+    define(s, session, "circle", args ->
+        val c = call(session, "`circle`", args, 0, 1, 1, "a diameter", [])?
+        val d = c.length(0, "diameter")?
+
+        if d < MIN_CIRCLE || d > 2.0 * MAX_REACH
+            return Err(s"the diameter of `circle` must be from ${MIN_CIRCLE} to ${plain(2.0 * MAX_REACH)} mm, and this is ${plain(d)}")
+
+        kept_outline(session, circle(Vec2(0.0, 0.0), d / 2.0)?))?
+
+    define(s, session, "outline_at", args ->
+        val c = call(session, "`.at` of an outline", args, 1, 2, 2, "how far to move along x and y", [])?
+        val outline = drawn(c)?
+
+        kept_outline(session, outline_moved(outline, Vec2(c.number(0, "x")?, c.number(1, "y")?))?))?
+
+    define(s, session, "outline_minus", args ->
+        val a = session.outline_of(args.at(0)).ok_or(s"`-` cuts one outline from another, and one of these is ${said(session, args.at(0))}")?
+        val b = session.outline_of(args.at(1)).ok_or(s"`-` cuts one outline from another, and one of these is ${said(session, args.at(1))}")?
+
+        kept_outline(session, outline_cut(a, b)?))?
+
+    define(s, session, "outline_pulled_up", args ->
+        val c = call(session, "`.pulled_up`", args, 1, 1, 1, "a height", ["sides"])?
+        val outline = drawn(c)?
+
+        sketch_kept(c, outline, Making.Extrude(making_height(c, 0)?, 1.0)))?
+
+    define(s, session, "outline_lofted", args ->
+        val c = call(session, "`.lofted`", args, 1, 2, 2, "the outline at the top and a height", ["sides"])?
+        val outline = drawn(c)?
+        val top = session.outline_of(c.at(0)).ok_or(s"`.lofted` takes the outline at the top first, and this is ${c.given(0)}")?
+
+        sketch_kept(c, outline, Making.Loft(making_height(c, 1)?, top)))?
+
+    define(s, session, "outline_spun", args ->
+        val c = call(session, "`.spun`", args, 1, 0, 1, "at most the degrees to turn", ["sides"])?
+        val outline = drawn(c)?
+        val angle = if c.count == 1 then c.number(0, "angle")? else FULL_TURN
+        val left = outline.bounds().min.x
+
+        if angle < MIN_ANGLE || angle > FULL_TURN
+            return Err(s"the angle of `.spun` must be from ${plain(MIN_ANGLE)} to ${plain(FULL_TURN)} degrees, and this is ${plain(angle)}")
+
+        if left < -AXIS_TOLERANCE
+            return Err(s"`.spun` turns an outline about the line where x is 0, and this one reaches ${short(-left)} mm to the left of it")
+
+        sketch_kept(c, outline, Making.Revolve(angle)))?
+
+    define(s, session, "outline_described", args ->
+        session.outline_of(args.at(0)) match
+            Some(outline) ->
+                val size = outline.bounds().size()
+
+                Ok(Text(s"Outline ${short(size.x)} x ${short(size.y)} mm"))
+            None -> Ok(Text("an outline")))?
+
+    define(s, session, "outline_joined", _ -> Err("outlines can only be cut, with `-`: make solids of them first to join them"))?
+
+    define(s, session, "outline_rounded", _ ->
+        Err("`.rounded` is for a solid: a corner of an outline is rounded by a third number, as in `[10, 0, 2]`"))?
+
+    for word in ["turned", "turned_in_place", "in_row", "in_ring", "scaled", "mirrored", "colored", "chamfered", "hollow"]
+        define(s, session, "outline_" + word, _ ->
+            Err(s"`.${word}` is for a solid: make one of this outline first, with `.pulled_up`, `.spun` or `.lofted`"))?
+
+    Ok(())
+end define_outlines
+
+// The smallest circle a script may draw, in millimetres across, as small as a side of a shape may be.
+private const MIN_CIRCLE: real = MIN_SIDE
+
+// The outline before the dot.
+private drawn(c: Call) -> Result[&Profile, string] =
+    c.session.outline_of(c.args.at(0)).ok_or(s"${c.spoken} belongs after an outline and a dot")
+
+private kept_outline(session: &Session, outline: &Profile) -> Result[HostValue, string]
+    // Seeing that an outline does not cross itself takes longer than anything else a word does without the kernel.
+    session.charge(1, 16 * outline_points(outline))?
+    session.kept_outline(outline)
+
+// An item of the list `outline` takes: a point, or a point and the radius of the corner there.
+private corner_at(session: &Session, v: HostValue, i: usize) -> Result[Corner, string]
+    val shape = "`[x, y]`, or `[x, y, radius]` for a round corner"
+    val numbers = v.as_list().ok_or(s"`outline` takes points written ${shape}, and item ${i} of this list is ${said(session, v)}")?
+
+    if numbers.len() != 2 && numbers.len() != 3
+        return Err(s"`outline` takes points written ${shape}, and item ${i} of this list has ${values(numbers.len())}")
+
+    val x = number_in(session, numbers[0], s"x in item ${i} of `outline`")?
+    val y = number_in(session, numbers[1], s"y in item ${i} of `outline`")?
+    val r = if numbers.len() == 3 then number_in(session, numbers[2], s"the radius in item ${i} of `outline`")? else 0.0
+
+    if r < 0.0 then return Err(s"the radius in item ${i} of `outline` must be 0 or more, and this is ${plain(r)}")
+
+    if x.abs() > MAX_REACH || y.abs() > MAX_REACH
+        return Err(s"an outline may reach at most ${plain(MAX_REACH)} mm from the origin, and item ${i} is at (${plain(x)}, ${plain(y)})")
+
+    Ok(Corner(Vec2(x + 0.0, y + 0.0), r))
+end corner_at
+
+private making_height(c: Call, i: usize) -> Result[real, string]
+    val h = c.length(i, "height")?
+
+    if h >= MIN_HEIGHT && h <= MAX_HEIGHT then Ok(h)
+    else Err(s"the height of ${c.spoken} must be from ${MIN_HEIGHT} to ${plain(MAX_HEIGHT)} mm, and this is ${plain(h)}")
+end making_height
+
+// What this outline makes, as slate holds it, or why it makes nothing.
+private sketch_kept(c: Call, outline: &Profile, making: Making) -> Result[HostValue, string]
+    val solid = sketched(outline, making, c.sides(ROUND_SEGMENTS, MIN_SEGMENTS, MAX_SEGMENTS)?)
+
+    c.session.charge(1, 0)?
+    c.session.sketch_problem(solid.node)? match
+        Some(why) -> Err(s"${c.spoken} makes no solid of this: ${why}")
+        None -> c.session.kept(solid)
+end sketch_kept
 
 // ## The operators
 

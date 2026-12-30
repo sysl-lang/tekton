@@ -1,7 +1,9 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Canceller, HostValue, Ref}
-import sh.sysl.tekton.document.{MAX_NESTING, Parameter, Setting}
+import sh.sysl.tekton.document.{Document, Drawings, MAX_NESTING, Node, Parameter, Setting, new_document, new_drawings}
+import sh.sysl.tekton.profile.Profile
+import sh.sysl.tekton.space.Aabb
 import sysl.buf.{Buf, buf}
 import sysl.text.str_builder
 
@@ -25,13 +27,18 @@ private const NODE_COST: long = 64
 // so this ends in under a second what the steps would let run on.
 const MAX_CALLS: int = 500000
 
+// The most nodes a script may have the kernel build before it ends, which it does to refuse an outline that makes no solid
+// at the line that made it, and to find the middle of a combination. It is as many as a script may show, so a run asks
+// for no more than the document it makes could.
+const MAX_ASKED: int = MAX_NODES
+
 // The most a script may print, in bytes. What comes after is left out, and the last line says so.
 const MAX_PRINTED: usize = 64 * 1024
 
 const LEFT_OUT: string = "(the rest of what the script printed is left out)"
 
-// The two functions of slate's that a solid goes in and out by. In slate a solid is an object that holds its number here
-// and has the words after a dot for its `proto`, which a host is handed only a reference to.
+// The functions of slate's that a solid and an outline go in and out by. In slate each is an object that holds its number
+// here and has the words after a dot for its `proto`, which a host is handed only a reference to.
 private[script] struct Wrapping
     // The object for a number.
     wrap: Ref
@@ -39,12 +46,23 @@ private[script] struct Wrapping
     // The number of an object, or null for one that is no solid.
     number: Ref
 
+    // The same two for an outline.
+    wrap_outline: Ref
+    outline_number: Ref
+end Wrapping
+
 private[script] struct Session
     held: Buf[&Solid]
+    outlines: Buf[&Profile]
     shown: Buf[&Solid]
     shown_nodes: int
     made: long
     calls: int
+
+    // What the kernel is asked by, how many nodes it has been asked about, and what outlines have been made into.
+    kernel: &Document
+    asked: int
+    drawings: &Drawings
 
     // What stops the script's interpreter from inside one of its words.
     stop: &sync Canceller
@@ -77,6 +95,41 @@ private[script] struct Session
 
         if i >= 0 && i < long(self.held.len()) then Some(self.held[usize(i)]) else None
     end solid_of
+
+    // An outline as slate holds it.
+    kept_outline(&self, p: &Profile) -> Result[HostValue, string]
+        self.outlines.push(p)
+        self.wrapping.expect("the words of a script").wrap_outline.call([Int(long(self.outlines.len()) - 1)]).map_err(stop -> stop.message)
+
+    // The outline a value slate handed over stands for, or nothing for any other value.
+    outline_of(&self, v: HostValue) -> Option[&Profile]
+        val i = self.wrapping?.outline_number.call([Other(v.as_ref()?)]).ok()?.as_int()?
+
+        if i >= 0 && i < long(self.outlines.len()) then Some(self.outlines[usize(i)]) else None
+
+    // The box of a solid in its own space, or nothing where nothing is left of it. `nodes` is how many nodes it comes to.
+    box_of(&self, node: &Node, nodes: int) -> Result[Option[Aabb], string]
+        if node.local.is_none() then self.ask(nodes)?
+
+        Ok(self.kernel.solid_box(node))
+    end box_of
+
+    // Why what an outline makes cannot be made, if it cannot.
+    sketch_problem(&self, node: &Node) -> Result[Option[string], string]
+        self.ask(1)?
+        self.drawings.recall(node)
+
+        val problem = self.kernel.sketch_problem(node)
+
+        self.drawings.keep(node)
+        Ok(problem)
+    end sketch_problem
+
+    private ask(&self, nodes: int) -> Result[unit, string]
+        if self.asked + nodes > MAX_ASKED then return Err("this script has too many solids built before it ends")
+
+        self.asked += nodes
+        Ok(())
 
     // Count a call of a word, and stop the run once there have been too many. It ends when the word has answered, and
     // cannot be caught as a refusal could.
@@ -128,5 +181,13 @@ private[script] struct Session
     end printed
 end Session
 
-private[script] new_session(set: []const (string, Setting), stop: &sync Canceller) -> &Session =
-    Session(buf(), buf(), 0, 0, 0, stop, None, set, buf(), buf(), 0, false)
+// What the sketches under `like` were made into is not made again.
+private[script] new_session(set: []const (string, Setting), stop: &sync Canceller, like: Option[&Node]) -> &Session
+    val drawings = new_drawings()
+
+    like match
+        Some(root) -> drawings.keep(root)
+        None -> ()
+
+    Session(buf(), buf(), buf(), 0, 0, 0, new_document(), 0, drawings, stop, None, set, buf(), buf(), 0, false)
+end new_session
