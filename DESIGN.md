@@ -663,8 +663,8 @@ their own tests, so most changes never need the whole application linked or a wi
 
 1. In slate: stopping a run, and the restricted mode. **Done**, since slate 0.6.0 (§ Scripting).
 2. The loop in § Modelling with an AI, over the shapes there are now.
-3. Sketching (in item 7), by mouse and from slate alike. **By mouse it is done** (§ Sketched shapes); a script has no
-   outlines yet.
+3. Sketching (in item 7), by mouse and from slate alike. **Done** (§ Sketched shapes, and the outline words in
+   § Scripting).
 4. Importing models as mesh shapes. The files are read (§ Reading model files); a mesh in the document is next.
 5. Edit Mesh and Smooth, on what was imported and on any other item.
 6. Text and threads.
