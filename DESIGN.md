@@ -640,8 +640,8 @@ their own tests, so most changes never need the whole application linked or a wi
      file says `clearance` only when it is not zero; the export, the on-screen hole and `/tekton/state` use it.
    - **Rounded and chamfered edges are done**: a box (all twelve edges and eight corners) or a cylinder (its two
      rims) has an "Edge radius, mm" field and a Round / Chamfer choice in the panel, the radius held to half the
-     smallest side, each edit one undo step. The kernel solid is a hull (eight balls, three boxes, or a revolved
-     profile) built at the shape's real size, then brought back into the palette's 20 mm box so the transform's
+     smallest side, each edit one undo step. The kernel solid (a box made ring by ring, since the kernel's
+     hull of eight balls had folds along its rounds, or a revolved profile) is built at the shape's real size, then brought back into the palette's 20 mm box so the transform's
      scale lands it exactly there: sizes and handles are unchanged, and a 40 × 20 × 10 box has 3 mm circular
      rounds, not stretched ellipses. A new scale, or a hole's clearance, builds it again at the new size, keeping
      the radius. A rounded box takes `segments` for smoothness. The file says `edge_radius` and `edge_style =
