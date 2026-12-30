@@ -484,10 +484,6 @@ the status line. A `.sl` file named on the command line with no batch option, or
 document that holds it, selected. That document has no file, so saving asks where and never writes over the script.
 Dragging the item never rewrites source, and the window has no editor for it.
 
-**Known gap:** syslui's slider reads the pointer only while it is held, so where the button is let go is not seen if the
-pointer moved since the last frame. With a script that takes long, a quick drag ends at the last value a frame saw. An
-ignored test in `script_panel_tests.sysl` waits for it.
-
 ## Modelling with an AI
 
 An AI models by writing a script, running it, looking at what it made and correcting it. The control socket and
