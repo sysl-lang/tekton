@@ -1,0 +1,307 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.manifold.{Manifold, cube, sphere}
+import sh.sysl.tekton.document.{Document, Node, Primitive, Shell, identity_transform, new_document, new_script, restored_document, restored_mesh, restored_script}
+import sh.sysl.tekton.export.stl_bytes
+import sh.sysl.tekton.models.{MAX_TRIANGLES, Shape, kept_shape, read_model}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{Alphabet, base64_string}
+import sysl.text.replace_all
+
+// Meshes in a file: each shape once, its numbers bit for bit, and nothing it says believed.
+
+// A pyramid of four corners, every number of it one of 32 bits.
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+
+private const PYRAMID_POSITIONS: string = "AAAAAAAAAAAAAAAAAAAAAAAAIEEAAAAAAAAgQQAAAAAAAAAAAAAAAAAAAAAAACBB"
+private const PYRAMID_TRIANGLES: string = "AAAAAAEAAAACAAAAAAAAAAIAAAADAAAAAgAAAAEAAAADAAAAAAAAAAMAAAABAAAA"
+
+private bring(doc: &Document, text: string, file: string = "pyramid.obj") -> int =
+    doc.import_model(read_model(file, text.bytes).unwrap(), file).unwrap().0
+
+private with_pyramid() -> &Document
+    val doc = new_document()
+
+    bring(doc, PYRAMID)
+    doc
+end with_pyramid
+
+private shape_of_solid(solid: &Manifold) -> &Shape
+    val mesh = solid.to_mesh64()
+    val triangles: Buf[u32] = buf()
+
+    for c in mesh.tri_verts().view() do triangles.push(u32(c))
+
+    kept_shape(mesh.vert_properties(), triangles).unwrap()
+end shape_of_solid
+
+private holding(nodes: []const &Node) -> &Document
+    val items: Buf[&Node] = buf()
+
+    items.extend(nodes)
+    restored_document(items, int(nodes.len) + 1, None, 1)
+end holding
+
+private refusal(text: string) -> string =
+    document_from_text(text) match
+        Ok(_) -> panic(s"expected a refusal of:\n${text}")
+        Err(why) -> why
+
+private count_of(text: string, what: string) -> int
+    var n = 0
+    var rest = text
+
+    while rest.index_of(what) is Some(at)
+        n += 1
+        rest = rest[at + what.len..<rest.len]
+
+    n
+end count_of
+
+private const WRITTEN: string =
+    "tekton = 8\nnext = 2\nlast = 1\nnodes = [\n  {\n    id = 1\n    kind = mesh\n    tint = 0\n    hole = false\n" +
+    "    at = [0.0, 0.0, 0.0]\n    turn = [1.0, 0.0, 0.0, 0.0]\n    scale = [1.0, 1.0, 1.0]\n    name = \"pyramid\"\n" +
+    "    mesh = 1\n  }\n]\nmeshes = [\n  {\n    id = 1\n    numbers = f32\n    positions = \"" + PYRAMID_POSITIONS +
+    "\"\n    triangles = \"" + PYRAMID_TRIANGLES + "\"\n  }\n]\n"
+
+@test
+a_mesh_is_written_with_its_shape_after_the_nodes()
+    assert_eq(document_text(with_pyramid()), WRITTEN)
+
+@test
+a_mesh_comes_back_and_the_file_is_the_same_again()
+    val doc = with_pyramid()
+
+    doc.set_hole(true).unwrap()
+    doc.mirror_selected(0).unwrap()
+    doc.resize_to(1, Vec3(20.0, 5.0, 7.0)).unwrap()
+    doc.add_shape(Primitive.Box)
+
+    val text = document_text(doc)
+    val back = document_from_text(text).unwrap()
+    val n = back.find(1).unwrap()
+
+    assert_eq(document_text(back), text)
+    assert(n.hole && n.mirror.x && n.mesh_name == Some("pyramid"))
+    assert(!back.is_dirty())
+    assert_eq(back.solid_of(n).volume(), doc.solid_of(doc.find(1).unwrap()).volume())
+end a_mesh_comes_back_and_the_file_is_the_same_again
+
+// A ball's corners are no numbers of 32 bits, so they are written as they are, and what is exported does not differ by a bit.
+@test
+numbers_of_64_bits_come_back_bit_for_bit()
+    val ball = shape_of_solid(sphere(20.0 / 3.0, 32).translate(0.1, 0.0, 0.0))
+    val doc = holding([restored_mesh(1, ball, "a \"ball\"\nof two lines", identity_transform(), 0, false)])
+    val text = document_text(doc)
+    val back = document_from_text(text).unwrap()
+    val shape = back.find(1).unwrap().shape.unwrap()
+
+    assert_eq(count_of(text, "numbers = f64"), 1)
+    assert_eq(back.find(1).unwrap().mesh_name, Some("a \"ball\"\nof two lines"))
+    assert_eq((shape.positions.len(), shape.digest), (ball.positions.len(), ball.digest))
+
+    for i in 0..<shape.positions.len() do assert_eq(shape.positions[i].bits(), ball.positions[i].bits())
+
+    assert_eq(shape.triangles, ball.triangles)
+    assert(stl_bytes(back.final_mesh().unwrap()) == stl_bytes(doc.final_mesh().unwrap()), "the same file is exported")
+    assert_eq(document_text(back), text)
+end numbers_of_64_bits_come_back_bit_for_bit
+
+@test
+a_negative_nothing_stays_one_and_one_number_of_64_bits_makes_them_all_so()
+    val shape = shape_of_solid(cube(10.0, 10.0, 10.0))
+    val positions = shape.positions.copy()
+
+    positions[0] = -0.0
+
+    val signed = kept_shape(positions.copy(), shape.triangles.copy()).unwrap()
+    val back = document_from_text(document_text(holding([restored_mesh(1, signed, "a", identity_transform(), 0, false)]))).unwrap()
+
+    assert_eq(back.find(1).unwrap().shape.unwrap().positions[0].bits(), (-0.0).bits())
+    assert(signed.digest != shape.digest)
+
+    positions[0] = 1.0e-300
+
+    val fine = kept_shape(positions, shape.triangles.copy()).unwrap()
+    val text = document_text(holding([restored_mesh(1, fine, "a", identity_transform(), 0, false)]))
+
+    assert_eq((count_of(text, "f64"), document_from_text(text).unwrap().find(1).unwrap().shape.unwrap().positions[0]), (1, 1.0e-300))
+end a_negative_nothing_stays_one_and_one_number_of_64_bits_makes_them_all_so
+
+@test
+copies_are_written_with_one_shape_and_open_sharing_it()
+    val doc = with_pyramid()
+
+    doc.duplicate_selected(30.0).unwrap()
+    bring(doc, PYRAMID, "again.obj")
+    doc.select(Some(1))
+    doc.toggle_selected(2)
+    doc.group_selected().unwrap()
+    doc.toggle_selected(3)
+    doc.group_selected().unwrap()
+    bring(doc, replace_all(PYRAMID, "10", "12"), "larger.obj")
+
+    val text = document_text(doc)
+
+    assert_eq((count_of(text, "positions = "), count_of(text, "mesh = 1\n"), count_of(text, "mesh = 2\n")), (2, 3, 1))
+
+    val back = document_from_text(text).unwrap()
+    val shape = back.find(1).unwrap().shape.unwrap()
+
+    assert(back.find(2).unwrap().shape.unwrap() === shape && back.find(3).unwrap().shape.unwrap() === shape)
+    assert(back.find(1).unwrap().derived === back.find(3).unwrap().derived)
+    assert_eq(document_text(back), text)
+end copies_are_written_with_one_shape_and_open_sharing_it
+
+// The file changed on disk, but not its mesh: the shape the window holds is the one it goes on with.
+@test
+a_file_opened_again_goes_on_with_the_shape_already_held()
+    val doc = with_pyramid()
+    val back = document_from_text(replace_all(document_text(doc), "at = [0.0,", "at = [5.0,"), doc.next_revision, Some(doc)).unwrap()
+
+    assert(back.find(1).unwrap().shape.unwrap() === doc.find(1).unwrap().shape.unwrap())
+    assert(back.find(1).unwrap().derived === doc.find(1).unwrap().derived)
+end a_file_opened_again_goes_on_with_the_shape_already_held
+
+@test
+a_document_with_no_mesh_left_is_written_as_before()
+    val doc = with_pyramid()
+
+    doc.delete_selected().unwrap()
+    doc.add_shape(Primitive.Box)
+    assert(document_text(doc).starts_with("tekton = 2\n") && !document_text(doc).contains("mesh"))
+end a_document_with_no_mesh_left_is_written_as_before
+
+// A script's parts are not written, so neither is a shape only they are made of.
+@test
+the_shape_of_a_scripts_part_is_not_written()
+    val parts: Buf[&Node] = buf()
+
+    parts.push(restored_mesh(2, with_pyramid().find(1).unwrap().shape.unwrap(), "a", identity_transform(), 0, false))
+
+    val script = restored_script(1, new_script("a.sl", "show(box(1, 1, 1))", buf()), identity_transform(), 0, false, parts)
+    val text = document_text(holding([script]))
+
+    assert(text.starts_with("tekton = 7\n") && !text.contains("meshes"), text)
+end the_shape_of_a_scripts_part_is_not_written
+
+// -- What is refused -----------------------------------------------------------------------------------------------
+
+private swapped(from: string, to: string) -> string
+    assert(WRITTEN.contains(from), from)
+    replace_all(WRITTEN, from, to)
+end swapped
+
+private with_positions(text: string) -> string = swapped(PYRAMID_POSITIONS, text)
+
+private with_triangles(text: string) -> string = swapped(PYRAMID_TRIANGLES, text)
+
+private packed(corners: []const u32) -> string
+    val bytes: Buf[u8] = buf()
+
+    for c in corners do for k in 0..<4 do bytes.push(u8(c >> (8 * u32(k)) & 0xff))
+
+    base64_string(bytes.view(), Alphabet.Standard, true)
+end packed
+
+@test
+base64_that_is_none_or_is_cut_short_is_refused_with_its_line()
+    assert_eq(refusal(with_positions("AAAA*AAA")), "line 21: `positions` is not base64")
+    assert_eq(refusal(with_triangles("AAAA*AAA")), "line 22: `triangles` is not base64")
+    assert_eq(refusal(with_triangles(PYRAMID_TRIANGLES[0..<62])), "line 22: `triangles` is not base64, or is cut short")
+    assert_eq(refusal(with_triangles(PYRAMID_TRIANGLES[0..<60])), "line 22: `triangles` is cut short: it is not whole numbers of 4 bytes")
+    assert_eq(refusal(with_positions(PYRAMID_POSITIONS[0..<60])), "line 21: `positions` is cut short: it is not whole numbers of 4 bytes")
+    assert_eq(refusal(swapped("numbers = f32", "numbers = f64")).starts_with("line 18: mesh 1 cannot be used. "), true)
+end base64_that_is_none_or_is_cut_short_is_refused_with_its_line
+
+@test
+numbers_that_do_not_come_out_are_refused()
+    val told = "line 18: mesh 1 cannot be used. "
+
+    assert_eq(refusal(with_positions(PYRAMID_POSITIONS[0..<48])), told + "A triangle has corner 3, and there are 3")
+    assert_eq(refusal(with_positions(PYRAMID_POSITIONS + "AAAAAAAAAAAAAAAA")), told + "There are corners no triangle has")
+    assert_eq(refusal(with_positions(PYRAMID_POSITIONS + "AAAAAAAAAAA=")), told + "14 numbers are not three for each corner")
+    assert_eq(refusal(with_triangles(PYRAMID_TRIANGLES + "AAAAAA==")), told + "13 corner numbers are not three for each triangle")
+    assert_eq(refusal(with_triangles("")), told + "There are no triangles")
+    assert_eq(refusal(with_triangles(packed([0, 1, 2, 0, 2, 3, 2, 1, 3, 0, 3, 4]))), told + "A triangle has corner 4, and there are 4")
+    assert_eq(refusal(with_triangles(packed([0, 1, 2, 0, 2, 3, 2, 1, 3, 0, 3, 0xffffffff]))),
+              told + "A triangle has corner 4294967295, and there are 4")
+end numbers_that_do_not_come_out_are_refused
+
+@test
+a_corner_that_is_no_place_is_refused()
+    val told = "line 18: mesh 1 cannot be used. Corner 0 "
+
+    // The first number not a number, without end, and 10^10.
+    assert_eq(refusal(with_positions("AADAfwAA" + PYRAMID_POSITIONS[8..<64])), told + "is not a number")
+    assert_eq(refusal(with_positions("AACAfwAA" + PYRAMID_POSITIONS[8..<64])), told + "is not a number")
+    assert_eq(refusal(with_positions("+QIVUAAA" + PYRAMID_POSITIONS[8..<64])), told + "is more than 1000 km from the origin")
+end a_corner_that_is_no_place_is_refused
+
+@test
+a_surface_that_is_open_or_inside_out_or_flat_is_refused()
+    val told = "line 18: mesh 1 cannot be used. "
+
+    assert(refusal(with_triangles(packed([0, 1, 2, 0, 2, 3, 2, 1, 3]))).starts_with(told + "The surface is not closed near ("), "a side gone")
+    assert(refusal(with_triangles(packed([0, 1, 2, 0, 2, 3, 2, 1, 3, 0, 1, 3]))).starts_with(told + "The surface is not closed near ("), "a side turned")
+    assert(refusal(with_triangles(packed([0, 2, 1, 0, 3, 2, 2, 3, 1, 0, 1, 3]))).starts_with(told + "The surface encloses nothing"), "inside out")
+    assert(refusal(with_triangles(packed([0, 1, 2, 0, 2, 1, 0, 2, 3, 0, 3, 2]))).starts_with(told), "two sheets")
+end a_surface_that_is_open_or_inside_out_or_flat_is_refused
+
+@test
+a_shape_that_is_missing_unused_or_there_twice_is_refused()
+    val second = WRITTEN[WRITTEN.index_of("  {\n    id = 1\n    numbers").unwrap()..<WRITTEN.len - 2]
+
+    assert_eq(refusal(swapped("mesh = 1", "mesh = 2")), "line 14: there is no mesh 2")
+    assert_eq(refusal(swapped("mesh = 1", "mesh = \"one\"")), "line 14: `mesh` must be a whole number")
+    assert_eq(refusal(swapped("\n    mesh = 1", "")).ends_with("this node has no `mesh`"), true)
+    assert_eq(refusal(WRITTEN[0..<WRITTEN.index_of("meshes").unwrap()]), "line 14: there is no mesh 1")
+    assert_eq(refusal(WRITTEN[0..<WRITTEN.len - 2] + replace_all(second, "id = 1", "id = 2") + "]\n"), "line 24: nothing is made of mesh 2")
+    assert_eq(refusal(WRITTEN[0..<WRITTEN.len - 2] + second + "]\n"), "line 25: mesh 1 is there twice")
+end a_shape_that_is_missing_unused_or_there_twice_is_refused
+
+@test
+a_mesh_says_only_what_it_has()
+    assert_eq(refusal(swapped("mesh = 1", "mesh = 1\n    segments = 8")), "line 15: a mesh has no `segments`")
+    assert_eq(refusal(swapped("mesh = 1", "mesh = 1\n    clearance = 0.2")), "line 15: a mesh has no `clearance`")
+    assert_eq(refusal(swapped("mesh = 1", "mesh = 1\n    parts = []")), "line 15: a mesh has no `parts`")
+    assert_eq(refusal(swapped("name = \"pyramid\"", "name = [1]")), "line 13: `name` must be text in quotes")
+    assert_eq(refusal(swapped("numbers = f32", "numbers = f16")), "line 20: `numbers` must be f32 or f64")
+    assert_eq(refusal(swapped("numbers = f32", "size = 3")), "line 20: unknown key `size`")
+    assert_eq(refusal(swapped("    numbers = f32\n", "")), "line 18: this mesh has no `numbers`")
+    assert_eq(refusal(swapped("  {\n    id = 1\n    numbers", "  {\n    id = 0\n    numbers")), "line 19: the `id` of a mesh must be a whole number above zero")
+    assert_eq(refusal("tekton = 8\nnext = 1\nnodes = []\nmeshes = 3\n"), "line 4: `meshes` must be a list")
+    assert_eq(refusal("tekton = 8\nnext = 1\nnodes = []\nmeshes = [3]\n"), "line 4: a mesh must be an object")
+    assert_eq(refusal(replace_all(WRITTEN, "kind = mesh\n", "kind = box\n")), "line 14: a box has no `mesh`")
+end a_mesh_says_only_what_it_has
+
+@test
+a_file_cut_short_anywhere_is_refused()
+    for stop in 0..<WRITTEN.len - 2 do assert(document_from_text(WRITTEN[0..<stop]).is_err(), s"cut at ${stop}")
+
+@test
+more_triangles_than_a_model_file_may_hold_are_refused()
+    val triangles: Buf[u32] = buf()
+
+    triangles.resize((MAX_TRIANGLES + 1) * 3, 0)
+    kept_shape(buf(), triangles) match
+        Ok(_) -> panic("taken")
+        Err(why) -> assert_eq(why, "There are 5000001 triangles, and Tekton takes 5000000 in one mesh")
+end more_triangles_than_a_model_file_may_hold_are_refused
+
+@test
+a_hollow_mesh_is_kept_hollow()
+    val doc = with_pyramid()
+
+    doc.set_wall(1, 0.5).unwrap()
+
+    val text = document_text(doc)
+    val back = document_from_text(text).unwrap()
+
+    assert(text.contains("    wall = 0.5\n"))
+    assert_eq(document_text(back), text)
+    assert(back.find(1).unwrap().shell == Shell(0.5, false))
+    assert_eq(back.solid_of(back.find(1).unwrap()).volume(), doc.solid_of(doc.find(1).unwrap()).volume())
+end a_hollow_mesh_is_kept_hollow

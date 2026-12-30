@@ -3,6 +3,7 @@ module sh.sysl.tekton.document
 import sh.sysl.manifold.{Manifold, circle, cube, cylinder, sphere, batch, batch_hull, batch_sections, empty,
                          hull_of_points, hull_points, mesh64, of_mesh64, square, Vec2, Vec3 as KernelVec3, Op}
 import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.models.{Model, Shape as ModelShape, figure}
 import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
 import sysl.buf.{Buf, buf, Frozen}
@@ -137,11 +138,12 @@ private[document] shell_text(s: Shell) -> string =
 
 // What a node computes. A group's solid is its solid children joined, or with `intersect` only what all of them
 // share, with its hole children cut out. A sketch's is its outline pulled up or turned, `segments` being the sides of a
-// whole turn (`sketch.sysl`).
+// whole turn (`sketch.sysl`). A mesh's is the shape a model file held, and the name it has there (`imported.sysl`).
 enum Operation
     Shape(primitive: Primitive, segments: int, edges: Edges, wall: real)
     Group(intersect: bool)
     Sketch(profile: &Profile, segments: int, making: Making)
+    Imported(shape: &ModelShape, name: string)
 
 // Where a node's solid goes in its parent's space: scaled, then rotated, then moved.
 struct Transform derives Eq
@@ -326,6 +328,23 @@ exact_tint(rgb: int) -> int = EXACT_TINT + (rgb & 0xFFFFFF)
 // The colour a tint names exactly, 0xRRGGBB, or nothing for one of the renderer's own.
 exact_color(tint: int) -> Option[int] = if tint >= EXACT_TINT then Some(tint - EXACT_TINT) else None
 
+// The colour six hexadecimal digits say, if that is what these are.
+color_from(text: string) -> Option[int]
+    if text.len != 6 then return None
+
+    var rgb = 0
+
+    for c in text.bytes
+        val d = if c >= '0' && c <= '9' then int(c - '0')
+                elif c >= 'a' && c <= 'f' then int(c - 'a') + 10
+                elif c >= 'A' && c <= 'F' then int(c - 'A') + 10
+                else return None
+
+        rgb = rgb * 16 + d
+
+    Some(rgb)
+end color_from
+
 // One operation in the tree, with what the kernel last derived from it.
 struct Node
     id: int
@@ -367,8 +386,20 @@ struct Node
     segments -> Option[int] =
         self.operation match
             Shape(p, n, e, _) -> if is_round(p) || (e.radius > 0.0 && !e.chamfer) then Some(n) else None
-            Group(_) -> None
             Sketch(_, n, _) -> Some(n)
+            _ -> None
+
+    // The shape read from a model file that this is, or nothing for any other node.
+    shape -> Option[&ModelShape] =
+        self.operation match
+            Imported(shape, _) -> Some(shape)
+            _ -> None
+
+    // What a mesh is called, or nothing for any other node.
+    mesh_name -> Option[string] =
+        self.operation match
+            Imported(_, name) -> Some(name)
+            _ -> None
 
     // The outline a sketch is made from and how it is made, or nothing for any other shape or a group.
     sketch -> Option[(&Profile, Making)] =
@@ -468,7 +499,7 @@ struct Node
         self.operation match
             Shape(p, _, e, w) -> self.with_operation(Operation.Shape(p, segments, e, w))
             Sketch(profile, _, making) -> self.with_operation(Operation.Sketch(profile, segments, making))
-            Group(_) -> self
+            _ -> self
 
     // This tube with another wall of its own, so nothing derived from the old one holds.
     private with_tube_wall(&self, wall: real) -> &Node =
@@ -569,6 +600,7 @@ struct Node
             Shape(p, n, e, w) -> s"${primitive_name(p)}/${n}${edges_text(e)}${if p == Primitive.Tube then s"/${w}" else ""}"
             Group(i) -> if i then "Intersection" else "Group"
             Sketch(profile, n, making) -> sketch_text(profile, n, making)
+            Imported(shape, name) -> mesh_text(shape, name)
         var parts = ""
 
         self.script match
@@ -666,6 +698,10 @@ struct Document
     // Why this tree could not stand as a document, and the node at fault: what a file is refused for, and what
     // keeps a save from writing a file that would be refused.
     problem(&self) -> Option[(int, string)]
+        too_many_triangles(imported_triangles(self.root)) match
+            Some(why) -> return Some((self.items()[0].id, why))
+            None -> ()
+
         for item in self.items()
             self.node_problem(item, 0) match
                 Some(found) -> return Some(found)
@@ -705,6 +741,12 @@ struct Document
                     Some(why) -> return Some((node.id, why))
                     None -> ()
             _ -> ()
+
+        // Asked before anything asks the kernel to do it.
+        if node.is_hollow
+            hollow_refusal(node) match
+                Some(why) -> return Some((node.id, why))
+                None -> ()
 
         if node.is_group
             if depth >= MAX_NESTING then return Some((node.id, s"Groups may nest only ${MAX_NESTING} deep"))
@@ -980,6 +1022,58 @@ struct Document
         self.next_id = next
         Ok(id)
     end add_script_item
+
+    // The command that brings a model file in: its parts on the ground, clear of what is already there, selected. One part
+    // is one item and several are a group, each where the file has it among the others; the file's axes are kept, and its
+    // place is not. What a part says nothing of comes from elsewhere: its name from the file's, and its colour from its id,
+    // as a new shape's does. Answers the item's id, and what was mended or left out of the file, for a person to be told.
+    // Refused, leaving the document as it was, where it could not stand there.
+    //
+    // A shape the document already holds is held once, whichever file it came from.
+    import_model(&self, model: &Model, file: string) -> Result[(int, Buf[string]), string]
+        val parts = model.parts.view()
+
+        if parts.len == 0 then return Err("The file holds no parts")
+
+        val size = model.bounds.size()
+
+        for i in 0..<3
+            if size.axis(i) < MIN_SKETCH_SIZE || size.axis(i) > MAX_SKETCH_SIZE
+                return Err(s"The model is ${figure(size.x)} x ${figure(size.y)} x ${figure(size.z)} mm, and a side must be from ${MIN_SKETCH_SIZE} to ${MAX_SKETCH_SIZE.round()} mm")
+
+        val id = self.next_id
+        val origin = middle_of_base(model.bounds)
+        var made: Buf[&Node] = buf()
+
+        for i in 0..<parts.len
+            val part = parts[i]
+            val own = if parts.len == 1 then id else id + 1 + int(i)
+            val tint = part.color.and_then(c -> color_from(c)).map(rgb -> exact_tint(rgb)).unwrap_or(own - 1)
+            val name = if part.name == "" then name_from_file(file) else part.name
+
+            made.push(restored_mesh(own, part.shape, name, part_transform(part, origin), tint, false))
+
+        val next = id + int(if parts.len == 1 then 1 else parts.len + 1)
+        val whole = if parts.len == 1 then made[0] else restored_group(id, identity_transform(), made[0].tint, false, made)
+
+        too_many_triangles(imported_triangles(self.root) + imported_triangles(whole)) match
+            Some(why) -> return Err(why)
+            None -> ()
+
+        var alone: Buf[&Node] = buf()
+
+        alone.push(whole)
+
+        val item = shared_items(alone, Some(self.root))[0]
+        val at = self.next_place(Aabb(model.bounds.min - origin, model.bounds.max - origin))
+        val t = item.transform
+        val stood = item.with_transform(Transform(t.translation + at, t.rotation, t.scale))
+
+        self.checked_item(stood)?
+        self.add_item(if self.rigid then stood.with_transform(landed(self, stood, stood.transform)) else stood)
+        self.next_id = next
+        Ok((id, model.notes.copy()))
+    end import_model
 
     // A scripted item by its id, or why there is none.
     private script_item(&self, id: int) -> Result[&Node, string]
@@ -1618,6 +1712,10 @@ struct Document
             if !item.hole && item.shell != Shell(wall, open)
                 val shelled = item.with_shell(Shell(wall, open))
 
+                hollow_refusal(shelled) match
+                    Some(why) -> return Err(why)
+                    None -> ()
+
                 if !self.has_room(shelled) then return Err(s"A ${wall} mm wall leaves no\nroom inside shape ${item.id}")
                 if self.stays_shut(shelled)
                     return Err(s"With a ${wall} mm wall the top of\nshape ${item.id} is too thin to open")
@@ -1646,6 +1744,11 @@ struct Document
         if shell == node.shell then return Ok(())
 
         val changed = node.with_shell(shell)
+
+        if changed.is_hollow
+            hollow_refusal(changed) match
+                Some(why) -> return Err(why)
+                None -> ()
 
         if changed.is_hollow && !self.has_room(changed)
             return Err(s"A ${shell.wall} mm wall leaves no\nroom inside shape ${id}")
@@ -1734,6 +1837,17 @@ struct Document
                 halves.push((item.id, low, high))
 
         if halves.len() == 0 then return Err("Nothing selected reaches\nacross the middle")
+
+        // Each half holds the whole of what it halves.
+        var more = 0usize
+
+        for (_, low, _) in halves.view() do more += imported_triangles(low)
+
+        too_many_triangles(imported_triangles(self.root) + more) match
+            Some(why) ->
+                self.next_id = first_id
+                return Err(why)
+            None -> ()
 
         val made_ids = self.next_id
 
@@ -1955,6 +2069,14 @@ struct Document
 
             if !t.is_usable() || p.x.abs() > POSITION_LIMIT || p.y.abs() > POSITION_LIMIT || p.z.abs() > POSITION_LIMIT
                 return Err(s"A copy would stand beyond\nthe ${POSITION_LIMIT.round()} mm limit")
+
+        var held = imported_triangles(self.root)
+
+        for i in 0..<placed.len() do held += imported_triangles(chosen[i % chosen.len()])
+
+        too_many_triangles(held) match
+            Some(why) -> return Err(why)
+            None -> ()
 
         self.record()
 
@@ -2251,6 +2373,10 @@ struct Document
                     hollowed_sketch(solid, profile, segments, making, node.shell, node.transform.scale)
                 else
                     solid
+            Imported(shape, _) ->
+                val solid = shape_solid(shape)
+
+                if node.is_hollow then hollowed(solid, node.shell, node.transform.scale) else solid
 
         val own = if node.mirror.any then mirrored(made, node.mirror) else made
 
@@ -2473,6 +2599,11 @@ restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: 
     Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, None, buf().freeze(),
          underived(), None, None)
 
+// A mesh as a file says it.
+restored_mesh(id: int, shape: &ModelShape, name: string, t: Transform, tint: int, hole: bool, mirror: Mirror = NO_MIRROR,
+              shell: Shell = NO_SHELL) -> &Node =
+    Node(id, Operation.Imported(shape, name), t, mirror, tint, hole, 0.0, shell, None, buf().freeze(), underived(), None, None)
+
 // This node standing, coloured, cut out or hollowed otherwise, with all that was derived from it that still holds.
 altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node
     val shelled = if shell == node.shell then node else node.with_shell(shell)
@@ -2492,9 +2623,9 @@ relabeled(node: &Node, id: int, tint: int, parts: Buf[&Node]) -> &Node =
          parts.freeze(), node.derived, node.solid, node.bounds)
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
-// pulled up and as wide as one reaches.
+// pulled up and as wide as one reaches, and a mesh, which may be anything somebody drew, as far each way.
 size_limits(node: &Node) -> (real, real) =
-    if node.sketch.is_some() then (MIN_SKETCH_SIZE, MAX_SKETCH_SIZE) else (MIN_SIZE, MAX_SIZE)
+    if node.sketch.is_some() || node.shape.is_some() then (MIN_SKETCH_SIZE, MAX_SKETCH_SIZE) else (MIN_SIZE, MAX_SIZE)
 
 private size_refusal(node: &Node) -> string
     val (least, most) = size_limits(node)

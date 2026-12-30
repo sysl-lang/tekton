@@ -426,8 +426,58 @@ private shape_of(ps: []const real, triangles: []const u32, surfaces: int) -> Res
     if solid.is_empty() || (solid.volume() - volume).abs() > 1.0e-4 * volume.abs() then
         return Err("The kernel makes a different solid of this surface, so it was not used")
 
-    Ok(Shape(positions, corners, box.box(), volume, surfaces, solid))
+    Ok(Shape(positions, corners, box.box(), volume, surfaces, solid, digest_of(positions.view(), corners.view())))
 end shape_of
+
+// A shape from the positions and triangles of one that was kept, equal to it in every number, or why they are no such
+// thing. **They are not trusted**: whatever `read_model` promises of a shape is asked of them again.
+kept_shape(positions: Buf[real], triangles: Buf[u32]) -> Result[&Shape, string]
+    val ps = positions.view()
+    val ts = triangles.view()
+
+    if ps.len % 3 != 0 then return Err(s"${ps.len} numbers are not three for each corner")
+    if ts.len % 3 != 0 then return Err(s"${ts.len} corner numbers are not three for each triangle")
+    if ts.len == 0 then return Err("There are no triangles")
+
+    if ts.len / 3 > MAX_TRIANGLES then
+        return Err(s"There are ${ts.len / 3} triangles, and Tekton takes ${MAX_TRIANGLES} in one mesh")
+
+    // No corner may be left over, so there are fewer than this, and the count fits what a triangle can name.
+    if ps.len > ts.len * 3 then return Err("There are corners no triangle has")
+
+    for i in 0..<ps.len / 3
+        usable(ps[3 * i], ps[3 * i + 1], ps[3 * i + 2]) match
+            Some(why) -> return Err(s"Corner ${i} ${why}")
+            None -> ()
+
+    val used: []bool = [false; ps.len / 3]
+
+    for c in ts
+        if usize(c) >= used.len then return Err(s"A triangle has corner ${c}, and there are ${used.len}")
+
+        used[usize(c)] = true
+
+    for u in used do if !u then return Err("There are corners no triangle has")
+
+    val twin = pair_edges(gather_edges(ts, used.len), ts, ps) match
+        Ok(t) -> t
+        Err(p) -> return Err(s"The surface is not closed ${near(p)}")
+
+    // An edge with one triangle, and one with three, pair with nothing.
+    for h in 0..<twin.len
+        if twin[h] == NONE then return Err(s"The surface is not closed ${near(point(ps, usize(ts[h])))}")
+
+    shape_of(ps, ts, int(surfaces_of(twin)?.count()))
+end kept_shape
+
+private digest_of(positions: []const real, triangles: []const u32) -> u64
+    var h = u64(positions.len) *% 0x9e3779b97f4a7c15
+
+    for x in positions do h = (h ^ (h >> 32) ^ x.bits()) *% 0xd6e8feb86659fd93
+    for c in triangles do h = (h ^ (h >> 32) ^ u64(c)) *% 0xa0761d6478bd642f
+
+    h ^ (h >> 29)
+end digest_of
 
 // The shape of a solid the kernel made.
 private shape_from(solid: &Manifold) -> Result[&Shape, string]

@@ -1,6 +1,7 @@
 module sh.sysl.tekton.document
 
 import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.models.Shape as ModelShape
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.container.{Map, map}
 
@@ -16,13 +17,16 @@ private struct Known
     own: Map[string, &Derived]
     placed: Map[string, &Node]
 
-// These items, each node sharing what an equal node under `like` derived, and what equal nodes among themselves
+    // The shapes of model files, by the number each has.
+    shapes: Map[u64, &ModelShape]
+
+// These items, each node sharing the shape of a model file and what an equal node under `like` derived, and what equal nodes among themselves
 // will. The items' ids, places, colours and order are their own.
 //
 // The root of `like` is passed over: loose holes on the ground cut nothing, so what it derived is not what a group
 // of the same parts would.
 shared_items(items: Buf[&Node], like: Option[&Node] = None) -> Buf[&Node]
-    var known = Known(map(), map())
+    var known = Known(map(), map(), map())
 
     like match
         Some(root) -> for item in root.children.view() do learn(&known, item)
@@ -43,6 +47,7 @@ private own_text(node: &Node, parts: string) -> string
         Shape(p, n, e, w) -> s"${primitive_name(p)}/${n}${edges_text(e)}/${w}"
         Group(i) -> if i then "Intersection" else "Group"
         Sketch(profile, n, making) -> sketch_text(profile, n, making)
+        Imported(shape, _) -> shape_text(shape)
     val sized = if node.sized_by_scale then s" at ${t.scale.x} ${t.scale.y} ${t.scale.z} ${node.hole} ${node.clearance}" else ""
 
     s"${name}${mirror_text(node.mirror)}${shell_text(node.shell)}${sized} (${parts})"
@@ -63,6 +68,10 @@ private learn(known: *Known, node: &Node) -> string
     var parts = ""
 
     for child in node.children.view() do parts = parts + learn(known, child)
+
+    node.shape match
+        Some(shape) -> known.shapes.put(shape.digest, shape)
+        None -> ()
 
     val own = own_text(node, parts)
     val placed = placed_text(node, own)
@@ -102,11 +111,23 @@ private shared(known: *Known, node: &Node) -> (&Node, string)
     val (solid, bounds) = known.placed.get(placed) match
         Some(n) -> (n.solid, n.bounds)
         None -> (None, None)
-    val made = Node(node.id, node.operation, node.transform, node.mirror, node.tint, node.hole, node.clearance,
+    val made = Node(node.id, operation_of(known, node), node.transform, node.mirror, node.tint, node.hole, node.clearance,
                     node.shell, node.script, children.freeze(), derived, solid, bounds)
 
     (made, placed)
 end shared
+
+// What a node computes, from a shape already held where it is equal to its own.
+private operation_of(known: *Known, node: &Node) -> Operation
+    node.operation match
+        Imported(shape, name) ->
+            known.shapes.get(shape.digest) match
+                Some(held) -> if held.same_as(shape) then Operation.Imported(held, name) else node.operation
+                None ->
+                    known.shapes.put(shape.digest, shape)
+                    node.operation
+        _ -> node.operation
+end operation_of
 
 // What outlines have been made into, by everything it was made from. Joining two outlines can take a second, so what makes
 // one again looks here first.

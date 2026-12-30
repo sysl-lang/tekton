@@ -1,0 +1,159 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.tekton.document.{Document, Primitive, new_document}
+import sh.sysl.tekton.facts.{facts_json, facts_of}
+import sh.sysl.tekton.files.{load_file, save_file}
+import sh.sysl.tekton.options.parse_options
+import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.tekton.sheet.in_desktop_session
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, exists, make_temp_dir, read_bytes, read_text, remove_dir_all, write_text}
+import sysl.testing.skip
+import sysl.text.replace_all
+
+// A model file on the command line, in the place of a document and brought into one.
+
+// A pyramid 10 mm each way, its volume 1000 / 6, and the same with a triangle there twice, which has a note.
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+private const TWICE: string = PYRAMID + "f 1 4 3\n"
+
+private struct Said
+    answer: Result[string, string]
+    said: Buf[string]
+
+private asked(args: []const string) -> Said
+    var all: Buf[string] = buf()
+    val said: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+
+    val answer = batch_command(parse_options(all.view()).unwrap(), text -> said.push(text))
+
+    Said(answer, said)
+end asked
+
+private refused_with(args: []const string, why: string) = assert_eq(asked(args).answer, Err(why))
+
+private with_folder(body: string -> unit)
+    val dir = make_temp_dir("tekton-model").unwrap()
+
+    body(dir)
+    remove_dir_all(dir).unwrap()
+
+private put(dir: string, name: string, text: string) -> string
+    val file = s"${dir}/${name}"
+
+    write_text(file, text).unwrap()
+    file
+
+private facts_text(doc: &Document) -> string = facts_json(facts_of(doc, CORE_ONE).unwrap())
+
+@test
+private a_model_is_measured_exported_and_saved_as_a_document_is()
+    with_folder(dir ->
+        val file = put(dir, "roof.obj", PYRAMID)
+        val saved = s"${dir}/roof.tekton"
+        val one = asked(["--report", "--export", s"${dir}/roof.stl", "--save", saved, file])
+        val doc = load_file(saved).unwrap()
+
+        assert_eq((one.answer, one.said.len()), (Ok(facts_text(doc)), 0))
+        assert(one.answer.unwrap().starts_with("{\"size\":[10,10,10],\"min\":[-5,-5,0],"), one.answer.unwrap())
+        assert_eq((doc.items().len, doc.items()[0].mesh_name), (1, Some("roof")))
+        assert(read_text(saved).unwrap().starts_with("tekton = 8\n"))
+
+        // What it exported can be taken in its turn, by a name in any case.
+        val again = put(dir, "x", "")
+        val upper = s"${dir}/ROOF.STL"
+
+        assert_eq(asked(["--export", upper, saved]).answer, Ok(""))
+        assert_eq(asked(["--report", upper]).answer, one.answer)
+        assert(exists(again)))
+end a_model_is_measured_exported_and_saved_as_a_document_is
+
+@test
+private a_model_is_drawn_alone_and_from_every_side()
+    if !in_desktop_session() then skip("there is no desktop session, so nothing was drawn")
+
+    with_folder(dir ->
+        val file = put(dir, "roof.obj", PYRAMID)
+
+        assert_eq(asked(["--picture", s"${dir}/a.png", "--views", s"${dir}/b.png", "--size", "300x300", file]).answer, Ok(""))
+        for name in ["a.png", "b.png"] do assert(read_bytes(s"${dir}/${name}").unwrap().len > 500, name))
+end a_model_is_drawn_alone_and_from_every_side
+
+@test
+private what_was_mended_is_told_a_line_each_with_the_file()
+    with_folder(dir ->
+        val file = put(dir, "roof.obj", TWICE)
+        val one = asked(["--report", file])
+
+        assert(one.answer.is_ok())
+        assert_eq(one.said.len(), 1)
+        assert(one.said[0].starts_with(s"${file}: ") && one.said[0].ends_with("\n"), one.said[0]))
+end what_was_mended_is_told_a_line_each_with_the_file
+
+@test
+private a_model_that_cannot_be_used_is_refused_and_nothing_is_written()
+    with_folder(dir ->
+        val open = put(dir, "open.obj", replace_all(PYRAMID, "f 1 4 3\n", ""))
+        val tiny = put(dir, "tiny.obj", replace_all(PYRAMID, "10", "0.01"))
+        val missing = s"${dir}/none.stl"
+        val out = s"${dir}/x.tekton"
+        val told = asked(["--save", out, open]).answer.err().unwrap()
+
+        assert(told.starts_with(s"Could not import ${open}: ") && !told.contains("\n"), told)
+        refused_with(["--save", out, tiny], s"Could not import ${tiny}: The model is 0.01 x 0.01 x 0.01 mm, and a side must be from 0.1 to 20000 mm")
+        refused_with(["--save", out, missing], s"Could not open ${missing}: no such file or directory")
+        assert_eq(entries(dir).unwrap().len(), 2))
+end a_model_that_cannot_be_used_is_refused_and_nothing_is_written
+
+@test
+private models_are_brought_into_a_document_and_into_none()
+    with_folder(dir ->
+        val file = put(dir, "roof.obj", PYRAMID)
+        val doc = new_document()
+        val old = s"${dir}/box.tekton"
+        val new = s"${dir}/both.tekton"
+
+        doc.add_shape(Primitive.Box)
+        save_file(doc, old).unwrap()
+        assert_eq(asked(["--import", file, "--import", file, "--save", new, old]).answer, Ok(""))
+
+        val both = load_file(new).unwrap()
+
+        assert_eq((both.items().len, both.items()[1].mesh_name), (3, Some("roof")))
+        assert(both.items()[1].shape.unwrap() === both.items()[2].shape.unwrap())
+        assert(both.bounds_of(both.items()[1]).min.x >= 20.0, "beside the box")
+
+        // Into the document it came from, and with no document named.
+        asked(["--import", file, "--save", old, old]).answer.unwrap()
+        assert_eq(load_file(old).unwrap().items().len, 2)
+        assert(asked(["--import", file, "--report"]).answer.unwrap().starts_with("{\"size\":[10,10,10],"))
+        assert(asked(["--import", file, "--report", "--demo"]).answer.is_ok())
+        assert(asked(["--import", file, "--report", file]).answer.unwrap().contains("\"pieces\":[{") ))
+end models_are_brought_into_a_document_and_into_none
+
+@test
+private options_that_do_not_go_with_a_model_are_refused()
+    with_folder(dir ->
+        val file = put(dir, "roof.obj", PYRAMID)
+        val script = put(dir, "a.sl", "show(box(1, 1, 1))")
+
+        refused_with(["--set", "w=4", "--report", file], "--set needs a slate script, a file whose name ends in .sl")
+        refused_with(["--import", file], "--import opens no window, so say what to do: --views, --picture, --export, --save or --report")
+        refused_with(["--import", file, "--report", script], s"--import goes with a document, and ${script} is a slate script")
+        refused_with(["--save", s"${dir}/a.stl", file], s"--save writes a document, so its file must end in .tekton: ${dir}/a.stl")
+        refused_with(["--save", s"${dir}/a.tekton"], "--save needs a slate script, whose name ends in .sl, or a model, in .stl, .obj or .3mf, or --import")
+
+        val stl = s"${dir}/roof.stl"
+
+        asked(["--export", stl, file]).answer.unwrap()
+
+        val before = read_bytes(stl).unwrap()
+
+        refused_with(["--export", stl, stl], s"--export would write over the model itself: ${stl}")
+        refused_with(["--picture", stl, stl], s"--picture would write over the model itself: ${stl}")
+        assert(read_bytes(stl).unwrap() == before))
+end options_that_do_not_go_with_a_model_are_refused

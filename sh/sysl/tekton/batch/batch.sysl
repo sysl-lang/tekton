@@ -1,28 +1,30 @@
 module sh.sysl.tekton.batch
 
-// What `tekton` does without a window: the document the command line names, or the one its script makes, written out for a
-// slicer, drawn from every side, measured, or saved.
+// What `tekton` does without a window: the document the command line names, or the one its script or its model file makes,
+// written out for a slicer, drawn from every side, measured, or saved.
 
 import sh.sysl.tekton.camera.new_camera
 import sh.sysl.tekton.document.{Document, new_document}
 import sh.sysl.tekton.export.{export_file, export_format}
 import sh.sysl.tekton.facts.{facts_json, facts_of}
 import sh.sysl.tekton.files.{load_file, save_file}
+import sh.sysl.tekton.models.{is_model_file, read_model}
 import sh.sysl.tekton.options.{Options, is_script}
 import sh.sysl.tekton.printer.CORE_ONE
 import sh.sysl.tekton.scenes.{add_demo_scene, add_hole_scene}
 import sh.sysl.tekton.script.{parameters_json, script_document}
 import sh.sysl.tekton.sheet.{PICTURE_HEIGHT, PICTURE_WIDTH, SHEET_HEIGHT, SHEET_WIDTH, picture_of, picture_png, sheet_png}
 import sysl.buf.{Buf, buf}
-import sysl.fs.write_bytes_atomic
+import sysl.fs.{read_bytes, write_bytes_atomic}
 
-// Whether these options ask for work with no window. An option only a script has does, if only to be refused.
+// Whether these options ask for work with no window. An option only a script has does, and `--import`, if only to be refused.
 is_batch(o: Options) -> bool =
-    o.export != "" || o.views != "" || o.picture != "" || o.report || o.save != "" || o.parameters || o.settings.len() > 0
+    o.export != "" || o.views != "" || o.picture != "" || o.report || o.save != "" || o.parameters || o.settings.len() > 0 ||
+    o.imports.len() > 0
 
 // Do all of what the options ask for with one document, and answer the text to print, which is empty unless the facts
-// or a script's parameters were asked for; or say why not, in one line. `say` is handed what a script prints, before
-// anything is answered. What can be known to be wrong is found before anything is written.
+// or a script's parameters were asked for; or say why not, in one line. `say` is handed what a script prints, and what was
+// mended or left out of a model file, before anything is answered. What can be known to be wrong is found before anything is written.
 //
 // The text is one line of JSON: the facts alone, or `{"parameters":[...]}`, or both as
 // `{"parameters":[...],"report":{...}}`.
@@ -32,7 +34,7 @@ batch_command(o: Options, say: string -> unit) -> Result[string, string]
     if o.export != "" then export_format(o.export)?
 
     if !is_script(o.file)
-        val doc = named_document(o)?
+        val doc = named_document(o, say)?
 
         return worked(o, doc, doc)
 
@@ -89,13 +91,30 @@ private worked(o: Options, doc: &Document, saved: &Document) -> Result[string, s
     Ok(facts)
 end worked
 
-// The document the options name: the file, then the scenes on top, as the window would show it.
-private named_document(o: Options) -> Result[&Document, string]
-    val doc = if o.file == "" then new_document() else load_file(o.file).map_err(why -> s"Could not open ${o.file}: ${why}")?
+// The document the options name: the file, then the models brought into it, then the scenes on top, as the window would
+// show it.
+private named_document(o: Options, say: string -> unit) -> Result[&Document, string]
+    val doc = if o.file == "" || is_model_file(o.file) then new_document()
+              else load_file(o.file).map_err(why -> s"Could not open ${o.file}: ${why}")?
+
+    if is_model_file(o.file) then bring_in(doc, o.file, say)?
+
+    for file in o.imports.view() do bring_in(doc, file, say)?
 
     add_scenes(o, doc)
     Ok(doc)
 end named_document
+
+// Bring a model file into a document, telling `say` what was done to it, a line each.
+private bring_in(doc: &Document, file: string, say: string -> unit) -> Result[unit, string]
+    val bytes = read_bytes(file).map_err(why -> s"Could not open ${file}: ${why}")?
+    val model = read_model(file, bytes.view()).map_err(why -> s"Could not import ${file}: ${why}")?
+    val (_, notes) = doc.import_model(model, file).map_err(why -> s"Could not import ${file}: ${why}")?
+
+    for note in notes.view() do say(s"${file}: ${note}\n")
+
+    Ok(())
+end bring_in
 
 private add_scenes(o: Options, doc: &Document)
     if o.holes then add_hole_scene(doc)

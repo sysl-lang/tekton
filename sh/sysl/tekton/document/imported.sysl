@@ -1,0 +1,72 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.models.{MAX_PLACED_TRIANGLES, Part, Shape as ModelShape}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.encoding.json.quoted
+import sysl.path.stem
+
+// What a document holds of a shape read from a model file: the shape itself, which is `models.Shape`, and a name.
+//
+// **A shape is never changed and never copied.** Every item made of it, in the document or in its history, holds the same
+// one, so an array of a mesh of a million triangles costs what one does.
+//
+// **A mesh item's own origin is the middle of the base of its shape's box**, as a palette shape's is, wherever the file
+// had the shape. So its position says where it stands, and a part drawn a kilometre from its file's origin is drawn as
+// finely as any. The shape keeps the file's numbers, and only what the kernel is asked to place is moved.
+
+// What one is called where a palette shape's name is shown.
+const MESH_NAME: string = "Mesh"
+
+// What a file and a driver call it.
+const MESH_KIND: string = "mesh"
+
+// The most triangles a mesh may have and be hollowed, counting all of the meshes in a group. The kernel rolls a ball along
+// every one of them, which takes a time that grows with their number and more.
+const MAX_HOLLOW_TRIANGLES: usize = 5000
+
+// The point of a shape's own space that is a mesh item's origin.
+private[document] base_of(shape: &ModelShape) -> Vec3 = middle_of_base(shape.bounds)
+
+private[document] middle_of_base(b: Aabb) -> Vec3 = b.center().with_axis(2, b.min.z)
+
+// A shape's solid about a mesh item's origin.
+private[document] shape_solid(shape: &ModelShape) -> &Manifold
+    val b = base_of(shape)
+
+    shape.solid.translate(-b.x, -b.y, -b.z)
+
+// Where a part of a file stands when `origin`, a point of the file's own space, is the origin.
+private[document] part_transform(part: Part, origin: Vec3) -> Transform =
+    Transform(part.place.apply(base_of(part.shape)) - origin, part.place.rotation, part.place.scale)
+
+// What makes a mesh item's solid, as text. A shape's number stands for its corners and triangles.
+private[document] shape_text(shape: &ModelShape) -> string =
+    s"${MESH_NAME}/${shape.triangle_count()}/${shape.digest}"
+
+private[document] mesh_text(shape: &ModelShape, name: string) -> string = s"${shape_text(shape)}/${quoted(name)}"
+
+// What a part with no name is called: the file it came from, without its folder and its extension.
+private[document] name_from_file(file: string) -> string = stem(file).filter(s -> s != "").unwrap_or(MESH_NAME)
+
+// How many triangles the meshes under a node hold, itself among them, counting each time a shape stands there.
+imported_triangles(node: &Node) -> usize
+    var total = node.shape.map(s -> s.triangle_count()).unwrap_or(0)
+
+    for child in node.children.view() do total += imported_triangles(child)
+
+    total
+end imported_triangles
+
+// Why a document cannot hold this many triangles of meshes, where it cannot.
+private[document] too_many_triangles(total: usize) -> Option[string] =
+    if total <= MAX_PLACED_TRIANGLES then None
+    else Some(s"The meshes would come to ${total} triangles, counting every copy, and a document takes ${MAX_PLACED_TRIANGLES}")
+
+// Why this node cannot be hollowed, where it is for the triangles of the meshes in it.
+private[document] hollow_refusal(node: &Node) -> Option[string]
+    val held = imported_triangles(node)
+
+    if held <= MAX_HOLLOW_TRIANGLES then None
+    else Some(s"A mesh of ${held} triangles cannot be hollowed: the most is ${MAX_HOLLOW_TRIANGLES}")
+end hollow_refusal

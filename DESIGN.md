@@ -73,11 +73,29 @@ drag is one between `begin_step` and `end_step`, as a drag of a shape is.
 - A value outside its parameter's range is brought into it. One the parameter cannot take is refused. A new source keeps
   the values it still declares and still allows.
 
+**A mesh is a shape read from a model file** (`document/imported.sysl`), an item like any other. `Document.import_model`
+takes what `read_model` answers and the file's name, as one undo step, and answers the item's id with the model's notes.
+
+- **One part is one item, and several are a group** that keeps them where the file has them among themselves. The file's
+  axes are kept, so z is up; its place is not: the whole stands on the ground, clear of what is there, as a new shape
+  does. A part has the file's name and colour for it, or else the file's own name without its extension and the next
+  colour. A group is drawn in one colour, its first part's, and the others show once it is ungrouped.
+- **A mesh's own origin is the middle of the base of its box**, wherever it was drawn, so its position, its size and its
+  handles mean what a shape's do. The shape keeps the file's numbers.
+- **Its corners and triangles are held once**, by every copy and by the whole history, and a file read twice is held once
+  too. Moving, turning and resizing ask the kernel for nothing.
+- **Every command works on it but those about what it has not**: segments, sides, a tube's wall, a clearance, finished
+  edges and an outline are refused with the sentence any other shape without them gets.
+- **It is hollowed as a torus is**, by rolling a ball inside it, whose time grows with the triangles, so a mesh, or a
+  group whose meshes together hold more than 5000 of them, is refused.
+- A side may be from 0.1 mm to 20 m, and a model past that is refused with its size, since it was likely drawn in
+  another unit. A document holds at most 20 million triangles of meshes, counting every copy.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
-when it holds a loft, `7` when it holds a scripted item), the format version, read by itself before anything else, so a
+when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -112,6 +130,34 @@ show(box(width, 70, 5))
 - **Opening runs scripts for at most ten seconds** (`OPENING_SECONDS`), looked at before each one, so the last to start
   may end after them, within the limits of one run (§ Scripting). Equal scripts with equal values run once. Those left
   say they were not run, as a failure does.
+
+**A mesh is written as a node and a shape**, and the shapes stand after the nodes, each once however many meshes are made
+of it (`files/shapes.sysl`):
+
+```
+    kind = mesh
+    name = "bracket"
+    mesh = 1
+  }
+]
+meshes = [
+  {
+    id = 1
+    numbers = f32
+    positions = "AAAAAAAAAAAAAAAAAAAAAAAA..."
+    triangles = "AAAAAAEAAAACAAAA..."
+  }
+]
+```
+
+- `positions` is three numbers a corner in millimetres, and `triangles` three corners a triangle, from 0 and
+  counter-clockwise seen from outside, each packed little-endian and written in base64. A corner is an unsigned 32 bits.
+  A position is an `f32` where every number of the shape is exactly one, as all of an STL's are, and an `f64` otherwise,
+  and `numbers` says which. So every number comes back bit for bit, and the same solid with it.
+- **None of it is taken on trust.** Base64 that is none or is cut short, a length that does not come out, a number that is
+  not finite or is past 1000 km, a corner that is not there or that no triangle has, a surface that is open or encloses
+  nothing, more triangles than a model file may hold, a mesh made of a shape that is not there and a shape nothing is made
+  of are each refused with their line.
 
 A bad file is refused with its line and the problem, and whatever is open stays as it was. That covers more than
 syntax: an id used twice, a transform no edit could make, groups nested past 128, a group the kernel cannot
@@ -623,7 +669,8 @@ Everything runs without a window, so a test or an agent can use the application 
     for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its `edge_radius` and
     (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
-    `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, and for a scripted
+    `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, for a mesh its `name` and how many
+    `triangles` it has, and for a scripted
     item also `script`: its `name`, `parameters` as `--parameters` prints them, `values`, and `failure`, which is `null`
     or the `sentence`, `line` and `printed` of the run that left it with no parts), `selection` (ids, in the order
     chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or `orthographic`, and
@@ -644,7 +691,10 @@ Everything runs without a window, so a test or an agent can use the application 
   `/shot` reads it back, and nothing appears on the screen. It still needs a desktop session (Aqua) to
   open at all; there is no headless mode below that.
 - **Work with no window at all** is `batch`: `--export`, `--views`, `--picture` and `--report` for a document, and those with
-  `--set`, `--parameters` and `--save` for a script (§ Modelling with an AI). Standard output holds only what was asked
+  `--set`, `--parameters` and `--save` for a script (§ Modelling with an AI). **A model file is taken as a document is**:
+  `--picture part.png part.stl`. `--save part.tekton part.stl` writes a document that holds it, and `--import lid.3mf`, as
+  often as wanted, brings a model into the document that is named, or into a new one. What was mended or left out of a
+  model is on standard error, a line each after the file's name. Standard output holds only what was asked
   to be told, and any failure, a mistake in the options too, is one line on standard error and status 1.
 - **Screenshots are real frames**: the same GPU pass and interface, read back into a PNG. Pixel
   assertions run against a fixed camera and size. `--menu <title>` takes one with that menu open.
@@ -665,7 +715,8 @@ their own tests, so most changes never need the whole application linked or a wi
 2. The loop in § Modelling with an AI, over the shapes there are now.
 3. Sketching (in item 7), by mouse and from slate alike. **Done** (§ Sketched shapes, and the outline words in
    § Scripting).
-4. Importing models as mesh shapes. The files are read (§ Reading model files); a mesh in the document is next.
+4. Importing models as mesh shapes. A model file is read (§ Reading model files), held, edited and saved as a mesh (§ The
+   document), and brought in from the command line. The window and slate do not import yet.
 5. Edit Mesh and Smooth, on what was imported and on any other item.
 6. Text and threads.
 7. The rest of item 7.

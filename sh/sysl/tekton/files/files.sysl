@@ -4,7 +4,7 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, Setting, Shell, Transform, default_segments, exact_color, exact_tint, is_round, making_key, new_script, primitive_key, restored_document, restored_group, restored_script, restored_shape, restored_sketch, shared_items, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, is_round, making_key, new_script, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, shared_items, takes_edges}
 import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.script.run_items
 import sh.sysl.tekton.space.Vec3
@@ -100,10 +100,14 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // scripted item `next` is the first number past the ids that are written in it, and opening and saving a file again gives
 // the same text.
 
+// Format 8 added the mesh, a `mesh`: a shape read from a model file. It says its `name` and, as `mesh`, the id of the shape
+// it is made of among the document's `meshes`, which stand after its nodes (`shapes.sysl`).
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 7
+const FORMAT_VERSION: long = 8
+const SCRIPT_FORMAT: long = 7
 const LOFT_FORMAT: long = 6
 const SKETCH_FORMAT: long = 5
 const COLOR_FORMAT: long = 4
@@ -204,7 +208,7 @@ private numbers_text(values: []const real) -> string
     b.finish()
 end numbers_text
 
-private write_node(b: &StrBuilder, node: &Node, indent: string)
+private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes)
     val inner = indent + "  "
     val t = node.transform
     val q = t.rotation
@@ -212,6 +216,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
         Shape(p, _, _, _) -> primitive_key(p)
         Group(_) -> if node.script.is_some() then SCRIPT_KIND else "group"
         Sketch(_, _, making) -> making_key(making)
+        Imported(_, _) -> MESH_KIND
 
     b.push(s"${indent}{\n${inner}id = ${node.id}\n${inner}kind = ${kind}\n")
 
@@ -238,11 +243,15 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
                     b.push(s"${inner}height = ${real_text(height)}\n${inner}top_outline = \"${top.text()}\"\n")
         None -> ()
 
+    node.operation match
+        Imported(shape, name) -> b.push(s"${inner}name = ${quoted(name)}\n${inner}mesh = ${shapes.id_of(shape)}\n")
+        _ -> ()
+
     // A box with finished edges says its segments while they are chamfered too, so a choice of round comes back.
     val segments = node.operation match
         Shape(p, n, e, _) -> if is_round(p) || e != SHARP_EDGES then Some(n) else None
-        Group(_) -> None
         Sketch(_, n, _) -> Some(n)
+        _ -> None
 
     segments match
         Some(n) -> b.push(s"${inner}segments = ${n}\n")
@@ -279,7 +288,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string)
             if node.is_group
                 b.push(s"${inner}parts = [\n")
 
-                for child in node.children.view() do write_node(b, child, inner + "  ")
+                for child in node.children.view() do write_node(b, child, inner + "  ", shapes)
 
                 b.push(s"${inner}]\n")
 
@@ -318,7 +327,9 @@ document_text(doc: &Document) -> string
     var b: &StrBuilder = str_builder()
 
     val scripted = needs_format_7(doc.root)
-    val format = if scripted then FORMAT_VERSION
+    val shapes = shapes_under(doc.root)
+    val format = if shapes.any() then FORMAT_VERSION
+                 elif scripted then SCRIPT_FORMAT
                  elif needs_format_6(doc.root) then LOFT_FORMAT
                  elif needs_format_5(doc.root) then SKETCH_FORMAT
                  elif needs_format_4(doc.root) then COLOR_FORMAT
@@ -338,9 +349,11 @@ document_text(doc: &Document) -> string
     else
         b.push("nodes = [\n")
 
-        for item in doc.items() do write_node(b, item, "  ")
+        for item in doc.items() do write_node(b, item, "  ", shapes)
 
         b.push("]\n")
+
+    if shapes.any() then shapes.write(b)
 
     b.finish()
 end document_text
@@ -353,6 +366,9 @@ private struct Reading
     lines: Buf[(int, usize)]
     ids: Set[int]
     next_id: long
+
+    // The shapes the file's meshes are made of.
+    kept: &KeptShapes
 
     line_of(&self, s: Span) -> usize = self.src.locate(s.start).line
 
@@ -454,8 +470,9 @@ private struct Reading
         self.lines.push((id, self.line_of(v.span)))
 
         if kind == SCRIPT_KIND then return self.scripted(v, id, t, tint, hole, mirror)
+        if kind == MESH_KIND then return self.mesh(v, id, t, tint, hole, mirror)
 
-        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source"])?
+        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source", "mesh"])?
 
         val parts = v.get("parts")
 
@@ -559,7 +576,7 @@ private struct Reading
     // A scripted item, its script not run yet and so without parts.
     private scripted(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
         self.none_of(v, "a script", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
-                                     "outline", "top_outline", "height", "top", "angle"])?
+                                     "mesh", "outline", "top_outline", "height", "top", "angle"])?
 
         val name = self.text(v, "name")?
         val source = self.text(v, "source")?
@@ -574,6 +591,18 @@ private struct Reading
 
         Ok(restored_script(id, new_script(name, source, values), t, tint, hole, buf(), mirror, self.shell(v)?))
     end scripted
+
+    // A shape read from a model file, by the id the file's `meshes` gives it.
+    private mesh(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
+        self.none_of(v, "a mesh", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
+                                   "outline", "top_outline", "height", "top", "angle", "values", "source"])?
+
+        val name = self.text(v, "name")?
+        val wanted = self.count(v, "mesh")?
+        val shape = self.kept.shape(wanted).ok_or(self.refusal(v.get("mesh").unwrap().span, s"there is no mesh ${wanted}"))?
+
+        Ok(restored_mesh(id, shape, name, t, tint, hole, mirror, self.shell(v)?))
+    end mesh
 
     private text(&self, v: Value, key: string) -> Result[string, string]
         val given = self.needed(v, key)?
@@ -730,26 +759,9 @@ color_text(rgb: int) -> string
     out.finish()
 end color_text
 
-// The colour six hexadecimal digits say, if that is what these are.
-color_from(text: string) -> Option[int]
-    if text.len != 6 then return None
-
-    var rgb = 0
-
-    for c in text.bytes
-        val d = if c >= '0' && c <= '9' then int(c - '0')
-                elif c >= 'a' && c <= 'f' then int(c - 'a') + 10
-                elif c >= 'A' && c <= 'F' then int(c - 'A') + 10
-                else return None
-
-        rgb = rgb * 16 + d
-
-    Some(rgb)
-end color_from
-
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh"]
         if k == key then return true
 
     false
@@ -929,7 +941,7 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
     val root = parsed.root
 
     for f in root.fields().view()
-        if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes"
+        if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes" && f.key != "meshes"
             return Err(s"line ${src.locate(f.key_span.start).line}: unknown key `${f.key}`")
 
     val next_value = root.get("next").ok_or("line 1: this document has no `next`")?
@@ -939,13 +951,17 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
     if next_id < 1 || next_id > NUMBER_LIMIT
         return Err(s"line ${src.locate(next_value.span.start).line}: `next` is out of range")
 
-    val reading: &Reading = Reading(src, buf(), set[int](), next_id)
+    val reading: &Reading = Reading(src, buf(), set[int](), next_id, kept_shapes(root, src)?)
 
     if !nodes.is_arr() then return Err(reading.refusal(nodes.span, "`nodes` must be a list"))
 
     var items: Buf[&Node] = buf()
 
     for item in nodes.items().view() do items.push(reading.node(item)?)
+
+    reading.kept.unused() match
+        Some((id, line)) -> return Err(s"line ${line}: nothing is made of mesh ${id}")
+        None -> ()
 
     var last: Option[int] = None
 

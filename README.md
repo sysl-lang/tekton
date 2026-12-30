@@ -62,6 +62,10 @@ sysl build . && ./tekton
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
   script has are in [DESIGN.md](DESIGN.md#scripting): shapes, outlines pulled up, spun or lofted, rows and rings.
+- `./tekton --picture part.png --report part.stl` does the same with a model another program wrote, an `.stl`, `.obj` or
+  `.3mf`. `--save part.tekton` writes a document that holds it, and `--import lid.stl` brings one more into whatever
+  document is named, as often as wanted: `./tekton --import lid.stl --save both.tekton jar.tekton`. What was mended or
+  left out of a model goes to standard error.
 
 ## Tests
 
@@ -91,4 +95,4 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
-| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; and a script's `--set`, `--parameters` and `--save` | |
+| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--save`; and `--import` of a model file | |

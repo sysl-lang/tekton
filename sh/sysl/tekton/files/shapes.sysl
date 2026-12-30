@@ -1,0 +1,239 @@
+module sh.sysl.tekton.files
+
+import sh.sysl.hocon.Value
+import sh.sysl.parsing.{Source, Span}
+import sh.sysl.tekton.document.Node
+import sh.sysl.tekton.models.{Shape, kept_shape}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{Alphabet, base64_decode, base64_decoded_len, base64_string}
+import sysl.text.StrBuilder
+
+// The shapes a document's meshes are made of, in its file: each once, however many meshes are made of it.
+//
+//     meshes = [
+//       {
+//         id = 1
+//         numbers = f32
+//         positions = "AACAPwAA..."
+//         triangles = "AAAAAAEA..."
+//       }
+//     ]
+//
+// `positions` is three numbers a corner, in millimetres, and `triangles` three corners a triangle, counted from 0 and
+// counter-clockwise seen from outside. Both are packed little-endian and written in base64, a corner as an unsigned number
+// of 32 bits. `numbers` says how a position is packed: as `f32` where every one of the shape's is exactly a number of 32
+// bits, as all of an STL's are, and as `f64` otherwise. So what is read is what was written, bit for bit.
+//
+// The ids are the shapes' own, from 1 in the order the nodes first use them, and have nothing to do with a node's.
+
+private const F32: string = "f32"
+private const F64: string = "f64"
+
+// The shapes of a document being written, the first with the id 1.
+private[files] struct Shapes
+    all: Buf[&Shape]
+
+    any(&self) -> bool = self.all.len() > 0
+
+    // The id of a shape, or 0 for one that is not here.
+    id_of(&self, shape: &Shape) -> int
+        for i in 0..<self.all.len() do if self.all[i] === shape then return int(i) + 1
+
+        0
+    end id_of
+
+    private gather(&self, node: &Node)
+        node.shape match
+            Some(shape) -> if self.id_of(shape) == 0 then self.all.push(shape)
+            None -> ()
+
+        // A scripted item's parts are not written.
+        if node.script.is_none() then for child in node.children.view() do self.gather(child)
+    end gather
+
+    write(&self, b: &StrBuilder)
+        b.push("meshes = [\n")
+
+        for i in 0..<self.all.len()
+            val shape = self.all[i]
+            val ps = shape.positions.view()
+            val short = fits_f32(ps)
+            val positions = if short then packed_f32(ps) else packed_f64(ps)
+
+            b.push(s"  {\n    id = ${i + 1}\n    numbers = ${if short then F32 else F64}\n")
+            write_base64(b, "positions", positions)
+            write_base64(b, "triangles", packed_u32(shape.triangles.view()))
+            b.push("  }\n")
+
+        b.push("]\n")
+    end write
+end Shapes
+
+private[files] shapes_under(root: &Node) -> &Shapes
+    val out: &Shapes = Shapes(buf())
+
+    out.gather(root)
+    out
+end shapes_under
+
+private write_base64(b: &StrBuilder, key: string, bytes: Buf[u8])
+    b.push(s"    ${key} = \"")
+    b.push(base64_string(bytes.view(), Alphabet.Standard, true))
+    b.push("\"\n")
+end write_base64
+
+// Whether every number is one of 32 bits, bit for bit.
+private fits_f32(xs: []const real) -> bool
+    for x in xs do if real(f32(x)).bits() != x.bits() then return false
+
+    true
+end fits_f32
+
+private packed_f32(xs: []const real) -> Buf[u8]
+    val out: Buf[u8] = buf()
+
+    out.reserve(xs.len * 4)
+
+    for x in xs do push_little(out, u64(f32(x).bits()), 4)
+
+    out
+end packed_f32
+
+private packed_f64(xs: []const real) -> Buf[u8]
+    val out: Buf[u8] = buf()
+
+    out.reserve(xs.len * 8)
+
+    for x in xs do push_little(out, x.bits(), 8)
+
+    out
+end packed_f64
+
+private packed_u32(xs: []const u32) -> Buf[u8]
+    val out: Buf[u8] = buf()
+
+    out.reserve(xs.len * 4)
+
+    for x in xs do push_little(out, u64(x), 4)
+
+    out
+end packed_u32
+
+private push_little(out: Buf[u8], x: u64, bytes: int)
+    for k in 0..<bytes do out.push(u8(x >> (8 * k) & 0xff))
+
+private little(bytes: []const u8, at: usize, count: usize) -> u64
+    var x = 0u64
+
+    for k in 0..<count do x = x | u64(bytes[at + k]) << (8 * k)
+
+    x
+end little
+
+// A shape of a file being read, the line it stands on, and whether a node is made of it.
+private[files] struct KeptShape
+    id: int
+    line: usize
+    shape: &Shape
+    used: bool
+
+private[files] struct KeptShapes
+    all: Buf[&KeptShape]
+
+    // The shape with this id, which something is then made of.
+    shape(&self, id: int) -> Option[&Shape]
+        for k in self.all.view()
+            if k.id == id
+                k.used = true
+                return Some(k.shape)
+
+        None
+    end shape
+
+    // The first shape nothing was made of, and its line.
+    unused(&self) -> Option[(int, usize)]
+        for k in self.all.view() do if !k.used then return Some((k.id, k.line))
+
+        None
+    end unused
+end KeptShapes
+
+// The shapes a file says it holds, or the line and the problem. **None is taken on trust**: a length that does not come
+// out, a number that is no place, a corner that is not there and a surface that is not closed are each refused.
+private[files] kept_shapes(root: Value, src: Source) -> Result[&KeptShapes, string]
+    val out: &KeptShapes = KeptShapes(buf())
+    val listed = root.get("meshes") match
+        Some(v) -> v
+        None -> return Ok(out)
+
+    if !listed.is_arr() then return refused(src, listed.span, "`meshes` must be a list")
+
+    for v in listed.items().view()
+        if !v.is_obj() then return refused(src, v.span, "a mesh must be an object")
+
+        for f in v.fields().view()
+            if f.key != "id" && f.key != "numbers" && f.key != "positions" && f.key != "triangles"
+                return refused(src, f.key_span, s"unknown key `${f.key}`")
+
+        val given = needed(v, src, "id")?
+        val id = given.as_long().unwrap_or(0)
+
+        if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, "the `id` of a mesh must be a whole number above zero")
+
+        for k in out.all.view() do if long(k.id) == id then return refused(src, given.span, s"mesh ${id} is there twice")
+
+        val kind = needed(v, src, "numbers")?
+        val packing = kind.as_text().unwrap_or("")
+
+        if packing != F32 && packing != F64 then return refused(src, kind.span, "`numbers` must be f32 or f64")
+
+        val wide = if packing == F32 then 4usize else 8usize
+        val packed = unpacked(v, src, "positions", wide)?
+        val corners = unpacked(v, src, "triangles", 4)?
+        val positions: Buf[real] = buf()
+        val triangles: Buf[u32] = buf()
+
+        positions.reserve(packed.len / wide)
+        triangles.reserve(corners.len / 4)
+
+        for i in 0..<packed.len / wide
+            val bits = little(packed, i * wide, wide)
+
+            positions.push(if wide == 4 then real(f32.from_bits(u32(bits))) else real.from_bits(bits))
+
+        for i in 0..<corners.len / 4 do triangles.push(u32(little(corners, i * 4, 4)))
+
+        val shape = kept_shape(positions, triangles) match
+            Ok(s) -> s
+            Err(why) -> return refused(src, v.span, s"mesh ${id} cannot be used. ${why}")
+
+        out.all.push(KeptShape(int(id), src.locate(v.span.start).line, shape, false))
+    end for
+
+    Ok(out)
+end kept_shapes
+
+private needed(v: Value, src: Source, key: string) -> Result[Value, string] =
+    v.get(key) match
+        Some(given) -> Ok(given)
+        None -> refused(src, v.span, s"this mesh has no `${key}`")
+
+// The bytes a key gives in base64, which must come to whole numbers of `wide` bytes.
+private unpacked(v: Value, src: Source, key: string, wide: usize) -> Result[[]u8, string]
+    val given = needed(v, src, key)?
+    val text = given.as_text() match
+        Some(t) -> t
+        None -> return refused(src, given.span, s"`${key}` must be base64 in quotes")
+    val out: []u8 = [0; base64_decoded_len(text.bytes)]
+    val count = base64_decode(text.bytes, out) match
+        Ok(n) -> n
+        Err(_) -> return refused(src, given.span, s"`${key}` is not base64")
+
+    if text.len % 4 != 0 || count != out.len then return refused(src, given.span, s"`${key}` is not base64, or is cut short")
+    if count % wide != 0 then return refused(src, given.span, s"`${key}` is cut short: it is not whole numbers of ${wide} bytes")
+
+    Ok(out)
+end unpacked
+
+private refused[T](src: Source, at: Span, why: string) -> Result[T, string] =
+    Err(s"line ${src.locate(at.start).line}: ${why}")
