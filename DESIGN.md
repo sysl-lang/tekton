@@ -30,7 +30,7 @@ panel for the selection. Undo reaches everything. There are no modes in the mode
 of a mesh's vertices. The one other view is the drawing board, where a sketched shape's outline is edited until Done or
 Cancel (§ Sketched shapes).
 
-The bar holds File, Edit and View. File has New, Open, Save, Save As, Add Script…, Export STL… and Quit, with Cmd+N, Cmd+O,
+The bar holds File, Edit and View. File has New, Open, Save, Save As, Add Script…, Import Model…, Export STL… and Quit, with Cmd+N, Cmd+O,
 Cmd+S and Cmd+Shift+S. Every other row is a command the palette, the panel or a key already reaches. Edit has Undo, Redo, Delete, Group, Ungroup, Intersect, Solid and Hole. View has Frame All, the named
 views Home, Top, Front, Right, Back and Left (Cmd+0 to Cmd+5, each turning there over a quarter second and
 keeping the target and distance), Orthographic (Cmd+P, keeping the scale at the target) and the Build Volume and
@@ -39,6 +39,22 @@ to that view and a drag on it orbits. The view is a session's, like the selectio
 row is dimmed where its command would do nothing now, and its shortcut is shown only where that key works.
 While a menu is open the viewport takes no input at all, so a press, a drag or the wheel over a menu or
 beside it never reaches the model or the camera.
+
+**Import Model…** brings an STL, OBJ or 3MF file into the document as one item, selected, moving the camera only if it
+would be out of view. A file that cannot be used says why in the status line and changes nothing. The panel of what came
+from a file has a short list under its name, **What was done to the file**: the first five of the model's notes, which are the
+most serious, and how many more there are, with a part that was left out in red. The notes belong to the item: they are
+there when it is selected again, after an undo and a redo, and for a copy of it; a group with anything else in it, and
+each part once the group is ungrouped, has none. They are the session's, and are not saved.
+
+**A file that does not say its unit is asked about when its size is odd**: an STL or OBJ whose largest side would be under
+3 mm or over 2 m, or that has a side no model may have. The question shows how large the model would be in millimetres,
+centimetres, inches and metres, leaving out those that would give a size that is not taken, and Cancel brings nothing in.
+A 3MF says its unit and is never asked about.
+
+**In the object list and at the head of the panel** a mesh has its own name, and a scripted item its script's without the
+extension, with a number only where two would be called the same. A long one is cut to the row, before its number.
+Everything else is its kind and a count, as Box 1. A mesh has a glyph of its own.
 
 ## The document
 
@@ -89,7 +105,8 @@ takes what `read_model` answers and the file's name, as one undo step, and answe
 - **It is hollowed as a torus is**, by rolling a ball inside it, whose time grows with the triangles, so a mesh, or a
   group whose meshes together hold more than 5000 of them, is refused. That many take about 3.5 seconds.
 - A side may be from 0.1 mm to 20 m, and a model past that is refused with its size, since it was likely drawn in
-  another unit. A document holds at most 20 million triangles of meshes, counting every copy.
+  another unit (§ The interface says how that is asked, `document/model_sizes.sysl` which sizes and units, and
+  `models/units.sysl` does it: each part is placed larger, and its shape keeps the file's numbers). A document holds at most 20 million triangles of meshes, counting every copy.
 
 ## Files
 
@@ -184,6 +201,13 @@ file at startup; a bad one is reported and it starts empty, with no file, so Sav
 File dialogs are SDL's. What an answer means is a pure function (`open_answer`, `save_answer`), and while a dialog
 is up nothing behind it takes input, because what it answers was asked about this document. The dialogs and the
 question are given the window `syslui-sdl` opened (`window()`), so they belong to it.
+
+**A model file opens as a new document that holds it**, selected, from File → Open, whose dialog shows both, or as
+`tekton part.stl`. That document has no file, so Save asks where. A document is never saved under a name that ends as a
+model's or a script's does: the answer is refused with a sentence, so what was read is not written over. The question
+about a model's unit (`unit_answer`) is a box of the same kind as the one about unsaved changes. A shot, a hidden window
+and one driven over a socket have nobody to answer it, so nothing is asked there: the numbers are millimetres unless
+`--unit` says otherwise, and what would have been asked is in the notes, or at the end of the refusal.
 
 ## Sketched shapes
 
@@ -397,7 +421,8 @@ is written unmoved, since a slicer centres it.
 `sh.sysl.tekton.models` reads the files other programs write, STL, OBJ and 3MF, into solids the kernel can use.
 `read_model(name, bytes)` answers a `Model` or one plain sentence saying why not. It touches no disk and no document:
 putting what it answers on the ground is for whoever asked, and so are which way is up, centring, and asking about a
-part of 0.05 mm or 25 m, for which the model answers its `bounds`.
+part of 0.05 mm or 25 m, for which the model answers its `bounds`. `in_unit` makes the model what it is when the file's
+numbers are centimetres, inches or metres, with a note that says so.
 
 **A shape it answers is always a closed solid the kernel took, and nothing was done to it that a note does not say.**
 A mesh whose edges already pair is not touched, down to the numbers of its corners.
@@ -695,7 +720,9 @@ Everything runs without a window, so a test or an agent can use the application 
 - **Work with no window at all** is `batch`: `--export`, `--views`, `--picture` and `--report` for a document, and those with
   `--set`, `--parameters` and `--save` for a script (§ Modelling with an AI). **A model file is taken as a document is**:
   `--picture part.png part.stl`. `--save part.tekton part.stl` writes a document that holds it, and `--import lid.3mf`, as
-  often as wanted, brings a model into the document that is named, or into a new one. What was mended or left out of a
+  often as wanted, brings a model into the document that is named, or into a new one. `--unit cm`, or `mm`, `inch` or `m`,
+  says what the numbers of the STL and OBJ files named are in; without it they are millimetres, and a size that looks wrong
+  for that has a line saying so, or the end of the sentence that refuses it. What was mended or left out of a
   model is on standard error, a line each after the file's name. Standard output holds only what was asked
   to be told, and any failure, a mistake in the options too, is one line on standard error and status 1.
 - **Screenshots are real frames**: the same GPU pass and interface, read back into a PNG. Pixel
@@ -718,7 +745,7 @@ their own tests, so most changes never need the whole application linked or a wi
 3. Sketching (in item 7), by mouse and from slate alike. **Done** (§ Sketched shapes, and the outline words in
    § Scripting).
 4. Importing models as mesh shapes. A model file is read (§ Reading model files), held, edited and saved as a mesh (§ The
-   document), and brought in from the command line. The window and slate do not import yet.
+   document), and brought in from the command line and from the window (§ The interface). Slate does not import yet.
 5. Edit Mesh and Smooth, on what was imported and on any other item.
 6. Text and threads.
 7. The rest of item 7.

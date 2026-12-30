@@ -1,0 +1,562 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.sdl3.{DialogResult, MessageButton}
+import sh.sysl.tekton.document.{Making, Primitive, fitting_units, restored_mesh}
+import sh.sysl.tekton.export.export_3mf
+import sh.sysl.tekton.handles.drag_body
+import sh.sysl.tekton.models.{UNITS, Unit}
+import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.tekton.profile.read_profile
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sh.sysl.ui.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.text.replace_all
+
+// Model files brought in from the window, driven as a person drives it, with the file dialog and the question about the
+// unit answered by the test.
+
+private val WINDOW: Rect = Rect(0, 0, 1280, 1400)
+
+// A pyramid 10 mm each way, and the same with a triangle there twice, which is left out with a note.
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+private const TWICE: string = PYRAMID + "f 1 4 3\n"
+private const SAID_TWICE: string = "Left out 1 triangle that was there twice"
+
+private struct Answers
+    // What the questions about a unit said, and what they are answered.
+    titles: Buf[string]
+    details: Buf[string]
+    buttons: Buf[string]
+    answer: Result[Option[i32], string]
+
+    // The file the dialog answers with, or empty for Cancel.
+    file: string
+end Answers
+
+private window_with(answers: &Answers) -> &Workspace
+    val w = new_workspace()
+
+    w.parent = () -> None
+    w.ask_model = (answer, parent) -> answer(chosen(answers.file))
+    w.ask_open = (answer, parent) -> answer(chosen(answers.file))
+    w.ask_unit = (title, detail, buttons, parent) ->
+        var names = ""
+
+        for b in buttons do names += s"[${b.id} ${b.text}${if b.on_escape then " esc" else ""}]"
+
+        answers.titles.push(title)
+        answers.details.push(detail)
+        answers.buttons.push(names)
+        answers.answer
+    w
+end window_with
+
+private answers() -> &Answers = Answers(buf(), buf(), buf(), Ok(None), "")
+
+private chosen(file: string) -> DialogResult
+    var paths: Buf[string] = buf()
+
+    if file == "" then return DialogResult.Cancelled
+
+    paths.push(file)
+    DialogResult.Chosen(paths)
+end chosen
+
+private with_folder(body: string -> unit)
+    val dir = make_temp_dir("tekton-import").unwrap()
+
+    body(dir)
+    remove_dir_all(dir).unwrap()
+
+private put(dir: string, name: string, text: string) -> string
+    val file = s"${dir}/${name}"
+
+    write_text(file, text).unwrap()
+    file
+
+// Several pyramids of these names in one file, each with its triangle twice.
+private several(names: []const string) -> string
+    var out = ""
+    var first = 1
+
+    for name in names
+        out += s"o ${name}\nv ${first * 5} 0 0\nv ${first * 5 + 10} 0 0\nv ${first * 5} 10 0\nv ${first * 5} 0 10\n"
+
+        for (a, b, c) in [(0, 2, 1), (0, 1, 3), (1, 2, 3), (0, 3, 2), (0, 3, 2)] do out += s"f ${first + a} ${first + b} ${first + c}\n"
+
+        first += 4
+
+    out
+end several
+
+private seen(w: &Workspace) -> Snapshot
+    var c = recorder()
+
+    w.next_frame(0.016)
+    render(w.tree(), &c, WINDOW)
+    snapshot(w.tree(), &c, WINDOW)
+end seen
+
+private shows(w: &Workspace, name: string) -> bool = seen(w).find(name).is_ok()
+
+private label(w: &Workspace, name: string) -> string = seen(w).find(name).unwrap().label
+
+// ## Bringing one in
+
+@test
+private a_model_is_imported_from_the_file_menu_selected_and_in_sight()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+
+        for i in 0..<8 do w.doc.add_shape(Primitive.Box)
+
+        w.camera.frame(w.doc)
+
+        val before = w.doc.describe()
+
+        w.import_model_file()
+        assert(w.doc.describe() == before && w.problem.read() == "" && !w.in_dialog.read(), "cancelled")
+        assert(w.show_menu("File") && seen(w).dump().contains("Import Model…"), "it is asked for in the File menu")
+        a.file = put(dir, "roof.obj", replace_all(PYRAMID, "10", "400"))
+        w.import_model_file()
+        assert_eq((w.problem.read(), w.doc.items().len, w.open_menu.read()), ("", 9, NO_MENU))
+
+        val id = w.doc.selected.unwrap()
+
+        assert_eq((label(w, "panel.name"), label(w, s"objects.${id}")), ("roof", "roof"))
+        assert(w.camera.distance > 400.0, "the camera shows it")
+        assert(a.titles.is_empty(), "a likely size is not asked about")
+        assert(!shows(w, "notes.0"), "nothing was done to it")
+        w.undo()
+        assert_eq(w.doc.items().len, 8, "one step"))
+end a_model_is_imported_from_the_file_menu_selected_and_in_sight
+
+@test
+private a_file_that_cannot_be_used_leaves_the_document_and_says_why()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+
+        w.doc.add_shape(Primitive.Box)
+
+        val before = w.doc.describe()
+
+        for (name, text, why) in [("open.obj", replace_all(PYRAMID, "f 1 4 3\n", ""), "Could not import open.obj: "),
+                                  ("empty.stl", "", "Could not import empty.stl: The file is empty"),
+                                  ("no.3mf", "solid", "Could not import no.3mf: This is not a 3MF file"),
+                                  ("huge.obj", replace_all(PYRAMID, "10", "30000"), "Could not import huge.obj: The model is 30000 x 30000 x 30000 mm, and a side must be from 0.1 to 20000 mm")]
+            a.file = put(dir, name, text)
+            w.import_model_file()
+            assert(w.problem.read().starts_with(why), w.problem.read())
+            assert(!w.problem.read().contains("--unit"), "there is no command line here")
+            assert_eq(w.doc.describe(), before, name)
+        end for
+
+        a.file = s"${dir}/none.stl"
+        w.import_model_file()
+        assert_eq(w.problem.read(), "Could not import none.stl: no such file or directory")
+        assert(label(w, "status").contains("none.stl"), "where other file errors show")
+        w.ask_model = (answer, parent) -> answer(DialogResult.Failed("no panel"))
+        w.import_model_file()
+        assert_eq(w.problem.read(), "The file dialog failed: no panel")
+        assert(a.titles.is_empty(), "no unit would do"))
+end a_file_that_cannot_be_used_leaves_the_document_and_says_why
+
+@test
+private nothing_is_imported_in_the_middle_of_a_drawing_a_drag_or_a_dialog()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        val asked = signal(0)
+
+        a.file = put(dir, "roof.obj", PYRAMID)
+        w.ask_model = (answer, parent) ->
+            asked.set(asked.read() + 1)
+            answer(chosen(a.file))
+        w.draw_outline()
+        w.import_model_file()
+        w.import_model_path(a.file)
+        assert_eq((asked.read(), w.doc.items().len), (0, 0))
+        w.show_menu("File")
+
+        val row = seen(w)
+
+        for e in row.entries.view() do if e.label == "Import Model…" then assert(e.marks.contains("disabled"), "dimmed while drawing")
+
+        w.cancel_drawing()
+
+        val box = w.doc.add_shape(Primitive.Box)
+
+        // A drag is on from the press until it is let go.
+        w.gesture = Gesture.Edit(drag_body(w.doc, box, Vec3(0.0, 0.0, 20.0), 1.0, 1.0).unwrap())
+        w.import_model_file()
+        w.import_model_path(a.file)
+        assert_eq((asked.read(), w.doc.items().len), (0, 1))
+        w.gesture = Gesture.Idle
+        w.in_dialog.set(true)
+        w.import_model_file()
+        assert_eq(asked.read(), 0)
+        w.in_dialog.set(false)
+        w.import_model_file()
+        assert_eq((asked.read(), w.doc.items().len), (1, 2)))
+end nothing_is_imported_in_the_middle_of_a_drawing_a_drag_or_a_dialog
+
+// ## Opening one
+
+@test
+private a_model_opens_as_a_new_document_that_is_never_saved_over_it()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        val file = put(dir, "roof.OBJ", TWICE)
+        val saves = signal(0)
+        val target = signal("")
+
+        w.doc.add_shape(Primitive.Box)
+        w.ask_save = (answer, parent) ->
+            saves.set(saves.read() + 1)
+            answer(chosen(target.read()))
+
+        val before = w.doc.describe()
+
+        assert(!w.open_path(put(dir, "bad.stl", "")), "it fails")
+        assert_eq((w.problem.read(), w.doc.describe()), ("Could not open bad.stl: The file is empty", before))
+        assert(!w.open_path(s"${dir}/none.stl"))
+        assert_eq(w.problem.read(), "Could not open none.stl: no such file or directory")
+
+        // From the menu, once the unsaved changes are answered for.
+        w.ask_changes = (title, parent) -> Ok(Some(CANCEL_ANSWER))
+        a.file = file
+        w.open_file()
+        assert_eq(w.doc.describe(), before, "kept")
+        w.ask_changes = (title, parent) -> Ok(Some(DISCARD_ANSWER))
+        w.open_file()
+        assert_eq((w.doc.items().len, w.doc.items()[0].mesh_name, w.doc.selected), (1, Some("roof"), Some(w.doc.items()[0].id)))
+        assert_eq((w.file, w.doc.is_dirty(), w.problem.read()), ("", true, ""))
+        assert_eq(label(w, "notes.0"), SAID_TWICE)
+
+        // Saving asks where, and another program's file is not an answer.
+        for name in [file, s"${dir}/new.stl", s"${dir}/a.SL"]
+            target.set(name)
+            w.save()
+            assert(w.problem.read().starts_with("Could not save ") && w.problem.read().ends_with(": a document's name ends in .tekton"), w.problem.read())
+            assert_eq(w.file, "")
+
+        assert_eq((saves.read(), read_text(file).unwrap()), (3, TWICE))
+        target.set(s"${dir}/roof")
+        w.save()
+        assert_eq((w.file, w.doc.is_dirty()), (s"${dir}/roof.tekton", false))
+        assert_eq(label(w, "notes.0"), SAID_TWICE, "the session still knows")
+        assert(w.open_path(w.file) && !shows(w, "notes.0"), "and the file does not say"))
+end a_model_opens_as_a_new_document_that_is_never_saved_over_it
+
+// ## What was done to the file
+
+@test
+private the_notes_come_back_with_the_item_and_go_with_the_document()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+
+        a.file = put(dir, "roof.obj", TWICE)
+        w.import_model_file()
+
+        val id = w.doc.selected.unwrap()
+
+        assert_eq((label(w, "notes.0"), shows(w, "notes.1"), shows(w, "notes.more")), (SAID_TWICE, false, false))
+        w.doc.select(None)
+        assert(!shows(w, "notes.0"))
+
+        val box = w.doc.add_shape(Primitive.Box)
+
+        assert(!shows(w, "notes.0"), "a box has none")
+        w.doc.select(Some(id))
+        assert_eq(label(w, "notes.0"), SAID_TWICE, "selected again")
+
+        // A copy came from the file too.
+        w.duplicate()
+        assert(w.doc.selected != Some(id) && label(w, "notes.0") == SAID_TWICE)
+
+        // With something else in the group it is not the file's.
+        w.doc.select(Some(id))
+        w.doc.toggle_selected(box)
+        w.group()
+        assert_eq(w.problem.read(), "")
+        assert(!shows(w, "notes.0"), "not the file alone")
+
+        while w.doc.can_undo do w.undo()
+
+        assert_eq(w.doc.items().len, 0)
+        w.redo()
+        assert_eq((w.doc.selected, label(w, "notes.0")), (Some(id), SAID_TWICE), "undone and done again")
+
+        // What is made next has the same id, and nothing was done to it.
+        w.undo()
+        assert_eq(w.doc.add_shape(Primitive.Box), id)
+        assert(!shows(w, "notes.0"))
+        w.undo()
+        a.file = put(dir, "clean.obj", PYRAMID)
+        w.import_model_file()
+        assert_eq((w.doc.selected, shows(w, "notes.0")), (Some(id), false), "the same mesh from a file with nothing wrong")
+        w.ask_changes = (title, parent) -> Ok(Some(DISCARD_ANSWER))
+        w.new_file()
+        assert_eq(w.told.len(), 0))
+end the_notes_come_back_with_the_item_and_go_with_the_document
+
+@test
+private a_file_of_many_parts_with_many_notes_shows_the_first_and_a_count()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        var names: Buf[string] = buf()
+
+        for i in 0..<200 do names.push("leg")
+
+        // A flat part, which is left out: the first note, whatever else there is.
+        a.file = put(dir, "legs.obj", several(names.view()) + "o flat\nv 0 0 0\nv 9 0 0\nv 0 9 0\nf -3 -2 -1\n")
+        w.import_model_file()
+        assert_eq(w.problem.read(), "")
+
+        val group = w.doc.items()[0]
+
+        assert_eq((group.children.len(), w.told[0].notes.len()), (200, 201))
+        assert(label(w, "notes.0").starts_with("LEFT OUT 1 part of the file."), label(w, "notes.0"))
+        assert_eq(label(w, "notes.1"), s"\"leg\": ${SAID_TWICE}")
+        assert_eq((shows(w, "notes.4"), shows(w, "notes.5"), label(w, "notes.more")), (true, false, "and 196 more"))
+        assert(shows(w, "panel.ungroup"), "a group like any other")
+
+        // Its parts are called alike, and are told apart once they stand by themselves.
+        w.ungroup()
+
+        val all = object_names(w.doc.items())
+
+        assert_eq((all.len(), all[0], all[199]), (200, "leg 1", "leg 200"))
+        w.undo()
+        assert(shows(w, "notes.more"), "the group again"))
+end a_file_of_many_parts_with_many_notes_shows_the_first_and_a_count
+
+@test
+private a_very_long_note_is_cut()
+    val w = new_workspace()
+
+    with_folder(dir ->
+        w.import_model_path(put(dir, "roof.obj", PYRAMID)))
+
+    var notes: Buf[string] = buf()
+    var long = ""
+
+    for i in 0..<300 do long += "né "
+
+    notes.push(long)
+    keep_notes(w, w.doc.selected.unwrap(), notes)
+    assert(label(w, "notes.0").len <= NOTE_SHOWN + 3 && label(w, "notes.0").ends_with("…"))
+end a_very_long_note_is_cut
+
+// ## The unit
+
+private cube_box(side: real) -> Aabb = Aabb(Vec3(0.0, 0.0, 0.0), Vec3(side, side, side))
+
+@test
+private the_question_offers_each_unit_that_would_do_with_its_size()
+    val inch = cube_box(1.0)
+    val choices = fitting_units(inch)
+
+    assert_eq(unit_title("/a/b/part.stl"), "What unit is part.stl in?")
+    assert_eq(unit_detail(inch, choices.view()),
+              "The file does not say, and in millimetres the model would be very small.\n\nMillimetres: 1 x 1 x 1 mm\nCentimetres: 10 x 10 x 10 mm\nInches: 25.4 x 25.4 x 25.4 mm\nMetres: 1000 x 1000 x 1000 mm")
+
+    val large = cube_box(2500.0)
+    val thin = Aabb(Vec3(0.0, 0.0, 0.0), Vec3(50.0, 50.0, 0.05))
+
+    assert_eq(unit_detail(large, fitting_units(large).view()),
+              "The file does not say, and in millimetres the model would be very large.\n\nMillimetres: 2500 x 2500 x 2500 mm")
+    assert_eq(unit_detail(thin, fitting_units(thin).view()),
+              "The file does not say, and in millimetres the model would be too thin.\n\nCentimetres: 500 x 500 x 0.5 mm\nInches: 1270 x 1270 x 1.27 mm")
+end the_question_offers_each_unit_that_would_do_with_its_size
+
+@test
+private each_button_answers_its_unit_and_anything_else_is_cancel()
+    val buttons = unit_buttons(fitting_units(cube_box(1.0)).view())
+
+    assert_eq(buttons.len(), 5)
+
+    for i in 0..<4
+        unit_answer(Ok(Some(buttons[i].id))) match
+            In(unit) -> assert(unit == UNITS[i])
+            Stay(_) -> panic("a unit was chosen")
+
+    for (r, why) in [(Ok(Some(buttons[4].id)), ""), (Ok(None), ""), (Err("no box"), "Could not ask about the unit: no box")]
+        unit_answer(r) match
+            In(_) -> panic("no unit was chosen")
+            Stay(problem) -> assert_eq(problem, why)
+end each_button_answers_its_unit_and_anything_else_is_cancel
+
+@test
+private a_file_of_a_doubtful_size_is_asked_about_and_comes_in_at_the_size_chosen()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        val file = put(dir, "roof.obj", replace_all(TWICE, "10", "2"))
+
+        w.doc.add_shape(Primitive.Box)
+
+        val before = w.doc.describe()
+
+        a.file = file
+        w.problem.set("something")
+        w.import_model_file()
+        assert_eq((w.doc.describe(), a.titles.len(), w.told.len()), (before, 1, 0), "cancelled")
+        assert_eq(a.titles[0], "What unit is roof.obj in?")
+        assert_eq(a.buttons[0], "[1 Millimetres][2 Centimetres][3 Inches][4 Metres][100 Cancel esc]")
+        assert(a.details[0].contains("Inches: 50.8 x 50.8 x 50.8 mm"), a.details[0])
+        a.answer = Err("no box")
+        w.import_model_file()
+        assert_eq((w.doc.describe(), w.problem.read()), (before, "Could not ask about the unit: no box"))
+        assert(!w.open_path(file) && w.doc.describe() == before, "nor opened")
+        a.answer = Ok(Some(3))
+        w.import_model_file()
+
+        val made = w.doc.find(w.doc.selected.unwrap()).unwrap()
+        val size = w.doc.size_of(made)
+
+        assert((size.x - 50.8).abs() < 1.0e-9 && (size.z - 50.8).abs() < 1.0e-9, s"${size.x}")
+        assert(w.doc.bounds_of(made).min.z.abs() < 1.0e-9, "on the ground")
+        assert_eq((label(w, "notes.0"), label(w, "notes.1")), (SAID_TWICE, "The file's numbers were taken as inches"))
+        w.undo()
+        assert_eq(w.doc.describe(), before, "one step")
+        w.redo()
+        assert_eq(label(w, "notes.1"), "The file's numbers were taken as inches")
+
+        // Millimetres after all, which is nothing done to it.
+        a.answer = Ok(Some(1))
+        assert(w.open_path(file) && !shows(w, "notes.1"))
+        assert_eq(w.doc.size_of(w.doc.items()[0]).x, 2.0))
+end a_file_of_a_doubtful_size_is_asked_about_and_comes_in_at_the_size_chosen
+
+@test
+private a_3mf_says_its_unit_and_is_not_asked_about()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        val from = new_workspace()
+
+        from.doc.add_sketch(read_profile("M 0 0 L 2 0 L 2 2 L 0 2 Z").unwrap(), Making.Extrude(1.0, 1.0)).unwrap()
+        export_3mf(from.doc, s"${dir}/chip.3mf", CORE_ONE).unwrap()
+        a.file = s"${dir}/chip.3mf"
+        w.import_model_file()
+        assert_eq((w.problem.read(), w.doc.items().len, a.titles.len()), ("", 1, 0)))
+end a_3mf_says_its_unit_and_is_not_asked_about
+
+@test
+private where_nobody_can_answer_or_the_unit_is_given_nothing_is_asked()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        val file = put(dir, "roof.obj", replace_all(PYRAMID, "10", "2"))
+        val speck = put(dir, "speck.obj", replace_all(PYRAMID, "10", "0.05"))
+
+        assert(w.open_path(file, Some(Unit.Centimetre)))
+        assert_eq(w.doc.size_of(w.doc.items()[0]).x, 20.0)
+        w.can_ask = false
+        assert(w.open_path(file))
+        assert_eq(w.doc.size_of(w.doc.items()[0]).x, 2.0, "taken as millimetres")
+        assert_eq(label(w, "notes.0"), "The model is 2 x 2 x 2 mm, which is very small. If it was drawn in another unit, say which: --unit cm, inch or m")
+        assert(!w.open_path(speck), "refused")
+        assert_eq(w.problem.read(), "Could not open speck.obj: The model is 0.05 x 0.05 x 0.05 mm, and a side must be from 0.1 to 20000 mm. If it was drawn in another unit, say which: --unit cm, inch or m")
+        assert_eq(a.titles.len(), 0))
+end where_nobody_can_answer_or_the_unit_is_given_nothing_is_asked
+
+// ## Names
+
+private imported_as(w: &Workspace, dir: string, name: string) -> string
+    w.import_model_path(put(dir, "x.obj", s"o ${name}\n${PYRAMID}"))
+    assert_eq(w.problem.read(), "")
+    object_names(w.doc.items())[w.doc.items().len - 1]
+end imported_as
+
+@test
+private a_mesh_and_a_scripted_item_have_their_own_names_and_a_number_only_when_shared()
+    with_folder(dir ->
+        val w = new_workspace()
+
+        w.doc.add_shape(Primitive.Box)
+        assert_eq(imported_as(w, dir, "roof"), "roof")
+        assert_eq(add_script(w.doc, "hook.sl", "show(box(5, 5, 5))").is_ok(), true)
+        assert_eq(object_names(w.doc.items())[2], "hook")
+        assert_eq(label(w, "panel.name"), "hook", "in the panel too")
+        assert_eq(add_script(w.doc, "v1.2.SL", "show(box(5, 5, 5))").is_ok(), true)
+        assert_eq(object_names(w.doc.items())[3], "v1.2", "only its extension goes")
+
+        // A second of the name numbers both, and the panel says which it is.
+        assert_eq(imported_as(w, dir, "roof"), "roof 2")
+        assert_eq((object_names(w.doc.items())[1], label(w, "panel.name")), ("roof 1", "roof 2"))
+        add_script(w.doc, "roof.sl", "show(box(5, 5, 5))").unwrap()
+        assert_eq(label(w, "panel.name"), "roof 3", "a script's among them")
+
+        // A name that is another thing's name with its number is not said twice.
+        assert_eq(imported_as(w, dir, "roof 1"), "roof 1")
+        assert_eq(object_names(w.doc.items())[1], "roof 2")
+        assert_eq(imported_as(w, dir, "Box 1"), "Box 1 1")
+        assert_eq(object_names(w.doc.items())[0], "Box 1", "the kinds are counted as ever")
+        assert_eq(imported_as(w, dir, "Größe Теко 部品"), "Größe Теко 部品"))
+end a_mesh_and_a_scripted_item_have_their_own_names_and_a_number_only_when_shared
+
+@test
+private a_name_of_nothing_is_the_kind_and_one_that_is_not_text_is_on_one_line()
+    val w = new_workspace()
+
+    with_folder(dir ->
+        w.import_model_path(put(dir, "x.obj", PYRAMID)))
+
+    val made = w.doc.items()[0]
+    val named = (name: string) -> restored_mesh(9, made.shape.unwrap(), name, made.transform, 1, false)
+
+    for blank in ["", "  ", "\n\t"]
+        assert_eq(object_names([made, named(blank), named(blank)])[2], "Mesh 2", "as a thing with no name")
+
+    assert_eq(object_names([named(" a\nb\u{7f}c ")])[0], "a b c")
+
+    // One longer than is ever shown is cut between two characters.
+    var long = ""
+
+    for i in 0..<5000 do long += "é"
+
+    val label = object_labels([named(long)])[0]
+
+    assert(label.name.len <= NAME_SHOWN + 3 && label.name.ends_with("é…"), label.name)
+end a_name_of_nothing_is_the_kind_and_one_that_is_not_text_is_on_one_line
+
+@test
+private a_name_too_long_for_its_row_is_cut_before_its_number()
+    var c = recorder()
+    val whole = NameLine(ObjectLabel("Größe der Halterung", Some(12), true))
+    val full = c.text_size("Größe der Halterung 12").w
+
+    assert_eq(whole.fitted(&c, full), "Größe der Halterung 12")
+
+    for width in 0..<full
+        val cut = whole.fitted(&c, width)
+
+        assert(cut.ends_with("… 12"), cut)
+        assert(c.text_size(cut).w <= width || cut == "… 12", s"${cut} in ${width}")
+
+    assert_eq(whole.fitted(&c, c.text_size("Größe… 12").w), "Größe… 12", "as much as there is room for")
+
+    // In the window the row is no wider than the list.
+    val w = new_workspace()
+
+    with_folder(dir ->
+        for i in 0..<2 do w.import_model_path(put(dir, "x.obj", "o a_very_long_name_that_no_list_of_objects_has_the_room_for_in_one_row\n" + PYRAMID)))
+
+    render(w.tree(), &c, WINDOW)
+
+    var found = 0
+
+    for op in c.ops.view() do if op.contains("a_very_long") && op.contains("… 2") then found += 1
+
+    assert(found == 1, "drawn cut, with its number")
+end a_name_too_long_for_its_row_is_cut_before_its_number

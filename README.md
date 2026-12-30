@@ -40,6 +40,10 @@ sysl build . && ./tekton
 - **File > Add Script…** adds a part described by a [slate](https://github.com/slate-language/slate) script. Its parameters
   are sliders, fields, check boxes and options in the panel, and changing one runs the script again. **Reload script…**
   takes the script from its file again, keeping the values. `./tekton hook.sl` opens a new document that holds that script.
+- **File > Import Model…** brings in an `.stl`, `.obj` or `.3mf` file another program wrote. The panel says what was mended
+  or left out of it. An STL or OBJ does not say what unit it is in, so one that would be very small or very large in
+  millimetres is asked about. `./tekton part.stl`, or File > Open, opens a new document that holds the model; saving asks
+  where, and never writes over the model.
 - `./tekton --demo` opens with one of each shape, in a row on the bed. `--select 3` chooses what is selected (`--select 3,4` for several)
   and `--view 0.3,0.5` sets the camera's turn and tilt in radians. `./tekton --holes` opens with a part with a hole
   cut in it, beside a block with a hole not yet grouped, which cuts nothing until it is.
@@ -65,7 +69,7 @@ sysl build . && ./tekton
 - `./tekton --picture part.png --report part.stl` does the same with a model another program wrote, an `.stl`, `.obj` or
   `.3mf`. `--save part.tekton` writes a document that holds it, and `--import lid.stl` brings one more into whatever
   document is named, as often as wanted: `./tekton --import lid.stl --save both.tekton jar.tekton`. What was mended or
-  left out of a model goes to standard error.
+  left out of a model goes to standard error. `--unit inch` (or `mm`, `cm`, `m`) says what an STL's or OBJ's numbers are in.
 
 ## Tests
 
@@ -91,7 +95,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `loft` | the solid from one outline at the bottom to another at the top: which corner goes to which, which opening to which, and whether the sides would cross | Manifold |
 | `board` | the sheet an outline is drawn and edited on: its tools, millimetres to the screen and back, what a press takes hold of, and the picture as paths | Manifold, for what crossing loops enclose |
 | `renderer` | draws a document and a handle layout into any targets it is handed | SDL_GPU |
-| `interface` | the palette, viewport, selection panel and number fields, a script's parameters, the pointer and the shortcuts | syslUI, syslui-sdl |
+| `interface` | the palette, viewport, selection panel and number fields, a script's parameters, what was done to an imported file, the pointer and the shortcuts | syslUI, syslui-sdl |
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |

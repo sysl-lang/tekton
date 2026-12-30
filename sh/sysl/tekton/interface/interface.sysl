@@ -6,14 +6,15 @@ import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.cube.view_cube
 import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
-import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MESH_NAME, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, has_outline,
-                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name, top_outline_of}
+import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, has_outline,
+                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name, top_outline_of, unit_hint}
 import sh.sysl.tekton.draft.Part
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, open_answer, save_answer, save_file}
 import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Stroke, drag_body, drag_grip, layout}
 import sh.sysl.tekton.measure.{Mark, Measures, measures}
 import sh.sysl.tekton.picking.{box_pick, pick, pick_hit}
+import sh.sysl.tekton.models.{Model, Unit, is_model_file, says_unit}
 import sh.sysl.tekton.options.is_script
 import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
@@ -207,6 +208,7 @@ enum Asked
     Exporting3mf
     ExportingPicture(shadow: bool)
     AddingScript
+    ImportingModel
     ReloadingScript(id: int)
 
 // What the window does between frames.
@@ -301,6 +303,9 @@ struct Workspace
     written_outline: WrittenOutline
     written_top: WrittenOutline
 
+    // What was told of each model file brought into this document, in order.
+    told: Buf[FileNotes]
+
     // What is wrong with the number last typed or the command last asked for, or nothing.
     problem: &Signal[string]
 
@@ -339,6 +344,12 @@ struct Workspace
     // holds everything until then.
     ask_changes: &Fn(string, Option[&Window]) -> Result[Option[i32], string]
 
+    // How the question about a model file's unit is asked, given its title, its detail and its buttons, which a test
+    // answers for itself. It holds everything until it is answered, as the one above does. Where there is nobody to
+    // answer, `can_ask` is false and it is not asked.
+    ask_unit: &Fn(string, string, []const MessageButton, Option[&Window]) -> Result[Option[i32], string]
+    can_ask: bool
+
     // Whether a file dialog is up. Nothing may change under it: what it answers was asked about this document.
     in_dialog: &Signal[bool]
 
@@ -349,6 +360,7 @@ struct Workspace
     ask_export_3mf: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
     ask_export_picture: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
     ask_script: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
+    ask_model: &Fn(@keeps &Fn(DialogResult) -> unit, Option[&Window]) -> unit
 
     // Whether the next frame takes the keyboard from whichever field has it.
     release_keyboard: bool
@@ -603,7 +615,12 @@ struct Workspace
                 save_answer(r) match
                     Stay -> ()
                     Report(why) -> self.problem.set(why)
-                    Use(file) -> if self.write_to(file) then self.go_on(after)
+                    Use(file) ->
+                        // Something else's file: a document in its place could not be opened by that name, and what was
+                        // there would be gone.
+                        if is_model_file(file) || is_script(file)
+                            self.problem.set(s"Could not save ${name_of(file)}: a document's name ends in .tekton")
+                        elif self.write_to(file) then self.go_on(after)
             ExportingStl ->
                 export_answer(r, "stl") match
                     Stay -> ()
@@ -624,6 +641,11 @@ struct Workspace
                     Stay -> ()
                     Report(why) -> self.problem.set(why)
                     Use(file) -> self.add_script_path(file)
+            ImportingModel ->
+                open_answer(r) match
+                    Stay -> ()
+                    Report(why) -> self.problem.set(why)
+                    Use(file) -> self.import_model_path(file)
             ReloadingScript(id) ->
                 open_answer(r) match
                     Stay -> ()
@@ -638,6 +660,7 @@ struct Workspace
     private take_document(&self, doc: &Document, file: string)
         self.close_board()
         forget_scripts(self)
+        self.told = buf()
         self.doc = doc
         self.file = file
         self.camera.frame(doc)
@@ -753,9 +776,11 @@ struct Workspace
             Err(why) -> self.problem.set(s"Could not export ${name_of(file)}: ${why}")
 
     // Replace the document with this file's, or say why not and leave everything as it is. A slate script opens as a new
-    // document that holds it, selected, which has no file yet: saving asks where, and never writes over the script.
-    open_path(&self, file: string) -> bool
+    // document that holds it, selected, which has no file yet: saving asks where, and never writes over the script. So does a
+    // model file, whose numbers are in `unit` where it does not say and that is known.
+    open_path(&self, file: string, unit: Option[Unit] = None) -> bool
         if is_script(file) then return self.open_script(file)
+        if is_model_file(file) then return self.open_model(file, unit)
 
         val stamp = stamp_of(file)
 
@@ -787,6 +812,58 @@ struct Workspace
                 self.changed()
                 false
     end open_script
+
+    private open_model(&self, file: string, unit: Option[Unit]) -> bool
+        val doc = new_document(self.doc.next_revision)
+
+        model_from(self, file, unit, "open") match
+            Ok(Some(model)) ->
+                self.brought_into(doc, model, file, "open", unit) match
+                    Ok((id, notes)) ->
+                        self.take_document(doc, "")
+                        keep_notes(self, id, notes)
+
+                        return true
+                    Err(why) -> self.problem.set(why)
+            // The person gave it up.
+            Ok(None) -> ()
+            Err(why) -> self.problem.set(why)
+
+        self.changed()
+        false
+    end open_model
+
+    // Bring a model into a document, or say why not, with what to do about its size where that cannot be asked.
+    private brought_into(&self, doc: &Document, model: &Model, file: string, doing: string, unit: Option[Unit]) -> Result[(int, Buf[string]), string] =
+        doc.import_model(model, file).map_err(why ->
+            s"Could not ${doing} ${name_of(file)}: ${why}${if self.can_ask || unit.is_some() || says_unit(model.format) then "" else unit_hint(model.bounds)}")
+
+    // Ask for a model file to bring into the document.
+    import_model_file(&self)
+        if self.is_busy() || self.in_dialog.read() then return
+
+        self.open_menu.set(NO_MENU)
+        self.show_dialog(self.ask_model, Asked.ImportingModel)
+
+    // Bring a model file into the document as one item, selected; or say why not and leave the document as it is, as it is
+    // left without a word where the question about its unit was cancelled.
+    import_model_path(&self, file: string)
+        if self.is_busy() then return
+
+        model_from(self, file, None, "import") match
+            Ok(Some(model)) ->
+                val done = self.brought_into(self.doc, model, file, "import", None)
+
+                done match
+                    Ok((id, notes)) ->
+                        keep_notes(self, id, notes)
+                        self.camera.frame_if_out_of_view(self.doc)
+                    Err(_) -> ()
+
+                self.answer(done.map(made -> ()))
+            Ok(None) -> self.changed()
+            Err(why) -> self.answer(Err(why))
+    end import_model_path
 
     // Ask for a slate script to add to the document.
     add_script_file(&self)
@@ -1788,6 +1865,7 @@ struct Workspace
                                item("Save As", () -> self.save_as(), "Cmd+Shift+S"),
                                separator(),
                                item("Add Script…", () -> self.add_script_file(), enabled = free),
+                               item("Import Model…", () -> self.import_model_file(), enabled = free),
                                separator(),
                                item("Export STL…", () -> self.export_stl_file()),
                                item("Export 3MF…", () -> self.export_3mf_file()),
@@ -2090,7 +2168,7 @@ struct Workspace
     // the selection or takes it away. While an outline is drawn they are only a list.
     private objects(&self) -> &View
         val items = self.doc.items()
-        val names = object_names(items)
+        val labels = object_labels(items)
         var rows: Buf[&View] = buf()
 
         for k in 0..<items.len
@@ -2098,16 +2176,17 @@ struct Workspace
             val id = node.id
             val glyph = node.operation match
                 Shape(p, _, _, _) -> primitive_glyph(p)
-                Group(_) | Imported(_, _) -> group_glyph()
+                Group(_) -> group_glyph()
+                Imported(_, _) -> mesh_glyph()
                 Sketch(_, _, making) -> making_glyph(making)
-            val name = names[k]
+            val label = labels[k]
             val chosen = self.doc.is_selected(id)
 
             if self.is_drawing()
-                rows.push(reactive((i, t) -> object_row(glyph, name, chosen, None, t).foreground(t.table.head_ink))
+                rows.push(reactive((i, t) -> object_row(glyph, label, chosen, None, t).foreground(t.table.head_ink))
                               .named(s"objects.${id}"))
             else
-                rows.push(reactive((i, t) -> object_row(glyph, name, chosen, Some(i), t)).on_tap(() -> self.pick_object(id))
+                rows.push(reactive((i, t) -> object_row(glyph, label, chosen, Some(i), t)).on_tap(() -> self.pick_object(id))
                               .named(s"objects.${id}"))
 
         if items.len == 0 then rows.push(text("Nothing here yet").text_style(TextStyle.Caption).pad(left = 4))
@@ -2339,18 +2418,15 @@ struct Workspace
 
         self.doc.selected.and_then(id -> self.doc.find(id)) match
             Some(node) ->
-                val name = node.operation match
-                    Shape(p, _, _, _) -> primitive_name(p)
-                    Group(i) -> if i then "Intersection" else "Group"
-                    Sketch(_, _, making) -> making_name(making)
-                    Imported(_, _) -> MESH_NAME
                 val fields = self.number_fields()
 
+                heading_of(self, node) match
+                    Some(name) -> parts.push(paragraph(name, max_lines = 2).font_size(16.0).named("panel.name"))
+                    None -> parts.push(text(kind_name(node)).font_size(16.0))
+
                 node.script match
-                    Some(script) ->
-                        parts.push(paragraph(script.name, max_lines = 2).font_size(16.0))
-                        parts.extend(script_parts(self, script).view())
-                    None -> parts.push(text(name).font_size(16.0))
+                    Some(script) -> parts.extend(script_parts(self, script).view())
+                    None -> parts.extend(note_parts(self, node).view())
 
                 parts.push(self.solid_or_hole())
 
@@ -2969,7 +3045,7 @@ private new_number_field(owner: &Workspace, q: Quantity, axis: int, id: int) -> 
     field.attach(text_field(shown, id, NUMBER_WIDTH, on_blur = () -> field.blur()).font_size(11.0))
     field
 
-private name_of(file: string) -> string = file_name(file).unwrap_or(file)
+name_of(file: string) -> string = file_name(file).unwrap_or(file)
 
 // Text broken into lines between its words, each within this room where a word lets it be.
 private wrapped(s: string, room: usize) -> string
@@ -3012,38 +3088,11 @@ tile_label(name: string) -> string
     out
 end tile_label
 
-// What the object list calls each of these items: its kind and how many of that kind come before it and it, so
-// the first box is "Box 1" and the second "Box 2".
-object_names(items: []const &Node) -> Buf[string]
-    var kinds: Buf[string] = buf()
-    var counts: Buf[int] = buf()
-    var names: Buf[string] = buf()
-
-    for node in items
-        val kind = node.operation match
-            Shape(p, _, _, _) -> primitive_name(p)
-            Group(i) -> if i then "Intersection" else "Group"
-            Sketch(_, _, making) -> making_name(making)
-            Imported(_, _) -> MESH_NAME
-        var at = kinds.len()
-
-        for k in 0..<kinds.len()
-            if kinds[k] == kind then at = k
-
-        if at == kinds.len()
-            kinds.push(kind)
-            counts.push(0)
-
-        counts[at] += 1
-        names.push(s"${kind} ${counts[at]}")
-
-    names
-end object_names
-
 // One row of the object list: a glyph and a name, on the selection's colour when chosen and lifted under the pointer
 // where it can be tapped.
-private object_row(glyph: Buf[Path], name: string, chosen: bool, i: Option[Interaction], t: Theme) -> &View
-    val line = row([icon(glyph.view(), ROW_GLYPH, GLYPH_VIEW), text(name)], 8).pad(top = 4, right = 6, bottom = 4, left = 6)
+private object_row(glyph: Buf[Path], label: ObjectLabel, chosen: bool, i: Option[Interaction], t: Theme) -> &View
+    val name: &View = if label.own then NameLine(label) else text(label.text())
+    val line = row([icon(glyph.view(), ROW_GLYPH, GLYPH_VIEW), name], 8).pad(top = 4, right = 6, bottom = 4, left = 6)
 
     if chosen then line.background(t.selection, t.radius)
     elif i.map(now -> now.hover > 0.5).unwrap_or(false) then line.background(t.alt, t.radius)
@@ -3108,6 +3157,19 @@ private script_filters() -> Buf[FileFilter]
     var all: Buf[FileFilter] = buf()
 
     all.push(FileFilter("Slate script", "sl"))
+    all
+
+// What Open takes: a document, or a model file, which it opens as a new one.
+private open_filters() -> Buf[FileFilter]
+    var all: Buf[FileFilter] = buf()
+
+    all.push(FileFilter("Tekton documents and models", "tekton;stl;obj;3mf"))
+    all
+
+private model_filters() -> Buf[FileFilter]
+    var all: Buf[FileFilter] = buf()
+
+    all.push(FileFilter("Models", "stl;obj;3mf"))
     all
 
 private three_mf_filters() -> Buf[FileFilter]
@@ -3179,17 +3241,19 @@ end box_strokes
 
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
-              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), new_script_panel(), WrittenOutline(None, ""), WrittenOutline(None, ""),
+              None, Rect(0, 0, 0, 0), 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), new_script_panel(), WrittenOutline(None, ""), WrittenOutline(None, ""), buf(),
               signal(""), buf(), None, false, signal(NO_MENU), false,
               () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),
+              (title, detail, buttons, parent) -> ask(title, detail, buttons, window = parent), true,
               signal(false),
-              (answer, parent) -> ask_open_file(answer, parent, document_filters().view(), title = "Open"),
+              (answer, parent) -> ask_open_file(answer, parent, open_filters().view(), title = "Open"),
               (answer, parent) -> ask_save_file(answer, parent, document_filters().view(), title = "Save As"),
               (answer, parent) -> ask_save_file(answer, parent, stl_filters().view(), title = "Export STL"),
               (answer, parent) -> ask_save_file(answer, parent, three_mf_filters().view(), title = "Export 3MF"),
               (answer, parent) -> ask_save_file(answer, parent, picture_filters().view(), title = "Export Picture"),
-              (answer, parent) -> ask_open_file(answer, parent, script_filters().view(), title = "Choose a Script"), false,
+              (answer, parent) -> ask_open_file(answer, parent, script_filters().view(), title = "Choose a Script"),
+              (answer, parent) -> ask_open_file(answer, parent, model_filters().view(), title = "Import Model"), false,
               () -> window(), title -> set_title(title), "", false, CORE_ONE, true, signal(false), signal(0), signal("3"),
               signal("25"), signal("90"), true, Measures(buf(), buf()), buf(), 0, None, signal(false), signal("2"),
               signal(0),

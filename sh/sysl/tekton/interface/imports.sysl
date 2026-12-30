@@ -1,0 +1,359 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.sdl3.{MessageButton, message_button}
+import sh.sysl.tekton.document.{MESH_NAME, Node, fitting_units, is_doubtful_size, largest_side, LARGE_MODEL, SMALL_MODEL, making_name, primitive_name,
+                                size_doubt, unit_hint}
+import sh.sysl.tekton.models.{Model, UNITS, Unit, in_unit, read_model, says_unit, size_text, unit_name}
+import sh.sysl.tekton.options.is_script
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sh.sysl.ui.*
+import sh.sysl.ui.Size as Room
+import sysl.buf.{Buf, buf}
+import sysl.container.map
+import sysl.fs.read_bytes
+import sysl.math.min
+import sysl.text.to_upper
+
+// Model files in the window: the question about a file's unit, what the panel says was done to a file, and what the
+// things that came with a name of their own are called.
+
+// ---- the unit of a file
+
+// What the question about the unit answers for Cancel. Each unit answers its place in `UNITS`, from 1.
+const UNIT_CANCEL: i32 = 100
+
+// What an answer to it means: the file is in this unit, or nothing is brought in, with the problem to report when the
+// question could not be asked at all.
+enum UnitAnswer
+    In(unit: Unit)
+    Stay(problem: string)
+
+unit_title(file: string) -> string = s"What unit is ${name_of(file)} in?"
+
+// What the question says under its title: why it is asked, and how large the model would be in each unit it may be in.
+unit_detail(box: Aabb, choices: []const (Unit, Vec3)) -> string
+    val side = largest_side(box.size())
+    val odd = if side < SMALL_MODEL then "very small" elif side > LARGE_MODEL then "very large" else "too thin"
+    var out = s"The file does not say, and in millimetres the model would be ${odd}.\n"
+
+    for (unit, size) in choices do out += s"\n${capital(unit_name(unit))}: ${size_text(size)}"
+
+    out
+end unit_detail
+
+unit_buttons(choices: []const (Unit, Vec3)) -> Buf[MessageButton]
+    var all: Buf[MessageButton] = buf()
+
+    for (unit, _) in choices do all.push(message_button(unit_id(unit), capital(unit_name(unit))))
+
+    all.push(message_button(UNIT_CANCEL, "Cancel", on_escape = true))
+    all
+end unit_buttons
+
+// A box closed without a choice is Cancel.
+unit_answer(r: Result[Option[i32], string]) -> UnitAnswer
+    r match
+        Ok(Some(id)) -> for unit in UNITS do if unit_id(unit) == id then return UnitAnswer.In(unit)
+        Ok(None) -> ()
+        Err(why) -> return UnitAnswer.Stay(s"Could not ask about the unit: ${why}")
+
+    UnitAnswer.Stay("")
+end unit_answer
+
+private unit_id(unit: Unit) -> i32
+    var id: i32 = 1
+
+    for u in UNITS
+        if u == unit then return id
+
+        id += 1
+
+    id
+end unit_id
+
+private capital(word: string) -> string = to_upper(word[0..<1]) + word[1..<word.len]
+
+// The model in a file in millimetres, or nothing where the person asked about its unit gave it up; or why there is none,
+// as what `doing` it says. `unit` is that of a file that does not say its own, where the command line gave it.
+model_from(w: &Workspace, file: string, unit: Option[Unit], doing: string) -> Result[Option[&Model], string]
+    val name = name_of(file)
+    val bytes = read_bytes(file).map_err(why -> s"Could not ${doing} ${name}: ${why}")?
+    val read = read_model(file, bytes.view()).map_err(why -> s"Could not ${doing} ${name}: ${why}")?
+
+    if says_unit(read.format) then return Ok(Some(read))
+
+    unit match
+        Some(said) -> return Ok(Some(in_unit(read, said)))
+        None -> ()
+
+    if !is_doubtful_size(read.bounds) then return Ok(Some(read))
+
+    val choices = fitting_units(read.bounds)
+
+    if !w.can_ask
+        size_doubt(read.bounds) match
+            Some(doubt) -> read.notes.push(doubt)
+            None -> ()
+
+        return Ok(Some(read))
+    end if
+
+    // There is nothing to choose, and bringing it in says what is wrong.
+    if choices.is_empty() then return Ok(Some(read))
+
+    w.release_keyboard = true
+
+    unit_answer((w.ask_unit)(unit_title(file), unit_detail(read.bounds, choices.view()), unit_buttons(choices.view()).view(), (w.parent)())) match
+        In(chosen) -> Ok(Some(in_unit(read, chosen)))
+        Stay(why) -> if why == "" then Ok(None) else Err(why)
+end model_from
+
+// ---- what was done to a file
+
+// How many of a file's notes the panel shows, and how much of each, in bytes and in lines.
+const NOTES_SHOWN: usize = 5
+private const NOTE_SHOWN: usize = 400
+private const NOTE_LINES: int = 8
+
+// What was told of one file that was brought in: the item it became, what its meshes are, in order, and the notes.
+//
+// **An item is known by its meshes and not by its id alone**, because an undone import gives its id to the next thing
+// made. So the notes are there again after a redo, and a copy of the item has them too.
+struct FileNotes
+    id: int
+    meshes: Buf[u64]
+    notes: Buf[string]
+
+// Keep what was told of a file that has just become this item. They are the session's, and are not saved.
+keep_notes(w: &Workspace, id: int, notes: Buf[string])
+    w.doc.find(id) match
+        Some(node) ->
+            var meshes: Buf[u64] = buf()
+
+            digests_under(node, &meshes)
+            w.told.push(FileNotes(id, meshes, notes))
+        None -> ()
+
+private digests_under(node: &Node, out: *Buf[u64])
+    node.shape match
+        Some(shape) -> out.push(shape.digest)
+        None -> ()
+
+    for child in node.children.view() do digests_under(child, out)
+
+// The notes of the file this item came from: the last that became this very item, or else the last that made the same.
+notes_of(w: &Workspace, node: &Node) -> Option[Buf[string]]
+    if w.told.is_empty() || !is_meshes_only(node) then return None
+
+    var meshes: Buf[u64] = buf()
+    var found: Option[Buf[string]] = None
+    var exact = false
+
+    digests_under(node, &meshes)
+
+    for told in w.told.view()
+        if told.meshes == meshes && (told.id == node.id || !exact)
+            found = Some(told.notes)
+            exact = told.id == node.id
+
+    found
+end notes_of
+
+private is_meshes_only(node: &Node) -> bool
+    if !node.is_group then return node.shape.is_some()
+
+    for child in node.children.view() do if !is_meshes_only(child) then return false
+
+    true
+end is_meshes_only
+
+// What the panel says was done to the file of the selected item: the first of the notes, which are the most serious, and
+// how many more there are.
+note_parts(w: &Workspace, node: &Node) -> Buf[&View]
+    var parts: Buf[&View] = buf()
+    val notes = notes_of(w, node).unwrap_or(buf())
+
+    if notes.is_empty() then return parts
+
+    val shown = min(notes.len(), NOTES_SHOWN)
+
+    parts.push(small("What was done to the file"))
+
+    for i in 0..<shown
+        val words = paragraph(clipped(notes[i], NOTE_SHOWN), max_lines = NOTE_LINES).font_size(11.0)
+        val said = if notes[i].starts_with("LEFT OUT") then words.foreground(w.look().wrong) else words
+
+        parts.push(row([small("•"), said.named(s"notes.${i}").flex()], 5))
+
+    if notes.len() > shown then parts.push(small(s"and ${notes.len() - shown} more").named("notes.more"))
+
+    parts
+end note_parts
+
+// ---- names
+
+// The most of a name that is ever shown, in bytes.
+const NAME_SHOWN: usize = 120
+
+// What the object list and the panel call an item.
+struct ObjectLabel
+    name: string
+
+    // What tells it from others of the name, or nothing where there is no other.
+    number: Option[int]
+
+    // Whether the name is the item's own and not that of its kind.
+    own: bool
+
+    // What follows the name.
+    tail(self) -> string = self.number.map(n -> s" ${n}").unwrap_or("")
+
+    text(self) -> string = self.name + self.tail()
+end ObjectLabel
+
+// The beginning of a text, cut between two characters where there are more bytes than `most`.
+clipped(s: string, most: usize) -> string
+    if s.len <= most then return s
+
+    var at = most
+
+    while (s[at] & 0xC0u8) == 0x80u8 do at -= 1
+
+    s"${s[0..<at]}…"
+end clipped
+
+// What kind of thing an item is.
+kind_name(node: &Node) -> string =
+    node.operation match
+        Shape(p, _, _, _) -> primitive_name(p)
+        Group(i) -> if i then "Intersection" else "Group"
+        Sketch(_, _, making) -> making_name(making)
+        Imported(_, _) -> MESH_NAME
+
+// The name an item came with: a mesh's, or that of a scripted item's script without its extension. On one line, with
+// nothing in it that is not seen; and nothing where that leaves no name.
+own_name(node: &Node) -> Option[string]
+    val given = node.script match
+        Some(script) -> if is_script(script.name) then script.name[0..<script.name.len - 3] else script.name
+        None -> node.mesh_name?
+    val name = clipped(given, NAME_SHOWN)
+    var out = ""
+
+    for c in name.chars do out += if c < ' ' || c == '\u{7f}' then " " else s"${c}"
+
+    out = out.trim()
+
+    if out == "" then None else Some(out)
+end own_name
+
+// What each of these items is called. One with a name of its own has that, and a number only where another is called the
+// same; any other is called its kind and how many of that kind there are up to it, so the first box is "Box 1" and the
+// second "Box 2".
+object_labels(items: []const &Node) -> Buf[ObjectLabel]
+    val counts = map[string, int]()
+    val sharers = map[string, int]()
+    val taken = map[string, bool]()
+    var labels: Buf[ObjectLabel] = buf()
+
+    for node in items
+        own_name(node) match
+            Some(name) ->
+                sharers.put(name, sharers.get(name).unwrap_or(0) + 1)
+                labels.push(ObjectLabel(name, None, true))
+            None ->
+                val kind = kind_name(node)
+                val n = counts.get(kind).unwrap_or(0) + 1
+                val label = ObjectLabel(kind, Some(n), false)
+
+                counts.put(kind, n)
+                taken.put(label.text(), true)
+                labels.push(label)
+    end for
+
+    // A name nothing else has stands as it is, and no number given below makes another like it.
+    for i in 0..<labels.len()
+        val label = labels[i]
+
+        if label.own && sharers.get(label.name) == Some(1) && taken.get(label.name).is_none()
+            taken.put(label.name, true)
+            sharers.put(label.name, 0)
+
+    for i in 0..<labels.len()
+        val label = labels[i]
+
+        if label.own && sharers.get(label.name) != Some(0)
+            var n = counts.get(label.name).unwrap_or(0) + 1
+
+            while taken.get(s"${label.name} ${n}").is_some() do n += 1
+
+            counts.put(label.name, n)
+            labels[i] = ObjectLabel(label.name, Some(n), true)
+
+    labels
+end object_labels
+
+// What the object list calls each of these items, in full.
+object_names(items: []const &Node) -> Buf[string]
+    var names: Buf[string] = buf()
+
+    for label in object_labels(items).view() do names.push(label.text())
+
+    names
+end object_names
+
+// The name of an item among those on the ground, for the panel, or nothing where it came with none.
+heading_of(w: &Workspace, node: &Node) -> Option[string]
+    val name = own_name(node)?
+    val items = w.doc.items()
+    val labels = object_labels(items)
+
+    for i in 0..<items.len do if items[i].id == node.id then return Some(labels[i].text())
+
+    Some(name)
+end heading_of
+
+// A name on one line, cut to the room there is so that the number after it still shows.
+struct NameLine
+    label: ObjectLabel
+
+    // As much of it as fits.
+    fitted(&self, c: *Canvas, width: int) -> string
+        val whole = self.label.text()
+        val name = self.label.name
+        val tail = self.label.tail()
+
+        if c.text_size(whole).w <= width then return whole
+
+        var fits = 0usize
+        var over = name.len
+
+        while over - fits > 1
+            val middle = fits + (over - fits) / 2
+
+            if c.text_size(cut_name(name, middle) + tail).w <= width then fits = middle else over = middle
+
+        cut_name(name, fits) + tail
+    end fitted
+end NameLine
+
+private cut_name(name: string, most: usize) -> string
+    var at = most
+
+    while at > 0 && (name[at] & 0xC0u8) == 0x80u8 do at -= 1
+
+    name[0..<at].trim_end() + "…"
+end cut_name
+
+impl View for NameLine
+    measure(&self, c: *Canvas, avail: Room) -> Room
+        val s = c.text_size(self.label.text())
+
+        Room(min(s.w, avail.w), s.h)
+
+    paint(&self, c: *Canvas, r: Rect)
+        val h = min(c.text_size("").h, r.h)
+        val at = Rect(r.x, r.y + (r.h - h) / 2, r.w, h)
+
+        // A survey is told the whole name.
+        c.text(at, if c.survey().is_some() then self.label.text() else self.fitted(c, r.w))
+    end paint
