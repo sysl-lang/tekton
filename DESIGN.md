@@ -79,6 +79,13 @@ drag is one between `begin_step` and `end_step`, as a drag of a shape is.
 - **Through a new run the item keeps** its id, place, rotation, scale, colour, hole, mirror, hollow, name and
   selection. Parts take the ids of the parts they replace, in order. Equal parts keep their solids, so the kernel is
   asked only for what changed. A mirrored item is shifted so that what both runs have in common stays put.
+- **It holds the model files its script used** (`ScriptModel`), by the names the script gives them, so a document opens
+  anywhere without them. They are found when a script is added or reloaded and at no other time: a changed parameter is
+  run with what the item holds, and a name asked for the first time then is refused with a sentence that says to have the
+  script ask for it always and to reload it. **One no longer asked for is held all the same**, since a parameter may bring
+  it back. Reloading finds every file afresh; one that waits for another value is found again and held as long as the new
+  source still has its name and the file is there, and is given up otherwise. Copies and the history hold the same models,
+  so undoing a reload brings the old ones back. The same source reloaded with the same files is no step.
 - **Everything done to a group works on it.** A copy has its own values and its own source. Its parts are not edited one
   by one, because the next run would replace them: a command on one is refused with a sentence, and so is making the
   item a union or an intersection. **Ungroup gives the script up**, for that is asking for the parts.
@@ -112,7 +119,7 @@ takes what `read_model` answers and the file's name, as one undo step, and answe
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
-when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh), the format version, read by itself before anything else, so a
+when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -177,6 +184,39 @@ meshes = [
   of are each refused with their line.
 - A ball of a million triangles is 24 MB, written in 0.05 seconds and opened in 0.9; one of a hundred thousand is 2.4 MB
   and opens in 0.1.
+
+**The model files of a script are written with the document** (`files/held.sysl`), each once however many scripts hold it,
+between the nodes and the meshes:
+
+```
+    name = "motor_mount.sl"
+    models = [1]
+    source = ...
+  }
+]
+models = [
+  {
+    id = 1
+    name = "parts/lid.3mf"
+    format = 3mf
+    notes = [
+      "Left out 1 triangle that was there twice"
+    ]
+    parts = [
+      { mesh = 1, name = "Lid", color = "ff0000", at = [0.0, 0.0, 4.0], turn = [1.0, 0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+      { mesh = 2 }
+    ]
+  }
+]
+```
+
+- That is all that reading the file answered, in the file's own numbers and before any `unit`, so the script makes the same
+  solid of it again in every bit and prints the same: the format, since a 3MF says its unit; the notes; and of each part
+  its shape among `meshes`, its name and colour, and where it stands. What a part has not is not written, nor a place that is
+  the origin. A shape is stored once, whether a script, a mesh or both are made of it.
+- **Opening reads no model from the disk.** A name the document has nothing for is the script's failure, like any other.
+- A name no script could give (one with `..` in it), a model that is not there or that no script holds, two of one name in one
+  script, a place that is none, and models that place more than 100 million triangles altogether are refused with their line.
 
 A bad file is refused with its line and the problem, and whatever is open stays as it was. That covers more than
 syntax: an id used twice, a transform no edit could make, groups nested past 128, a group the kernel cannot
@@ -549,6 +589,7 @@ measure.
 | `.pulled_up(h)` | a solid of an outline, straight up |
 | `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
 | `.lofted(top, h)` | from this outline on the ground to another at that height |
+| `model(name)`, `model(name, { unit: "inch" })` | the solid in a model file beside the script |
 | `param(name, default, options)` | a parameter's value |
 | `show(solid)` | hand over a part; a script calls it at least once |
 
@@ -569,6 +610,38 @@ drawing board. It may be drawn either way round. Its sides may not cross or touc
 since from a script it is a mistake; and what is cut out of one must lie wholly inside it. A rounded corner is an arc, and
 one with no room for its radius is refused. An outline is flat, and what else a solid can do it does once it is one.
 `{ sides: n }` goes last here too.
+
+**A model file is a solid like any other** (`script/model.sysl`):
+
+```slate
+val mount = model("motor mount.stl")
+val holes = cylinder(param("hole", 5, { min: 2, max: 10 }), 40).in_ring(4)
+show(mount - holes)
+```
+
+- **It stands as every shape does**, on z = 0 in the middle of x and y, with the file's axes. A file of several parts is one
+  combination of them, each where the file has it among the others, with its name and colour.
+- **The name** is a path from the script's own folder, with `/`, to a `.stl`, `.obj` or `.3mf` file there or in a folder
+  below. An absolute path, `~`, `..` and a link that leads out are refused. A capital letter is as good as a small one only
+  where the disk says so, and a document tells them apart.
+- **The unit** of an STL or an OBJ is `mm`, `cm`, `inch` or `m`, millimetres where it is not said, and a 3MF says its own. A
+  size that looks like another unit is printed, and one a part cannot have is refused with the units that would do.
+- **What was mended is printed**, a line each after the file's name, once a run.
+- `.rounded` and `.chamfered` are refused, and `.hollow` where the models in the solid have more than 5000 triangles.
+- **The models in what a script shows may come to 5 million triangles**, counting every copy, and those in what it has built
+  before it ends to as many. A run asks for at most 100 files.
+- **A script never reaches the disk.** `model` asks whoever runs the script (a `Finder`): for a script from a file that is
+  `files/beside.sysl`, which opens the file from the folder with no link left to follow, and for one in a document the models
+  the document holds.
+- **To choose between files by a parameter, ask for all of them first**, so that the item holds them:
+
+  ```slate
+  val round = model("round.stl")
+  val square = model("square.stl")
+  show(if param("round", true) then round else square)
+  ```
+
+`script/motor_mount.sl` is an example, with the motor it holds beside it.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
@@ -657,8 +730,8 @@ tekton --save hook.tekton hook.sl
 - **Standard output is one line of JSON or nothing**: `--report` alone is the facts as they are for a document,
   `--parameters` alone is `{"parameters":[...]}`, and both are `{"parameters":[...],"report":{...}}`.
 - **`--save part.tekton`** writes a document that holds the script as one scripted item with the values `--set` gave it,
-  standing where the script put it, so the window can open it and go on. Ungroup gives its plain parts. Like an export
-  it replaces what is there. No option may write over the script itself, by any name or link it has.
+  standing where the script put it, and the model files the script used, so the window can open it and go on. Ungroup gives its plain parts. Like an export
+  it replaces what is there. No option may write over the script itself, or a model it uses, by any name or link they have.
 - **What the script prints goes to standard error**, and so does a failure, after it, as one line with status 1:
   ``error: hook.sl:3: the width of `box` must be more than 0, and this is 0``. Nothing is written then: everything is
   built, measured and drawn before the first file is.

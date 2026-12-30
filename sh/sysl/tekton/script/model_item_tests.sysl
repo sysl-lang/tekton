@@ -1,0 +1,278 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.manifold.cube
+import sh.sysl.tekton.document.{Document, Primitive, Script, Setting, new_document}
+import sh.sysl.tekton.models.{Format, Model, ORIGIN, Part, Shape as ModelShape}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// A scripted item that uses model files: what it holds of them, and what becomes of that when it is changed and reloaded.
+
+private const PART: string =
+    raw"""
+    val hole = param("hole", 2, { min: 1, max: 8 })
+    val with_lid = param("lid", true)
+
+    show(model("base.stl") - cylinder(hole, 99))
+    if with_lid then show(model("lid.stl").at(40, 0))
+    """
+
+// A folder of model files, each a block, which may be changed, and what has been asked of it.
+private struct Folder
+    files: Map[string, &Model]
+    asked: Buf[string]
+
+    put(&self, name: string, x: real, y: real, z: real)
+        self.files.put(name, model_with(Format.Stl, [Part("", None, shape_of_solid(cube(x, y, z)), ORIGIN, 0)]))
+
+    finder(&self) -> Finder = name ->
+        self.asked.push(name)
+        self.files.get(name).ok_or(s"there is no \"${name}\" in the script's folder")
+end Folder
+
+private folder() -> &Folder
+    val f: &Folder = Folder(map(), buf())
+
+    f.put("base.stl", 20.0, 20.0, 5.0)
+    f.put("lid.stl", 20.0, 20.0, 2.0)
+    f
+end folder
+
+private with_part(f: &Folder) -> (&Document, int)
+    val doc = new_document()
+    val id = add_script(doc, "part.sl", PART, find = f.finder()).map_err(why -> s"${why}").unwrap()
+
+    (doc, id)
+end with_part
+
+private script_of_item(doc: &Document, id: int) -> &Script = doc.find(id).unwrap().script.unwrap()
+
+private said(r: Result[unit, Failure]) -> Result[unit, string] = r.map_err(why -> s"${why}")
+
+private set(doc: &Document, id: int, name: string, to: Setting) = said(set_parameter(doc, id, name, to)).unwrap()
+
+private names(doc: &Document, id: int) -> string
+    var out = ""
+
+    for m in script_of_item(doc, id).models.view() do out = s"${out}[${m.name}]"
+
+    out
+end names
+
+private first_shape(doc: &Document, id: int) -> &ModelShape = doc.find(id).unwrap().children[0].children[0].shape.unwrap()
+
+private high(doc: &Document) -> real = doc.solid_bounds().unwrap().max.z
+
+@test
+an_item_holds_the_models_its_script_used_and_a_change_reads_none()
+    val f = folder()
+    val (doc, id) = with_part(f)
+    val shape = first_shape(doc, id)
+
+    assert_eq(names(doc, id), "[base.stl][lid.stl]")
+    assert_eq(f.asked.len(), 2, "each found once")
+
+    // Every file is gone, and the item goes on.
+    f.files = map()
+
+    for d in 3..8
+        set(doc, id, "hole", Number(real(d)))
+        assert(first_shape(doc, id) === shape, "the same shape, not one like it")
+
+    assert_eq(f.asked.len(), 2, "nothing was looked for again")
+    assert_near(doc.final_solid().unwrap().volume(), 2800.0 - doc_hole(8.0, 5.0), 1.0e-6, "and it is cut")
+end an_item_holds_the_models_its_script_used_and_a_change_reads_none
+
+// What a hole of 64 sides takes away.
+private doc_hole(d: real, deep: real) -> real = 32.0 * (d / 2.0) * (d / 2.0) * (sysl.math.pi / 32.0).sin() * deep
+
+@test
+a_model_no_longer_used_is_held_for_when_a_parameter_brings_it_back()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    set(doc, id, "lid", Flag(false))
+    assert_eq((doc.find(id).unwrap().children.len(), names(doc, id)), (1usize, "[base.stl][lid.stl]"), "gone from the parts and held")
+    f.files = map()
+    set(doc, id, "lid", Flag(true))
+    assert_eq(doc.find(id).unwrap().children.len(), 2, "back without its file")
+    doc.undo()
+    doc.undo()
+    assert_eq(doc.find(id).unwrap().children.len(), 2, "each a step")
+end a_model_no_longer_used_is_held_for_when_a_parameter_brings_it_back
+
+@test
+a_model_first_asked_for_after_a_change_is_refused_and_says_to_reload()
+    val f = folder()
+    val doc = new_document()
+    val id = add_script(doc, "part.sl", PART, [("lid", Flag(false))], f.finder()).map_err(why -> s"${why}").unwrap()
+
+    assert_eq(names(doc, id), "[base.stl]", "only what was asked for")
+
+    val before = doc.describe()
+
+    assert_eq(said(set_parameter(doc, id, "lid", Flag(true))),
+              Err("part.sl:5: there is no \"lid.stl\" with this script, which holds the models it asked for when it was loaded: " +
+                  "have it ask for this one whatever its parameters are, and reload the script"))
+    assert_eq(doc.describe(), before, "and nothing changed")
+
+    // As it says.
+    val source = "val lid = model(\"lid.stl\")\n" + PART
+
+    said(replace_source(doc, id, source, find = f.finder())).unwrap()
+    set(doc, id, "lid", Flag(true))
+    assert_eq(doc.find(id).unwrap().children.len(), 2)
+end a_model_first_asked_for_after_a_change_is_refused_and_says_to_reload
+
+@test
+reloading_reads_the_files_again_in_one_step_and_undo_and_redo_cross_it()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    set(doc, id, "hole", Number(4.0))
+
+    val steps = doc.undos.len()
+
+    // The same source and the same files are no change.
+    said(replace_source(doc, id, PART, find = f.finder())).unwrap()
+    assert_eq((doc.undos.len(), f.asked.len()), (steps, 4usize), "looked at, and no step")
+
+    val old = first_shape(doc, id)
+
+    doc.mark_saved()
+    f.put("base.stl", 20.0, 20.0, 9.0)
+    said(replace_source(doc, id, PART, find = f.finder())).unwrap()
+    assert_eq(doc.undos.len(), steps + 1, "one step")
+    assert(doc.is_dirty(), "and something to save, though the source is as it was")
+    assert_near(high(doc), 9.0, 1.0e-6, "the new file")
+    assert_eq(script_of_item(doc, id).value("hole"), Some(Setting.Number(4.0)), "with its values")
+    doc.undo()
+    assert_near(high(doc), 5.0, 1.0e-6, "undone")
+    assert(first_shape(doc, id) === old && !doc.is_dirty(), "the old shape")
+    set(doc, id, "hole", Number(5.0))
+    assert_near(high(doc), 5.0, 1.0e-6, "a change after an undo uses what was held then")
+    doc.undo()
+    doc.redo()
+    doc.undo()
+    set(doc, id, "hole", Number(4.0))
+    said(replace_source(doc, id, PART, find = f.finder())).unwrap()
+    doc.undo()
+    doc.redo()
+    assert_near(high(doc), 9.0, 1.0e-6, "and redone it is the new one")
+    set(doc, id, "hole", Number(6.0))
+    assert_near(high(doc), 9.0, 1.0e-6, "which goes on being used")
+end reloading_reads_the_files_again_in_one_step_and_undo_and_redo_cross_it
+
+@test
+reloading_without_a_file_is_refused_and_changes_nothing()
+    val f = folder()
+    val (doc, id) = with_part(f)
+    val before = doc.describe()
+
+    f.files = map()
+    assert_eq(said(replace_source(doc, id, PART, find = f.finder())), Err("part.sl:4: there is no \"base.stl\" in the script's folder"))
+    assert_eq((doc.describe(), names(doc, id)), (before, "[base.stl][lid.stl]"))
+    set(doc, id, "hole", Number(7.0))
+end reloading_without_a_file_is_refused_and_changes_nothing
+
+// Reloaded while the lid is off, the item has the new lid when it is turned on, and gives up what its source no longer names.
+@test
+a_waiting_model_is_read_again_with_the_script_as_long_as_the_source_names_it()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    set(doc, id, "lid", Flag(false))
+    f.put("lid.stl", 20.0, 20.0, 30.0)
+    said(replace_source(doc, id, PART, find = f.finder())).unwrap()
+    assert_eq(names(doc, id), "[base.stl][lid.stl]")
+    set(doc, id, "lid", Flag(true))
+    assert_near(high(doc), 30.0, 1.0e-6, "the lid as it is now")
+    set(doc, id, "lid", Flag(false))
+
+    f.files.remove("lid.stl")
+    said(replace_source(doc, id, PART, find = f.finder())).unwrap()
+    assert_eq(names(doc, id), "[base.stl]", "one that is gone is given up, and is no reason to refuse the rest")
+
+    f.put("lid.stl", 20.0, 20.0, 30.0)
+    said(replace_source(doc, id, "show(model(\"lid.stl\"))", find = f.finder())).unwrap()
+    assert_eq(names(doc, id), "[lid.stl]", "and one the source has no more")
+end a_waiting_model_is_read_again_with_the_script_as_long_as_the_source_names_it
+
+@test
+a_file_read_twice_is_held_once_in_a_document()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    // Read anew each time, as from a disk.
+    f.put("base.stl", 20.0, 20.0, 5.0)
+
+    val other = add_script(doc, "part.sl", PART, find = f.finder()).unwrap()
+    val (mesh, _) = doc.import_model(f.files.get("base.stl").unwrap(), "base.stl").unwrap()
+
+    assert(first_shape(doc, id) === first_shape(doc, other), "by another item")
+    assert(script_of_item(doc, other).models[0].model.parts[0].shape === first_shape(doc, id), "and among the models it holds")
+    assert(doc.find(mesh).unwrap().shape.unwrap() === first_shape(doc, id), "and by a mesh")
+end a_file_read_twice_is_held_once_in_a_document
+
+@test
+a_copy_and_an_item_in_a_group_keep_their_models()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    doc.select(Some(id))
+    doc.duplicate_selected(5.0).unwrap()
+
+    val copy = doc.selected.unwrap()
+
+    assert_eq(names(doc, copy), "[base.stl][lid.stl]", "held by the copy")
+    f.files = map()
+    f.put("base.stl", 20.0, 20.0, 9.0)
+    f.put("lid.stl", 20.0, 20.0, 2.0)
+    said(replace_source(doc, copy, PART, find = f.finder())).unwrap()
+    assert_near(doc.bounds_of(doc.find(copy).unwrap()).max.z, 9.0, 1.0e-6, "the copy is reloaded")
+    assert_near(doc.bounds_of(doc.find(id).unwrap()).max.z, 5.0, 1.0e-6, "and the first is as it was")
+
+    val box = doc.add_shape(Primitive.Box)
+
+    doc.select(Some(id))
+    doc.toggle_selected(box)
+    doc.group_selected().unwrap()
+    set(doc, id, "hole", Number(6.0))
+    assert_eq(names(doc, id), "[base.stl][lid.stl]", "inside a group")
+    for item in doc.items() do assert(item.id != id, "it is a part of the group")
+end a_copy_and_an_item_in_a_group_keep_their_models
+
+@test
+ungrouping_leaves_meshes_that_need_no_script()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    doc.release_script(id).unwrap()
+    doc.select(Some(id))
+    doc.ungroup_selected().unwrap()
+
+    val lid = doc.items()[1]
+
+    assert_eq((doc.items().len, lid.mesh_name), (2, Some("lid")), "the lid is a mesh as any other")
+    assert_near(doc.solid_of(lid).volume(), 800.0, 1.0e-6, "at its size")
+end ungrouping_leaves_meshes_that_need_no_script
+
+// A larger model may not be put where a person has made a hollow of the item, since the kernel would be at it for ever.
+@test
+a_hollow_item_is_not_reloaded_with_a_model_too_large_to_hollow()
+    val f = folder()
+    val (doc, id) = with_part(f)
+
+    doc.select(Some(id))
+    doc.set_wall(id, 0.5).unwrap()
+
+    val before = doc.describe()
+
+    f.files.put("base.stl", model_with(Format.Stl, [Part("", None, shape_of_solid(sh.sysl.manifold.sphere(10.0, 200)), ORIGIN, 0)]))
+
+    val why = said(replace_source(doc, id, PART, find = f.finder())).err().unwrap()
+
+    assert(why.contains("cannot be hollowed: the most is 5000"), why)
+    assert_eq(doc.describe(), before)
+end a_hollow_item_is_not_reloaded_with_a_model_too_large_to_hollow

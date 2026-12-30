@@ -1,0 +1,97 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{HostValue, Slate}
+import sh.sysl.tekton.document.{ScriptModel, model_called, size_doubt, size_problem, unit_hint}
+import sh.sysl.tekton.models.{Model, Unit, in_unit, is_model_file, parse_unit, says_unit}
+import sysl.buf.{Buf, buf}
+import sysl.text.split
+
+// Model files in a script: the word `model`, what a file may be called there, and where one is found.
+//
+// **A script never reaches the disk.** `model("mount.stl")` hands the name to whoever runs the script, as a `Finder`, and
+// what that answers is all there is. A script that comes from a file is given its own folder (`files/beside.sysl`), and one
+// in a document the models the document holds with it (`held_models_of`), so a document opens the same wherever it is.
+
+// How a run finds a model file by the name its script gives, which `model_name` has seen to; or a sentence saying why there
+// is none.
+type Finder = &Fn(string) -> Result[&Model, string]
+
+// The finder of a script that comes from nowhere.
+no_models(name: string) -> Result[&Model, string] = Err(s"there is no \"${name}\": this script has no folder to find it in")
+
+// The finder of a script a document holds: the models it holds with it.
+private[script] held_models_of(models: []const &ScriptModel) -> Finder =
+    name -> model_called(models, name) match
+        Some(m) -> Ok(m.model)
+        None -> Err(s"there is no \"${name}\" with this script, which holds the models it asked for when it was loaded: " +
+                    "have it ask for this one whatever its parameters are, and reload the script")
+
+// What a script calls a model file, with nothing in it that says nothing, or why a script may not ask for it: a file in the
+// script's folder or below it, by a name that is the same on every computer.
+model_name(given: string) -> Result[string, string]
+    val shown = if given.len <= 100 then s"\"${given}\"" else "this name"
+
+    if given == "" then return Err("`model` takes the name of a model file, and this one is empty")
+    if given.contains("\\") then return Err(s"folders in the name of a model are parted by `/`, and ${shown} has a `\\`")
+
+    if given.starts_with("/") || given.starts_with("~")
+        return Err(s"`model` reads files beside the script or in a folder there, so ${shown} must be named from the script's folder")
+
+    for b in given.bytes do if b < 32 || b == 127 then return Err("the name of this model has a character no name should have")
+
+    var out = ""
+
+    for part in split(given, "/")
+        if part == ".." then return Err(s"`model` reads files beside the script or in a folder there, and ${shown} leads out of it")
+
+        if part != "" && part != "." then out = if out == "" then part else s"${out}/${part}"
+
+    if !is_model_file(out) || given.ends_with("/") then return Err(s"`model` reads .stl, .obj and .3mf files, and ${shown} is none")
+
+    Ok(out)
+end model_name
+
+private[script] define_model(s: &Slate, session: &Session) -> Result[unit, string] =
+    define(s, session, "model", args ->
+        val c = call(session, "`model`", args, 0, 1, 1, "the name of a model file", ["unit"])?
+        val name = c.at(0) match
+            Text(given) -> model_name(given)?
+            _ -> return Err(s"`model` takes the name of a model file in quotes, and this is ${c.given(0)}")
+        val unit = unit_of(c)?
+        val read = session.model_named(name)?
+
+        if unit.is_some() && says_unit(read.format) then return Err(s"`unit` is not for \"${name}\": a 3MF file says its own")
+
+        val parts = int(read.parts.len())
+
+        session.charge(parts + 1, long(parts))?
+
+        val model = unit.map(u -> in_unit(read, u)).unwrap_or(read)
+
+        size_problem(model.bounds) match
+            Some(why) ->
+                return Err(s"\"${name}\" cannot be used. ${why}${if unit.is_some() || says_unit(read.format) then "" else unit_hint(read.bounds, true)}")
+            None -> ()
+
+        if unit.is_none() && !says_unit(read.format)
+            size_doubt(read.bounds, true) match
+                Some(doubt) -> session.say_once(s"${name}: ${doubt}")
+                None -> ()
+
+        // A unit adds a note that rests on the others, and alone says only what the script does.
+        if read.notes.len() > 0 then for note in model.notes.view() do session.say_once(s"${name}: ${note}")
+
+        session.kept(from_model(model, name)))
+
+private unit_of(c: Call) -> Result[Option[Unit], string]
+    val given = c.option("unit") match
+        Some(v) -> v
+        None -> return Ok(None)
+    val unit = given match
+        Text(key) -> parse_unit(key)
+        _ -> None
+
+    if unit.is_none() then return Err(s"`unit` of `model` must be \"mm\", \"cm\", \"inch\" or \"m\", and this is ${said(c.session, given)}")
+
+    Ok(unit)
+end unit_of

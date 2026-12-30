@@ -39,7 +39,8 @@ sysl build . && ./tekton
   the meshes only it holds pass 256 MB. While a field has the keyboard, these keys belong to the field.
 - **File > Add Script…** adds a part described by a [slate](https://github.com/slate-language/slate) script. Its parameters
   are sliders, fields, check boxes and options in the panel, and changing one runs the script again. **Reload script…**
-  takes the script from its file again, keeping the values. `./tekton hook.sl` opens a new document that holds that script.
+  takes the script from its file again, keeping the values. A script may use model files that stand beside it
+  (`model("mount.stl")`), and the document keeps them, so it opens anywhere. `./tekton hook.sl` opens a new document that holds that script.
 - **File > Import Model…** brings in an `.stl`, `.obj` or `.3mf` file another program wrote. The panel says what was mended
   or left out of it. An STL or OBJ does not say what unit it is in, so one that would be very small or very large in
   millimetres is asked about. `./tekton part.stl`, or File > Open, opens a new document that holds the model; saving asks
@@ -65,7 +66,8 @@ sysl build . && ./tekton
   describes a part and does the same with what it makes; all four options take a script. `--set width=40` sets one of its
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
-  script has are in [DESIGN.md](DESIGN.md#scripting): shapes, outlines pulled up, spun or lofted, rows and rings.
+  script has are in [DESIGN.md](DESIGN.md#scripting): shapes, model files beside the script, outlines
+  pulled up, spun or lofted, rows and rings.
 - `./tekton --picture part.png --report part.stl` does the same with a model another program wrote, an `.stl`, `.obj` or
   `.3mf`. `--save part.tekton` writes a document that holds it, and `--import lid.stl` brings one more into whatever
   document is named, as often as wanted: `./tekton --import lid.stl --save both.tekton jar.tekton`. What was mended or

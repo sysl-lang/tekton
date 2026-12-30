@@ -1,0 +1,246 @@
+module sh.sysl.tekton.files
+
+import sh.sysl.hocon.Value
+import sh.sysl.parsing.{Source, Span}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Node, ScriptModel, Transform, color_from, held_models, held_place, script_model, too_many_held}
+import sh.sysl.tekton.models.{ORIGIN, Part, Place, format_key, model_of, parse_format}
+import sh.sysl.tekton.script.model_name
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.text.StrBuilder
+
+// The model files a document's scripts use, in its file: each once, however many scripts hold it, by the name they give it.
+//
+//     models = [
+//       {
+//         id = 1
+//         name = "motor mount.stl"
+//         format = stl
+//         notes = ["Closed 2 cracks with no width"]
+//         parts = [
+//           { mesh = 1 }
+//           { mesh = 2, name = "Lid", color = "3a7bd5", at = [0.0, 0.0, 4.0], turn = [1.0, 0.0, 0.0, 0.0], scale = [1.0, 1.0, 1.0] }
+//         ]
+//       }
+//     ]
+//
+// It is all that `read_model` answered for the file, so that a script makes of it what it made then, bit for bit: the
+// `format`, since only some say their unit; the `notes` of what was mended, which the script prints; and of each part the
+// shape it is made of, by its id among the document's `meshes`, the name and the colour it had, and where it stood, all in
+// the file's own numbers. What a part does not have is not written, nor a place that is the file's origin.
+//
+// The ids are from 1 in the order the scripts first use them. A script says which it holds as `models = [1, 2]`.
+
+private const MODEL: string = "this model"
+
+// The models of a document being written, the first with the id 1.
+private[files] struct Models
+    all: Buf[&ScriptModel]
+
+    any(&self) -> bool = self.all.len() > 0
+
+    // The ids of these, as a script says them.
+    ids_of(&self, models: []const &ScriptModel) -> string
+        var out = ""
+
+        for m in models do out = s"${out}${if out == "" then "" else ", "}${held_place(self.all.view(), m).unwrap() + 1}"
+
+        out
+    end ids_of
+
+    write(&self, b: &StrBuilder, shapes: &Shapes)
+        b.push("models = [\n")
+
+        for i in 0..<self.all.len()
+            val m = self.all[i]
+
+            b.push(s"  {\n    id = ${i + 1}\n    name = ${quoted(m.name)}\n    format = ${format_key(m.model.format)}\n")
+
+            if m.model.notes.len() > 0
+                b.push("    notes = [\n")
+
+                for note in m.model.notes.view() do b.push(s"      ${quoted(note)}\n")
+
+                b.push("    ]\n")
+
+            b.push("    parts = [\n")
+
+            for p in m.model.parts.view() do b.push(s"      ${part_text(p, shapes)}\n")
+
+            b.push("    ]\n  }\n")
+        end for
+
+        b.push("]\n")
+    end write
+end Models
+
+private[files] models_under(root: &Node) -> &Models = Models(held_models(root))
+
+private part_text(p: Part, shapes: &Shapes) -> string
+    var out = s"mesh = ${shapes.id_of(p.shape)}"
+
+    if p.name != "" then out += s", name = ${quoted(p.name)}"
+
+    p.color match
+        Some(color) -> out += s", color = ${quoted(color)}"
+        None -> ()
+
+    if p.place != ORIGIN
+        val (t, q, s) = (p.place.translation, p.place.rotation, p.place.scale)
+
+        out += s", at = ${numbers_text([t.x, t.y, t.z])}, turn = ${numbers_text([q.w, q.x, q.y, q.z])}, scale = ${numbers_text([s.x, s.y, s.z])}"
+
+    s"{ ${out} }"
+end part_text
+
+// A model of a file being read, the line it stands on, and whether a script holds it.
+private[files] struct KeptModel
+    id: long
+    line: usize
+    model: &ScriptModel
+    used: bool
+
+private[files] struct KeptModels
+    all: Buf[&KeptModel]
+
+    // The model with this id, which a script then holds.
+    model(&self, id: long) -> Option[&ScriptModel]
+        for k in self.all.view()
+            if k.id == id
+                k.used = true
+                return Some(k.model)
+
+        None
+    end model
+
+    // The first model no script holds, and its line.
+    unused(&self) -> Option[(long, usize)]
+        for k in self.all.view() do if !k.used then return Some((k.id, k.line))
+
+        None
+    end unused
+end KeptModels
+
+// The models a file says its scripts hold, or the line and the problem. **None is taken on trust**: the shapes have been seen
+// to (`kept_shapes`), and a name no script could ask by, a place that is none and more than a document takes are refused here.
+private[files] kept_models(root: Value, src: Source, shapes: &KeptShapes) -> Result[&KeptModels, string]
+    val out: &KeptModels = KeptModels(buf())
+    var placed = 0usize
+    val listed = root.get("models") match
+        Some(v) -> v
+        None -> return Ok(out)
+
+    if !listed.is_arr() then return refused(src, listed.span, "`models` must be a list")
+
+    for v in listed.items().view()
+        check_keys(v, src, "a model", ["id", "name", "format", "notes", "parts"])?
+
+        val given = needed_of(v, src, "id", MODEL)?
+        val id = given.as_long().unwrap_or(0)
+
+        if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, "the `id` of a model must be a whole number above zero")
+
+        for k in out.all.view() do if k.id == id then return refused(src, given.span, s"model ${id} is there twice")
+
+        val name = text_of(v, src, "name", MODEL)?
+
+        if model_name(name) != Ok(name) then return refused(src, v.get("name").unwrap().span, s"no script can use a model called ${quoted(name)}")
+
+        val format = parse_format(text_of(v, src, "format", MODEL)?) match
+            Some(f) -> f
+            None -> return refused(src, v.get("format").unwrap().span, "`format` must be stl, obj or 3mf")
+        var notes: Buf[string] = buf()
+        var parts: Buf[Part] = buf()
+
+        v.get("notes") match
+            Some(all) ->
+                if !all.is_arr() then return refused(src, all.span, "`notes` must be a list")
+
+                for note in all.items().view()
+                    note.as_text() match
+                        Some(text) -> notes.push(text)
+                        None -> return refused(src, note.span, "a note must be text in quotes")
+            None -> ()
+
+        val all = needed_of(v, src, "parts", MODEL)?
+
+        if !all.is_arr() || all.items().is_empty() then return refused(src, all.span, "the `parts` of a model must be a list with at least one")
+
+        for p in all.items().view()
+            val part = part_of(p, src, shapes, int(parts.len()))?
+
+            placed += part.shape.triangle_count()
+
+            too_many_held(placed) match
+                Some(why) -> return refused(src, p.span, why)
+                None -> ()
+
+            parts.push(part)
+
+        val model = model_of(format, parts, notes) match
+            Ok(m) -> m
+            Err(why) -> return refused(src, v.span, s"model ${id} cannot be used. ${why}")
+
+        out.all.push(KeptModel(id, src.locate(v.span.start).line, script_model(name, model), false))
+    end for
+
+    Ok(out)
+end kept_models
+
+private part_of(v: Value, src: Source, shapes: &KeptShapes, item: int) -> Result[Part, string]
+    val what = "this part"
+
+    check_keys(v, src, "a part of a model", ["mesh", "name", "color", "at", "turn", "scale"])?
+
+    val given = needed_of(v, src, "mesh", what)?
+    val wanted = given.as_long().filter(n -> n > 0 && n <= NUMBER_LIMIT).unwrap_or(0)
+    val shape = shapes.shape(int(wanted)) match
+        Some(s) -> s
+        None -> return refused(src, given.span, "there is no such mesh")
+    val name = if v.get("name").is_some() then text_of(v, src, "name", what)? else ""
+    val color = if v.get("color").is_some() then Some(text_of(v, src, "color", what)?) else None
+
+    if color.is_some() && color.and_then(c -> color_from(c)).is_none()
+        return refused(src, v.get("color").unwrap().span, "`color` must be six hexadecimal digits, as \"9298a0\"")
+
+    if v.get("at").is_none() && v.get("turn").is_none() && v.get("scale").is_none() then return Ok(Part(name, color, shape, ORIGIN, item))
+
+    val at = three_or_four(v, src, "at", 3)?
+    val q = three_or_four(v, src, "turn", 4)?
+    val s = three_or_four(v, src, "scale", 3)?
+    val place = Place(Vec3(at[0], at[1], at[2]), Quaternion(q[0], q[1], q[2], q[3]), Vec3(s[0], s[1], s[2]))
+
+    if !Transform(place.translation, place.rotation, place.scale).is_usable()
+        return refused(src, v.span, "a part needs finite numbers, a turn and sides above zero")
+
+    Ok(Part(name, color, shape, place, item))
+end part_of
+
+private three_or_four(v: Value, src: Source, key: string, count: usize) -> Result[Buf[real], string]
+    val given = needed_of(v, src, key, "this part")?
+    var out: Buf[real] = buf()
+
+    if given.is_arr() then for item in given.items().view() do out.push(item.as_real().unwrap_or(real.nan()))
+
+    for x in out.view() do if !x.is_finite() then return refused(src, given.span, s"`${key}` must be a list of ${count} finite numbers")
+
+    if out.len() == count then Ok(out) else refused(src, given.span, s"`${key}` must be a list of ${count} finite numbers")
+end three_or_four
+
+private text_of(v: Value, src: Source, key: string, what: string) -> Result[string, string]
+    val given = needed_of(v, src, key, what)?
+
+    given.as_text() match
+        Some(text) -> Ok(text)
+        None -> refused(src, given.span, s"`${key}` must be text in quotes")
+end text_of
+
+private check_keys(v: Value, src: Source, what: string, keys: []const string) -> Result[unit, string]
+    if !v.is_obj() then return refused(src, v.span, s"${what} must be an object")
+
+    for f in v.fields().view() do if !keys.contains(f.key) then return refused(src, f.key_span, s"unknown key `${f.key}`")
+
+    Ok(())
+end check_keys

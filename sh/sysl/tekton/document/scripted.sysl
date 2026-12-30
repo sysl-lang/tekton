@@ -1,6 +1,8 @@
 module sh.sysl.tekton.document
 
+import sh.sysl.tekton.models.{Model, format_key}
 import sysl.buf.{Buf, buf, Frozen}
+import sysl.text.str_builder
 
 // What a document holds of a scripted item: a group whose parts a script made, with the script and what its parameters
 // are set to.
@@ -62,6 +64,108 @@ impl Display for Fault
         display_str(if self.name == "" then self.sentence else s"${self.name}${at}: ${self.sentence}", out, fmt)
     end display
 
+// The most triangles the models held with a document's scripts may place altogether, counting each model once and every
+// copy in it. Finding the boxes of what is placed is what this bounds.
+const MAX_HELD_TRIANGLES: usize = 100000000
+
+// A model file a script uses, by the name the script gives it, as it was read: before any unit the script says it is in.
+// Never changed once made.
+struct ScriptModel
+    name: string
+    model: &Model
+
+    // What makes it what it is, as text. A shape's number stands for its corners and triangles.
+    text: string
+
+    // Whether another is the same model by the same name, in every number.
+    same_as(&self, other: &ScriptModel) -> bool
+        if self === other then return true
+        if self.text != other.text then return false
+
+        for i in 0..<self.model.parts.len() do if !self.model.parts[i].shape.same_as(other.model.parts[i].shape) then return false
+
+        true
+    end same_as
+
+    placed_triangles(&self) -> usize
+        var total = 0usize
+
+        for p in self.model.parts.view() do total += p.shape.triangle_count()
+
+        total
+    end placed_triangles
+end ScriptModel
+
+script_model(name: string, model: &Model) -> &ScriptModel
+    var text = str_builder()
+
+    text.push(s"${marked(name)} ${format_key(model.format)}")
+
+    for note in model.notes.view() do text.push(s" note:${marked(note)}")
+
+    for p in model.parts.view()
+        val (t, q, s) = (p.place.translation, p.place.rotation, p.place.scale)
+
+        text.push(s" [${shape_text(p.shape)} ${marked(p.name)} ${p.color.unwrap_or("-")} ${t.x} ${t.y} ${t.z} ${q.w} ${q.x} ${q.y} ${q.z} ${s.x} ${s.y} ${s.z}]")
+
+    ScriptModel(name, model, text.finish())
+end script_model
+
+// The model of this name among some, exactly as it is written.
+model_called(models: []const &ScriptModel, name: string) -> Option[&ScriptModel]
+    for m in models do if m.name == name then return Some(m)
+
+    None
+
+// The different models the scripts under a node hold, in the order they are first met.
+held_models(node: &Node) -> Buf[&ScriptModel]
+    var out: Buf[&ScriptModel] = buf()
+
+    gather_models(node, &out)
+    out
+end held_models
+
+private gather_models(node: &Node, out: *Buf[&ScriptModel])
+    node.script match
+        Some(script) ->
+            for m in script.models.view() do if held_place(out.view(), m).is_none() then out.push(m)
+        // What a script made holds no script.
+        None -> for child in node.children.view() do gather_models(child, out)
+end gather_models
+
+// Where a model stands among some.
+held_place(models: []const &ScriptModel, m: &ScriptModel) -> Option[usize]
+    for i in 0..<models.len do if models[i].same_as(m) then return Some(i)
+
+    None
+
+// Why a document cannot hold the models its scripts do, where it cannot.
+too_many_held(total: usize) -> Option[string] =
+    if total <= MAX_HELD_TRIANGLES then None
+    else Some(s"The models its scripts hold come to ${total} triangles, counting every copy, and a document takes ${MAX_HELD_TRIANGLES}")
+
+private[document] held_problem(root: &Node) -> Option[string]
+    var total = 0usize
+
+    for m in held_models(root).view() do total += m.placed_triangles()
+
+    too_many_held(total)
+end held_problem
+
+// The same with a script more in it.
+private[document] held_with(root: &Node, script: &Script) -> Option[string]
+    if script.models.len() == 0 then return None
+
+    val held = held_models(root)
+    var total = 0usize
+
+    for m in script.models.view() do if held_place(held.view(), m).is_none() then held.push(m)
+
+    for m in held.view() do total += m.placed_triangles()
+
+    too_many_held(total)
+end held_with
+
 // A script and what its last run said. Never changed once made, so copies of an item share it, and so does the history.
 struct Script
     name: string
@@ -78,6 +182,10 @@ struct Script
     // Why it has no parts: only for a script that failed when its file was opened.
     fault: Option[Fault]
 
+    // The model files it may use, each by the name it gives them: those it asked for when it was last taken from its file,
+    // and no others. They stay whatever its parameters are set to, since another value may ask for one again.
+    models: &Frozen[&ScriptModel]
+
     // What the parameter of this name is set to, where it is set.
     value(&self, name: string) -> Option[Setting]
         for (n, setting) in self.values.view() do if n == name then return Some(setting)
@@ -90,12 +198,14 @@ struct Script
 
         None
 
-    // What makes this script what it is: its name, its source and its values, each marked off by its length, and
-    // nothing of what a run said.
+    // What makes this script what it is: its name, its source, its values and its models, each marked off by its length,
+    // and nothing of what a run said.
     model(&self) -> string
         var values = ""
 
         for (name, setting) in self.values.view() do values = s"${values} ${marked(name)}=${setting_text(setting)}"
+
+        for m in self.models.view() do values = s"${values} model ${m.text}"
 
         s"script ${marked(self.name)} ${marked(self.source)}${values}"
     end model
@@ -110,8 +220,8 @@ private setting_text(s: Setting) -> string =
         Choice(text) -> marked(text)
 
 // A script with no run behind it.
-new_script(name: string, source: string, values: Buf[(string, Setting)]) -> &Script =
-    Script(name, source, values.freeze(), buf().freeze(), "", None)
+new_script(name: string, source: string, values: Buf[(string, Setting)], models: Buf[&ScriptModel] = buf()) -> &Script =
+    Script(name, source, values.freeze(), buf().freeze(), "", None, models.freeze())
 
 // The ids of the nodes under this one, each parent's before its parts'.
 private[document] ids_under(node: &Node) -> Buf[int]

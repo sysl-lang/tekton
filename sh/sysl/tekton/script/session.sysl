@@ -1,10 +1,12 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Canceller, HostValue, Ref}
-import sh.sysl.tekton.document.{Document, Drawings, MAX_NESTING, Node, Parameter, Setting, new_document, new_drawings}
+import sh.sysl.tekton.document.{Document, Drawings, MAX_NESTING, Node, Parameter, ScriptModel, Setting, new_document, new_drawings, script_model}
+import sh.sysl.tekton.models.{MAX_TRIANGLES, Model}
 import sh.sysl.tekton.profile.Profile
-import sh.sysl.tekton.space.Aabb
+import sh.sysl.tekton.space.{Aabb, Vec3}
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.text.str_builder
 
 // What one run of a script holds: the solids it has made, those it has shown, its parameters and what it has printed.
@@ -32,6 +34,14 @@ const MAX_CALLS: int = 500000
 // for no more than the document it makes could.
 const MAX_ASKED: int = MAX_NODES
 
+// The most triangles the models in the solids a script shows may come to, counting a model once for each place it stands,
+// and so the most one of them may; and the most in the solids it has built before it ends. It is as many as one model
+// file may hold.
+const MAX_MODEL_TRIANGLES: usize = MAX_TRIANGLES
+
+// The most model files a script may ask for by name, those that are not there among them.
+const MAX_MODELS: usize = 100
+
 // The most a script may print, in bytes. What comes after is left out, and the last line says so.
 const MAX_PRINTED: usize = 64 * 1024
 
@@ -56,12 +66,14 @@ private[script] struct Session
     outlines: Buf[&Profile]
     shown: Buf[&Solid]
     shown_nodes: int
+    shown_triangles: usize
     made: long
     calls: int
 
     // What the kernel is asked by, how many nodes it has been asked about, and what outlines have been made into.
     kernel: &Document
     asked: int
+    asked_triangles: usize
     drawings: &Drawings
 
     // What stops the script's interpreter from inside one of its words.
@@ -74,9 +86,17 @@ private[script] struct Session
     set: []const (string, Setting)
     parameters: Buf[Parameter]
 
+    // How a model file is found by its name, what has been asked for, by its name, and those that were there.
+    find: Finder
+    models_asked: Map[string, Result[&Model, string]]
+    models: Buf[&ScriptModel]
+
     lines: Buf[string]
     printed_bytes: usize
     printed_cut: bool
+
+    // What has been printed of the models.
+    said: Buf[string]
 
     // A solid as slate holds it: its number here, and the words it answers to.
     kept(&self, s: &Solid) -> Result[HostValue, string]
@@ -84,6 +104,9 @@ private[script] struct Session
 
         if s.depth > MAX_DEPTH
             return Err(s"solids are combined more than ${MAX_DEPTH} deep here: put the parts in a list and use `joined`")
+
+        if s.triangles > MAX_MODEL_TRIANGLES
+            return Err(s"the models in a solid may come to at most ${MAX_MODEL_TRIANGLES} triangles, counting every copy, and here they come to ${s.triangles}")
 
         self.held.push(s)
         self.wrapping.expect("the words of a script").wrap.call([Int(long(self.held.len()) - 1)]).map_err(stop -> stop.message)
@@ -108,15 +131,41 @@ private[script] struct Session
         if i >= 0 && i < long(self.outlines.len()) then Some(self.outlines[usize(i)]) else None
 
     // The box of a solid in its own space, or nothing where nothing is left of it. `nodes` is how many nodes it comes to.
-    box_of(&self, node: &Node, nodes: int) -> Result[Option[Aabb], string]
-        if node.local.is_none() then self.ask(nodes)?
+    box_of(&self, s: &Solid, nodes: int) -> Result[Option[Aabb], string]
+        if s.node.local.is_none() then self.ask(nodes, s.triangles)?
 
-        Ok(self.kernel.solid_box(node))
+        Ok(self.kernel.solid_box(s.node))
     end box_of
+
+    // The middle of the box of what an outline makes, in its own space.
+    sketch_middle(&self, node: &Node) -> Result[Vec3, string]
+        if node.local.is_none() then self.ask(1, 0)?
+
+        Ok(self.kernel.solid_box(node).unwrap().center())
+    end sketch_middle
+
+    // The model file of this name, found once however often it is asked for, or why it cannot be used.
+    model_named(&self, name: string) -> Result[&Model, string]
+        self.models_asked.get(name) match
+            Some(known) -> return known
+            None -> ()
+
+        if self.models_asked.len() == MAX_MODELS then return Err(s"a script may use at most ${MAX_MODELS} model files")
+
+        val found = (self.find)(name)
+
+        self.models_asked.put(name, found)
+
+        found match
+            Ok(model) -> self.models.push(script_model(name, model))
+            Err(_) -> ()
+
+        found
+    end model_named
 
     // Why what an outline makes cannot be made, if it cannot.
     sketch_problem(&self, node: &Node) -> Result[Option[string], string]
-        self.ask(1)?
+        self.ask(1, 0)?
         self.drawings.recall(node)
 
         val problem = self.kernel.sketch_problem(node)
@@ -125,11 +174,14 @@ private[script] struct Session
         Ok(problem)
     end sketch_problem
 
-    private ask(&self, nodes: int) -> Result[unit, string]
-        if self.asked + nodes > MAX_ASKED then return Err("this script has too many solids built before it ends")
+    private ask(&self, nodes: int, triangles: usize) -> Result[unit, string]
+        if self.asked + nodes > MAX_ASKED || self.asked_triangles + triangles > MAX_MODEL_TRIANGLES
+            return Err("this script has too many solids built before it ends")
 
         self.asked += nodes
+        self.asked_triangles += triangles
         Ok(())
+    end ask
 
     // Count a call of a word, and stop the run once there have been too many. It ends when the word has answered, and
     // cannot be caught as a refusal could.
@@ -152,10 +204,19 @@ private[script] struct Session
         if self.shown_nodes + s.nodes > MAX_NODES
             return Err(s"a script may show at most ${MAX_NODES} shapes and combinations altogether")
 
+        if self.shown_triangles + s.triangles > MAX_MODEL_TRIANGLES
+            return Err(s"the models a script shows may come to at most ${MAX_MODEL_TRIANGLES} triangles altogether, counting every copy")
+
         self.shown_nodes += s.nodes
+        self.shown_triangles += s.triangles
         self.shown.push(s)
         Ok(())
     end show
+
+    // Print this line, unless the same was said of a model before.
+    say_once(&self, line: string) = if !self.said.view().contains(line)
+        self.said.push(line)
+        self.print(line)
 
     print(&self, line: string)
         if self.printed_cut then return
@@ -182,12 +243,12 @@ private[script] struct Session
 end Session
 
 // What the sketches under `like` were made into is not made again.
-private[script] new_session(set: []const (string, Setting), stop: &sync Canceller, like: Option[&Node]) -> &Session
+private[script] new_session(set: []const (string, Setting), stop: &sync Canceller, like: Option[&Node], find: Finder) -> &Session
     val drawings = new_drawings()
 
     like match
         Some(root) -> drawings.keep(root)
         None -> ()
 
-    Session(buf(), buf(), buf(), 0, 0, 0, new_document(), 0, drawings, stop, None, set, buf(), buf(), 0, false)
+    Session(buf(), buf(), buf(), 0, 0, 0, 0, new_document(), 0, 0, drawings, stop, None, set, buf(), find, map(), buf(), buf(), 0, false, buf())
 end new_session

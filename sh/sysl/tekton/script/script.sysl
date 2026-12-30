@@ -1,7 +1,7 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Failure as Stop, Ref, Slate, restricted}
-import sh.sysl.tekton.document.{Document, Fault, Node, NO_SHELL, Parameter, Setting, altered, restored_document, shared_items}
+import sh.sysl.tekton.document.{Document, Fault, Node, NO_SHELL, Parameter, ScriptModel, Setting, altered, restored_document, shared_items}
 import sysl.buf.{Buf, buf}
 import sysl.text.{from_utf8, is_char_boundary, lines, parse_int, replace_all}
 
@@ -49,6 +49,9 @@ struct Run
     next_id: int
     parameters: Buf[Parameter]
     printed: string
+
+    // The model files it asked for that were there, by the names it gave them, in the order it first asked.
+    models: Buf[&ScriptModel]
 
     // The document its words asked the kernel by, which holds nothing: only what it counted matters.
     kernel: &Document
@@ -99,12 +102,13 @@ end script_source
 // Run a script. `name` is what a failure calls it, and `values` what its parameters are set to: one it does
 // not declare, or that is another kind of value, is passed over. A name may be given once for each kind, by a caller who
 // does not know which kind the parameter is, and the one of its kind is used. An outline made into a solid under `like` is
-// not made into it again.
-run_script(source: string, name: string, values: []const (string, Setting) = [], like: Option[&Node] = None) -> Result[&Run, Failure]
+// not made into it again. `find` is where the model files it names are found.
+run_script(source: string, name: string, values: []const (string, Setting) = [], like: Option[&Node] = None,
+           find: Finder = no_models) -> Result[&Run, Failure]
     if source.len > MAX_SOURCE
         return Err(Failure(name, s"This script is too long: a script may be at most ${MAX_SOURCE / 1024} KB", None, "", buf()))
 
-    val (slate, session) = started(values, like) match
+    val (slate, session) = started(values, like, find) match
         Ok(both) -> both
         Err(why) -> return Err(Failure(name, s"The script could not be started: ${why}", None, "", buf()))
     val ended = slate.eval(SCRIPT, source)
@@ -129,13 +133,13 @@ private finished_run(session: &Session) -> &Run
     // A part nobody coloured gets the next of the renderer's own colours, as a shape added by hand does.
     for i in 0..<session.shown.len() do parts.push(numbered(session.shown[i].node, &next, int(i)))
 
-    Run(parts, next, session.parameters, session.printed(), session.kernel)
+    Run(parts, next, session.parameters, session.printed(), session.models, session.kernel)
 end finished_run
 
 // An interpreter with the words defined, that can reach nothing but them, and the session they work in.
-private started(values: []const (string, Setting), like: Option[&Node]) -> Result[(&Slate, &Session), string]
+private started(values: []const (string, Setting), like: Option[&Node], find: Finder) -> Result[(&Slate, &Session), string]
     val s = restricted(SCRIPT_HEAP)?
-    val session = new_session(values, s.canceller, like)
+    val session = new_session(values, s.canceller, like, find)
 
     // One this build of slate left out is refused already.
     for name in MODULES do s.deny(name).unwrap_or(())

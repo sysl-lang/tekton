@@ -3,8 +3,9 @@ module sh.sysl.tekton.script
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.document.{Edges, MAX_SIZE, MIN_SCALE, Making, NO_MIRROR, NO_SHELL, Node, Operation, PALETTE_SIDE,
                                 POSITION_LIMIT, Primitive, SHARP_EDGES, Shell, TORUS_TUBE, Transform, altered,
-                                clamped_edge_radius, composed, identity_transform, relabeled, restored_group,
+                                clamped_edge_radius, composed, identity_transform, model_nodes, relabeled, restored_group,
                                 restored_shape, restored_sketch, takes_edges, turned_back}
+import sh.sysl.tekton.models.Model
 import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
@@ -26,11 +27,13 @@ private const UNCOLORED: int = -1
 const MIN_SIDE: real = 0.01
 
 // A solid a script holds. `nodes` is how many nodes it comes to in a document, where a part used twice is two, and
-// `depth` how many of them are one inside another.
+// `depth` how many of them are one inside another. `triangles` is how many the models in it have, each counted as often as
+// it stands there.
 private[script] struct Solid
     node: &Node
     nodes: int
     depth: int
+    triangles: usize = 0
 
     // How many nodes making something of this solid's parts goes through.
     parts -> long = long(self.node.children.len()) + 1
@@ -56,6 +59,19 @@ end shape
 private[script] sketched(profile: &Profile, making: Making, sides: int) -> &Solid =
     Solid(restored_sketch(0, profile, making, identity_transform(), UNCOLORED, false, sides), 1, 1)
 
+// The parts of a model file joined, where the file has them among themselves, in the first one's colour. `file` is what a part
+// with no name of its own is called by.
+private[script] from_model(model: &Model, file: string) -> &Solid
+    val parts = model_nodes(model, file, UNCOLORED)
+    var triangles = 0usize
+
+    for p in model.parts.view() do triangles += p.shape.triangle_count()
+
+    if parts.len() == 1 then return Solid(parts[0], 1, 1, triangles)
+
+    Solid(group(parts.view(), false, parts[0].tint), int(parts.len()) + 1, 2, triangles)
+end from_model
+
 // This node placed, coloured, hollowed or cut out otherwise. What the kernel was asked about it is kept.
 private remade(n: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node =
     n.operation match
@@ -67,7 +83,7 @@ private remade(n: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &
 
 private sides_of(p: Primitive, t: Transform) -> Vec3 = own_size(p).times(t.scale)
 
-// The sides of a shape, or nothing for a combination or what an outline makes, whose size only the kernel knows.
+// The sides of a palette shape, or nothing for a combination, a mesh, or what an outline makes, whose size only the kernel knows.
 private[script] shape_size(s: &Solid) -> Option[Vec3] =
     s.node.operation match
         Shape(p, _, _, _) -> Some(sides_of(p, s.node.transform))
@@ -82,7 +98,7 @@ private placed(s: &Solid, t: Transform) -> Result[&Solid, string]
     if p.x.abs() > POSITION_LIMIT || p.y.abs() > POSITION_LIMIT || p.z.abs() > POSITION_LIMIT
         return Err(s"a solid may stand at most ${POSITION_LIMIT.round()} mm from the origin")
 
-    Ok(Solid(remade(s.node, t, s.node.tint, false, s.node.shell), s.nodes, s.depth))
+    Ok(Solid(remade(s.node, t, s.node.tint, false, s.node.shell), s.nodes, s.depth, s.triangles))
 end placed
 
 private[script] moved(s: &Solid, by: Vec3) -> Result[&Solid, string]
@@ -115,10 +131,12 @@ private middle_of(s: &Solid, p: Vec3) -> Vec3
 
     t.translation + t.turned(p.times(t.scale))
 
-// The middle of a shape in its own space: half way up its axis. That of any other solid is the kernel's to say.
+// The middle of a shape in its own space: half way up its axis, which for a mesh is the middle of its box. That of any
+// other solid is the kernel's to say.
 private[script] shape_middle(s: &Solid) -> Option[Vec3] =
     s.node.operation match
         Shape(p, _, _, _) -> Some(Vec3(0.0, 0.0, own_size(p).z / 2.0))
+        Imported(shape, _) -> Some(Vec3(0.0, 0.0, shape.bounds.size().z / 2.0))
         _ -> None
 
 // `count` of a solid as one combination: itself, and then what `copy` answers for 1, 2 and so on. One is the solid itself.
@@ -131,7 +149,7 @@ private[script] repeated(s: &Solid, count: int, copy: int -> Result[&Solid, stri
 
     for i in 1..<count do parts.push(copy(i)?.node)
 
-    Ok(Solid(group(parts.view(), false, s.node.tint), count * s.nodes + 1, s.depth + 1))
+    Ok(Solid(group(parts.view(), false, s.node.tint), count * s.nodes + 1, s.depth + 1, usize(count) * s.triangles))
 end repeated
 
 // A turn of length one with its sign chosen, so that one turn is always the same four numbers.
@@ -149,7 +167,7 @@ private[script] scaled(s: &Solid, by: Vec3) -> Result[&Solid, string]
     val out = composed(stretch, s.node.transform) match
         Some(t) -> placed(s, Transform(t.translation, settled(t.rotation), t.scale))?
         None ->
-            val inside = Solid(group([s.node], false, s.node.tint), s.nodes + 1, s.depth + 1)
+            val inside = Solid(group([s.node], false, s.node.tint), s.nodes + 1, s.depth + 1, s.triangles)
 
             placed(inside, stretch)?
 
@@ -182,12 +200,12 @@ end side_problem
 // **A reflected shape is the same shape turned**, because every palette shape is its own reflection through y = 0. A
 // group is reflected by reflecting its parts through y = 0 and turning it, and its top stays its top.
 //
-// What an outline makes need not be its own reflection, so it is reflected as the document does it: through the middle of
-// its own box, which `middle` answers, and then moved as far as that was from y = 0.
+// What an outline makes, and a mesh, need not be its own reflection, so it is reflected as the document does it: through the
+// middle of its own box, which `middle` answers, and then moved as far as that was from y = 0. A mesh's is at y = 0.
 private[script] mirrored(s: &Solid, axis: int, middle: &Node -> Result[Vec3, string]) -> Result[&Solid, string]
     val n = reflected(s.node, axis, middle)?
 
-    placed(Solid(n, s.nodes, s.depth), n.transform)
+    placed(Solid(n, s.nodes, s.depth, s.triangles), n.transform)
 end mirrored
 
 private reflected(n: &Node, axis: int, middle: &Node -> Result[Vec3, string]) -> Result[&Node, string]
@@ -197,6 +215,8 @@ private reflected(n: &Node, axis: int, middle: &Node -> Result[Vec3, string]) ->
         val shift = Vec3(0.0, -2.0 * middle(n)?.y * t.scale.y, 0.0)
 
         return Ok(turned_back(n, Transform(t.translation + t.turned(shift), t.rotation, t.scale)))
+
+    if n.shape.is_some() then return Ok(turned_back(n, t))
 
     if !n.is_group then return Ok(remade(n, t, n.tint, n.hole, n.shell))
 
@@ -220,10 +240,10 @@ private half_turn(axis: int) -> Quaternion[real]
     Quaternion(0.0, a.x, a.y, a.z)
 
 private[script] colored(s: &Solid, tint: int) -> &Solid =
-    Solid(remade(s.node, s.node.transform, tint, false, s.node.shell), s.nodes, s.depth)
+    Solid(remade(s.node, s.node.transform, tint, false, s.node.shell), s.nodes, s.depth, s.triangles)
 
 private[script] hollow(s: &Solid, shell: Shell) -> &Solid =
-    Solid(remade(s.node, s.node.transform, s.node.tint, false, shell), s.nodes, s.depth)
+    Solid(remade(s.node, s.node.transform, s.node.tint, false, shell), s.nodes, s.depth, s.triangles)
 
 private[script] has_edges(s: &Solid) -> bool =
     s.node.operation match
@@ -270,10 +290,13 @@ private[script] combined(solids: []const &Solid, intersect: bool) -> &Solid
     var parts: Buf[&Node] = buf()
     var nodes = 1
     var depth = 0
+    var triangles = 0usize
 
     for i in 0..<solids.len
         val s = solids[i]
         val n = s.node
+
+        triangles += s.triangles
 
         if is_open(n, intersect) && !has_hole(n) && (i == 0 || n.tint == UNCOLORED || n.tint == tint)
             parts.extend(n.children.view())
@@ -285,7 +308,7 @@ private[script] combined(solids: []const &Solid, intersect: bool) -> &Solid
             depth = max(depth, s.depth)
     end for
 
-    Solid(group(parts.view(), intersect, tint), nodes, depth + 1)
+    Solid(group(parts.view(), intersect, tint), nodes, depth + 1, triangles)
 end combined
 
 // `a` with `b` cut out of it, in the colour of `a`. Cutting again adds another hole to the same group.
@@ -297,11 +320,13 @@ private[script] cut(a: &Solid, b: &Solid) -> &Solid
         parts.extend(a.node.children.view())
         parts.push(hole)
 
-        return Solid(group(parts.view(), a.node.intersects, a.node.tint), a.nodes + b.nodes, max(a.depth, b.depth + 1))
+        return Solid(group(parts.view(), a.node.intersects, a.node.tint), a.nodes + b.nodes, max(a.depth, b.depth + 1),
+                     a.triangles + b.triangles)
 
     parts.push(a.node)
     parts.push(hole)
-    Solid(group(parts.view(), false, a.node.tint), a.nodes + b.nodes + 1, max(a.depth, b.depth) + 1)
+    Solid(group(parts.view(), false, a.node.tint), a.nodes + b.nodes + 1, max(a.depth, b.depth) + 1,
+          a.triangles + b.triangles)
 end cut
 
 // This tree with ids of its own from `next` up, each parent's before its parts', and every node nobody coloured in the

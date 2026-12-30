@@ -1,0 +1,111 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.tekton.document.exact_color
+import sh.sysl.tekton.files.load_file
+import sh.sysl.tekton.options.parse_options
+import sh.sysl.tekton.sheet.in_desktop_session
+import sh.sysl.zip.writer
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir, make_temp_dir, read_bytes, read_text, remove_dir_all, write_bytes, write_text}
+import sysl.testing.skip
+
+// A script on the command line that uses model files beside it.
+
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+private const PART: string = "val hole = param(\"hole\", 2, { min: 1, max: 8 })\nshow(model(\"parts/roof.obj\") - cylinder(hole, 99))"
+
+private struct Told
+    answer: Result[string, string]
+    said: string
+
+private told(args: []const string) -> Told
+    var all: Buf[string] = buf()
+    var said: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+
+    val answer = batch_command(parse_options(all.view()).unwrap(), text -> said.push(text))
+    var out = ""
+
+    for s in said.view() do out += s
+
+    Told(answer, out)
+end told
+
+private with_script(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-script-model").unwrap()
+
+    make_dir(s"${dir}/parts").unwrap()
+    write_text(s"${dir}/parts/roof.obj", PYRAMID + "f 1 4 3\n").unwrap()
+    write_text(s"${dir}/part.sl", PART).unwrap()
+    body(dir, s"${dir}/part.sl")
+    remove_dir_all(dir).unwrap()
+end with_script
+
+@test
+private a_script_with_a_model_is_measured_exported_and_saved_and_the_document_needs_no_file()
+    with_script((dir, script) ->
+        val saved = s"${dir}/part.tekton"
+        val one = told(["--report", "--set", "hole=6", "--export", s"${dir}/out.stl", "--save", saved, script])
+
+        assert(one.answer.unwrap().starts_with("{\"size\":[10,10,10],"), one.answer.unwrap())
+        assert_eq(one.said, "parts/roof.obj: Left out 1 triangle that was there twice\n", "what was mended is said")
+        assert(read_text(saved).unwrap().starts_with("tekton = 9\n"))
+        remove_dir_all(s"${dir}/parts").unwrap()
+        assert_eq(told(["--report", saved]).answer, one.answer, "opened with its folder gone")
+        assert_eq(told(["--report", script]).answer, Err(s"${script}:2: there is no \"parts/roof.obj\" in the script's folder")))
+end a_script_with_a_model_is_measured_exported_and_saved_and_the_document_needs_no_file
+
+@test
+private a_script_with_a_model_is_drawn()
+    if !in_desktop_session() then skip("there is no desktop session, so nothing was drawn")
+
+    with_script((dir, script) ->
+        assert_eq(told(["--picture", s"${dir}/a.png", "--size", "300x300", script]).answer, Ok(""))
+        assert(read_bytes(s"${dir}/a.png").unwrap().len > 500))
+end a_script_with_a_model_is_drawn
+
+@test
+private nothing_is_written_over_a_model_the_script_uses()
+    with_script((dir, script) ->
+        // An STL of a script's own making, used by the next.
+        assert_eq(told(["--export", s"${dir}/base.stl", script]).answer, Ok(""))
+        write_text(script, "show(model(\"base.stl\"))").unwrap()
+
+        val before = read_bytes(s"${dir}/base.stl").unwrap()
+
+        assert_eq(told(["--export", s"${dir}/base.stl", script]).answer,
+                  Err(s"--export would write over base.stl, a model the script uses: ${dir}/base.stl"))
+        assert_eq(told(["--export", s"${dir}/parts/../base.stl", script]).answer,
+                  Err(s"--export would write over base.stl, a model the script uses: ${dir}/parts/../base.stl"), "by any name")
+        assert(read_bytes(s"${dir}/base.stl").unwrap() == before, "and it is as it was")
+        assert_eq(told(["--export", s"${dir}/other.stl", script]).answer, Ok("")))
+end nothing_is_written_over_a_model_the_script_uses
+
+// Two parts of two colours, 20 mm apart, and what a script and its document make of them.
+@test
+private a_3mf_of_several_coloured_parts_is_used_as_one_solid()
+    with_script((dir, script) ->
+        val mesh = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"10\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"10\" z=\"0\"/>" +
+                   "<vertex x=\"0\" y=\"0\" z=\"10\"/></vertices><triangles><triangle v1=\"0\" v2=\"2\" v3=\"1\"/><triangle v1=\"0\" v2=\"1\" v3=\"3\"/>" +
+                   "<triangle v1=\"1\" v2=\"2\" v3=\"3\"/><triangle v1=\"0\" v2=\"3\" v3=\"2\"/></triangles></mesh>"
+        var z = writer()
+
+        z.add("3D/3dmodel.model", ("<model unit=\"millimeter\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>" +
+              "<basematerials id=\"5\"><base name=\"a\" displaycolor=\"#FF0000\"/><base name=\"b\" displaycolor=\"#0000FF\"/></basematerials>" +
+              s"<object id=\"1\" name=\"left\" pid=\"5\" pindex=\"0\">${mesh}</object><object id=\"2\" name=\"right\" pid=\"5\" pindex=\"1\">${mesh}</object>" +
+              "</resources><build><item objectid=\"1\"/><item objectid=\"2\" transform=\"1 0 0 0 1 0 0 0 1 20 0 0\"/></build></model>").bytes).unwrap()
+        write_bytes(s"${dir}/two.3mf", z.finish().view()).unwrap()
+        write_text(script, "show(model(\"two.3mf\"))").unwrap()
+        assert_eq(told(["--save", s"${dir}/two.tekton", script]).answer, Ok(""))
+
+        val item = load_file(s"${dir}/two.tekton").unwrap().items()[0]
+        val whole = item.children[0]
+
+        assert_eq((item.children.len(), whole.children.len()), (1usize, 2usize))
+        assert_eq((whole.children[0].mesh_name, whole.children[1].mesh_name), (Some("left"), Some("right")))
+        assert_eq((exact_color(whole.children[0].tint), exact_color(whole.children[1].tint)), (Some(0xff0000), Some(0x0000ff)))
+        assert_eq(whole.children[1].transform.translation.x - whole.children[0].transform.translation.x, 20.0))
+end a_3mf_of_several_coloured_parts_is_used_as_one_solid

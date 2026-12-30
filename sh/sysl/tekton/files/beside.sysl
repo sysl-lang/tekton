@@ -1,0 +1,61 @@
+module sh.sysl.tekton.files
+
+import sh.sysl.tekton.models.{MAX_FILE_BYTES, Model, read_model}
+import sh.sysl.tekton.script.Finder
+import sysl.container.{Map, map}
+import sysl.fs.{Dir, IoError, canonicalize, open_dir}
+import sysl.path.{join, parent}
+
+// The model files beside a script: what a script that comes from a file is given to find its models in.
+//
+// **Only the script's own folder, and the folders in it, can be reached.** What a script may write as a name is seen to
+// before (`script.model_name`); here a link is followed to where it leads, one that leads out of the folder is refused, and
+// the file is opened from the folder with no link left to follow.
+
+// Where a script's model file of this name is.
+model_path(script: string, name: string) -> string = join(folder_of(script), name)
+
+private folder_of(script: string) -> string = parent(script).filter(d -> d != "").unwrap_or(".")
+
+// The finder of a script in this file. A file is read once however often it is asked for and by whatever names, and is read
+// again by another finder, so each time a script is loaded its models are as they are then.
+models_beside(script: string) -> Finder
+    val known: Map[string, Result[&Model, string]] = map()
+
+    name -> found(script, name, known)
+
+private found(script: string, name: string, known: Map[string, Result[&Model, string]]) -> Result[&Model, string]
+    val folder = canonicalize(folder_of(script)).map_err(why -> s"the script's folder cannot be read: ${why}")?
+    val real_path = canonicalize(join(folder, name)).map_err(why -> missing(name, why))?
+    val start = if folder.ends_with("/") then folder else folder + "/"
+
+    if !real_path.starts_with(start) then return Err(s"\"${name}\" is a link that leads out of the script's folder")
+
+    known.get(real_path) match
+        Some(read) -> return read
+        None -> ()
+
+    val read = read_beneath(folder, real_path[start.len..], name)
+
+    known.put(real_path, read)
+    read
+end found
+
+private missing(name: string, why: IoError) -> string =
+    why match
+        NotFound -> s"there is no \"${name}\" in the script's folder"
+        NotADirectory -> s"there is no \"${name}\" in the script's folder"
+        _ -> s"\"${name}\" cannot be read: ${why}"
+
+private read_beneath(folder: string, name: string, called: string) -> Result[&Model, string]
+    val dir = open_dir(folder).map_err(why -> missing(called, why))?
+    val about = dir.link_metadata(name).map_err(why -> missing(called, why))?
+
+    // What is no file, a pipe for one, may never end.
+    if !about.is_file() then return Err(s"\"${called}\" is not a file")
+    if about.size > long(MAX_FILE_BYTES) then return Err(s"\"${called}\" cannot be used. The file is larger than 1 GB, which is more than Tekton reads")
+
+    val bytes = dir.read_bytes(name).map_err(why -> missing(called, why))?
+
+    read_model(name, bytes).map_err(why -> s"\"${called}\" cannot be used. ${why}")
+end read_beneath

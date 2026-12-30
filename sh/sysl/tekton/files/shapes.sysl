@@ -2,7 +2,7 @@ module sh.sysl.tekton.files
 
 import sh.sysl.hocon.Value
 import sh.sysl.parsing.{Source, Span}
-import sh.sysl.tekton.document.Node
+import sh.sysl.tekton.document.{HeldShapes, Node}
 import sh.sysl.tekton.models.{Shape, kept_shape}
 import sysl.buf.{Buf, buf}
 import sysl.encoding.{Alphabet, base64_decode, base64_decoded_len, base64_string}
@@ -29,15 +29,21 @@ import sysl.text.StrBuilder
 private const F32: string = "f32"
 private const F64: string = "f64"
 
+private const MESH: string = "this mesh"
+
+// The models of its scripts are made of them too (`held.sysl`).
+
 // The shapes of a document being written, the first with the id 1.
 private[files] struct Shapes
     all: Buf[&Shape]
 
     any(&self) -> bool = self.all.len() > 0
 
-    // The id of a shape, or 0 for one that is not here.
+    // The id of a shape, or of one equal to it, or 0 where there is none.
     id_of(&self, shape: &Shape) -> int
         for i in 0..<self.all.len() do if self.all[i] === shape then return int(i) + 1
+
+        for i in 0..<self.all.len() do if self.all[i].same_as(shape) then return int(i) + 1
 
         0
     end id_of
@@ -47,8 +53,12 @@ private[files] struct Shapes
             Some(shape) -> if self.id_of(shape) == 0 then self.all.push(shape)
             None -> ()
 
-        // A scripted item's parts are not written.
-        if node.script.is_none() then for child in node.children.view() do self.gather(child)
+        // A scripted item's parts are not written, and the models its script holds are.
+        node.script match
+            Some(script) ->
+                for m in script.models.view()
+                    for p in m.model.parts.view() do if self.id_of(p.shape) == 0 then self.all.push(p.shape)
+            None -> for child in node.children.view() do self.gather(child)
     end gather
 
     write(&self, b: &StrBuilder)
@@ -159,8 +169,9 @@ private[files] struct KeptShapes
 end KeptShapes
 
 // The shapes a file says it holds, or the line and the problem. **None is taken on trust**: a length that does not come
-// out, a number that is no place, a corner that is not there and a surface that is not closed are each refused.
-private[files] kept_shapes(root: Value, src: Source) -> Result[&KeptShapes, string]
+// out, a number that is no place, a corner that is not there and a surface that is not closed are each refused. One equal
+// to a shape already `held` is that one.
+private[files] kept_shapes(root: Value, src: Source, held: Option[&HeldShapes]) -> Result[&KeptShapes, string]
     val out: &KeptShapes = KeptShapes(buf())
     val listed = root.get("meshes") match
         Some(v) -> v
@@ -175,14 +186,14 @@ private[files] kept_shapes(root: Value, src: Source) -> Result[&KeptShapes, stri
             if f.key != "id" && f.key != "numbers" && f.key != "positions" && f.key != "triangles"
                 return refused(src, f.key_span, s"unknown key `${f.key}`")
 
-        val given = needed(v, src, "id")?
+        val given = needed_of(v, src, "id", MESH)?
         val id = given.as_long().unwrap_or(0)
 
         if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, "the `id` of a mesh must be a whole number above zero")
 
         for k in out.all.view() do if long(k.id) == id then return refused(src, given.span, s"mesh ${id} is there twice")
 
-        val kind = needed(v, src, "numbers")?
+        val kind = needed_of(v, src, "numbers", MESH)?
         val packing = kind.as_text().unwrap_or("")
 
         if packing != F32 && packing != F64 then return refused(src, kind.span, "`numbers` must be f32 or f64")
@@ -207,20 +218,24 @@ private[files] kept_shapes(root: Value, src: Source) -> Result[&KeptShapes, stri
             Ok(s) -> s
             Err(why) -> return refused(src, v.span, s"mesh ${id} cannot be used. ${why}")
 
-        out.all.push(KeptShape(int(id), src.locate(v.span.start).line, shape, false))
+        val one = held match
+            Some(h) -> h.shared(shape)
+            None -> shape
+
+        out.all.push(KeptShape(int(id), src.locate(v.span.start).line, one, false))
     end for
 
     Ok(out)
 end kept_shapes
 
-private needed(v: Value, src: Source, key: string) -> Result[Value, string] =
+private[files] needed_of(v: Value, src: Source, key: string, what: string) -> Result[Value, string] =
     v.get(key) match
         Some(given) -> Ok(given)
-        None -> refused(src, v.span, s"this mesh has no `${key}`")
+        None -> refused(src, v.span, s"${what} has no `${key}`")
 
 // The bytes a key gives in base64, which must come to whole numbers of `wide` bytes.
 private unpacked(v: Value, src: Source, key: string, wide: usize) -> Result[[]u8, string]
-    val given = needed(v, src, key)?
+    val given = needed_of(v, src, key, MESH)?
     val text = given.as_text() match
         Some(t) -> t
         None -> return refused(src, given.span, s"`${key}` must be base64 in quotes")
@@ -235,5 +250,5 @@ private unpacked(v: Value, src: Source, key: string, wide: usize) -> Result[[]u8
     Ok(out)
 end unpacked
 
-private refused[T](src: Source, at: Span, why: string) -> Result[T, string] =
+private[files] refused[T](src: Source, at: Span, why: string) -> Result[T, string] =
     Err(s"line ${src.locate(at.start).line}: ${why}")

@@ -1,10 +1,10 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Args, HostValue, Slate}
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Edges, FULL_TURN, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_TUBE_WALL, MAX_WALL, MESH_NAME,
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Edges, FULL_TURN, MAX_HEIGHT, MAX_HOLLOW_TRIANGLES, MAX_SEGMENTS, MAX_SIDES, MAX_TUBE_WALL, MAX_WALL, MESH_NAME,
                                 MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, Making,
                                 MIN_TUBE_WALL, MIN_WALL, PALETTE_SIDE, Primitive, ROUND_SEGMENTS, Shell, TORUS_TUBE,
-                                TUBE_WALL, exact_tint, is_round, making_name, primitive_key, primitive_name, size_limits}
+                                TUBE_WALL, exact_tint, is_round, making_name, mesh_size, primitive_key, primitive_name, size_limits}
 import sh.sysl.tekton.profile.{AXIS_TOLERANCE, MAX_REACH, Profile, circle}
 import sh.sysl.tekton.space.{Vec2, Vec3}
 import sysl.buf.{Buf, buf}
@@ -65,7 +65,7 @@ private[script] const WRAPPING: string = raw"""
     """
 
 // Define one word, which counts each call of it.
-private define(s: &Slate, session: &Session, name: string, word: &Fn(Args) -> Result[HostValue, string]) -> Result[unit, string] =
+private[script] define(s: &Slate, session: &Session, name: string, word: &Fn(Args) -> Result[HostValue, string]) -> Result[unit, string] =
     s.define(name, args ->
         session.count_call()
         word(args))
@@ -76,6 +76,7 @@ private[script] define_words(s: &Slate, session: &Session) -> Result[unit, strin
     define_methods(s, session)?
     define_operators(s, session)?
     define_outlines(s, session)?
+    define_model(s, session)?
 
     define(s, session, "show", args ->
         val c = call(session, "`show`", args, 0, 1, 1, "one solid", [])?
@@ -114,12 +115,14 @@ private standing_problem(session: &Session, s: &Solid) -> Result[Option[string],
     Ok(None)
 end standing_problem
 
-// The sides of a shape or of what an outline makes, or nothing for a combination.
+// The sides of a shape, of a mesh or of what an outline makes, or nothing for a combination.
 private size_of(session: &Session, s: &Solid) -> Result[Option[Vec3], string]
-    if s.node.sketch.is_none() then return Ok(shape_size(s))
+    if s.node.sketch.is_none() && s.node.shape.is_none() then return Ok(shape_size(s))
 
-    // The kernel's boxes have seven digits, so 0.1 mm comes back as a little less.
-    val size = session.box_of(s.node, 1)?.unwrap().size().times(s.node.transform.scale)
+    // The kernel's boxes have seven digits, and so has an STL, so 0.1 mm comes back as a little less.
+    val size = mesh_size(s.node) match
+        Some(size) -> size
+        None -> session.box_of(s, 1)?.unwrap().size().times(s.node.transform.scale)
     val near = (v: real) -> (v * 1.0e4).round() / 1.0e4
 
     Ok(Some(Vec3(near(size.x), near(size.y), near(size.z))))
@@ -210,7 +213,7 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
         val angles = c.axes()?
         val middle = shape_middle(solid) match
             Some(p) -> p
-            None -> session.box_of(solid.node, solid.nodes)?.ok_or("`.turned_in_place` found nothing left of this solid to turn")?.center()
+            None -> session.box_of(solid, solid.nodes)?.ok_or("`.turned_in_place` found nothing left of this solid to turn")?.center()
 
         session.charge(1, solid.parts)?
         session.kept(turned_in_place(solid, angles, middle)?))?
@@ -260,7 +263,7 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
 
         val axis_ = int(axis.ok_or(s"`.mirrored` takes \"x\", \"y\" or \"z\", and this is ${c.given(0)}")?)
 
-        session.kept(mirrored(solid, axis_, n -> Ok(session.box_of(n, 1)?.unwrap().center()))?))?
+        session.kept(mirrored(solid, axis_, n -> session.sketch_middle(n))?))?
 
     define(s, session, "solid_colored", args ->
         val c = call(session, "`.colored`", args, 1, 1, 1, "a colour such as \"#ff8800\"", [])?
@@ -282,6 +285,9 @@ private define_methods(s: &Slate, session: &Session) -> Result[unit, string]
 
         if wall < MIN_WALL || wall > MAX_WALL
             return Err(s"the wall of `.hollow` must be from ${plain(MIN_WALL)} to ${plain(MAX_WALL)} mm, and this is ${plain(wall)}")
+
+        if solid.triangles > MAX_HOLLOW_TRIANGLES
+            return Err(s"`.hollow` takes models of at most ${MAX_HOLLOW_TRIANGLES} triangles altogether, and this solid has ${solid.triangles}")
 
         size_of(session, solid)? match
             Some(size) ->

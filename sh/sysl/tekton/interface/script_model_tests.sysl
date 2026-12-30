@@ -1,0 +1,137 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.sdl3.DialogResult
+import sh.sysl.tekton.document.{Script, Setting}
+import sh.sysl.tekton.script.set_parameter
+import sh.sysl.ui.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.text.replace_all
+
+// A script that uses model files, in the window: opened, added, changed in the panel, reloaded, saved, and opened again
+// where its files are not.
+
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+private const TWICE: string = PYRAMID + "f 1 4 3\n"
+private const PART: string =
+    raw"""
+    val hole = param("hole", 2, { min: 1, max: 8 })
+    val post = param("post", false)
+
+    show(model("roof.obj") - cylinder(hole, 99))
+    if post then show(model("post.obj").at(30, 0))
+    """
+
+private val SCREEN: Rect = Rect(0, 0, 1280, 2000)
+
+private with_folder(body: (string, &Workspace) -> unit)
+    val dir = make_temp_dir("tekton-window-model").unwrap()
+    val w = new_workspace()
+
+    write_text(s"${dir}/part.sl", PART).unwrap()
+    write_text(s"${dir}/roof.obj", TWICE).unwrap()
+    write_text(s"${dir}/post.obj", PYRAMID).unwrap()
+    w.ask_script = (answer, parent) -> answer(chosen(s"${dir}/part.sl"))
+    body(dir, w)
+    remove_dir_all(dir).unwrap()
+end with_folder
+
+private chosen(file: string) -> DialogResult
+    var files: Buf[string] = buf()
+
+    files.push(file)
+    DialogResult.Chosen(files)
+end chosen
+
+private script(w: &Workspace) -> &Script = w.doc.find(w.doc.selected.unwrap()).unwrap().script.unwrap()
+
+private high(w: &Workspace) -> real = w.doc.solid_bounds().unwrap().max.z
+
+private label(w: &Workspace, name: string) -> string
+    var c = recorder()
+
+    render(w.tree(), &c, SCREEN)
+    w.next_frame(0.016)
+    render(w.tree(), &c, SCREEN)
+    snapshot(w.tree(), &c, SCREEN).find(name).map(e -> e.label).unwrap_or("")
+end label
+
+private set(w: &Workspace, name: string, to: Setting) = set_parameter(w.doc, w.doc.selected.unwrap(), name, to).map_err(why -> s"${why}").unwrap()
+
+@test
+private a_script_with_a_model_is_opened_saved_and_opened_with_its_folder_gone()
+    with_folder((dir, w) ->
+        val aside = make_temp_dir("tekton-saved").unwrap()
+
+        assert(w.open_path(s"${dir}/part.sl"), w.problem.read())
+        assert_eq(script(w).printed, "roof.obj: Left out 1 triangle that was there twice\n", "what was mended is what the panel shows")
+        assert(high(w) > 6.0, "less the hole")
+        w.file = s"${aside}/part.tekton"
+        w.save()
+        assert_eq(w.problem.read(), "")
+        write_text(s"${dir}/roof.obj", "no model").unwrap()
+
+        val volume = w.doc.final_solid().unwrap().volume()
+
+        assert(w.open_path(s"${aside}/part.tekton"), w.problem.read())
+        assert_eq(w.doc.final_solid().unwrap().volume().bits(), volume.bits(), "the same solid")
+        w.doc.select(Some(w.doc.items()[0].id))
+        set(w, "hole", Setting.Number(5.0))
+        remove_dir_all(aside).unwrap())
+end a_script_with_a_model_is_opened_saved_and_opened_with_its_folder_gone
+
+@test
+private a_script_with_a_model_is_added_and_one_whose_model_is_missing_says_why()
+    with_folder((dir, w) ->
+        w.add_script_file()
+        assert_eq((w.problem.read(), w.doc.items().len), ("", 1usize))
+        write_text(s"${dir}/part.sl", "\nshow(model(\"gone.stl\"))").unwrap()
+        w.add_script_file()
+        assert_eq((w.problem.read(), w.doc.items().len),
+                  ("Could not add part.sl:2: there is no \"gone.stl\" in the script's folder", 1usize))
+        assert(!w.open_path(s"${dir}/part.sl"))
+        assert_eq(w.problem.read(), "Could not open part.sl:2: there is no \"gone.stl\" in the script's folder"))
+end a_script_with_a_model_is_added_and_one_whose_model_is_missing_says_why
+
+@test
+private reloading_takes_the_files_as_they_are_now_and_undo_brings_the_old_ones_back()
+    with_folder((dir, w) ->
+        w.add_script_file()
+
+        val before = high(w)
+
+        write_text(s"${dir}/roof.obj", replace_all(PYRAMID, "10", "20")).unwrap()
+        w.reload_script()
+        assert_eq(label(w, "script.refused"), "")
+        assert(high(w) > before + 5.0, "the script is the same, and its model is not")
+        w.undo()
+        assert_eq(high(w), before)
+
+        // The post was not asked for when it was loaded, and the sentence says what to do.
+        set_parameter(w.doc, w.doc.selected.unwrap(), "post", Setting.Flag(true)) match
+            Ok(_) -> panic("it was read from the disk")
+            Err(why) -> assert(why.sentence.starts_with("there is no \"post.obj\" with this script, which holds the models"), why.sentence)
+
+        write_text(s"${dir}/part.sl", "val waiting = model(\"post.obj\")\n" + PART).unwrap()
+        w.reload_script()
+        set(w, "post", Setting.Flag(true))
+        write_text(s"${dir}/roof.obj", "no model").unwrap()
+
+        val was = w.doc.describe()
+
+        w.reload_script()
+        assert(label(w, "script.refused").starts_with("Could not load part.sl:5: \"roof.obj\" cannot be used."), label(w, "script.refused"))
+        assert_eq(w.doc.describe(), was, "and it is as it was"))
+end reloading_takes_the_files_as_they_are_now_and_undo_brings_the_old_ones_back
+
+// What an imported file said is not said of a script that uses the same shape: the script has printed it.
+@test
+private a_scripts_model_shows_no_notes_of_an_imported_file()
+    with_folder((dir, w) ->
+        w.import_model_path(s"${dir}/roof.obj")
+        assert(notes_of(w, w.doc.items()[0]).is_some(), "the import has them")
+        write_text(s"${dir}/part.sl", "show(model(\"roof.obj\"))").unwrap()
+        w.add_script_file()
+        assert(notes_of(w, w.doc.find(w.doc.selected.unwrap()).unwrap()).is_none()))
+end a_scripts_model_shows_no_notes_of_an_imported_file

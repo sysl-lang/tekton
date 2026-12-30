@@ -4,7 +4,7 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, is_round, making_key, new_script, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, shared_items, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptModel, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, held_shapes, is_round, making_key, model_called, new_script, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, shared_items, takes_edges}
 import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.script.run_items
 import sh.sysl.tekton.space.Vec3
@@ -103,10 +103,14 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // Format 8 added the mesh, a `mesh`: a shape read from a model file. It says its `name` and, as `mesh`, the id of the shape
 // it is made of among the document's `meshes`, which stand after its nodes (`shapes.sysl`).
 
+// Format 9 added the model files of a script. The document lists them as `models`, between its nodes and its `meshes`, which
+// their parts are made of (`held.sysl`), and a script says which it holds as `models = [1, 2]`.
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 8
+const FORMAT_VERSION: long = 9
+const MESH_FORMAT: long = 8
 const SCRIPT_FORMAT: long = 7
 const LOFT_FORMAT: long = 6
 const SKETCH_FORMAT: long = 5
@@ -194,7 +198,7 @@ private real_text(x: real) -> string
     t + ".0"
 end real_text
 
-private numbers_text(values: []const real) -> string
+private[files] numbers_text(values: []const real) -> string
     var b = str_builder()
 
     b.push("[")
@@ -208,7 +212,7 @@ private numbers_text(values: []const real) -> string
     b.finish()
 end numbers_text
 
-private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes)
+private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes, models: &Models)
     val inner = indent + "  "
     val t = node.transform
     val q = t.rotation
@@ -283,12 +287,12 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes)
         if node.shell.open then b.push(s"${inner}open_top = true\n")
 
     node.script match
-        Some(script) -> write_script(b, script, inner)
+        Some(script) -> write_script(b, script, inner, models)
         None ->
             if node.is_group
                 b.push(s"${inner}parts = [\n")
 
-                for child in node.children.view() do write_node(b, child, inner + "  ", shapes)
+                for child in node.children.view() do write_node(b, child, inner + "  ", shapes, models)
 
                 b.push(s"${inner}]\n")
 
@@ -299,7 +303,7 @@ private const SCRIPT_KIND: string = "script"
 
 private const THREE_QUOTES: string = "\"\"\""
 
-private write_script(b: &StrBuilder, script: &Script, inner: string)
+private write_script(b: &StrBuilder, script: &Script, inner: string, models: &Models)
     b.push(s"${inner}name = ${quoted(script.name)}\n")
 
     if script.values.len() > 0
@@ -316,6 +320,8 @@ private write_script(b: &StrBuilder, script: &Script, inner: string)
         b.push(s"${inner}}\n")
     end if
 
+    if script.models.len() > 0 then b.push(s"${inner}models = [${models.ids_of(script.models.view())}]\n")
+
     val source = if script.source.contains(THREE_QUOTES) then quoted(script.source)
                  else THREE_QUOTES + script.source + THREE_QUOTES
 
@@ -328,7 +334,9 @@ document_text(doc: &Document) -> string
 
     val scripted = needs_format_7(doc.root)
     val shapes = shapes_under(doc.root)
-    val format = if shapes.any() then FORMAT_VERSION
+    val models = models_under(doc.root)
+    val format = if models.any() then FORMAT_VERSION
+                 elif shapes.any() then MESH_FORMAT
                  elif scripted then SCRIPT_FORMAT
                  elif needs_format_6(doc.root) then LOFT_FORMAT
                  elif needs_format_5(doc.root) then SKETCH_FORMAT
@@ -349,10 +357,11 @@ document_text(doc: &Document) -> string
     else
         b.push("nodes = [\n")
 
-        for item in doc.items() do write_node(b, item, "  ", shapes)
+        for item in doc.items() do write_node(b, item, "  ", shapes, models)
 
         b.push("]\n")
 
+    if models.any() then models.write(b, shapes)
     if shapes.any() then shapes.write(b)
 
     b.finish()
@@ -369,6 +378,9 @@ private struct Reading
 
     // The shapes the file's meshes are made of.
     kept: &KeptShapes
+
+    // The models its scripts hold.
+    models: &KeptModels
 
     line_of(&self, s: Span) -> usize = self.src.locate(s.start).line
 
@@ -472,7 +484,7 @@ private struct Reading
         if kind == SCRIPT_KIND then return self.scripted(v, id, t, tint, hole, mirror)
         if kind == MESH_KIND then return self.mesh(v, id, t, tint, hole, mirror)
 
-        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source", "mesh"])?
+        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source", "mesh", "models"])?
 
         val parts = v.get("parts")
 
@@ -589,13 +601,34 @@ private struct Reading
                 for f in given.fields().view() do values.push((f.key, self.setting(f.value)?))
             None -> ()
 
-        Ok(restored_script(id, new_script(name, source, values), t, tint, hole, buf(), mirror, self.shell(v)?))
+        Ok(restored_script(id, new_script(name, source, values, self.models_of(v)?), t, tint, hole, buf(), mirror, self.shell(v)?))
     end scripted
+
+    // The models a script holds, by the ids the file's `models` gives them, no two by one name.
+    private models_of(&self, v: Value) -> Result[Buf[&ScriptModel], string]
+        var out: Buf[&ScriptModel] = buf()
+        val given = v.get("models") match
+            Some(m) -> m
+            None -> return Ok(out)
+
+        if !given.is_arr() then return Err(self.refusal(given.span, "`models` must be a list of ids"))
+
+        for item in given.items().view()
+            val id = item.as_long().ok_or(self.refusal(item.span, "`models` must be a list of ids"))?
+            val held = self.models.model(id).ok_or(self.refusal(item.span, s"there is no model ${id}"))?
+
+            if model_called(out.view(), held.name).is_some()
+                return Err(self.refusal(item.span, s"this script has two models called ${quoted(held.name)}"))
+
+            out.push(held)
+
+        Ok(out)
+    end models_of
 
     // A shape read from a model file, by the id the file's `meshes` gives it.
     private mesh(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
         self.none_of(v, "a mesh", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
-                                   "outline", "top_outline", "height", "top", "angle", "values", "source"])?
+                                   "outline", "top_outline", "height", "top", "angle", "values", "source", "models"])?
 
         val name = self.text(v, "name")?
         val wanted = self.count(v, "mesh")?
@@ -761,7 +794,7 @@ end color_text
 
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models"]
         if k == key then return true
 
     false
@@ -914,7 +947,8 @@ end line_at
 // one will replace.
 //
 // **This runs the scripts the text holds**, in an interpreter that reaches nothing outside itself. One that fails refuses
-// nothing: its item stands without parts and says why.
+// nothing: its item stands without parts and says why. A script is given the model files the text holds, and none is read
+// from the disk.
 document_from_text(text: string, next_revision: int = 1, like: Option[&Document] = None) -> Result[&Document, string]
     check_version(text)?
 
@@ -941,7 +975,7 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
     val root = parsed.root
 
     for f in root.fields().view()
-        if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes" && f.key != "meshes"
+        if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes" && f.key != "meshes" && f.key != "models"
             return Err(s"line ${src.locate(f.key_span.start).line}: unknown key `${f.key}`")
 
     val next_value = root.get("next").ok_or("line 1: this document has no `next`")?
@@ -951,13 +985,19 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
     if next_id < 1 || next_id > NUMBER_LIMIT
         return Err(s"line ${src.locate(next_value.span.start).line}: `next` is out of range")
 
-    val reading: &Reading = Reading(src, buf(), set[int](), next_id, kept_shapes(root, src)?)
+    val replaced = like.map(d -> d.root)
+    val shapes = kept_shapes(root, src, replaced.map(r -> held_shapes(r)))?
+    val reading: &Reading = Reading(src, buf(), set[int](), next_id, shapes, kept_models(root, src, shapes)?)
 
     if !nodes.is_arr() then return Err(reading.refusal(nodes.span, "`nodes` must be a list"))
 
     var items: Buf[&Node] = buf()
 
     for item in nodes.items().view() do items.push(reading.node(item)?)
+
+    reading.models.unused() match
+        Some((id, line)) -> return Err(s"line ${line}: no script holds model ${id}")
+        None -> ()
 
     reading.kept.unused() match
         Some((id, line)) -> return Err(s"line ${line}: nothing is made of mesh ${id}")
@@ -981,7 +1021,6 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
         Some(v) -> rigid = v.as_bool().ok_or(reading.refusal(v.span, "`rigid` must be true or false"))?
         None -> ()
 
-    val replaced = like.map(d -> d.root)
     val opened = run_items(items, int(next_id), next_revision, replaced)
     val doc = restored_document(shared_items(opened.items, replaced), opened.next_id, last, opened.next_revision, rigid)
 

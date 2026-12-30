@@ -1,0 +1,299 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.manifold.{Manifold, cube, sphere}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Node, Primitive, Script, Setting, new_document}
+import sh.sysl.tekton.models.{Format, Model, ORIGIN, Part, Place, Shape, kept_shape, model_of, read_model}
+import sh.sysl.tekton.script.{Finder, OPENING_SECONDS, add_script, replace_source, run_items, set_parameter}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.{repeat, replace_all, split}
+
+// The models a document's scripts hold, in its file: written once each, read back to the same solid in every number, and
+// not trusted.
+
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+
+private const PART: string =
+    raw"""
+    val hole = param("hole", 2, { min: 1, max: 8 })
+    val with_lid = param("lid", true)
+
+    show(model("roof.obj") - cylinder(hole, 99))
+    if with_lid then show(model("parts/lid.3mf").at(40, 0))
+    """
+
+private shape_of_solid(solid: &Manifold) -> &Shape
+    val mesh = solid.to_mesh64()
+    val triangles: Buf[u32] = buf()
+
+    for c in mesh.tri_verts().view() do triangles.push(u32(c))
+
+    kept_shape(mesh.vert_properties(), triangles).unwrap()
+end shape_of_solid
+
+private model_with(format: Format, parts: []const Part, notes: []const string = []) -> &Model
+    val all: Buf[Part] = buf()
+    val said: Buf[string] = buf()
+
+    all.extend(parts)
+    said.extend(notes)
+    model_of(format, all, said).unwrap()
+end model_with
+
+// Two blocks of one shape, one of them turned and stretched by numbers with no short text, the other with no name or colour.
+private lid() -> &Model
+    val block = shape_of_solid(cube(1.0 / 3.0 * 20.0, 7.1, 2.0))
+    val turn = Quaternion(0.8, 0.0, 0.6, 0.0)
+
+    model_with(Format.ThreeMf, [Part("Lid \"a\"", Some("ff0000"), block, Place(Vec3(1.0 / 3.0, 5.0, 7.0), turn, Vec3(1.1, 1.0, 1.0)), 0),
+                                Part("", None, block, ORIGIN, 1)], ["Left out 1 thing\nand a \"line\""])
+end lid
+
+private files(name: string) -> Result[&Model, string] =
+    name match
+        "roof.obj" -> read_model(name, PYRAMID.bytes)
+        "parts/lid.3mf" -> Ok(lid())
+        _ -> Err(s"there is no \"${name}\" here")
+
+private with_part(values: []const (string, Setting) = [], find: Finder = files) -> &Document
+    val doc = new_document()
+
+    add_script(doc, "part.sl", PART, values, find).map_err(why -> s"${why}").unwrap()
+    doc
+end with_part
+
+private script_in(doc: &Document, id: int) -> &Script = doc.find(id).unwrap().script.unwrap()
+
+private set(doc: &Document, id: int, name: string, to: Setting) = set_parameter(doc, id, name, to).map_err(why -> s"${why}").unwrap()
+
+private reopened(text: string) -> &Document = document_from_text(text).unwrap()
+
+private refusal(text: string) -> string =
+    document_from_text(text) match
+        Ok(_) -> panic(s"expected a refusal of:\n${text}")
+        Err(why) -> why
+
+private count_of(text: string, what: string) -> usize = split(text, what).len - 1
+
+// That two trees are made of the same shapes at the same places in every bit, with the same names and colours.
+private assert_same(a: &Node, b: &Node)
+    assert_eq((a.id, a.tint, a.hole, a.mesh_name), (b.id, b.tint, b.hole, b.mesh_name))
+    assert(a.transform == b.transform, "where it stands, bit for bit")
+
+    (a.shape, b.shape) match
+        (Some(p), Some(q)) -> assert(p.same_as(q), "every corner and triangle")
+        (None, None) -> ()
+        _ -> panic("one is a mesh and the other is not")
+
+    assert_eq(a.children.len(), b.children.len())
+
+    for i in 0..<a.children.len() do assert_same(a.children[i], b.children[i])
+end assert_same
+
+@test
+the_models_of_a_script_are_written_with_it_and_come_back_to_the_same_solid()
+    val doc = with_part()
+    val text = document_text(doc)
+    val back = reopened(text)
+
+    assert(text.starts_with("tekton = 9\nnext = 2\nlast = 1\n"), text)
+    assert(text.contains("    name = \"part.sl\"\n    models = [1, 2]\n    source = "), text)
+    assert(text.contains("]\nmodels = [\n  {\n    id = 1\n    name = \"roof.obj\"\n    format = obj\n    parts = [\n      { mesh = 1 }\n    ]\n  }\n" +
+                         "  {\n    id = 2\n    name = \"parts/lid.3mf\"\n    format = 3mf\n    notes = [\n      \"Left out 1 thing\\nand a \\\"line\\\"\"\n    ]\n" +
+                         "    parts = [\n      { mesh = 2, name = \"Lid \\\"a\\\"\", color = \"ff0000\", at = [0.3333333333333333, 5.0, 7.0], " +
+                         "turn = [0.8, 0.0, 0.6, 0.0], scale = [1.1, 1.0, 1.0] }\n      { mesh = 2 }\n    ]\n  }\n]\nmeshes = [\n"), text)
+    assert_eq(document_text(back), text, "and written again as it was")
+    assert(!back.is_dirty())
+    assert_same(doc.items()[0], back.items()[0])
+    assert_eq(back.final_solid().unwrap().volume().bits(), doc.final_solid().unwrap().volume().bits(), "one solid")
+    assert_eq(script_in(back, 1).printed, script_in(doc, 1).printed, "and what was mended is said again")
+    assert(script_in(back, 1).printed.starts_with("parts/lid.3mf: Left out 1 thing"), script_in(back, 1).printed)
+
+    // It goes on as before, with no file to be had.
+    set(back, 1, "hole", Setting.Number(5.0))
+    assert(back.is_dirty())
+end the_models_of_a_script_are_written_with_it_and_come_back_to_the_same_solid
+
+@test
+a_document_whose_scripts_use_no_model_is_written_as_it_was_before()
+    val doc = new_document()
+
+    add_script(doc, "part.sl", "show(box(1, 1, 1))", find = files).unwrap()
+    assert(document_text(doc).starts_with("tekton = 7\n") && !document_text(doc).contains("models"), document_text(doc))
+    doc.import_model(files("roof.obj").unwrap(), "roof.obj").unwrap()
+    assert(document_text(doc).starts_with("tekton = 8\n") && !document_text(doc).contains("models"), "a mesh is no script's model")
+end a_document_whose_scripts_use_no_model_is_written_as_it_was_before
+
+@test
+a_shape_and_a_model_are_written_once_however_they_are_used()
+    val doc = with_part()
+
+    doc.import_model(files("roof.obj").unwrap(), "roof.obj").unwrap()
+
+    val again = add_script(doc, "other.sl", "show(model(\"roof.obj\").at(0, 0, 1))\nshow(model(\"./roof.obj\"))", find = files).unwrap()
+
+    doc.duplicate_selected(5.0).unwrap()
+
+    val copy = doc.selected.unwrap()
+    val text = document_text(doc)
+
+    assert_eq((count_of(text, "positions = "), count_of(text, "format = "), count_of(text, "models = [1]")), (2usize, 2usize, 2usize), text)
+
+    val back = reopened(text)
+
+    assert_eq(document_text(back), text)
+
+    val shape = script_in(back, 1).models[0].model.parts[0].shape
+
+    assert(script_in(back, again).models[0] === script_in(back, 1).models[0], "one model in the document opened")
+    assert(back.find(copy).unwrap().children[0].shape.unwrap() === shape && back.items()[1].shape.unwrap() === shape, "and one shape")
+end a_shape_and_a_model_are_written_once_however_they_are_used
+
+@test
+two_models_of_one_name_in_two_scripts_are_kept_apart()
+    val doc = with_part()
+    val find: Finder = name -> read_model(name, replace_all(PYRAMID, "10", "20").bytes)
+    val other = add_script(doc, "other.sl", "show(model(\"roof.obj\"))", find = find).unwrap()
+    val back = reopened(document_text(doc))
+
+    for (id, z) in [(1, 10.0), (other, 20.0)]
+        assert_eq(script_in(back, id).models[0].model.bounds.max.z, z, "its own")
+end two_models_of_one_name_in_two_scripts_are_kept_apart
+
+@test
+a_model_that_waits_is_kept_in_the_file()
+    val doc = with_part()
+
+    set(doc, 1, "lid", Setting.Flag(false))
+
+    val back = reopened(document_text(doc))
+
+    assert_eq(back.items()[0].children.len(), 1, "the lid is off")
+    set(back, 1, "lid", Setting.Flag(true))
+    assert_eq(back.items()[0].children.len(), 2, "and there when it is turned on")
+end a_model_that_waits_is_kept_in_the_file
+
+// A name with nothing behind it is the script's failure, and the file opens.
+@test
+a_script_whose_model_the_document_lacks_says_why_and_nothing_is_lost()
+    val text = document_text(with_part())
+
+    // Neither script holds it by that name: one has it in other letters, and the other has no model at all.
+    for bad in [replace_all(text, "name = \"roof.obj\"", "name = \"Roof.obj\""), text_without_models(text)]
+        val doc = reopened(bad)
+        val script = script_in(doc, 1)
+
+        assert_eq(s"${script.fault.unwrap()}",
+                  "part.sl:4: there is no \"roof.obj\" with this script, which holds the models it asked for when it was loaded: " +
+                  "have it ask for this one whatever its parameters are, and reload the script")
+        assert_eq(document_text(doc), bad, "and it is written back as it was")
+
+        // Reloading brings it back.
+        replace_source(doc, 1, script.source, find = files).map_err(why -> s"${why}").unwrap()
+        assert(script_in(doc, 1).fault.is_none() && doc.items()[0].children.len() == 2)
+end a_script_whose_model_the_document_lacks_says_why_and_nothing_is_lost
+
+// The same document with nothing said of any model.
+private text_without_models(text: string) -> string
+    val end = text.index_of("models = [\n").unwrap()
+
+    "tekton = 7" + replace_all(text[0..<end], "    models = [1, 2]\n", "")["tekton = 9".len..]
+end text_without_models
+
+@test
+what_a_file_says_of_its_models_is_not_taken_on_trust()
+    val text = document_text(with_part())
+    val wrong = (from: string, to: string) ->
+        assert(text.contains(from), from)
+        refusal(replace_all(text, from, to))
+    val ends = (why: string, wanted: string) -> assert(why.starts_with("line ") && why.ends_with(wanted), s"${why}, not ${wanted}")
+
+    ends(wrong("name = \"roof.obj\"", "name = \"../roof.obj\""), ": no script can use a model called \"../roof.obj\"")
+    ends(wrong("name = \"roof.obj\"", "name = \"/etc/roof.obj\""), ": no script can use a model called \"/etc/roof.obj\"")
+    ends(wrong("name = \"roof.obj\"", "name = \"./roof.obj\""), ": no script can use a model called \"./roof.obj\"")
+    ends(wrong("name = \"roof.obj\"", "name = \"roof\""), ": no script can use a model called \"roof\"")
+    ends(wrong("name = \"roof.obj\"", "name = 3"), ": `name` must be text in quotes")
+    ends(wrong("name = \"roof.obj\"\n", "\n"), ": this model has no `name`")
+    ends(wrong("name = \"roof.obj\"", "name = \"parts/lid.3mf\""), ": this script has two models called \"parts/lid.3mf\"")
+    ends(wrong("models = [1, 2]", "models = [1, 2, 2]"), ": this script has two models called \"parts/lid.3mf\"")
+    ends(wrong("models = [1, 2]", "models = [1, 3]"), ": there is no model 3")
+    ends(wrong("models = [1, 2]", "models = [1]"), ": no script holds model 2")
+    ends(wrong("models = [1, 2]", "models = 1"), ": `models` must be a list of ids")
+    ends(wrong("models = [1, 2]", "models = [\"a\"]"), ": `models` must be a list of ids")
+    ends(wrong("    id = 2\n    name = \"parts", "    id = 1\n    name = \"parts"), ": model 1 is there twice")
+    ends(wrong("    id = 2\n    name = \"parts", "    id = 0\n    name = \"parts"), ": the `id` of a model must be a whole number above zero")
+    ends(wrong("format = obj", "format = ply"), ": `format` must be stl, obj or 3mf")
+    ends(wrong("format = obj", "format = obj\n    file = \"/x\""), ": unknown key `file`")
+    ends(wrong("      \"Left out 1 thing\\nand a \\\"line\\\"\"", "      [1]"), ": a note must be text in quotes")
+    ends(wrong("      { mesh = 1 }\n", ""), ": the `parts` of a model must be a list with at least one")
+    ends(wrong("{ mesh = 1 }", "{ mesh = 7 }"), ": there is no such mesh")
+    ends(wrong("{ mesh = 1 }", "{ mesh = 2 }"), ": nothing is made of mesh 1")
+    ends(wrong("{ mesh = 1 }", "{ name = \"x\" }"), ": this part has no `mesh`")
+    ends(wrong("{ mesh = 1 }", "{ mesh = 1, at = [0, 0, 0] }"), ": this part has no `turn`")
+    ends(wrong("{ mesh = 1 }", "{ mesh = 1, hole = true }"), ": unknown key `hole`")
+    ends(wrong("{ mesh = 1 }", "3"), ": a part of a model must be an object")
+    ends(wrong("color = \"ff0000\"", "color = \"red\""), ": `color` must be six hexadecimal digits, as \"9298a0\"")
+    ends(wrong("scale = [1.1, 1.0, 1.0]", "scale = [1.1, 0.0, 1.0]"), ": a part needs finite numbers, a turn and sides above zero")
+    ends(wrong("scale = [1.1, 1.0, 1.0]", "scale = [1.1, 1.0]"), ": `scale` must be a list of 3 finite numbers")
+    ends(wrong("turn = [0.8, 0.0, 0.6, 0.0]", "turn = [0.8, 1e999, 0.6, 0.0]"), ": `turn` must be a list of 4 finite numbers")
+    ends(refusal("tekton = 9\nnext = 1\nnodes = []\nmodels = 3\n"), "line 4: `models` must be a list")
+    ends(refusal("tekton = 9\nnext = 1\nnodes = []\nmodels = [3]\n"), "line 4: a model must be an object")
+    ends(refusal("tekton = 9\nnext = 2\nnodes = [{ id = 1, kind = box, tint = 0, hole = false, at = [0,0,0], turn = [1,0,0,0], scale = [1,1,1], models = [1] }]\n"),
+         ": a box has no `models`")
+
+    // A part turned as no edit could is found when its script is run, which then has no parts and says why.
+    val twisted = reopened(replace_all(text, "turn = [0.8, 0.0, 0.6, 0.0]", "turn = [8.0, 0.0, 0.6, 0.0]"))
+
+    assert(script_in(twisted, 1).fault.unwrap().sentence.contains("rotation must have a length of one"), s"${script_in(twisted, 1).fault.unwrap()}")
+end what_a_file_says_of_its_models_is_not_taken_on_trust
+
+// A model may place a mesh as often as a model file may, and all of them together only so often, whatever the text is short.
+@test
+the_models_of_a_file_may_place_only_so_many_triangles()
+    val ball = model_with(Format.Stl, [Part("", None, shape_of_solid(sphere(10.0, 400)), ORIGIN, 0)])
+    val each = ball.parts[0].shape.triangle_count()
+    val doc = new_document()
+
+    add_script(doc, "ball.sl", "show(model(\"ball.stl\"))", find = name -> Ok(ball)).unwrap()
+
+    val text = document_text(doc)
+    val (start, end) = (text.index_of("models = [\n  {").unwrap(), text.index_of("meshes = [\n").unwrap())
+    val times = 19000000 / each
+
+    assert(each * times * 5 < 100000000 && each * times * 6 > 100000000, s"${each}")
+
+    val with_models = (n: int) ->
+        var out = "models = [\n"
+
+        for i in 1..n do out += s"  {\n    id = ${i}\n    name = \"b${i}.stl\"\n    format = stl\n    parts = [\n${repeat("      { mesh = 1 }\n", times)}    ]\n  }\n"
+
+        refusal(text[0..<start] + out + "]\n" + text[end..])
+
+    assert(with_models(5).ends_with("no script holds model 2"), "five may be read")
+    assert(with_models(6).ends_with("triangles, counting every copy, and a document takes 100000000"), with_models(6))
+end the_models_of_a_file_may_place_only_so_many_triangles
+
+@test
+a_script_with_a_model_is_run_only_while_there_is_time()
+    var items: Buf[&Node] = buf()
+
+    items.extend(with_part().items())
+
+    val late = run_items(items, 100, 1, None, 0.0).items[0].script.unwrap()
+
+    assert(late.fault.unwrap().sentence.starts_with("This script was not run") && late.models.len() == 2, "and it keeps its models")
+    assert(run_items(items, 100, 1, None, OPENING_SECONDS).items[0].script.unwrap().fault.is_none())
+end a_script_with_a_model_is_run_only_while_there_is_time
+
+// A document taken from its changed file goes on with the shapes the one before it had.
+@test
+a_document_read_again_shares_the_shapes_that_are_the_same()
+    val doc = with_part()
+    val text = replace_all(document_text(doc), "    source = ", "    values { hole = 4 }\n    source = ")
+    val next = document_from_text(text, doc.next_revision, Some(doc)).unwrap()
+
+    assert(script_in(next, 1).models[0].model.parts[0].shape === script_in(doc, 1).models[0].model.parts[0].shape)
+    assert(next.items()[0].children[1].children[0].shape.unwrap() === doc.items()[0].children[1].children[0].shape.unwrap())
+end a_document_read_again_shares_the_shapes_that_are_the_same

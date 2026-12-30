@@ -1,0 +1,94 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.tekton.models.Model
+import sysl.fs.{make_dir, make_temp_dir, remove_dir_all, remove_file, set_permissions, symlink, write_text}
+import sysl.text.replace_all
+
+// The model files a script finds beside it, and what it does not reach.
+
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+
+// A folder `in` with a script's name in it and a folder `parts`, and beside `in` a file no script there may have.
+private with_folder(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-beside").unwrap()
+
+    make_dir(s"${dir}/in").unwrap()
+    make_dir(s"${dir}/in/parts").unwrap()
+    write_text(s"${dir}/in/roof.obj", PYRAMID).unwrap()
+    write_text(s"${dir}/in/parts/small roof.obj", replace_all(PYRAMID, "10", "5")).unwrap()
+    write_text(s"${dir}/secret.obj", PYRAMID).unwrap()
+    body(dir, s"${dir}/in/part.sl")
+    remove_dir_all(dir).unwrap()
+end with_folder
+
+private high(found: Result[&Model, string]) -> real = found.unwrap().bounds.max.z
+
+@test
+a_model_is_found_beside_the_script_and_in_the_folders_there()
+    with_folder((dir, script) ->
+        val find = models_beside(script)
+
+        assert_eq((high(find("roof.obj")), high(find("parts/small roof.obj"))), (10.0, 5.0))
+        assert_eq(find("gone.stl").err(), Some("there is no \"gone.stl\" in the script's folder"))
+        assert_eq(find("roof.obj/roof.obj").err(), Some("there is no \"roof.obj/roof.obj\" in the script's folder"))
+        assert_eq(model_path(script, "parts/a.stl"), s"${dir}/in/parts/a.stl")
+        assert_eq(model_path("part.sl", "a.stl"), "./a.stl"))
+end a_model_is_found_beside_the_script_and_in_the_folders_there
+
+@test
+a_link_out_of_the_folder_is_refused_and_one_inside_it_is_not()
+    with_folder((dir, script) ->
+        symlink(s"${dir}/secret.obj", s"${dir}/in/link.obj").unwrap()
+        symlink("../secret.obj", s"${dir}/in/up.obj").unwrap()
+        symlink(dir, s"${dir}/in/out").unwrap()
+        symlink("parts/small roof.obj", s"${dir}/in/near.obj").unwrap()
+
+        val find = models_beside(script)
+
+        for name in ["link.obj", "up.obj", "out/secret.obj"]
+            assert_eq(find(name).err(), Some(s"\"${name}\" is a link that leads out of the script's folder"))
+
+        assert_eq(high(find("near.obj")), 5.0, "inside it")
+
+        // A folder whose name only begins as the script's does is outside it.
+        make_dir(s"${dir}/in2").unwrap()
+        write_text(s"${dir}/in2/a.obj", PYRAMID).unwrap()
+        symlink(s"${dir}/in2/a.obj", s"${dir}/in/two.obj").unwrap()
+        assert(find("two.obj").is_err(), "a name that begins alike")
+
+        // The folder may itself be reached by a link.
+        symlink(s"${dir}/in", s"${dir}/here").unwrap()
+        assert_eq(high(models_beside(s"${dir}/here/part.sl")("roof.obj")), 10.0))
+end a_link_out_of_the_folder_is_refused_and_one_inside_it_is_not
+
+@test
+a_file_is_read_once_by_whatever_names_and_again_for_the_next_run()
+    with_folder((dir, script) ->
+        symlink("roof.obj", s"${dir}/in/same.obj").unwrap()
+
+        val find = models_beside(script)
+        val first = find("roof.obj").unwrap()
+
+        write_text(s"${dir}/in/roof.obj", replace_all(PYRAMID, "10", "20")).unwrap()
+        assert(find("roof.obj").unwrap() === first && find("same.obj").unwrap() === first, "one model by two names")
+        assert_eq(high(models_beside(script)("roof.obj")), 20.0, "read afresh"))
+end a_file_is_read_once_by_whatever_names_and_again_for_the_next_run
+
+@test
+what_cannot_be_read_or_is_no_model_says_so()
+    with_folder((dir, script) ->
+        write_text(s"${dir}/in/open.obj", replace_all(PYRAMID, "f 1 3 2\n", "")).unwrap()
+        write_text(s"${dir}/in/empty.stl", "").unwrap()
+        write_text(s"${dir}/in/shut.obj", PYRAMID).unwrap()
+        set_permissions(s"${dir}/in/shut.obj", 0).unwrap()
+        make_dir(s"${dir}/in/folder.stl").unwrap()
+
+        val find = models_beside(script)
+
+        assert_eq(find("empty.stl").err(), Some("\"empty.stl\" cannot be used. The file is empty"))
+        assert_eq(find("folder.stl").err(), Some("\"folder.stl\" is not a file"))
+        assert(find("open.obj").err().unwrap().starts_with("\"open.obj\" cannot be used. "), find("open.obj").err().unwrap())
+        assert(find("shut.obj").err().unwrap().starts_with("\"shut.obj\" cannot be read: "), find("shut.obj").err().unwrap())
+        remove_file(s"${dir}/in/shut.obj").unwrap())
+end what_cannot_be_read_or_is_no_model_says_so
