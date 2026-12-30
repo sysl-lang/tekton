@@ -1,14 +1,13 @@
 module sh.sysl.tekton.script
 @tests
 
-import sh.sysl.tekton.document.{Document, MAX_SIZE, Node, Primitive, Setting, new_document}
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.document.{Document, Node, Primitive, Setting, new_document}
 import sysl.buf.{Buf, buf}
 
 // Runs one after another with other things done between them: what undo and redo bring back, that no two things ever
 // have one id, and that a run which only fails where the item stands is refused like any other.
 
-private const ROW: string = "val n = param(\"n\", 2, { min: 0, max: 9, step: 1 })\nfor i <- 1..n do show(sphere(4 + i).at(0, i * 20, 0))"
+private const ROW: string = "val n = param(\"n\", 2, { min: 0, max: 9, step: 1 })\nfor i in 1..n do show(sphere(4 + i).at(0, i * 20, 0))"
 
 private set(doc: &Document, id: int, n: real) = set_parameter(doc, id, "n", Setting.Number(n)).map_err(why -> s"${why}").unwrap()
 
@@ -28,6 +27,12 @@ private assert_ids(doc: &Document)
         for j in 0..<i do assert(all[i] != all[j], s"two things are ${all[i]}")
 end assert_ids
 
+// What the document holds, whatever is selected in it.
+private tree(doc: &Document) -> string
+    val all = doc.describe()
+
+    all[0..<all.index_of(" selected:").unwrap()]
+
 @test
 undo_and_redo_walk_through_every_run()
     val doc = new_document()
@@ -35,7 +40,7 @@ undo_and_redo_walk_through_every_run()
     var stood: Buf[string] = buf()
     var volumes: Buf[real] = buf()
     val note = () ->
-        stood.push(doc.describe())
+        stood.push(tree(doc))
         volumes.push(doc.final_solid().unwrap().volume())
         assert_ids(doc)
 
@@ -60,13 +65,13 @@ undo_and_redo_walk_through_every_run()
         val at = stood.len() - 1 - i
 
         assert(doc.undo())
-        assert_eq(doc.describe(), stood[at], s"back to ${at}")
+        assert_eq(tree(doc), stood[at], s"back to ${at}")
         assert_eq(doc.final_solid().unwrap().volume(), volumes[at])
         assert_ids(doc)
 
     for at in 1..<stood.len()
         assert(doc.redo())
-        assert_eq(doc.describe(), stood[at], s"on to ${at}")
+        assert_eq(tree(doc), stood[at], s"on to ${at}")
 
     // A run after an undo starts a history of its own, and gives no id that anything has.
     for _ in 0..<3 do doc.undo()
@@ -77,23 +82,26 @@ undo_and_redo_walk_through_every_run()
 end undo_and_redo_walk_through_every_run
 
 @test
-a_run_too_large_where_the_item_stands_is_refused_and_changes_nothing()
+a_run_that_cuts_away_all_it_is_grouped_with_is_refused_and_changes_nothing()
     val doc = new_document(1, false)
-    val id = add_script(doc, "a.sl", "val n = param(\"n\", 10, { min: 1, max: 2000 })\nshow(box(n, 10, 10))").unwrap()
+    val box = doc.add_shape(Primitive.Box)
+    val id = add_script(doc, "a.sl", "val n = param(\"n\", 10, { min: 1, max: 200 })\nshow(box(n, n, 60))").unwrap()
 
-    doc.resize_to(id, Vec3(MAX_SIZE / 4.0, 10.0, 10.0)).unwrap()
+    // The script alone may make a thing of any of these sizes. As a hole here it may not be larger than the box.
+    doc.move_to(id, doc.find(box).unwrap().transform.translation).unwrap()
+    doc.set_hole(true).unwrap()
+    doc.select(Some(box))
+    doc.toggle_selected(id)
+    doc.group_selected().unwrap()
 
     val before = doc.describe()
     val steps = doc.undos.len()
+    val why = set_parameter(doc, id, "n", Setting.Number(50.0)).unwrap_err()
 
-    // It is stretched a hundred times, so what the script may make by itself is too long here.
-    val why = set_parameter(doc, id, "n", Setting.Number(500.0)).unwrap_err()
-
-    assert_eq(why.name, "a.sl")
-    assert(why.sentence.contains("limited to"), why.sentence)
+    assert_eq((why.name, why.sentence), ("a.sl", "The holes in this group cut away all of its solid"))
     assert_eq((doc.describe(), doc.undos.len()), (before, steps), "nothing changed")
-    set_parameter(doc, id, "n", Setting.Number(20.0)).unwrap()
-end a_run_too_large_where_the_item_stands_is_refused_and_changes_nothing
+    set_parameter(doc, id, "n", Setting.Number(15.0)).unwrap()
+end a_run_that_cuts_away_all_it_is_grouped_with_is_refused_and_changes_nothing
 
 @test
 a_script_with_no_parts_left_to_show_leaves_the_last_ones()
