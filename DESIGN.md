@@ -633,6 +633,8 @@ show(mount - holes)
 - **A script never reaches the disk.** `model` asks whoever runs the script (a `Finder`): for a script from a file that is
   `files/beside.sysl`, which opens the file from the folder with no link left to follow, and for one in a document the models
   the document holds.
+- **A slider step reads and mends nothing**: every run is handed the shape the item holds, with its solid. Cutting a ball of
+  a million triangles takes 0.4 seconds a step with its mesh, most of it the kernel's cut, and one of a hundred thousand 0.1.
 - **To choose between files by a parameter, ask for all of them first**, so that the item holds them:
 
   ```slate
@@ -818,7 +820,7 @@ their own tests, so most changes never need the whole application linked or a wi
 3. Sketching (in item 7), by mouse and from slate alike. **Done** (§ Sketched shapes, and the outline words in
    § Scripting).
 4. Importing models as mesh shapes. A model file is read (§ Reading model files), held, edited and saved as a mesh (§ The
-   document), and brought in from the command line and from the window (§ The interface). Slate does not import yet.
+   document), brought in from the command line and from the window (§ The interface), and used by a script (§ Scripting).
 5. Edit Mesh and Smooth, on what was imported and on any other item.
 6. Text and threads.
 7. The rest of item 7.
