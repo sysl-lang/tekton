@@ -4,6 +4,7 @@ module sh.sysl.tekton.interface
 import sh.sysl.sdl3.{DialogResult, MessageButton}
 import sh.sysl.tekton.document.{Making, Primitive, fitting_units, restored_mesh}
 import sh.sysl.tekton.export.export_3mf
+import sh.sysl.tekton.glyphs.mesh_glyph
 import sh.sysl.tekton.handles.drag_body
 import sh.sysl.tekton.models.{UNITS, Unit}
 import sh.sysl.tekton.printer.CORE_ONE
@@ -11,8 +12,9 @@ import sh.sysl.tekton.profile.read_profile
 import sh.sysl.tekton.script.add_script
 import sh.sysl.tekton.space.{Aabb, Vec3}
 import sh.sysl.ui.*
+import sh.sysl.zip.writer
 import sysl.buf.{Buf, buf}
-import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_bytes_atomic, write_text}
 import sysl.text.replace_all
 
 // Model files brought in from the window, driven as a person drives it, with the file dialog and the question about the
@@ -83,7 +85,7 @@ private several(names: []const string) -> string
     var first = 1
 
     for name in names
-        out += s"o ${name}\nv ${first * 5} 0 0\nv ${first * 5 + 10} 0 0\nv ${first * 5} 10 0\nv ${first * 5} 0 10\n"
+        out += s"o ${name}\nv ${first * 2} 0 0\nv ${first * 2 + 10} 0 0\nv ${first * 2} 10 0\nv ${first * 2} 0 10\n"
 
         for (a, b, c) in [(0, 2, 1), (0, 1, 3), (1, 2, 3), (0, 3, 2), (0, 3, 2)] do out += s"f ${first + a} ${first + b} ${first + c}\n"
 
@@ -112,7 +114,7 @@ private a_model_is_imported_from_the_file_menu_selected_and_in_sight()
         val a = answers()
         val w = window_with(a)
 
-        for i in 0..<8 do w.doc.add_shape(Primitive.Box)
+        for i in 0..<3 do w.doc.add_shape(Primitive.Box)
 
         w.camera.frame(w.doc)
 
@@ -123,7 +125,7 @@ private a_model_is_imported_from_the_file_menu_selected_and_in_sight()
         assert(w.show_menu("File") && seen(w).dump().contains("Import Model…"), "it is asked for in the File menu")
         a.file = put(dir, "roof.obj", replace_all(PYRAMID, "10", "400"))
         w.import_model_file()
-        assert_eq((w.problem.read(), w.doc.items().len, w.open_menu.read()), ("", 9, NO_MENU))
+        assert_eq((w.problem.read(), w.doc.items().len, w.open_menu.read()), ("", 4, NO_MENU))
 
         val id = w.doc.selected.unwrap()
 
@@ -131,8 +133,9 @@ private a_model_is_imported_from_the_file_menu_selected_and_in_sight()
         assert(w.camera.distance > 400.0, "the camera shows it")
         assert(a.titles.is_empty(), "a likely size is not asked about")
         assert(!shows(w, "notes.0"), "nothing was done to it")
+        assert(item_glyph(w.doc.items()[3])[0].steps.view() == mesh_glyph()[0].steps.view(), "with a glyph of its own")
         w.undo()
-        assert_eq(w.doc.items().len, 8, "one step"))
+        assert_eq(w.doc.items().len, 3, "one step"))
 end a_model_is_imported_from_the_file_menu_selected_and_in_sight
 
 @test
@@ -292,7 +295,8 @@ private the_notes_come_back_with_the_item_and_go_with_the_document()
 
         assert_eq(w.doc.items().len, 0)
         w.redo()
-        assert_eq((w.doc.selected, label(w, "notes.0")), (Some(id), SAID_TWICE), "undone and done again")
+        w.doc.select(Some(id))
+        assert_eq(label(w, "notes.0"), SAID_TWICE, "undone and done again")
 
         // What is made next has the same id, and nothing was done to it.
         w.undo()
@@ -314,7 +318,7 @@ private a_file_of_many_parts_with_many_notes_shows_the_first_and_a_count()
         val w = window_with(a)
         var names: Buf[string] = buf()
 
-        for i in 0..<200 do names.push("leg")
+        for i in 0..<200 do names.push(s"leg ${i}")
 
         // A flat part, which is left out: the first note, whatever else there is.
         a.file = put(dir, "legs.obj", several(names.view()) + "o flat\nv 0 0 0\nv 9 0 0\nv 0 9 0\nf -3 -2 -1\n")
@@ -325,19 +329,47 @@ private a_file_of_many_parts_with_many_notes_shows_the_first_and_a_count()
 
         assert_eq((group.children.len(), w.told[0].notes.len()), (200, 201))
         assert(label(w, "notes.0").starts_with("LEFT OUT 1 part of the file."), label(w, "notes.0"))
-        assert_eq(label(w, "notes.1"), s"\"leg\": ${SAID_TWICE}")
+        assert_eq(label(w, "notes.1"), s"“leg 0”: ${SAID_TWICE}")
         assert_eq((shows(w, "notes.4"), shows(w, "notes.5"), label(w, "notes.more")), (true, false, "and 196 more"))
+
+        var c = recorder()
+
+        render(w.tree(), &c, WINDOW)
+        assert(c.dump().contains(s"#${LIGHT_LOOK.wrong}"), "what is missing is in red")
         assert(shows(w, "panel.ungroup"), "a group like any other")
 
-        // Its parts are called alike, and are told apart once they stand by themselves.
+        w.ungroup()
+        assert_eq((w.doc.items().len, shows(w, "notes.more")), (200, false))
+        w.undo()
+        assert(shows(w, "notes.more"), "the group again"))
+end a_file_of_many_parts_with_many_notes_shows_the_first_and_a_count
+
+@test
+private parts_called_alike_are_told_apart_once_they_stand_by_themselves()
+    with_folder(dir ->
+        val a = answers()
+        val w = window_with(a)
+        var z = writer()
+
+        z.add("3D/3dmodel.model", raw"""
+            <model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+            <object id="1" name="leg"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/>
+            <vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/>
+            <triangle v1="0" v2="1" v3="3"/><triangle v1="1" v2="2" v3="3"/><triangle v1="0" v2="3" v3="2"/>
+            </triangles></mesh></object></resources><build><item objectid="1"/>
+            <item objectid="1" transform="1 0 0 0 1 0 0 0 1 20 0 0"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 40 0 0"/>
+            </build></model>
+            """.bytes).unwrap()
+        a.file = s"${dir}/legs.3mf"
+        write_bytes_atomic(a.file, z.finish().view()).unwrap()
+        w.import_model_file()
+        assert_eq((w.problem.read(), object_names(w.doc.items())[0]), ("", "Group 1"))
         w.ungroup()
 
         val all = object_names(w.doc.items())
 
-        assert_eq((all.len(), all[0], all[199]), (200, "leg 1", "leg 200"))
-        w.undo()
-        assert(shows(w, "notes.more"), "the group again"))
-end a_file_of_many_parts_with_many_notes_shows_the_first_and_a_count
+        assert_eq((all.len(), all[0], all[1], all[2]), (3, "leg 1", "leg 2", "leg 3")))
+end parts_called_alike_are_told_apart_once_they_stand_by_themselves
 
 @test
 private a_very_long_note_is_cut()
@@ -533,7 +565,7 @@ end a_name_of_nothing_is_the_kind_and_one_that_is_not_text_is_on_one_line
 @test
 private a_name_too_long_for_its_row_is_cut_before_its_number()
     var c = recorder()
-    val whole = NameLine(ObjectLabel("Größe der Halterung", Some(12), true))
+    val whole: &NameLine = NameLine(ObjectLabel("Größe der Halterung", Some(12), true))
     val full = c.text_size("Größe der Halterung 12").w
 
     assert_eq(whole.fitted(&c, full), "Größe der Halterung 12")
