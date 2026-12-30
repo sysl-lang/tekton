@@ -1,13 +1,13 @@
 module sh.sysl.tekton.document
 
 import sh.sysl.manifold.{Manifold, circle, cube, cylinder, sphere, batch, batch_hull, batch_sections, empty,
-                         hull_of_points, hull_points, square, Vec2, Vec3 as KernelVec3, Op}
+                         hull_of_points, hull_points, mesh64, of_mesh64, square, Vec2, Vec3 as KernelVec3, Op}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.container.{Set, set}
-import sysl.math.{max, min}
+import sysl.math.{max, min, pi}
 import sysl.text.{replace_all, to_lower}
 
 // A document is a tree of operations, not a mesh.
@@ -701,17 +701,9 @@ struct Document
                     Some(why) -> return Some((node.id, why))
                     None -> ()
 
-                self.drawn_by(node, profile, segments, making) match
-                    Err(why) -> return Some((node.id, why))
-                    Ok(_) -> ()
-
-                val made = self.local_of(node)
-
-                made.status() match
-                    NoError -> ()
-                    _ -> return Some((node.id, "The kernel could not make this outline into a solid"))
-
-                if made.is_empty() then return Some((node.id, "This outline makes no solid"))
+                self.unmade_why(node, profile, segments, making) match
+                    Some(why) -> return Some((node.id, why))
+                    None -> ()
             _ -> ()
 
         if node.is_group
@@ -752,6 +744,35 @@ struct Document
 
         None
     end node_problem
+
+    // Why the kernel makes no solid of this sketch, if it makes none.
+    private unmade_why(&self, node: &Node, profile: &Profile, segments: int, making: Making) -> Option[string]
+        self.drawn_by(node, profile, segments, making) match
+            Err(why) -> return Some(why)
+            Ok(_) -> ()
+
+        val made = self.local_of(node)
+
+        made.status() match
+            NoError -> ()
+            _ -> return Some("The kernel could not make this outline into a solid")
+
+        if made.is_empty() then Some("This outline makes no solid") else None
+    end unmade_why
+
+    // Why a sketch that is in no document cannot be made, if it cannot. What is made of it is kept with the node.
+    sketch_problem(&self, node: &Node) -> Option[string] =
+        node.operation match
+            Sketch(profile, segments, making) ->
+                making_problem(profile, making).or_else(() -> self.unmade_why(node, profile, segments, making))
+            _ -> None
+
+    // The box of a node's own solid, before its transform, asked of the kernel without making triangles of it; or nothing
+    // where the solid is empty. The node may be in no document.
+    solid_box(&self, node: &Node) -> Option[Aabb]
+        val solid = self.local_of(node)
+
+        if solid.is_empty() then None else Some(bounds_of_solid(solid))
 
     // The one selected node, if exactly one is. What a panel's numbers and a shape's handles work on.
     selected -> Option[int] = if self.selection.len() == 1 then Some(self.selection[0]) else None
@@ -1660,7 +1681,7 @@ struct Document
     // Whether a sketched shell that is to be open at the top is closed all the same, because all that stands over its
     // cavity is a neck or a point too thin to be hollow. A document may hold one, read from a file or resized to it.
     // A closed shell's outer skin holds as much as the solid it was made from; its cavities are pieces of less than nothing.
-    private stays_shut(&self, shelled: &Node) -> bool
+    stays_shut(&self, shelled: &Node) -> bool
         shelled.operation match
             Sketch(_, _, _) -> if !shelled.is_hollow || !shelled.shell.open then return false
             _ -> return false
@@ -2452,6 +2473,24 @@ restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: 
     Node(id, Operation.Sketch(profile, segments, making), t, mirror, tint, hole, 0.0, shell, None, buf().freeze(),
          underived(), None, None)
 
+// This node standing, coloured, cut out or hollowed otherwise, with all that was derived from it that still holds.
+altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node
+    val shelled = if shell == node.shell then node else node.with_shell(shell)
+    val n = shelled.with_transform(t).with_hole(hole)
+
+    Node(n.id, n.operation, n.transform, n.mirror, tint, n.hole, n.clearance, n.shell, n.script, n.children, n.derived,
+         n.solid, n.bounds)
+end altered
+
+// This node reflected once more along its own y axis, through the middle of its own box, and placed by `t`.
+turned_back(node: &Node, t: Transform) -> &Node = node.with_mirror(t, node.mirror.flipped(1))
+
+// This node with another id and colour, and these in place of the parts it has, each of them the same solid as the one it
+// stands for. So all that was derived holds.
+relabeled(node: &Node, id: int, tint: int, parts: Buf[&Node]) -> &Node =
+    Node(id, node.operation, node.transform, node.mirror, tint, node.hole, node.clearance, node.shell, node.script,
+         parts.freeze(), node.derived, node.solid, node.bounds)
+
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
 // pulled up and as wide as one reaches.
 size_limits(node: &Node) -> (real, real) =
@@ -2675,7 +2714,7 @@ end real_sized
 // out of round in plan keeps its wall exactly at the ends of each axis and moves in by the same distance along each
 // axis between them. A Minkowski erosion makes the same cavities, rounded where these are sharp, hundreds of times
 // more slowly.
-private shape_cavity(p: Primitive, segments: int, e: Edges, shell: Shell, size: Vec3) -> Option[&Manifold]
+private[document] shape_cavity(p: Primitive, segments: int, e: Edges, shell: Shell, size: Vec3) -> Option[&Manifold]
     val w = shell.wall
     val inner = Vec3(size.x - 2.0 * w, size.y - 2.0 * w, size.z - 2.0 * w)
 
@@ -2684,9 +2723,13 @@ private shape_cavity(p: Primitive, segments: int, e: Edges, shell: Shell, size: 
     val r = if e.radius > 0.0 && takes_edges(p) then clamped_edge_radius(e.radius, size) else 0.0
     val r_in = clamped_edge_radius(moved_in_radius(r, e.chamfer, w), inner)
     val cavity = p match
+        Box if r_in > 0.0 ->
+            // Carried up it is a higher one.
+            val height = if shell.open then inner.z + size.z else inner.z
+
+            return Some(edged_box(Vec3(inner.x, inner.y, height), r_in, e.chamfer, segments).translate(0.0, 0.0, w))
         Box ->
-            if r_in > 0.0 then edged_box(inner, r_in, e.chamfer, segments).translate(0.0, 0.0, w)
-            else cube(inner.x, inner.y, inner.z, center = true).translate(0.0, 0.0, w + inner.z / 2.0)
+            cube(inner.x, inner.y, inner.z, center = true).translate(0.0, 0.0, w + inner.z / 2.0)
         Cylinder ->
             if r_in > 0.0
                 edged_cylinder(inner.x / 2.0, inner.z, r_in, e.chamfer, segments).scale(1.0, inner.y / inner.x, 1.0)
@@ -2767,33 +2810,107 @@ private nearest_facet(m: &Manifold) -> real
     least
 end nearest_facet
 
-private corner(at: []const real, i: usize) -> Vec3 = Vec3(at[i], at[i + 1], at[i + 2])
+private[document] corner(at: []const real, i: usize) -> Vec3 = Vec3(at[i], at[i + 1], at[i + 2])
 
 // A box of these sides centred on the z axis and standing on the ground, every edge rounded or chamfered by `r`.
-private edged_box(size: Vec3, r: real, chamfer: bool, segments: int) -> &Manifold
-    val h = Vec3(size.x / 2.0 - r, size.y / 2.0 - r, size.z / 2.0 - r)
-    val mid = size.z / 2.0
+//
+// **Made ring by ring, and not as the hull of a ball in each corner**: the kernel's hull may leave out a point of many
+// that lie nearly in one plane, and what it answers then is folded along the round. A ring goes round the box at one
+// height, a quarter of a circle at each corner, so the faces between two rings are flat and the whole is convex. A
+// quarter in one step is a chamfer.
+private[document] edged_box(size: Vec3, r: real, chamfer: bool, segments: int) -> &Manifold
+    val h = Vec3((size.x / 2.0 - r).max(0.0), (size.y / 2.0 - r).max(0.0), (size.z / 2.0 - r).max(0.0))
+    val steps = if chamfer then 1 else (segments + 3) / 4
+    var sines: Buf[real] = buf()
 
-    if chamfer
-        var points: Buf[KernelVec3] = buf()
+    // Both ends exact, so that corners which meet have the same points.
+    for k in 0..steps
+        sines.push(if k == 0 then 0.0 elif k == steps then 1.0 else (pi / 2.0 * real(k) / real(steps)).sin())
 
-        for x in [-1.0, 1.0]
-            for y in [-1.0, 1.0]
-                for z in [-1.0, 1.0]
-                    points.push(KernelVec3(x * (h.x + r), y * h.y, mid + z * h.z))
-                    points.push(KernelVec3(x * h.x, y * (h.y + r), mid + z * h.z))
-                    points.push(KernelVec3(x * h.x, y * h.y, mid + z * (h.z + r)))
+    val points: Buf[real] = buf()
+    val corners: Buf[u64] = buf()
+    var below = box_ring(points, h, 0.0, 0.0, sines)
 
-        return hull_points(points.view())
+    close_ring(corners, below, steps, false)
 
-    var balls: Buf[&Manifold] = buf()
+    for k in 1..steps
+        val ring = box_ring(points, h, r * sines[usize(k)], r - r * sines[usize(steps - k)], sines)
 
-    for x in [-1.0, 1.0]
-        for y in [-1.0, 1.0]
-            for z in [-1.0, 1.0] do balls.push(sphere(r, segments).translate(x * h.x, y * h.y, mid + z * h.z))
+        join_rings(corners, below, ring)
+        below = ring
 
-    batch_hull(balls.view())
+    for k in 0..steps
+        // Where the box is no higher than its two rounds, they share the ring between them.
+        if k == 0 && h.z == 0.0 then continue
+
+        val ring = box_ring(points, h, r * sines[usize(steps - k)], size.z - r + r * sines[usize(k)], sines)
+
+        join_rings(corners, below, ring)
+        below = ring
+
+    close_ring(corners, below, steps, true)
+    of_mesh64(mesh64(3, points.view(), corners.view()).unwrap()).unwrap()
 end edged_box
+
+// The points round a box at height `z`, counterclockwise from above, `out` beyond the corners at `h`, and the number of
+// each. Points one after another in the same place are one.
+private box_ring(points: Buf[real], h: Vec3, out: real, z: real, sines: Buf[real]) -> Buf[u64]
+    val steps = sines.len() - 1
+    var ring: Buf[u64] = buf()
+    var first = Vec2(0.0, 0.0)
+    var last = first
+
+    for corner in 0..<4
+        for k in 0..steps
+            val (c, s) = (out * sines[steps - k], out * sines[k])
+            val p = corner match
+                0 -> Vec2(h.x + c, h.y + s)
+                1 -> Vec2(-h.x - s, h.y + c)
+                2 -> Vec2(-h.x - c, -h.y - s)
+                _ -> Vec2(h.x + s, -h.y - c)
+
+            if ring.len() > 0 && p.x == last.x && p.y == last.y
+                ring.push(ring[ring.len() - 1])
+            elif ring.len() > 0 && p.x == first.x && p.y == first.y
+                ring.push(ring[0])
+            else
+                if ring.len() == 0 then first = p
+
+                ring.push(u64(points.len() / 3))
+                points.extend([p.x, p.y, z])
+
+            last = p
+        end for
+
+    ring
+end box_ring
+
+// The faces between a ring and the one above it.
+private join_rings(corners: Buf[u64], below: Buf[u64], above: Buf[u64])
+    val n = below.len()
+
+    for i in 0..<n
+        val j = (i + 1) % n
+
+        push_triangle(corners, below[i], below[j], above[j])
+        push_triangle(corners, below[i], above[j], above[i])
+
+// The flat face inside the first ring or the last, whose corners are all the points it has.
+private close_ring(corners: Buf[u64], ring: Buf[u64], steps: int, up: bool)
+    val n = usize(steps) + 1
+    val (a, b, c, d) = (ring[0], ring[n], ring[2 * n], ring[3 * n])
+
+    if up
+        push_triangle(corners, a, b, c)
+        push_triangle(corners, a, c, d)
+    else
+        push_triangle(corners, a, c, b)
+        push_triangle(corners, a, d, c)
+end close_ring
+
+// A triangle, unless two of its corners are one.
+private push_triangle(corners: Buf[u64], a: u64, b: u64, c: u64)
+    if a != b && b != c && c != a then corners.extend([a, b, c])
 
 // A cylinder of this radius and height standing on the ground about the z axis, its two rims rounded or chamfered
 // by `r`.

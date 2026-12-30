@@ -1,9 +1,11 @@
 module sh.sysl.tekton.script
 
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.document.{Edges, MAX_SIZE, MIN_SCALE, NO_MIRROR, NO_SHELL, Node, Operation, PALETTE_SIDE, POSITION_LIMIT,
-                                Primitive, SHARP_EDGES, Shell, TORUS_TUBE, Transform, clamped_edge_radius, composed,
-                                identity_transform, restored_group, restored_shape, takes_edges}
+import sh.sysl.tekton.document.{Edges, MAX_SIZE, MIN_SCALE, Making, NO_MIRROR, NO_SHELL, Node, Operation, PALETTE_SIDE,
+                                POSITION_LIMIT, Primitive, SHARP_EDGES, Shell, TORUS_TUBE, Transform, altered,
+                                clamped_edge_radius, composed, identity_transform, relabeled, restored_group,
+                                restored_shape, restored_sketch, takes_edges, turned_back}
+import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 import sysl.math.{max, pi}
@@ -50,25 +52,22 @@ private[script] shape(p: Primitive, size: Vec3, sides: int, wall: real) -> &Soli
     Solid(restored_shape(0, p, t, UNCOLORED, false, sides, wall = wall), 1, 1)
 end shape
 
-// This node placed, coloured, hollowed or cut out otherwise.
+// An outline made into a solid, where the outline was drawn.
+private[script] sketched(profile: &Profile, making: Making, sides: int) -> &Solid =
+    Solid(restored_sketch(0, profile, making, identity_transform(), UNCOLORED, false, sides), 1, 1)
+
+// This node placed, coloured, hollowed or cut out otherwise. What the kernel was asked about it is kept.
 private remade(n: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node =
     n.operation match
         Shape(p, sides, edges, wall) ->
             val held = Edges(clamped_edge_radius(edges.radius, sides_of(p, t)), edges.chamfer)
 
             restored_shape(0, p, t, tint, hole, sides, NO_MIRROR, 0.0, held, wall, shell)
-        Group(intersect) -> restored_group(0, t, tint, hole, copied(n), NO_MIRROR, intersect, shell)
-        Sketch(_, _, _) -> n
-
-private copied(n: &Node) -> Buf[&Node]
-    var out: Buf[&Node] = buf()
-
-    out.extend(n.children.view())
-    out
+        _ -> altered(n, t, tint, hole, shell)
 
 private sides_of(p: Primitive, t: Transform) -> Vec3 = own_size(p).times(t.scale)
 
-// The sides of a shape, or nothing for a combination, whose size only the kernel knows.
+// The sides of a shape, or nothing for a combination or what an outline makes, whose size only the kernel knows.
 private[script] shape_size(s: &Solid) -> Option[Vec3] =
     s.node.operation match
         Shape(p, _, _, _) -> Some(sides_of(p, s.node.transform))
@@ -100,6 +99,40 @@ private[script] turned(s: &Solid, angles: Vec3) -> Result[&Solid, string]
 
     placed(s, Transform(at, settled(q * t.rotation), t.scale))
 end turned
+
+// Turned about `middle`, a point of the solid's own space, which stays where it stands.
+private[script] turned_in_place(s: &Solid, angles: Vec3, middle: Vec3) -> Result[&Solid, string]
+    val stood = middle_of(s, middle)
+    val out = turned(s, angles)?
+    val t = out.node.transform
+
+    placed(out, Transform(t.translation + (stood - middle_of(out, middle)), t.rotation, t.scale))
+end turned_in_place
+
+// Where a point of a solid's own space stands.
+private middle_of(s: &Solid, p: Vec3) -> Vec3
+    val t = s.node.transform
+
+    t.translation + t.turned(p.times(t.scale))
+
+// The middle of a shape in its own space: half way up its axis. That of any other solid is the kernel's to say.
+private[script] shape_middle(s: &Solid) -> Option[Vec3] =
+    s.node.operation match
+        Shape(p, _, _, _) -> Some(Vec3(0.0, 0.0, own_size(p).z / 2.0))
+        _ -> None
+
+// `count` of a solid as one combination: itself, and then what `copy` answers for 1, 2 and so on. One is the solid itself.
+private[script] repeated(s: &Solid, count: int, copy: int -> Result[&Solid, string]) -> Result[&Solid, string]
+    if count == 1 then return Ok(s)
+
+    var parts: Buf[&Node] = buf()
+
+    parts.push(s.node)
+
+    for i in 1..<count do parts.push(copy(i)?.node)
+
+    Ok(Solid(group(parts.view(), false, s.node.tint), count * s.nodes + 1, s.depth + 1))
+end repeated
 
 // A turn of length one with its sign chosen, so that one turn is always the same four numbers.
 private settled(q: Quaternion[real]) -> Quaternion[real]
@@ -146,22 +179,32 @@ end side_problem
 
 // Reflected through the plane where x, y or z is nothing.
 //
-// **A reflected shape is the same shape turned**, because every shape the document has is its own reflection through
-// y = 0. So nothing here needs the middle of a box, which only the kernel could answer: a group is reflected by
-// reflecting its parts through y = 0 and turning it, and its top stays its top.
-private[script] mirrored(s: &Solid, axis: int) -> Result[&Solid, string] =
-    placed(Solid(reflected(s.node, axis), s.nodes, s.depth), reflected_transform(s.node.transform, axis))
+// **A reflected shape is the same shape turned**, because every palette shape is its own reflection through y = 0. A
+// group is reflected by reflecting its parts through y = 0 and turning it, and its top stays its top.
+//
+// What an outline makes need not be its own reflection, so it is reflected as the document does it: through the middle of
+// its own box, which `middle` answers, and then moved as far as that was from y = 0.
+private[script] mirrored(s: &Solid, axis: int, middle: &Node -> Result[Vec3, string]) -> Result[&Solid, string]
+    val n = reflected(s.node, axis, middle)?
 
-private reflected(n: &Node, axis: int) -> &Node
+    placed(Solid(n, s.nodes, s.depth), n.transform)
+end mirrored
+
+private reflected(n: &Node, axis: int, middle: &Node -> Result[Vec3, string]) -> Result[&Node, string]
     val t = reflected_transform(n.transform, axis)
 
-    if !n.is_group then return remade(n, t, n.tint, n.hole, n.shell)
+    if n.sketch.is_some()
+        val shift = Vec3(0.0, -2.0 * middle(n)?.y * t.scale.y, 0.0)
+
+        return Ok(turned_back(n, Transform(t.translation + t.turned(shift), t.rotation, t.scale)))
+
+    if !n.is_group then return Ok(remade(n, t, n.tint, n.hole, n.shell))
 
     var parts: Buf[&Node] = buf()
 
-    for child in n.children.view() do parts.push(reflected(child, 1))
+    for child in n.children.view() do parts.push(reflected(child, 1, middle)?)
 
-    restored_group(0, t, n.tint, n.hole, parts, NO_MIRROR, n.intersects, n.shell)
+    Ok(restored_group(0, t, n.tint, n.hole, parts, NO_MIRROR, n.intersects, n.shell))
 end reflected
 
 // Where something that is its own reflection through y = 0 stands once it is reflected along `axis`. A reflection is a
@@ -269,14 +312,9 @@ private[script] numbered(n: &Node, next: *int, tint: int) -> &Node
 
     *next += 1
 
-    n.operation match
-        Shape(p, sides, edges, wall) ->
-            restored_shape(id, p, n.transform, own, n.hole, sides, n.mirror, n.clearance, edges, wall, n.shell)
-        Group(intersect) ->
-            var parts: Buf[&Node] = buf()
+    var parts: Buf[&Node] = buf()
 
-            for child in n.children.view() do parts.push(numbered(child, next, own))
+    for child in n.children.view() do parts.push(numbered(child, next, own))
 
-            restored_group(id, n.transform, own, n.hole, parts, n.mirror, intersect, n.shell)
-        Sketch(_, _, _) -> n
+    relabeled(n, id, own, parts)
 end numbered

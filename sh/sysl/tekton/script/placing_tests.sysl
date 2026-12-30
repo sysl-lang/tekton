@@ -1,0 +1,179 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Node}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// Turning a solid where it stands, and repeating one in a row and in a ring.
+
+// How much of the first solid shown is not in the second, both ways, as a share of the first: nothing where they are one.
+private differing(source: string) -> real
+    val doc = document_from(source)
+    val (x, y) = (doc.solid_of(doc.items()[0]), doc.solid_of(doc.items()[1]))
+
+    (x.difference(y).volume() + y.difference(x).volume()) / x.volume()
+end differing
+
+private assert_same(a: string, b: string) = assert_near(differing(s"show(${a})\nshow(${b})"), 0.0, 1.0e-4, s"${a} and ${b}")
+
+// ## In place
+
+@test
+a_shape_turned_in_place_keeps_its_middle()
+    assert_box(box_from("show(box(10, 4, 2).at(50, 20, 5).turned_in_place(0, 0, 90))"), Vec3(48.0, 15.0, 5.0), Vec3(52.0, 25.0, 7.0), "about z")
+    assert_box(box_from("show(box(10, 4, 2).at(50, 20, 5).turned_in_place(0, 90, 0))"), Vec3(49.0, 18.0, 1.0), Vec3(51.0, 22.0, 11.0), "about y")
+    assert_box(box_from("show(cone(10, 20).at(0, 0, 5).turned_in_place(180, 0, 0))"), Vec3(-5.0, -5.0, 5.0), Vec3(5.0, 5.0, 25.0), "on its tip")
+end a_shape_turned_in_place_keeps_its_middle
+
+@test
+turns_in_place_add_up_and_can_be_taken_back()
+    assert_same("cone(10, 20).at(9, 8, 7).turned_in_place(10, 0, 0).turned_in_place(20, 0, 0)", "cone(10, 20).at(9, 8, 7).turned_in_place(30, 0, 0)")
+    assert_same("(box(9, 5, 3) + sphere(4).at(9, 0, 0)).at(20, 0, 0).turned_in_place(0, 0, 70).turned_in_place(0, 0, -70)",
+                "(box(9, 5, 3) + sphere(4).at(9, 0, 0)).at(20, 0, 0)")
+    assert_same("wedge(9, 5, 3).at(20, 0, 0).turned_in_place(0, 0, 0)", "wedge(9, 5, 3).at(20, 0, 0)")
+end turns_in_place_add_up_and_can_be_taken_back
+
+// A triangular prism's box is not about its axis, and its axis is where a knob turns.
+@test
+a_shape_turns_about_its_axis_and_not_the_middle_of_its_box()
+    assert_same("polygon_prism(20, 5, { sides: 3 }).at(30, 0, 0).turned_in_place(0, 0, 120)", "polygon_prism(20, 5, { sides: 3 }).at(30, 0, 0)")
+
+@test
+a_combination_turns_about_the_middle_of_its_box()
+    assert_box(box_from("show((box(10, 4, 2).at(35, 0, 0) + box(10, 4, 2).at(45, 0, 0)).turned_in_place(0, 0, 90))"),
+               Vec3(38.0, -10.0, 0.0), Vec3(42.0, 10.0, 2.0), "two boxes end to end")
+    assert_box(box_from("show((box(20, 4, 2) - box(20, 9, 9).at(10, 0, -1)).turned_in_place(0, 0, 90))"),
+               Vec3(-7.0, -5.0, 0.0), Vec3(-3.0, 5.0, 2.0), "what is left of a box, not what it was")
+    assert_box(box_from("show((box(20, 4, 2) * box(20, 4, 2).at(10, 0, 0)).turned_in_place(0, 0, 90))"),
+               Vec3(3.0, -5.0, 0.0), Vec3(7.0, 5.0, 2.0), "what two share")
+end a_combination_turns_about_the_middle_of_its_box
+
+@test
+a_solid_stretched_mirrored_or_hollow_turns_in_place_as_well()
+    assert_box(box_from("show(box(10, 4, 2).at(5, 0, 0).scaled(2, 1, 1).mirrored(\"x\").turned_in_place(0, 0, 90))"),
+               Vec3(-12.0, -10.0, 0.0), Vec3(-8.0, 10.0, 2.0), "stretched and mirrored")
+    assert_box(box_from("show(box(20, 10, 10).hollow(1).at(30, 0, 0).turned_in_place(0, 0, 90))"),
+               Vec3(25.0, -10.0, 0.0), Vec3(35.0, 10.0, 10.0), "hollow")
+
+    // A stretch across a turned solid puts it in a group, whose middle is where the solid's was stretched to.
+    val before = box_from("show(box(10, 10, 10).turned(0, 0, 45).at(20, 0, 0).scaled(2, 1, 1))").center()
+    val after = box_from("show(box(10, 10, 10).turned(0, 0, 45).at(20, 0, 0).scaled(2, 1, 1).turned_in_place(0, 0, 90))").center()
+
+    assert_near((before - after).length(), 0.0, 1.0e-4, "sheared")
+end a_solid_stretched_mirrored_or_hollow_turns_in_place_as_well
+
+@test
+a_hole_turned_in_place_cuts_where_it_stood()
+    val source = "val plate = box(40, 20, 4)\nval slot = box(12, 3, 9).at(10, 0, -2)\n"
+    val doc = document_from(source + "show(plate - slot.turned_in_place(0, 0, 90))")
+
+    assert_near(doc.solid_of(doc.items()[0]).volume(), 3200.0 - 144.0, 1.0e-3, "all of the slot is in the plate")
+    assert_box(doc.bounds_of(doc.items()[0].children[1]), Vec3(8.5, -6.0, -2.0), Vec3(11.5, 6.0, 7.0), "and stands across it")
+end a_hole_turned_in_place_cuts_where_it_stood
+
+@test
+a_turn_in_place_that_cannot_be_is_refused()
+    assert_refused("b.turned_in_place(1, 2)", "`.turned_in_place` takes the degrees to turn about x, y and z, and this gives it 2 values")
+    assert_refused("b.turned_in_place(0, 0.0 / 0.0, 0)", "the y of `.turned_in_place` must be a finite number, and this is not a number")
+    assert_refused("(b - b.scaled(2)).turned_in_place(0, 0, 9)", "`.turned_in_place` found nothing left of this solid to turn")
+    assert_refused("(b * b.at(20, 0, 0)).turned_in_place(0, 0, 9)", "`.turned_in_place` found nothing left of this solid to turn")
+end a_turn_in_place_that_cannot_be_is_refused
+
+// ## In a row
+
+@test
+a_row_is_so_many_each_as_far_from_the_one_before()
+    assert_box(box_from("show(box(2, 2, 2).at(1, 0, 0).in_row(4, 10, 0))"), Vec3(0.0, -1.0, 0.0), Vec3(32.0, 1.0, 2.0), "four along x")
+    assert_near(volume_from("show(box(2, 2, 2).in_row(4, 10, 0))"), 32.0, 1.0e-4, "none on another")
+    assert_box(box_from("show(box(2, 2, 2).in_row(3, 0, -10, 5))"), Vec3(-1.0, -21.0, 0.0), Vec3(1.0, 1.0, 12.0), "back and up")
+    assert_same("(box(4, 4, 4) - sphere(2)).in_row(3, 9, 1)", "joined(map(array(0..2), i -> (box(4, 4, 4) - sphere(2)).at(i * 9, i)))")
+end a_row_is_so_many_each_as_far_from_the_one_before
+
+@test
+a_row_of_one_is_the_solid_itself()
+    for word in ["in_row(1, 10, 0)", "in_row(1, 0, 0)", "in_ring(1)"]
+        val part = run_script(s"show(box(2, 2, 2).at(3, 0, 0).${word})", "a.sl").unwrap().parts[0]
+
+        assert(!part.is_group, word)
+        assert_eq(part.transform.translation, Vec3(3.0, 0.0, 0.0), word)
+
+@test
+a_row_is_a_solid_like_any_other()
+    assert_same("box(2, 2, 2).in_row(3, 5, 0).at(0, 9, 0).turned(0, 0, 90).mirrored(\"x\")",
+                "joined(map(array(0..2), i -> box(2, 2, 2).at(i * 5, 0).at(0, 9, 0).turned(0, 0, 90).mirrored(\"x\")))")
+    assert_near(volume_from("show(box(40, 10, 2) - cylinder(3, 9, { sides: 4 }).at(-15, 0, -1).in_row(4, 10, 0))"), 800.0 - 4.0 * 9.0, 1.0e-3, "cut out")
+    assert_near(volume_from("show(box(2, 2, 2).in_row(3, 5, 0).in_row(4, 0, 5))"), 96.0, 1.0e-3, "a row of rows is a grid")
+end a_row_is_a_solid_like_any_other
+
+// However many there are, the kernel builds one, and ungrouping leaves shapes to edit.
+@test
+the_solids_of_a_row_share_one_solid()
+    val doc = document_from("show((box(9, 9, 9) - sphere(5)).in_row(20, 10, 0).colored(\"#112233\"))")
+    val row = doc.items()[0]
+
+    assert_eq(row.children.len(), 20, "a part for each")
+
+    for part in row.children.view()
+        assert(part.derived === row.children[0].derived, "one solid")
+        assert_eq(part.tint, row.tint, "in the colour of the row")
+
+    val red = document_from("show(box(2, 2, 2).colored(\"#ff0000\").in_row(2, 5, 0))\nshow(box(2, 2, 2).colored(\"#ff0000\"))")
+
+    assert_eq(red.items()[0].tint, red.items()[1].tint, "a row of what is coloured has its colour")
+
+    val few = document_from("show((box(9, 9, 9) - sphere(5)).in_row(2, 10, 0))")
+
+    assert_eq(doc.builds, few.builds + 18, "and nothing to do for one more but put it in its place")
+end the_solids_of_a_row_share_one_solid
+
+@test
+a_row_that_cannot_be_is_refused()
+    assert_refused("b.in_row(0, 1, 0)", "the count of `.in_row` must be a whole number from 1 to 2000, and this is 0")
+    assert_refused("b.in_row(-3, 1, 0)", "the count of `.in_row` must be a whole number from 1 to 2000, and this is -3")
+    assert_refused("b.in_row(2.5, 1, 0)", "the count of `.in_row` must be a whole number from 1 to 2000, and this is 2.5")
+    assert_refused("b.in_row(1000000000, 1, 0)", "the count of `.in_row` must be a whole number from 1 to 2000, and this is 1000000000")
+    assert_refused("b.in_row(0.0 / 0.0, 1, 0)", "the count of `.in_row` must be a finite number, and this is not a number")
+    assert_refused("b.in_row(3, 0, 0)", "the solids of `.in_row` must be some way apart, and this is 0 along x, y and z")
+    assert_refused("b.in_row(3, 1 / 0, 0)", "the x of `.in_row` must be a finite number, and this is infinite")
+    assert_refused("b.in_row(3)", "`.in_row` takes how many, and how far each is from the one before along x, y and z, and this gives it 1 value")
+    assert_refused("b.in_row(2000, 1, 0)", "a solid may be made of at most 2000 shapes and combinations")
+    assert_refused("b.in_row(100, 100, 0)", "a solid may stand at most 2000 mm from the origin")
+end a_row_that_cannot_be_is_refused
+
+@test
+as_many_as_there_may_be_stand_in_a_row()
+    assert_eq(run_script("show(box(1, 1, 1).in_row(1999, 0.5, 0))", "a.sl").unwrap().next_id, MAX_NODES + 1, "every one a part")
+
+// ## In a ring
+
+@test
+a_ring_goes_evenly_round_the_origin()
+    assert_box(box_from("show(box(2, 2, 2).at(10, 0, 0).in_ring(4))"), Vec3(-11.0, -11.0, 0.0), Vec3(11.0, 11.0, 2.0), "four")
+    assert_near(volume_from("show(box(2, 2, 2).at(10, 0, 0).in_ring(7))"), 56.0, 1.0e-3, "seven, none on another")
+    assert_same("box(2, 3, 2).at(10, 0, 0).in_ring(5)", "box(2, 3, 2).at(10, 0, 0).in_ring(5).turned(0, 0, 72)")
+    assert(differing("show(box(2, 3, 2).at(10, 0, 0).in_ring(5))\nshow(box(2, 3, 2).at(10, 0, 0).in_ring(5).turned(0, 0, 36))") > 0.5, "and not twice as many")
+end a_ring_goes_evenly_round_the_origin
+
+@test
+a_ring_that_cannot_be_is_refused()
+    assert_refused("b.in_ring(0)", "the count of `.in_ring` must be a whole number from 1 to 2000, and this is 0")
+    assert_refused("b.in_ring()", "`.in_ring` takes how many, and this gives it nothing")
+
+// ## The limit on what is built early
+
+@test
+a_script_may_have_only_so_much_built_before_it_ends()
+    val why = failure("for i in 0..5000\n    (box(1, 1, 1) + box(1, 1, 1 + i)).turned_in_place(0, 0, 9)")
+
+    assert_eq(why.sentence, "this script has too many solids built before it ends")
+    assert_eq(why.line, Some(2), "at its line")
+
+// One solid is asked about once, however often it is turned, and a shape not at all.
+@test
+turning_one_solid_again_and_again_asks_the_kernel_once()
+    val run = run_script("var s = box(9, 9, 9) - sphere(5)\nfor i in 1..3000 do s = s.turned_in_place(0, 0, 1).at(0.1, 0)\nshow(s)", "a.sl").unwrap()
+
+    assert(run.kernel.builds < 10, s"${run.kernel.builds}")
+    run_script("for i in 0..5000 do box(1, 1, 1 + i / 5).turned_in_place(0, 0, 9)\nshow(box(1, 1, 1))", "a.sl").unwrap()
+end turning_one_solid_again_and_again_asks_the_kernel_once

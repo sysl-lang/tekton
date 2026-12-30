@@ -1,14 +1,16 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Failure as Stop, Ref, Slate, restricted}
-import sh.sysl.tekton.document.{Document, Fault, Node, NO_SHELL, Parameter, Setting, restored_document, restored_group, restored_shape, shared_items}
+import sh.sysl.tekton.document.{Document, Fault, Node, NO_SHELL, Parameter, Setting, altered, restored_document, shared_items}
 import sysl.buf.{Buf, buf}
 import sysl.text.{from_utf8, is_char_boundary, lines, parse_int, replace_all}
 
 // Running a slate script that describes a part, and answering the part as nodes of a document.
 //
-// **A script describes a solid and never builds one.** Its words (`words.sysl`) answer solids made of the document's own
-// operations (`solid.sysl`), so no triangle passes through slate and the kernel runs only when a document asks it to.
+// **A script describes a solid and never holds one that is built.** Its words (`words.sysl`) answer solids made of the
+// document's own operations (`solid.sysl`), so no triangle passes through slate. The kernel builds them when a document
+// asks it to, and before that only for a word that has to know: whether an outline makes a solid, and where the middle of
+// a combination is. What it built then is kept with the solid and not built again.
 // Nothing here changes a document: a run answers values, and whoever asked for it decides what becomes of them.
 //
 // **A script is not trusted.** It runs in an interpreter of its own that reaches no file, network, process, clock or
@@ -47,6 +49,9 @@ struct Run
     next_id: int
     parameters: Buf[Parameter]
     printed: string
+
+    // The document its words asked the kernel by, which holds nothing: only what it counted matters.
+    kernel: &Document
 end Run
 
 // Why a script made nothing.
@@ -93,12 +98,13 @@ end script_source
 
 // Run a script. `name` is what a failure calls it, and `values` what its parameters are set to: one it does
 // not declare, or that is another kind of value, is passed over. A name may be given once for each kind, by a caller who
-// does not know which kind the parameter is, and the one of its kind is used.
-run_script(source: string, name: string, values: []const (string, Setting) = []) -> Result[&Run, Failure]
+// does not know which kind the parameter is, and the one of its kind is used. An outline made into a solid under `like` is
+// not made into it again.
+run_script(source: string, name: string, values: []const (string, Setting) = [], like: Option[&Node] = None) -> Result[&Run, Failure]
     if source.len > MAX_SOURCE
         return Err(Failure(name, s"This script is too long: a script may be at most ${MAX_SOURCE / 1024} KB", None, "", buf()))
 
-    val (slate, session) = started(values) match
+    val (slate, session) = started(values, like) match
         Ok(both) -> both
         Err(why) -> return Err(Failure(name, s"The script could not be started: ${why}", None, "", buf()))
     val ended = slate.eval(SCRIPT, source)
@@ -123,13 +129,13 @@ private finished_run(session: &Session) -> &Run
     // A part nobody coloured gets the next of the renderer's own colours, as a shape added by hand does.
     for i in 0..<session.shown.len() do parts.push(numbered(session.shown[i].node, &next, int(i)))
 
-    Run(parts, next, session.parameters, session.printed())
+    Run(parts, next, session.parameters, session.printed(), session.kernel)
 end finished_run
 
 // An interpreter with the words defined, that can reach nothing but them, and the session they work in.
-private started(values: []const (string, Setting)) -> Result[(&Slate, &Session), string]
+private started(values: []const (string, Setting), like: Option[&Node]) -> Result[(&Slate, &Session), string]
     val s = restricted(SCRIPT_HEAP)?
-    val session = new_session(values, s.canceller)
+    val session = new_session(values, s.canceller, like)
 
     // One this build of slate left out is refused already.
     for name in MODULES do s.deny(name).unwrap_or(())
@@ -138,7 +144,8 @@ private started(values: []const (string, Setting)) -> Result[(&Slate, &Session),
     s.seed(SEED)
     define_words(s, session)?
     s.eval("words", WRAPPING).map_err(stop -> stop.message)?
-    session.wrapping = Some(Wrapping(word(s, "solid_wrapped")?, word(s, "solid_number")?))
+    session.wrapping = Some(Wrapping(word(s, "solid_wrapped")?, word(s, "solid_number")?, word(s, "outline_wrapped")?,
+                                     word(s, "outline_number")?))
     s.set_step_limit(SCRIPT_STEPS)
     Ok((s, session))
 end started
@@ -219,8 +226,12 @@ script_document(run: &Run, like: Option[&Node] = None, next_revision: int = 1) -
 end script_document
 
 // The parts as a document of their own, nothing of them built yet. Its meshes are numbered from `next_revision` up.
-private[script] parts_document(run: &Run, like: Option[&Node], next_revision: int) -> &Document =
-    restored_document(shared_items(run.parts, like), run.next_id, None, next_revision)
+private[script] parts_document(run: &Run, like: Option[&Node], next_revision: int) -> &Document
+    val doc = restored_document(shared_items(run.parts, like), run.next_id, None, next_revision)
+
+    doc.count_in(run.kernel)
+    doc
+end parts_document
 
 // Build the parts of a run in the document `parts_document` made of them, and say which could not stand there and why, if
 // one could not.
@@ -233,6 +244,8 @@ private[script] parts_problem(run: &Run, doc: &Document) -> Option[string]
         unhollowed(doc, doc.items()[i]) match
             Some(wall) -> return Some(s"A wall of ${plain(wall)} mm leaves no room inside a solid of part ${i + 1}")
             None -> ()
+
+        if shut(doc, doc.items()[i]) then return Some(s"The top of a solid of part ${i + 1} is too thin to open")
 
     None
 end parts_problem
@@ -248,17 +261,19 @@ private part_name(run: &Run, id: int) -> string
     s"Part ${n}"
 end part_name
 
+// Whether a solid in this tree that is to be hollow and open at the top is closed all the same.
+private shut(doc: &Document, n: &Node) -> bool
+    if doc.stays_shut(n) then return true
+
+    for child in n.children.view() do if shut(doc, child) then return true
+
+    false
+end shut
+
 // The wall of the first hollowed node in this tree that is solid all the same, its wall leaving no room for a hollow.
 private unhollowed(doc: &Document, n: &Node) -> Option[real]
     if n.is_hollow
-        val plain_one = n.operation match
-            Shape(p, sides, edges, wall) ->
-                restored_shape(n.id, p, n.transform, n.tint, n.hole, sides, n.mirror, n.clearance, edges, wall, NO_SHELL)
-            _ ->
-                var parts: Buf[&Node] = buf()
-
-                parts.extend(n.children.view())
-                restored_group(n.id, n.transform, n.tint, n.hole, parts, n.mirror, n.intersects, NO_SHELL)
+        val plain_one = altered(n, n.transform, n.tint, n.hole, NO_SHELL)
 
         if doc.solid_of(n).volume() >= doc.solid_of(plain_one).volume() * (1.0 - 1.0e-6) then return Some(n.shell.wall)
     end if
