@@ -1,0 +1,351 @@
+module sh.sysl.tekton.skin
+@tests
+
+import sh.sysl.manifold.{Manifold, Op, batch, cube, cylinder, empty, mesh64, of_mesh64, sphere}
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Solids as skins of flat faces, and what is picked of them.
+
+private[skin] val ONE: Vec3 = Vec3(1.0, 1.0, 1.0)
+private[skin] val UP: Vec3 = Vec3(0.0, 0.0, 1.0)
+
+private[skin] close(a: real, b: real) -> bool = (a - b).abs() <= 1.0e-6 * b.abs().max(1.0)
+
+private[skin] near(a: Vec3, b: Vec3) -> bool = (a - b).length() < 1.0e-6
+
+// 20 mm wide, 30 deep and 10 high, its low corner at the origin.
+private[skin] box() -> &Skin = skin_of_solid(cube(20.0, 30.0, 10.0)).unwrap()
+
+// The same with a square opening of 6 through it from top to bottom, its low corner at (4, 4).
+private[skin] holed() -> &Skin =
+    skin_of_solid(cube(20.0, 30.0, 10.0).difference(cube(6.0, 6.0, 30.0).translate(4.0, 4.0, -10.0))).unwrap()
+
+// The number of the face that looks this way, the farthest along it.
+private[skin] face_to(s: &Skin, way: Vec3) -> int
+    var best = -1
+    var far_ = 0.0
+
+    for f in 0..<int(s.face_count())
+        if s.outward(f).dot(way) > 0.999 then
+            val d = s.middle(f).dot(way)
+
+            if best < 0 || d > far_ then
+                best = f
+                far_ = d
+
+    assert(best >= 0, "no face looks that way")
+    best
+end face_to
+
+private[skin] corner_at(s: &Skin, p: Vec3) -> int
+    for i in 0..<int(s.corner_count()) do if near(s.corner(i), p) then return i
+
+    panic(s"no corner at ${p.x}, ${p.y}, ${p.z}")
+end corner_at
+
+private[skin] counts(s: &Skin) -> (usize, usize, usize) = (s.corner_count(), s.edges().len(), s.face_count())
+
+private[skin] refused[T](r: Result[T, string]) -> string =
+    r match
+        Ok(_) -> panic("expected a refusal")
+        Err(why) -> why
+
+// The same corners and faces with everything asked of them again, as of a file's.
+private[skin] asked_again(s: &Skin) -> &Skin
+    val loops: Buf[Buf[Buf[u32]]] = buf()
+
+    for f in s.faces.view() do loops.push(f.loops)
+
+    val again = kept_skin(s.positions, loops).unwrap()
+
+    assert(again.same_as(s) && close(again.volume, s.volume), "the same skin")
+    again
+end asked_again
+
+// What an edit made, looked over whole.
+private[skin] edited(r: Result[Edited, string]) -> Edited
+    val e = r.unwrap()
+
+    asked_again(e.skin)
+    e
+end edited
+
+// Numbers from 0 up to 1, the same every time.
+private[skin] struct Chance
+    state: u64
+
+    next(&self) -> real
+        self.state = self.state *% 6364136223846793005 +% 1442695040888963407
+        real(self.state >> 33) / 2147483648.0
+end Chance
+
+@test
+a_box_is_eight_corners_twelve_edges_and_six_faces()
+    val s = box()
+
+    assert_eq(counts(s), (8usize, 12usize, 6usize))
+    assert(close(s.volume, 6000.0), s"${s.volume}")
+
+    val top = face_to(s, UP)
+
+    assert(near(s.middle(top), Vec3(10.0, 15.0, 10.0)))
+    assert_eq((s.outline(top).len(), s.outline(top)[0].len(), s.edges_of(top).len()), (1usize, 4usize, 4usize))
+end a_box_is_eight_corners_twelve_edges_and_six_faces
+
+@test
+a_face_with_an_opening_is_one_face_of_two_loops()
+    val s = holed()
+    val top = face_to(s, UP)
+    val l = s.outline(top)
+
+    assert_eq(counts(s), (16usize, 24usize, 10usize))
+    assert_eq((l.len(), l[0].len(), l[1].len(), s.edges_of(top).len()), (2usize, 4usize, 4usize, 8usize))
+    assert(l[0].contains(Vec3(0.0, 0.0, 10.0)), "the loop round it is first")
+    assert(close(s.volume, 5640.0), s"${s.volume}")
+
+    // The opening takes the middle of the area away from it: (600 * 10 - 36 * 7) / 564.
+    assert(near(s.middle(top), Vec3((6000.0 - 252.0) / 564.0, (9000.0 - 252.0) / 564.0, 10.0)))
+    asked_again(s)
+end a_face_with_an_opening_is_one_face_of_two_loops
+
+@test
+a_flat_area_is_one_face_however_it_was_cut_up()
+    val s = skin_of_solid(cube(20.0, 30.0, 10.0).refine(7)).unwrap()
+
+    assert_eq(counts(s), (8usize, 12usize, 6usize))
+
+    // Two boxes side by side of one height share their top, their bottom and a front.
+    val both = skin_of_solid(cube(10.0, 10.0, 10.0).union(cube(20.0, 5.0, 10.0))).unwrap()
+
+    assert_eq(counts(both), (12usize, 18usize, 8usize))
+end a_flat_area_is_one_face_however_it_was_cut_up
+
+// Numbers rounded to four decimals, as a model file may have them, do not break a flat face up.
+@test
+a_face_a_little_out_of_flat_is_one_face()
+    val fine = cube(20.0, 30.0, 10.0).refine(4).to_mesh64()
+    val ps = fine.vert_properties()
+
+    for i in 0..<ps.len() do ps[i] += if i * 7 % 5 < 2 then 0.00005 else -0.00005
+
+    val s = skin_of_solid(of_mesh64(mesh64(3, ps.view(), fine.tri_verts().view()).unwrap()).unwrap()).unwrap()
+
+    assert_eq(counts(s), (8usize, 12usize, 6usize))
+    asked_again(s)
+end a_face_a_little_out_of_flat_is_one_face
+
+@test
+a_round_shape_has_a_face_for_each_of_its_sides()
+    val s = skin_of_solid(cylinder(10.0, 5.0, 5.0, 64)).unwrap()
+
+    assert_eq(counts(s), (128usize, 192usize, 66usize))
+    assert_eq(skin_of_solid(cylinder(10.0, 5.0, 5.0, 1000)).unwrap().face_count(), 1002)
+    asked_again(s)
+end a_round_shape_has_a_face_for_each_of_its_sides
+
+@test
+hollows_and_pieces_apart_are_faces_too()
+    val hollow = skin_of_solid(cube(20.0, 20.0, 20.0).difference(cube(10.0, 10.0, 10.0).translate(5.0, 5.0, 5.0))).unwrap()
+    val apart = skin_of_solid(cube(5.0, 5.0, 5.0).union(cube(5.0, 5.0, 5.0).translate(20.0, 0.0, 0.0))).unwrap()
+
+    assert_eq((counts(hollow), counts(apart)), ((16usize, 24usize, 12usize), (16usize, 24usize, 12usize)))
+    assert(close(hollow.volume, 7000.0) && close(apart.volume, 250.0))
+    asked_again(hollow)
+    asked_again(apart)
+end hollows_and_pieces_apart_are_faces_too
+
+@test
+a_solid_that_touches_itself_is_refused()
+    val edge = refused(skin_of_solid(cube(5.0, 5.0, 5.0).union(cube(5.0, 5.0, 5.0).translate(5.0, 5.0, 0.0))))
+    val point = refused(skin_of_solid(cube(5.0, 5.0, 5.0).union(cube(5.0, 5.0, 5.0).translate(5.0, 5.0, 5.0))))
+
+    assert(edge.starts_with("This object touches or passes through itself near (5, 5, "), edge)
+    assert(point.starts_with("This object touches or passes through itself near (5, 5, 5)"), point)
+end a_solid_that_touches_itself_is_refused
+
+@test
+nothing_and_too_much_are_refused()
+    assert_eq(refused(skin_of_solid(empty())), "There is nothing solid here to edit")
+    assert_eq(refused(skin_of_solid(sphere(20.0, 160))),
+              "This object has 12728 flat faces, and the most that can be edited is 10000: use one with fewer sides or less detail")
+    assert(refused(skin_of_solid(sphere(20.0, 800))).starts_with("This object is too finely made"))
+    assert(skin_of_solid(sphere(20.0, 140)).unwrap().face_count() > 9000)
+end nothing_and_too_much_are_refused
+
+// Solids cut by solids, straight and round and turned any way, whose edges are where the kernel puts them.
+@test
+the_skin_of_any_solid_is_that_solid()
+    val chance: &Chance = Chance(12345)
+    var made = 0
+
+    for _ in 0..<60
+        val parts: Buf[&Manifold] = buf()
+
+        for _ in 0..<3
+            val r = 5.0 + chance.next() * 10.0
+            val n = 8 + int(chance.next() * 56.0)
+            val k = chance.next()
+            val one = if k < 0.33 then sphere(r, n)
+                      elif k < 0.66 then cylinder(r * 2.0, r, r * chance.next(), n)
+                      else cube(r, r * 1.5, r * 0.7)
+            val laid = if chance.next() < 0.5 then one
+                       else one.rotate(chance.next() * 360.0, chance.next() * 360.0, chance.next() * 360.0)
+
+            parts.push(laid.translate((chance.next() * 20.0).round(), (chance.next() * 20.0).round(), (chance.next() * 20.0).round()))
+
+        val solid = batch([parts[0], parts[1]], Op.Add).difference(parts[2])
+
+        if solid.is_empty() then continue
+
+        val s = skin_of_solid(solid).unwrap()
+
+        made += 1
+        assert((s.volume - solid.volume()).abs() < 1.0e-3, s"${s.volume} and ${solid.volume()}")
+        asked_again(s)
+
+    assert(made > 50, s"${made}")
+end the_skin_of_any_solid_is_that_solid
+
+@test
+the_triangles_drawn_say_which_face_they_are_of()
+    val s = holed()
+
+    for t in 0..<s.triangle_count()
+        val f = s.face_at(t)
+        val a = s.corner(int(s.triangles[3 * t]))
+        val n = (s.corner(int(s.triangles[3 * t + 1])) - a).cross(s.corner(int(s.triangles[3 * t + 2])) - a).unit()
+
+        assert(near(n, s.outward(f)), "a triangle looks the way its face does")
+        assert((a - s.middle(f)).dot(n).abs() < 1.0e-9, "and lies in it")
+end the_triangles_drawn_say_which_face_they_are_of
+
+@test
+a_skin_in_a_mirror_is_its_mirror_image_and_twice_is_itself()
+    val plain = holed()
+    val s = edited(moved(plain, picked_corners([corner_at(plain, Vec3(20.0, 30.0, 10.0))]), Vec3(1.0, 2.0, 3.0))).skin
+
+    for (x, y, z) in [(true, false, false), (false, true, false), (true, true, false), (true, true, true)]
+        val m = s.reflected(x, y, z)
+        val by = Vec3(if x then -1.0 else 1.0, if y then -1.0 else 1.0, if z then -1.0 else 1.0)
+
+        for i in 0..<int(s.corner_count()) do assert(near(m.corner(i), s.corner(i).times(by)))
+
+        assert(close(m.solid.volume(), s.volume), "the kernel's solid is of these faces")
+        asked_again(m)
+        assert(m.reflected(x, y, z).same_as(s), "twice is itself")
+end a_skin_in_a_mirror_is_its_mirror_image_and_twice_is_itself
+
+// -- What is picked ------------------------------------------------------------------------------------------------
+
+@test
+a_face_and_an_edge_mean_all_of_their_corners()
+    val s = box()
+    val e = skin_edge(corner_at(s, Vec3(20.0, 30.0, 10.0)), corner_at(s, Vec3(0.0, 30.0, 10.0)))
+    val both = Picked(picked_faces([face_to(s, UP)]).faces, buf(), picked_corners([corner_at(s, Vec3(0.0, 0.0, 0.0))]).corners)
+
+    assert(near(s.middle_of(picked_edges([e])).unwrap(), Vec3(10.0, 30.0, 10.0)))
+    assert(near(s.middle_of(both).unwrap(), Vec3(10.0, 15.0, 5.0)))
+    assert_eq(e, skin_edge(e.b, e.a))
+    assert(e.a < e.b)
+end a_face_and_an_edge_mean_all_of_their_corners
+
+@test
+what_is_not_there_cannot_be_picked()
+    val s = box()
+    val by = Vec3(1.0, 0.0, 0.0)
+    val across_ = skin_edge(corner_at(s, Vec3(0.0, 0.0, 10.0)), corner_at(s, Vec3(20.0, 30.0, 10.0)))
+
+    assert_eq(refused(moved(s, nothing_picked(), by)), NOTHING_PICKED)
+    assert_eq(refused(moved(s, nothing_picked(), Vec3(0.0, 0.0, 0.0))), NOTHING_PICKED)
+
+    for p in [picked_faces([6]), picked_faces([-1]), picked_corners([8]), picked_corners([-1]), picked_edges([across_])]
+        assert_eq(refused(moved(s, p, by)), NOT_THERE)
+        assert_eq(refused(s.middle_of(p)), NOT_THERE)
+
+    assert_eq(refused(extruded(s, picked_faces([6]), 1.0, ONE)), NOT_THERE)
+end what_is_not_there_cannot_be_picked
+
+// A box in small triangles, its corners where `to` puts them.
+private box_made(finely: int, to: (Vec3) -> Vec3) -> &Skin
+    val fine = cube(20.0, 30.0, 10.0).refine(finely).to_mesh64()
+    val ps = fine.vert_properties()
+
+    for i in 0..<ps.len() / 3
+        val p = to(place_of(ps.view(), i))
+
+        ps[3 * i] = p.x
+        ps[3 * i + 1] = p.y
+        ps[3 * i + 2] = p.z
+
+    skin_of_solid(of_mesh64(mesh64(3, ps.view(), fine.tri_verts().view()).unwrap()).unwrap()).unwrap()
+end box_made
+
+// A hair one way or the other, by where a corner is.
+private shaken(p: Vec3) -> Vec3
+    val n = int(p.x * 1.7 + p.y * 3.0 + p.z * 11.0 + 0.5)
+    val by = (k: int) -> if n * (k + 3) % 5 < 2 then 0.00005 else -0.00005
+
+    Vec3(p.x + by(1), p.y + by(2), p.z + by(4))
+end shaken
+
+// The plane of one small triangle, a hair out, is far out at the other end of the face.
+@test
+a_flat_face_in_small_triangles_a_little_out_is_one_face()
+    for finely in [7, 20, 40] do assert_eq(counts(box_made(finely, p -> shaken(p))), (8usize, 12usize, 6usize))
+
+    // A row of triangles a thousandth of a millimetre wide, which a hair turns by degrees.
+    val narrow = box_made(4, p ->
+        val q = shaken(p)
+
+        if (p.x - 10.0).abs() < 0.001 then Vec3(5.001, q.y, q.z) else q)
+
+    assert_eq(counts(narrow), (8usize, 12usize, 6usize))
+end a_flat_face_in_small_triangles_a_little_out_is_one_face
+
+// Each triangle lies all but in the plane of the next, and the whole does not lie in any.
+@test
+a_face_that_waves_is_no_flat_face()
+    val s = box_made(40, p -> if p.z > 9.999 then Vec3(p.x, p.y, 10.0 + 0.002 * (p.x * pi / 5.0).sin()) else p)
+
+    assert(s.face_count() > 10, s"${s.face_count()}")
+    assert((s.volume - 6000.0).abs() < 0.1)
+    asked_again(s)
+
+    // Both ways, so that what is flat enough to be one face ends along no straight line.
+    val hilly = box_made(40, p ->
+        if p.z > 9.999 then Vec3(p.x, p.y, 10.0 + 0.002 * (p.x * pi / 5.0).sin() * (p.y * pi / 6.0).sin()) else p)
+
+    assert(hilly.face_count() > 20 && (hilly.volume - 6000.0).abs() < 0.1, s"${hilly.face_count()}, ${hilly.volume}")
+    asked_again(hilly)
+end a_face_that_waves_is_no_flat_face
+
+// The triangles of a face of four corners, by its corners' places on the ground.
+private quad(corners: []const real) -> Buf[u32]
+    val ps: Buf[real] = buf()
+    val round: Buf[u32] = buf()
+
+    for i in 0..<corners.len / 2
+        ps.extend([corners[2 * i], corners[2 * i + 1], 0.0])
+        round.push(u32(i))
+
+    filled(ps.view(), [round]).unwrap()
+end quad
+
+@test
+a_face_of_four_corners_is_cut_across_the_shorter_way_that_stays_in_it()
+    val first: Buf[u32] = buf()
+    val second: Buf[u32] = buf()
+
+    first.extend([0, 1, 2, 0, 2, 3])
+    second.extend([0, 1, 3, 1, 2, 3])
+    assert_eq(quad([0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0]), first)
+    assert_eq(quad([0.0, 0.0, 6.0, -2.0, 20.0, 0.0, 6.0, 2.0]), second)
+    assert_eq(quad([0.0, -2.0, 20.0, 0.0, 0.0, 2.0, -20.0, 0.0]), first)
+
+    // A dart, whose shorter middle line runs outside it.
+    assert_eq(quad([0.0, 0.0, 20.0, -5.0, 2.0, 0.0, 20.0, 5.0]), first)
+    assert_eq(quad([20.0, -5.0, 2.0, 0.0, 20.0, 5.0, 0.0, 0.0]), second)
+end a_face_of_four_corners_is_cut_across_the_shorter_way_that_stays_in_it

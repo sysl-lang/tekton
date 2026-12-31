@@ -1,0 +1,229 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.tekton.models.{Boxes, LEAF}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Where a surface touches or passes through itself.
+//
+// Two triangles that share no corner may come no nearer than `TOUCH`. Two that share one may meet there and nowhere else:
+// were they to share any more, the side of one that is across from the corner would come to the other. Two that share an
+// edge may not lie folded onto each other. The triangles of one face are not asked about: they fill it without
+// overlapping unless its own loops cross, and then the faces beyond the crossing edges cross too.
+
+private struct Triangle
+    a: Vec3
+    b: Vec3
+    c: Vec3
+
+    // Not at length one.
+    normal: Vec3
+
+    // What a distance along the normal is multiplied by.
+    size: real
+
+    at(self, k: usize) -> Vec3 = [self.a, self.b, self.c][k]
+
+    // How far out of this one's plane a point is, times `size`.
+    out(self, p: Vec3) -> real = (p - self.a).dot(self.normal)
+end Triangle
+
+private triangle_of(ps: []const real, triangles: []const u32, t: usize) -> Triangle
+    val a = place_of(ps, usize(triangles[3 * t]))
+    val b = place_of(ps, usize(triangles[3 * t + 1]))
+    val c = place_of(ps, usize(triangles[3 * t + 2]))
+    val n = (b - a).cross(c - a)
+
+    Triangle(a, b, c, n, n.length())
+end triangle_of
+
+// The first place found where two triangles of different faces meet that should not, of those that are not both of one
+// `group` that stands as it stood.
+private[skin] first_meeting(tree: &Boxes, ps: []const real, triangles: []const u32, face_of: []const u32,
+                            group: []const u32) -> Option[Vec3]
+    val stack: []usize = [0; 128]
+    val sizes: []usize = [0; 128]
+    val count = tree.order.len
+    val boxes = tree.boxes
+
+    for i in 0..<count
+        val t = usize(tree.order[i])
+
+        // The triangles that stood where they stand find nothing among themselves, and are found by the others.
+        if group[t] == 0 then continue
+
+        val own = triangle_of(ps, triangles, t)
+        val low = lowest(own) - Vec3(TOUCH, TOUCH, TOUCH)
+        val high = highest(own) + Vec3(TOUCH, TOUCH, TOUCH)
+        var top = 1usize
+
+        stack[0] = 1
+        sizes[0] = tree.leaves
+
+        while top > 0
+            top -= 1
+
+            val node = stack[top]
+            val span = sizes[top]
+            val at = 6 * node
+
+            if boxes[at] > high.x || boxes[at + 3] < low.x || boxes[at + 1] > high.y || boxes[at + 4] < low.y ||
+                boxes[at + 2] > high.z || boxes[at + 5] < low.z then continue
+
+            if span > 1 then
+                stack[top] = 2 * node + 1
+                sizes[top] = span / 2
+                stack[top + 1] = 2 * node
+                sizes[top + 1] = span / 2
+                top += 2
+                continue
+
+            val from = (node - tree.leaves) * LEAF
+
+            for j in from..<(from + LEAF).min(count)
+                val s = usize(tree.order[j])
+
+                if face_of[s] == face_of[t] then continue
+                if group[s] == group[t] && group[t] != FRESH then continue
+
+                // Two that both look are looked at once, from the earlier.
+                if group[s] != 0 && j < i then continue
+
+                val other = triangle_of(ps, triangles, s)
+
+                if !apart(low, high, other) && meet(triangles, t, s, own, other) then return Some(nearest_corner(own, other))
+        end while
+    end for
+
+    None
+end first_meeting
+
+private lowest(t: Triangle) -> Vec3 =
+    Vec3(t.a.x.min(t.b.x).min(t.c.x), t.a.y.min(t.b.y).min(t.c.y), t.a.z.min(t.b.z).min(t.c.z))
+
+private highest(t: Triangle) -> Vec3 =
+    Vec3(t.a.x.max(t.b.x).max(t.c.x), t.a.y.max(t.b.y).max(t.c.y), t.a.z.max(t.b.z).max(t.c.z))
+
+private apart(low: Vec3, high: Vec3, o: Triangle) -> bool
+    val l = lowest(o)
+    val h = highest(o)
+
+    l.x > high.x || h.x < low.x || l.y > high.y || h.y < low.y || l.z > high.z || h.z < low.z
+end apart
+
+// The corner of one nearest the middle of the other, to say about where they meet.
+private nearest_corner(t: Triangle, s: Triangle) -> Vec3
+    val m = (t.a + t.b + t.c) * (1.0 / 3.0)
+    var best = s.a
+
+    for p in [s.b, s.c] do if (p - m).length() < (best - m).length() then best = p
+
+    best
+end nearest_corner
+
+private meet(triangles: []const u32, t: usize, s: usize, a: Triangle, b: Triangle) -> bool
+    var shared = 0
+    var in_t = 0usize
+    var in_s = 0usize
+    var sum_t = 0usize
+    var sum_s = 0usize
+
+    for i in 0usize..<3
+        for j in 0usize..<3
+            if triangles[3 * t + i] == triangles[3 * s + j] then
+                shared += 1
+                in_t = i
+                in_s = j
+                sum_t += i
+                sum_s += j
+
+    if shared == 3 then return true
+
+    // The third corner of each is the one left of 0, 1 and 2.
+    if shared == 2 then return folded(a, b, 3 - sum_t, 3 - sum_s)
+
+    if clear_of(a, b) || clear_of(b, a) then return false
+
+    if shared == 1 then
+        return side_meets(a.at((in_t + 1) % 3), a.at((in_t + 2) % 3), b) ||
+               side_meets(b.at((in_s + 1) % 3), b.at((in_s + 2) % 3), a)
+
+    for i in 0usize..<3
+        if side_meets(a.at(i), a.at((i + 1) % 3), b) || side_meets(b.at(i), b.at((i + 1) % 3), a) then return true
+
+    false
+end meet
+
+// Whether no corner of `b` but one the two share comes near the plane of `a`, and all lie to one side of it.
+private clear_of(a: Triangle, b: Triangle) -> bool
+    val near_ = TOUCH * a.size
+    var above = 0
+    var below = 0
+    var on = 0
+
+    for p in [b.a, b.b, b.c]
+        val d = a.out(p)
+
+        if d > near_ then above += 1
+        elif d < -near_ then below += 1
+        elif p == a.a || p == a.b || p == a.c then on += 1
+        else return false
+
+    (above == 0 || below == 0) && on <= 1
+end clear_of
+
+// Whether two triangles with a common edge, whose third corners are these, lie on top of each other.
+private folded(a: Triangle, b: Triangle, i: usize, j: usize) -> bool
+    val o = a.at((i + 1) % 3)
+    val along = a.at((i + 2) % 3) - o
+    val p = a.at(i) - o
+    val q = b.at(j) - o
+
+    if along.cross(p).dot(along.cross(q)) <= 0.0 then return false
+
+    a.out(b.at(j)).abs() <= TOUCH * a.size || b.out(a.at(i)).abs() <= TOUCH * b.size
+end folded
+
+// Whether the line from `p` to `q` comes nearer to a triangle than what touches.
+private side_meets(p: Vec3, q: Vec3, t: Triangle) -> bool
+    val dp = t.out(p)
+    val dq = t.out(q)
+    val near_ = TOUCH * t.size
+
+    if (dp > near_ && dq > near_) || (dp < -near_ && dq < -near_) then return false
+
+    if dp.abs() <= near_ && is_over(t, p) then return true
+    if dq.abs() <= near_ && is_over(t, q) then return true
+    if (dp > 0.0) != (dq > 0.0) && is_over(t, p + (q - p) * (dp / (dp - dq))) then return true
+
+    lines_near(p, q, t.a, t.b) || lines_near(p, q, t.b, t.c) || lines_near(p, q, t.c, t.a)
+end side_meets
+
+// Whether a point is straight above or below a triangle, or in it.
+private is_over(t: Triangle, p: Vec3) -> bool =
+    (t.b - t.a).cross(p - t.a).dot(t.normal) >= 0.0 && (t.c - t.b).cross(p - t.b).dot(t.normal) >= 0.0 &&
+    (t.a - t.c).cross(p - t.c).dot(t.normal) >= 0.0
+
+// Whether two lines between points come nearer to each other than what touches.
+private lines_near(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> bool
+    val u = q - p
+    val v = b - a
+    val w = p - a
+    val uu = u.dot(u)
+    val vv = v.dot(v)
+    val uv = u.dot(v)
+    val uw = u.dot(w)
+    val vw = v.dot(w)
+    val across_ = uu * vv - uv * uv
+    var s = if across_ > 1.0e-14 * uu * vv then ((uv * vw - uw * vv) / across_).max(0.0).min(1.0) else 0.0
+    var r = (uv * s + vw) / vv
+
+    if r < 0.0 then
+        r = 0.0
+        s = (-uw / uu).max(0.0).min(1.0)
+    elif r > 1.0 then
+        r = 1.0
+        s = ((uv - uw) / uu).max(0.0).min(1.0)
+
+    (w + u * s - v * r).length() < TOUCH
+end lines_near

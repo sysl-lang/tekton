@@ -1,0 +1,190 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.models.{MAX_COORDINATE, NONE, figure, gather_edges, pair_edges}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A skin made of a solid the kernel has, and one made of the corners and faces a file gives.
+
+// The skin of a solid: each flat area one face, and no corner where two faces meet in a straight line. Or why there is
+// none, for a person who asked for the faces of an object.
+skin_of_solid(solid: &Manifold) -> Result[&Skin, string]
+    if solid.is_empty() then return Err("There is nothing solid here to edit")
+
+    if solid.num_tri() > MAX_TRIANGLES_IN then
+        return Err(s"This object is too finely made to edit its faces: it is ${solid.num_tri()} small triangles, and the most is ${MAX_TRIANGLES_IN}")
+
+    first_try(solid) match
+        Ok(skin) -> Ok(skin)
+        Err(fault) ->
+            fault match
+                TooMany(n) -> Err(too_many_faces(n))
+                Meets(p) ->
+                    // Where curved surfaces cut each other the kernel may leave corners closer together than what touches.
+                    first_try(solid.simplify(FLAT * 0.5)) match
+                        Ok(skin) -> Ok(skin)
+                        Err(_) -> Err(touching(p))
+                Shrunk ->
+                    first_try(solid.simplify(FLAT * 0.5)).map_err(_ -> "This object has parts too thin to edit")
+                InsideOut -> Err("This object is inside out somewhere, so its faces cannot be edited")
+                Unusable(why) -> Err(s"The faces of this object cannot be edited: ${why}")
+end skin_of_solid
+
+private touching(p: Vec3) -> string =
+    s"This object touches or passes through itself near (${figure(p.x)}, ${figure(p.y)}, ${figure(p.z)}), so its faces cannot be edited: move its parts apart, or further into each other, and try again"
+
+too_many_faces(faces: usize) -> string =
+    s"This object has ${faces} flat faces, and the most that can be edited is ${MAX_FACES}: use one with fewer sides or less detail"
+
+private first_try(solid: &Manifold) -> Result[&Skin, Fault]
+    val mesh = solid.to_mesh64()
+    val props = mesh.vert_properties()
+    val wide = mesh.num_prop()
+    val name: Buf[u32] = buf()
+    val ps: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+
+    // Adding nothing makes a negative nothing a plain one, which is the same place.
+    for i in 0..<mesh.num_vert()
+        name.push(u32(i))
+
+        for k in 0usize..<3 do ps.push(props[wide * i + k] + 0.0)
+
+    val from = mesh.merge_from_vert()
+    val to = mesh.merge_to_vert()
+
+    for i in 0..<from.len() do name[usize(from[i])] = u32(to[i])
+
+    for c in mesh.tri_verts().view() do triangles.push(name[usize(c)])
+
+    val ts = triangles.view()
+    val twin = pair_edges(gather_edges(ts, ps.len() / 3), ts, ps.view()) match
+        Ok(t) -> t
+        Err(p) -> return Err(Fault.Meets(p))
+
+    for h in 0..<twin.len do if twin[h] == NONE then return Err(Fault.Meets(place_of(ps.view(), usize(ts[h]))))
+
+    val flat = flat_faces(ps.view(), ts, twin)
+
+    if flat.len() > MAX_FACES then return Err(Fault.TooMany(flat.len()))
+
+    val may: []bool = [true; ps.len() / 3]
+    val faces = straightened(ps.view(), flat, may)
+    val made: Buf[Placed] = buf()
+
+    for loops in faces.view()
+        filled(ps.view(), loops.view()) match
+            Some(fill) -> made.push(Placed(Face(loops, fill), FRESH))
+            None -> return Err(Fault.Shrunk)
+
+    val (places, kept, _) = packed(ps, made)
+
+    sound(places, kept)
+end first_try
+
+// The same corners and faces without the corners no face has, the others in the order they were; and the number each
+// corner has now, `NONE` for one that is gone.
+private[skin] packed(ps: Buf[real], faces: Buf[Placed]) -> (Buf[real], Buf[Placed], []u32)
+    val now: []u32 = [NONE; ps.len() / 3]
+
+    for f in faces.view() do for l in f.face.loops.view() do for c in l.view() do now[usize(c)] = 0
+
+    val places: Buf[real] = buf()
+
+    for i in 0..<now.len
+        if now[i] == 0 then
+            now[i] = u32(places.len() / 3)
+            places.extend(ps.view()[3 * i..<3 * i + 3])
+
+    if places.len() == ps.len() then return (ps, faces, now)
+
+    val out: Buf[Placed] = buf()
+
+    for f in faces.view()
+        val loops: Buf[Buf[u32]] = buf()
+
+        for l in f.face.loops.view() do loops.push(renumbered(l.view(), now))
+
+        out.push(Placed(Face(loops, renumbered(f.face.fill.view(), now)), f.group))
+
+    (places, out, now)
+end packed
+
+private renumbered(corners: []const u32, now: []const u32) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    for c in corners do out.push(now[usize(c)])
+
+    out
+end renumbered
+
+// The skin of corners and faces that were kept, equal in every number to the one they were kept of, or why they are no such
+// thing. **They are not trusted**: everything an edit promises of a skin is asked of them again.
+kept_skin(positions: Buf[real], loops: Buf[Buf[Buf[u32]]]) -> Result[&Skin, string]
+    if positions.len() % 3 != 0 then return Err(s"${positions.len()} numbers are not three for each corner")
+    if loops.is_empty() then return Err("There are no faces")
+    if loops.len() > MAX_FACES then return Err(s"There are ${loops.len()} faces, and the most is ${MAX_FACES}")
+
+    for i in 0..<positions.len()
+        if !(positions[i].abs() <= MAX_COORDINATE) then return Err(s"Corner ${i / 3} is too far away or is no place")
+
+    val used: []bool = [false; positions.len() / 3]
+    var sides = 0usize
+
+    for i in 0..<loops.len()
+        if loops[i].is_empty() then return Err(s"Face ${i} has no corners")
+
+        for l in loops[i].view()
+            if l.len() < 3 then return Err(s"Face ${i} has a loop of ${l.len()} corners, and three is the fewest")
+
+            sides += l.len()
+
+            for c in l.view()
+                if usize(c) >= used.len then return Err(s"Face ${i} has corner ${c}, and there are ${used.len}")
+
+                used[usize(c)] = true
+
+    if sides > MAX_SIDES then return Err(s"The faces have ${sides} sides altogether, and the most is ${MAX_SIDES}")
+
+    for i in 0..<used.len do if !used[i] then return Err(s"Corner ${i} is no face's")
+
+    val faces: Buf[Placed] = buf()
+
+    for i in 0..<loops.len()
+        val round = loops[i].view()
+
+        val plane = plane_of(positions.view(), round)
+
+        if plane.area > 0.0 && !plane.was_flat() then return Err(s"Face ${i} is not flat")
+        if !outer_is_first(positions.view(), round) then return Err(s"Face ${i} has openings that are not in it")
+
+        filled(positions.view(), round) match
+            Some(fill) -> faces.push(Placed(Face(loops[i], fill), FRESH))
+            None -> return Err(s"Face ${i} crosses itself or has no width")
+
+    sound(positions, faces) match
+        Ok(skin) -> Ok(skin)
+        Err(fault) ->
+            Err(fault match
+                Shrunk -> "An edge has no length"
+                Meets(p) -> s"The faces do not close, or touch or cross each other, near (${figure(p.x)}, ${figure(p.y)}, ${figure(p.z)})"
+                InsideOut -> "It is inside out"
+                TooMany(n) -> too_many_faces(n)
+                Unusable(why) -> why)
+end kept_skin
+
+// The most sides the faces of one skin have altogether.
+private const MAX_SIDES: usize = 3 * MAX_TRIANGLES_IN
+
+// Whether the first loop goes round the face and every other one round an opening, the other way.
+private outer_is_first(ps: []const real, loops: []const Buf[u32]) -> bool
+    if loops.len == 1 then return true
+
+    val way = plane_of(ps, loops).normal
+
+    for i in 0..<loops.len
+        if (plane_of(ps, loops[i..<i + 1]).normal.dot(way) > 0.0) != (i == 0) then return false
+
+    true
+end outer_is_first

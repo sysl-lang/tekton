@@ -5,6 +5,7 @@ import sh.sysl.manifold.{Manifold, circle, cube, cylinder, sphere, batch, batch_
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.models.{Model, Shape as ModelShape}
 import sh.sysl.tekton.profile.Profile
+import sh.sysl.tekton.skin.{Edited, Picked, Skin, extruded, moved, stretched, turned}
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.container.{Set, set}
@@ -139,11 +140,13 @@ private[document] shell_text(s: Shell) -> string =
 // What a node computes. A group's solid is its solid children joined, or with `intersect` only what all of them
 // share, with its hole children cut out. A sketch's is its outline pulled up or turned, `segments` being the sides of a
 // whole turn (`sketch.sysl`). A mesh's is the shape a model file held, and the name it has there (`imported.sysl`).
+// An editable mesh's is the solid its faces enclose (`skinned.sysl`).
 enum Operation
     Shape(primitive: Primitive, segments: int, edges: Edges, wall: real)
     Group(intersect: bool)
     Sketch(profile: &Profile, segments: int, making: Making)
     Imported(shape: &ModelShape, name: string)
+    Skinned(skin: &Skin, name: string)
 
 // Where a node's solid goes in its parent's space: scaled, then rotated, then moved.
 struct Transform derives Eq
@@ -396,10 +399,17 @@ struct Node
             Imported(shape, _) -> Some(shape)
             _ -> None
 
+    // The faces, edges and corners of an editable mesh, in its own space, or nothing for any other node.
+    skin -> Option[&Skin] =
+        self.operation match
+            Skinned(skin, _) -> Some(skin)
+            _ -> None
+
     // What a mesh is called, or nothing for any other node.
     mesh_name -> Option[string] =
         self.operation match
             Imported(_, name) -> Some(name)
+            Skinned(_, name) -> Some(name)
             _ -> None
 
     // The outline a sketch is made from and how it is made, or nothing for any other shape or a group.
@@ -477,9 +487,17 @@ struct Node
              self.children, self.derived_at(t), None, None)
 
     // This node reflected otherwise and placed by `t`: its own solid is another, made of the same outline.
+    //
+    // **An editable mesh is made of reflected faces instead**, and is never a node with a mirror, whose plane is the
+    // middle of a box that every edit would move.
     private with_mirror(&self, t: Transform, m: Mirror) -> &Node =
-        Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.script,
-             self.children, self.only_drawn(), None, None)
+        self.operation match
+            Skinned(skin, name) ->
+                Node(self.id, Operation.Skinned(skin.reflected(m.x, m.y, m.z), name), reflected_place(skin, t, m), NO_MIRROR,
+                     self.tint, self.hole, self.clearance, self.shell, None, self.children, underived(), None, None)
+            _ ->
+                Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.script,
+                     self.children, self.only_drawn(), None, None)
 
     // This node as solid or as hole: the same triangles in the same place, but a clearance grows only a hole, so
     // a node with one cuts from somewhere else, and one built at its real size is built again at the new one.
@@ -602,6 +620,7 @@ struct Node
             Group(i) -> if i then "Intersection" else "Group"
             Sketch(profile, n, making) -> sketch_text(profile, n, making)
             Imported(shape, name) -> mesh_text(shape, name)
+            Skinned(skin, name) -> skin_text(skin, name)
         var parts = ""
 
         self.script match
@@ -1143,6 +1162,116 @@ struct Document
         self.put_node(node.without_script())
         Ok(())
     end release_script
+
+    // The command that turns a thing on the ground into an editable mesh: a skin of flat faces, the very solid it is now.
+    // Refused, leaving the document as it was, where it cannot be one. Undoing brings back what it was.
+    //
+    // **What it is made of is worked in**: its settings, its parts and their holes, its script, its reflection, its hollow
+    // and the clearance of a hole are all faces now. It keeps its id, its name or that of its kind, its colour, which for a
+    // group is the one the whole is drawn in, whether it is a hole, and where it stands and how it is turned. Its own space
+    // is then in millimetres, about the origin it had. One that is an editable mesh already stays as it is, unless it is
+    // hollowed.
+    make_editable(&self, id: int) -> Result[unit, string]
+        val node = self.on_ground(id)?
+
+        if node.skin.is_some() && !node.is_hollow then return Ok(())
+
+        node.first_fault() match
+            Some((_, why)) -> return Err(why)
+            None -> ()
+
+        val made = skinned_node(node, skin_as_it_stands(self.local_of(node), node.transform, self.cut_transform(node))?)
+
+        self.checked_item(made)?
+        self.record()
+        self.put_node(made)
+        Ok(())
+    end make_editable
+
+    // The editable mesh whose faces, edges and corners may be picked and changed, or why this is none.
+    editable_skin(&self, id: int) -> Result[&Skin, string]
+        val node = self.on_ground(id)?
+        val skin = node.skin.ok_or("Turn this into an editable mesh first")?
+
+        if node.is_hollow then return Err("Its faces cannot be changed while it is hollowed: set its wall to 0, or turn it into an editable mesh again to have the hollow as faces")
+
+        Ok(skin)
+    end editable_skin
+
+    // The commands that change an editable mesh, for a drag and for typed numbers alike. Each answers what is picked now.
+    //
+    // **`from` is the skin the change is made to**, which `picked` and what is dragged are of: what `editable_skin` answered
+    // when the drag began, however many steps of it have been taken since, or just now for a typed number. So a drag that
+    // comes back to where it began leaves nothing changed. A drag is one step of undo between `begin_step` and `end_step`.
+    //
+    // **Everything is in millimetres on the board**, however the item is turned, stretched and mirrored. (A `Skin` answers
+    // in the item's own space: `node.transform.apply` takes a place of it to the board, and `outward_on_board` a
+    // direction.) Nothing moves but what was picked and the faces beside it.
+    //
+    // A change that cannot be made is refused with a sentence and leaves the document as it was, which in a drag is as the
+    // last step that could be made left it. Every change is checked whole, so there is nothing left to check when a drag
+    // ends. With Rigid on, a solid that would press further into another is refused too.
+
+    // Move what is picked by an offset.
+    move_picked(&self, id: int, from: &Skin, picked: Picked, by: Vec3) -> Result[Picked, string]
+        if !by.is_finite() then return Err("A distance must be a number of millimetres")
+
+        self.put_edited(id, node -> moved(from, picked, if by == Vec3(0.0, 0.0, 0.0) then by else node.transform.unmapped(by)))
+    end move_picked
+
+    // Turn what is picked about the middle of the box round it.
+    turn_picked(&self, id: int, from: &Skin, picked: Picked, by: Quaternion[real]) -> Result[Picked, string]
+        val n = by.norm()
+
+        if !n.is_finite() || n == 0.0 then return Err("Rotation must be a number of degrees")
+
+        self.put_edited(id, node ->
+            val own = node.transform.rotation.conjugate() * by.normalize() * node.transform.rotation
+
+            turned(from, picked, own, from.middle_of(picked)?, node.transform.scale))
+    end turn_picked
+
+    // Make what is picked larger or smaller along the item's own axes, about the middle of the box round it.
+    stretch_picked(&self, id: int, from: &Skin, picked: Picked, by: Vec3) -> Result[Picked, string]
+        if !by.is_finite() then return Err("A size must be a number")
+
+        self.put_edited(id, _ -> stretched(from, picked, by, from.middle_of(picked)?))
+    end stretch_picked
+
+    // Pull the picked faces out by a distance along where they look, or push them in by one below zero. With `new_block`
+    // what is pulled out has faces of its own all round, even where they go on from one beside it.
+    extrude_picked(&self, id: int, from: &Skin, picked: Picked, distance: real, new_block: bool = false) -> Result[Picked, string] =
+        self.put_edited(id, node -> extruded(from, picked, distance, node.transform.scale, new_block))
+
+    // Put what an edit makes in the place of an editable mesh, as one step, unless it is what is there.
+    private put_edited(&self, id: int, edit: &Fn(&Node) -> Result[Edited, string]) -> Result[Picked, string]
+        val was = self.editable_skin(id)?
+        val node = self.find(id).unwrap()
+        val edited = edit(node)?
+
+        if edited.skin.same_as(was) then return Ok(edited.picked)
+
+        val made = node.with_operation(Operation.Skinned(edited.skin, node.mesh_name.unwrap()))
+
+        self.checked_item(made)?
+
+        self.pressed_by(made) match
+            Some(other) -> return Err(s"This would press into shape ${other}: move one of them, or turn off Arrange → Rigid")
+            None -> ()
+
+        self.record()
+        self.put_node(made)
+        Ok(edited.picked)
+    end put_edited
+
+    // A thing that stands on the ground, or why what has this id does not.
+    private on_ground(&self, id: int) -> Result[&Node, string]
+        val node = self.editable(id)?
+
+        for item in self.items() do if item.id == id then return Ok(node)
+
+        Err("This is part of a group: ungroup it first")
+    end on_ground
 
     // Take what the kernel was asked for by a document made aside as asked for by this one, and never give a mesh a
     // number one of its has: nodes of it are about to stand here.
@@ -2390,6 +2519,8 @@ struct Document
                 val solid = shape_solid(shape)
 
                 if node.is_hollow then hollowed(solid, node.shell, node.transform.scale) else solid
+            Skinned(skin, _) ->
+                if node.is_hollow then hollowed(skin.solid, node.shell, node.transform.scale) else skin.solid
 
         val own = if node.mirror.any then mirrored(made, node.mirror) else made
 
@@ -2511,7 +2642,8 @@ struct Document
     final_mesh(&self) -> Result[&Mesh, string] = self.final_solid().map(s -> self.mesh_of(self.root))
 
     // A node's triangles in its own space, derived from its own solid and kept with it. A new transform
-    // does not touch them.
+    // does not touch them. An editable mesh's are those that fill its faces, in the skin's own order (`Skin.face_at`),
+    // unless it is hollowed.
     mesh_of(&self, node: &Node) -> &Mesh
         node.mesh match
             Some(m) -> return m
@@ -2521,7 +2653,9 @@ struct Document
 
         self.builds += 1
 
-        val m = if is_smooth(node) then smooth_mesh(local, bounds_of_solid(local), self.next_revision) else mesh_from(local, self.next_revision)
+        val m = if node.skin.is_some() && !node.is_hollow then mesh_of_skin(node.skin.unwrap(), self.next_revision)
+                elif is_smooth(node) then smooth_mesh(local, bounds_of_solid(local), self.next_revision)
+                else mesh_from(local, self.next_revision)
 
         self.next_revision += 1
         node.derived.mesh = Some(m)
@@ -2617,6 +2751,10 @@ restored_mesh(id: int, shape: &ModelShape, name: string, t: Transform, tint: int
               shell: Shell = NO_SHELL) -> &Node =
     Node(id, Operation.Imported(shape, name), t, mirror, tint, hole, 0.0, shell, None, buf().freeze(), underived(), None, None)
 
+// An editable mesh as a file says it.
+restored_skin(id: int, skin: &Skin, name: string, t: Transform, tint: int, hole: bool, shell: Shell = NO_SHELL) -> &Node =
+    Node(id, Operation.Skinned(skin, name), t, NO_MIRROR, tint, hole, 0.0, shell, None, buf().freeze(), underived(), None, None)
+
 // This node standing, coloured, cut out or hollowed otherwise, with all that was derived from it that still holds.
 altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node
     val shelled = if shell == node.shell then node else node.with_shell(shell)
@@ -2636,9 +2774,9 @@ relabeled(node: &Node, id: int, tint: int, parts: Buf[&Node]) -> &Node =
          parts.freeze(), node.derived, node.solid, node.bounds)
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
-// pulled up and as wide as one reaches, and a mesh, which may be anything somebody drew, as far each way.
+// pulled up and as wide as one reaches, and a mesh of either kind, which may be anything somebody drew, as far each way.
 size_limits(node: &Node) -> (real, real) =
-    if node.sketch.is_some() || node.shape.is_some() then (MIN_SKETCH_SIZE, MAX_SKETCH_SIZE) else (MIN_SIZE, MAX_SIZE)
+    if node.sketch.is_some() || node.shape.is_some() || node.skin.is_some() then (MIN_SKETCH_SIZE, MAX_SKETCH_SIZE) else (MIN_SIZE, MAX_SIZE)
 
 private size_refusal(node: &Node) -> string
     val (least, most) = size_limits(node)
@@ -2654,7 +2792,11 @@ private mesh_bytes(node: &Node, seen: Set[int]) -> usize
 
     node.mesh match
         Some(m) ->
-            if seen.add(m.revision) then total += m.vertices.len() * sizeof(f32) + m.indices.len() * sizeof(u32)
+            if seen.add(m.revision) then
+                total += m.vertices.len() * sizeof(f32) + m.indices.len() * sizeof(u32)
+
+                // Every edit of an editable mesh makes another skin.
+                total += node.skin.map(s -> s.bytes()).unwrap_or(0)
         None -> ()
 
     for child in node.children.view() do total += mesh_bytes(child, seen)
@@ -3153,9 +3295,19 @@ private transformed(m: &Manifold, t: Transform) -> &Manifold =
 // A solid's triangles, with the normal at each vertex averaged over its faces by their areas.
 private mesh_from(solid: &Manifold, revision: int) -> &Mesh
     val out = solid.to_mesh()
-    val stride = out.num_prop()
-    val props = out.vert_properties()
-    val indices = out.tri_verts()
+
+    mesh_of_triangles(out.vert_properties(), out.num_prop(), out.tri_verts(), bounds_of_solid(solid), revision)
+
+// The triangles of an editable mesh, as `mesh_from` has a solid's.
+private mesh_of_skin(skin: &Skin, revision: int) -> &Mesh
+    val props: Buf[f32] = buf()
+
+    for x in skin.positions.view() do props.push(f32(x))
+
+    mesh_of_triangles(props, 3, skin.triangles, skin.bounds, revision)
+end mesh_of_skin
+
+private mesh_of_triangles(props: Buf[f32], stride: usize, indices: Buf[u32], bounds: Aabb, revision: int) -> &Mesh
     val count = props.len() / stride
     var vertices: Buf[f32] = buf()
     var normals: Buf[real] = buf()
@@ -3189,8 +3341,8 @@ private mesh_from(solid: &Manifold, revision: int) -> &Mesh
         vertices[i * FLOATS_PER_VERTEX + 4] = f32(n.y)
         vertices[i * FLOATS_PER_VERTEX + 5] = f32(n.z)
 
-    Mesh(vertices, indices, bounds_of_solid(solid), revision)
-end mesh_from
+    Mesh(vertices, indices, bounds, revision)
+end mesh_of_triangles
 
 private point(props: Buf[f32], stride: usize, i: u32) -> Vec3
     val at = usize(i) * stride

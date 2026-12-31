@@ -115,11 +115,76 @@ takes what `read_model` answers and the file's name, as one undo step, and answe
   another unit (§ The interface says how that is asked, `document/model_sizes.sysl` which sizes and units, and
   `models/units.sysl` does it: each part is placed larger, and its shape keeps the file's numbers). A document holds at most 20 million triangles of meshes, counting every copy.
 
+### Editable meshes
+
+**Any item can be turned into an editable mesh, a skin of flat faces** (`skin/` is the skin and what is done to one,
+`document/skinned.sysl` the item): a palette shape, a sketch, a group, a scripted item, an import. `Document.make_editable`
+does it, as one undo step. Its old settings are gone, and Undo brings them back.
+
+- **A flat area is one face**, whatever triangles it was made of: neighbouring triangles within 0.0005 mm of one plane that
+  look the same way to a fifth of a degree. Corners that only lie along a straight edge between two faces go. So a box is 8
+  corners, 12 edges and 6 faces, a round thing has a face for each of its sides, and a plate with a hole through it has a
+  top of two loops, the one round it and the one round the opening. **Triangles are worked out from the faces and are never
+  what is kept**, so a face can later be inset, an edge cut or bevelled and the whole subdivided from the same corners and
+  loops.
+- **It is the same solid in the same place**, to rounding, with its id, its colour and whether it is a hole. Its name is the
+  name it had, or what kind of thing it was. Its size, a mirror, a hollow, a hole's clearance, a group's parts and a script
+  are all in the corners now. A hollow object's inside is faces too. A group is one mesh of what it comes to, in the
+  group's one colour, also when its parts had several.
+- **Its origin stays where the item's was**, in the middle of the base of a shape, wherever its corners go afterwards. So an
+  edit moves what was picked and nothing else, which a mesh from a file, whose origin is found from its box, could not
+  promise.
+- **It is an item like any other**: moved, turned, resized, grouped, cut, copied, mirrored (which makes reflected faces),
+  hollowed as an import is, exported, and kept apart by Rigid. While it is hollowed its faces cannot be changed, since the
+  hollow follows them: set the wall to 0, or turn it into an editable mesh again to have the hollow as faces. A part of a
+  group is changed once the group is ungrouped.
+- **At most 10,000 faces**, of at most 200,000 triangles, are taken; past that the sentence says how many there are and what
+  to use instead. A thing that touches itself along an edge or at a point is refused with the place, since a move there could
+  only tear it.
+
+**What is picked is faces, edges and corners of one skin** (`skin.Picked`), and an edit answers the new skin's own numbers for
+what is picked after it. The commands are `move_picked`, `turn_picked`, `stretch_picked` and `extrude_picked`. **Offsets and
+distances are millimetres on the board**, right under whatever turn and size the item has; places read from a skin are in the
+item's own space, which `Transform.apply` places. **Each is given the skin the drag began with**, so a drag is always worked out
+from there: moving back to where it began is exactly the skin it was, and a drag between `begin_step` and `end_step` is one undo
+step. One that is refused changes nothing and is no step.
+
+**Moving corners.** A face all of whose corners moved, or that is still flat, stays one face. **One that is flat no longer is
+split only as far as it must be**, and by a rule in which the order of picking has no part:
+
+1. Each run of moved corners that stands out of the face, between two that stayed, is cut off along the line between those
+   two. What did not move stays one flat face. One corner pulled out of a box's top leaves two triangles and no more.
+2. Where such a line would leave the face, or run across another, the face goes back to the triangles it was drawn with before
+   the move, and those that are still in one plane are joined again.
+3. Faces that *come* into one plane by the edit become one, and a corner left on a straight edge goes. Two that lay in one
+   plane before stay two.
+
+The pieces are the same ones, in the same order, however far a drag has gone. Turning and stretching what is picked are the same edit with other places for the corners.
+
+**Extruding.** Picked faces that share an edge go together, along the average of the ways they look, each weighed by its area on
+the board; faces apart go each their own way. Faces that look opposite ways, or all round, have no way to go and are refused.
+**An edge of the region slides along the face beside it where that face runs along the pull**, and has a new wall where it does
+not. So a box's top pulled out makes a taller box, still of 6 faces, a face with an opening takes its opening with it, and the
+slope of a wedge has new walls at its foot and its top only. `new_block` gives the pull its own walls all round, with an edge where it began, for a person who
+means to go on from there. Inward is the same with the other sign: a face pushed in that is surrounded by its own plane
+makes a pocket. **Pushing as far as the other side, or through it, is refused**; a hole through is made by a hole. Extruding by 0
+answers the very same skin.
+
+**Every edit is checked whole before it is taken** (`skin/checking.sysl`): each edge between two faces that run along it opposite
+ways, no edge or triangle with no size, flat faces, nothing touching or crossing anything it does not share a corner or an edge
+with, each piece the right way out and each hollow inside a piece, and the limits of a mesh. What fails is refused in a
+sentence, as "That would make the surface touch or pass through itself". Triangles that moved
+together or did not move are not looked at against each other again. **So the whole check runs at each step of a drag**, and there is
+no lesser one for while the button is down. An edit of a ball of 1,000 faces takes 0.6 to 1 ms, of 5,000 about 5 ms and of
+10,000 6 to 14 ms; making its skin takes 2, 12 and 25 ms. A disc of 1,000 sides, whose two round faces are of many narrow
+triangles, takes 12 to 25 ms an edit.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
-when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file), the format version, read by itself before anything else, so a
+when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
+editable mesh), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -184,6 +249,41 @@ meshes = [
   of are each refused with their line.
 - A ball of a million triangles is 24 MB, written in 0.05 seconds and opened in 0.9; one of a hundred thousand is 2.4 MB
   and opens in 0.1.
+
+**An editable mesh is written as a node and a skin** (`files/skins.sysl`), and the skins stand last, each once however many
+meshes are made of it. It is text a person can read and change:
+
+```
+    kind = editable_mesh
+    name = "Box"
+    skin = 1
+  }
+]
+skins = [
+  {
+    id = 1
+    corners = [
+      [0.0, 0.0, 0.0]
+      [10.0, 0.0, 0.0]
+      [0.0, 10.0, 0.0]
+      [0.0, 0.0, 10.0]
+    ]
+    faces = [
+      [[0, 2, 1]]
+      [[0, 1, 3]]
+      [[1, 2, 3]]
+      [[0, 3, 2]]
+    ]
+  }
+]
+```
+
+- A corner is millimetres in the item's own space. A face is a list of loops of corners, from 0 and counter-clockwise seen from
+  outside, and those after the first go round its openings, the other way. Corners and faces keep their order, and every number
+  comes back bit for bit.
+- **What an edit promises of a skin is asked again of one that is read.** A corner that is not there or that no face has, a face
+  that is not flat, a surface that is open, inside out, or touches or passes through itself, a number that is none, and more
+  faces than can be edited are refused with their line.
 
 **The model files of a script are written with the document** (`files/held.sysl`), each once however many scripts hold it,
 between the nodes and the meshes:
@@ -766,7 +866,19 @@ with an oval at six places along it, and where two meet they blend, so there is 
 is folded, and hardly at all where it is straight, since two round ends that meet in a line would swell. The trunk is one
 oval carried up the bending spine. Hulls and lofts were the alternative; a hull cannot be hollow behind a knee, and lofts
 joined at a shoulder show their seam in every position but one. **Edges are the kernel's**: a hem, a neckline and a sole are cut, as a
-grid rounds what is sharp. Most of the grid is far from the skin, and a coarse table that says so is what makes it quick.
+grid rounds what is sharp. Most of the grid is far from the skin, and a coarse table that says so is what makes it quick. A position takes about a
+quarter of a second to rebuild on an M5 Pro.
+
+**What makes the shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
+
+- **A limb's muscle** is two lists of six half-widths, across and front to back, at even steps from its upper joint to its lower
+  one, and a third list that sets the middle of each step forward or back. The calf is the second and third of the shin's six, the
+  thigh the first four of its own, the forearm's swell its second and third.
+- **A knee or an elbow** is where two such lines end: the last half-width of one, the first of the next, the kneecap's or the
+  elbow's own egg, and how widely they blend, which grows with `fold`, how far the joint is bent.
+- **The trunk** is `MAN` and `WOMAN`, tables of the half-width, the depth and the middle of the oval at each height, with an egg on
+  each side for the chest and for the seat.
+- **A shoulder** is the round top of the upper arm, a lump from the neck to it, and how far the two blend (`shirt`).
 
 A body is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
 meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
@@ -866,7 +978,7 @@ Everything runs without a window, so a test or an agent can use the application 
     (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
     `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, for a mesh its `name` and how many
-    `triangles` it has, and for a scripted
+    `triangles` it has, for an editable mesh its `name` and how many `faces`, `edges` and `corners`, and for a scripted
     item also `script`: its `name`, `parameters` as `--parameters` prints them, `values`, and `failure`, which is `null`
     or the `sentence`, `line` and `printed` of the run that left it with no parts), `selection` (ids, in the order
     chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or `orthographic`, and
@@ -915,7 +1027,8 @@ their own tests, so most changes never need the whole application linked or a wi
    § Scripting).
 4. Importing models as mesh shapes. A model file is read (§ Reading model files), held, edited and saved as a mesh (§ The
    document), brought in from the command line and from the window (§ The interface), and used by a script (§ Scripting).
-5. Edit Mesh and Smooth, on what was imported and on any other item.
+5. Edit Mesh and Smooth, on what was imported and on any other item. An item is turned into an editable mesh, and what is
+   picked of it moved, turned, stretched and extruded, held and saved (§ Editable meshes), with no way to it in the window.
 6. Text and threads.
 7. The rest of item 7.
 
@@ -1039,7 +1152,8 @@ their own tests, so most changes never need the whole application linked or a wi
      angle, or Loft between two profiles on parallel planes. The result is a shape like any other that keeps
      its profiles, so it can be opened and edited again. **Edit outline** on a palette shape, which turns it
      into the sketch that makes it, is done (§ Sketched shapes).
-   - **Edit Mesh**: any item (a shape, a group, an import) can be turned into an editable mesh, a kind of item
+   - **Edit Mesh** (the commands for turning, moving and extruding are built: § Editable meshes): any item (a shape, a
+     group, an import) can be turned into an editable mesh, a kind of item
      like any other: grouped, cut by holes, arrayed, mirrored, saved. Opened for editing, its vertices, edges
      and faces are selected and moved with the same handles, snapping and typed values as items, and faces are
      extruded and inset, edge loops cut, and edges bevelled. **It stays printable by construction**: every edit

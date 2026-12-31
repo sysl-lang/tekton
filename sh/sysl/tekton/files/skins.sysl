@@ -1,0 +1,200 @@
+module sh.sysl.tekton.files
+
+import sh.sysl.hocon.Value
+import sh.sysl.parsing.Source
+import sh.sysl.tekton.document.Node
+import sh.sysl.tekton.skin.{Skin, kept_skin}
+import sysl.buf.{Buf, buf}
+import sysl.text.StrBuilder
+
+// The skins a document's editable meshes are, in its file: each once, however many copies of the mesh there are.
+//
+//     skins = [
+//       {
+//         id = 1
+//         corners = [
+//           [0.0, 0.0, 0.0]
+//           [20.0, 0.0, 0.0]
+//           ...
+//         ]
+//         faces = [
+//           [[0, 2, 3, 1]]
+//           [[4, 5, 7, 6], [8, 11, 10, 9]]
+//           ...
+//         ]
+//       }
+//     ]
+//
+// A corner is its place in the item's own space. A face is the corners round it, counted from 0 and counter-clockwise seen
+// from outside, and after them those round each opening in it, the other way. The order of both is kept, for it is what a
+// person's next pick and a driver's go by.
+//
+// The ids are the skins' own, from 1 in the order the nodes first use them.
+
+private const SKIN: string = "this skin"
+
+private[files] struct Skins
+    all: Buf[&Skin]
+
+    any(&self) -> bool = self.all.len() > 0
+
+    // The id of a skin, or of one equal to it, or 0 where there is none.
+    id_of(&self, skin: &Skin) -> int
+        for i in 0..<self.all.len() do if self.all[i].same_as(skin) then return int(i) + 1
+
+        0
+    end id_of
+
+    private gather(&self, node: &Node)
+        node.skin match
+            Some(skin) -> if self.id_of(skin) == 0 then self.all.push(skin)
+            None -> ()
+
+        // A scripted item's parts are not written.
+        if node.script.is_none() then for child in node.children.view() do self.gather(child)
+    end gather
+
+    write(&self, b: &StrBuilder)
+        b.push("skins = [\n")
+
+        for i in 0..<self.all.len()
+            val skin = self.all[i]
+
+            b.push(s"  {\n    id = ${i + 1}\n    corners = [\n")
+
+            for c in 0..<skin.corner_count()
+                b.push(s"      ${numbers_text(skin.positions.view()[3 * c..<3 * c + 3])}\n")
+
+            b.push("    ]\n    faces = [\n")
+
+            for f in skin.faces.view()
+                b.push("      [")
+
+                for l in 0..<f.loops.len()
+                    b.push(if l == 0 then "[" else ", [")
+
+                    for k in 0..<f.loops[l].len() do b.push(if k == 0 then s"${f.loops[l][k]}" else s", ${f.loops[l][k]}")
+
+                    b.push("]")
+
+                b.push("]\n")
+
+            b.push("    ]\n  }\n")
+
+        b.push("]\n")
+    end write
+end Skins
+
+private[files] skins_under(root: &Node) -> &Skins
+    val out: &Skins = Skins(buf())
+
+    out.gather(root)
+    out
+end skins_under
+
+// A skin of a file being read, the line it stands on, and whether a node is one.
+private[files] struct KeptSkin
+    id: int
+    line: usize
+    skin: &Skin
+    used: bool
+
+private[files] struct KeptSkins
+    all: Buf[&KeptSkin]
+
+    // The skin with this id, which something then is.
+    skin(&self, id: int) -> Option[&Skin]
+        for k in self.all.view()
+            if k.id == id
+                k.used = true
+                return Some(k.skin)
+
+        None
+    end skin
+
+    // The first skin nothing was made of, and its line.
+    unused(&self) -> Option[(int, usize)]
+        for k in self.all.view() do if !k.used then return Some((k.id, k.line))
+
+        None
+    end unused
+end KeptSkins
+
+// The skins a file says it holds, or the line and the problem. **None is taken on trust**: whatever an edit makes sure of
+// is asked of each again (`skin.kept_skin`).
+private[files] kept_skins(root: Value, src: Source) -> Result[&KeptSkins, string]
+    val out: &KeptSkins = KeptSkins(buf())
+    val listed = root.get("skins") match
+        Some(v) -> v
+        None -> return Ok(out)
+
+    if !listed.is_arr() then return refused(src, listed.span, "`skins` must be a list")
+
+    for v in listed.items().view()
+        if !v.is_obj() then return refused(src, v.span, "a skin must be an object")
+
+        for f in v.fields().view()
+            if f.key != "id" && f.key != "corners" && f.key != "faces" then return refused(src, f.key_span, s"unknown key `${f.key}`")
+
+        val given = needed_of(v, src, "id", SKIN)?
+        val id = given.as_long().unwrap_or(0)
+
+        if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, "the `id` of a skin must be a whole number above zero")
+
+        for k in out.all.view() do if long(k.id) == id then return refused(src, given.span, s"skin ${id} is there twice")
+
+        val skin = kept_skin(corners_of(needed_of(v, src, "corners", SKIN)?, src)?, faces_of(needed_of(v, src, "faces", SKIN)?, src)?) match
+            Ok(s) -> s
+            Err(why) -> return refused(src, v.span, s"skin ${id} cannot be used. ${why}")
+
+        out.all.push(KeptSkin(int(id), src.locate(v.span.start).line, skin, false))
+    end for
+
+    Ok(out)
+end kept_skins
+
+private corners_of(given: Value, src: Source) -> Result[Buf[real], string]
+    val out: Buf[real] = buf()
+
+    if !given.is_arr() then return refused(src, given.span, "`corners` must be a list")
+
+    for c in given.items().view()
+        if !c.is_arr() || c.items().len() != 3 then return refused(src, c.span, "a corner must be three numbers")
+
+        for x in c.items().view()
+            x.as_real() match
+                Some(n) if n.is_finite() -> out.push(n)
+                _ -> return refused(src, x.span, "a corner must be three numbers")
+
+    Ok(out)
+end corners_of
+
+private faces_of(given: Value, src: Source) -> Result[Buf[Buf[Buf[u32]]], string]
+    val out: Buf[Buf[Buf[u32]]] = buf()
+    val wrong = "a face must be a list of loops, each a list of corner numbers"
+
+    if !given.is_arr() then return refused(src, given.span, "`faces` must be a list")
+
+    for f in given.items().view()
+        val loops: Buf[Buf[u32]] = buf()
+
+        if !f.is_arr() then return refused(src, f.span, wrong)
+
+        for l in f.items().view()
+            val round: Buf[u32] = buf()
+
+            if !l.is_arr() then return refused(src, l.span, wrong)
+
+            for c in l.items().view()
+                val n = c.as_long().unwrap_or(-1)
+
+                if n < 0 || n > NUMBER_LIMIT then return refused(src, c.span, wrong)
+
+                round.push(u32(n))
+
+            loops.push(round)
+
+        out.push(loops)
+
+    Ok(out)
+end faces_of
