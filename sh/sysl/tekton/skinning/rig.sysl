@@ -1,0 +1,177 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.joints.{GROUND, HERE, Place, Tree, about, any_square_to, between_turns, rotated, turning}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// What moves a skin: the bones that the parts of a tree of joints (`joints`) carry in it.
+//
+// A corner of a skin goes with up to four bones, and stands where they would each take it, averaged by its shares. **An average of two
+// places that are turned far from each other lies nearer the joint than either**, so a limb would be pinched where it bends and wrung
+// like a cloth where it turns. So a part may have more bones than one: a bone half way through its joint, with half the bend, and several
+// along it that each have a part of its twist. A corner then only ever goes between two bones that are nearly alike.
+//
+// Which part has which is said by data, part by part. Nothing here knows what the thing is.
+
+// Where the skin round a joint is drawn even when the joint is bent far.
+struct Fold
+    // The bend, in degrees from how the skin was drawn, at which it begins, and at which it is all there.
+    from: real
+    to: real
+
+    // How far from the joint it reaches, in the drawing.
+    reach: real
+end Fold
+
+// A part of a tree as the skin knows it.
+struct Part
+    parent: int
+
+    // Where the part stood when the skin was drawn, in the drawing's own space, however the part's joint rests.
+    rest: Place
+
+    // Whether there is a bone half way through its joint, and how far that is drawn in to the joint when it is folded right over, as a
+    // part: flesh in a fold is pressed together.
+    half: bool
+    drawn_in: real
+
+    // How many bones share its twist about the line it lies along, in the drawing.
+    bones: int
+    along: Vec3
+
+    // A point of its parent, in the drawing, that the part goes round as its joint moves it. A shoulder that slides up is carried by a bone that
+    // turns about the breast.
+    pivot: Option[Vec3]
+    fold: Option[Fold]
+
+    // The same with a bone half way through its joint.
+    halved(self, drawn_in: real = 0.0) -> Part = Part(self.parent, self.rest, true, drawn_in, self.bones, self.along, self.pivot, self.fold)
+
+    // The same with its twist shared by so many bones: the first has none of it and the last has all.
+    twisting(self, along: Vec3, bones: int) -> Part = Part(self.parent, self.rest, self.half, self.drawn_in, bones, along, self.pivot, self.fold)
+    going_round(self, point: Vec3) -> Part = Part(self.parent, self.rest, self.half, self.drawn_in, self.bones, self.along, Some(point), self.fold)
+    evened(self, fold: Fold) -> Part = Part(self.parent, self.rest, self.half, self.drawn_in, self.bones, self.along, self.pivot, Some(fold))
+end Part
+
+// A turn and a move, the turn as where it takes the three axes, so that a corner is moved by three products.
+struct Bone
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    at: Vec3
+
+    apply(self, p: Vec3) -> Vec3 = self.direction(p) + self.at
+    direction(self, v: Vec3) -> Vec3 = self.x * v.x + self.y * v.y + self.z * v.z
+end Bone
+
+// The bones of one position, and for each part how far the skin round its joint is to be drawn even, from 0 to 1.
+struct Motion
+    bones: Buf[Bone]
+    folds: Buf[real]
+
+// The parts of a tree with their bones. Bone 0 is the ground's; then each part in turn has the one half way, if it has one, and its own.
+struct Rig
+    parts: Buf[Part]
+
+    // Say what the skin asks of one part.
+    change(&self, i: int, how: (Part) -> Part)
+        self.parts[usize(i)] = how(self.parts[usize(i)])
+
+    // How many bones there are.
+    count(&self) -> int = self.first(int(self.parts.len()))
+
+    // A part's own bone, `k` along it.
+    bone(&self, part: int, k: int = 0) -> int
+        if part == GROUND then return 0
+
+        val p = self.parts[usize(part)]
+
+        self.first(part) + (if p.half then 1 else 0) + k
+    end bone
+
+    // The bone half way through a part's joint, or the part's own where there is none.
+    half(&self, part: int) -> int = self.first(part)
+
+    private first(&self, part: int) -> int
+        var n = 1
+
+        for i in 0..<part
+            val p = self.parts[usize(i)]
+
+            n += p.bones + (if p.half then 1 else 0)
+
+        n
+    end first
+
+    // How the bones stand when the parts stand like this, the ground itself being at `ground`.
+    moved(&self, now: Buf[Place], ground: Place = HERE) -> Motion
+        val bones: Buf[Bone] = buf()
+        val folds: Buf[real] = buf()
+        val turns: Buf[Quaternion[real]] = buf()
+        val moves: Buf[Bone] = buf()
+
+        bones.push(bone_to(ground.turn, HERE.at, ground.at))
+
+        for i in 0..<self.parts.len()
+            val p = self.parts[i]
+            val at = now[i].at
+            val before = if p.parent == GROUND then ground.turn else turns[usize(p.parent)]
+            val whole = p.pivot match
+                Some(c) ->
+                    val still = (if p.parent == GROUND then bones[0] else moves[usize(p.parent)]).apply(c)
+
+                    shortest(rotated(before, p.rest.at - c), at - still) * before
+                None -> now[i].turn * p.rest.turn.conjugate()
+
+            // What it swings by, without what it turns about itself.
+            val swung = if p.bones > 1 then shortest(rotated(before, p.along), rotated(whole, p.along)) * before else whole
+            val bend = turning(swung * before.conjugate()).length() * 180.0 / pi
+
+            if p.half
+                val straight = (bend / 2.0 * pi / 180.0).cos()
+
+                bones.push(bone_to(between_turns(before, swung, 0.5), p.rest.at, at, 1.0 - p.drawn_in * (1.0 - straight)))
+
+            for k in 0..<p.bones
+                bones.push(bone_to(if p.bones == 1 then whole else between_turns(swung, whole, real(k) / real(p.bones - 1)), p.rest.at, at))
+
+            folds.push(p.fold match
+                Some(f) -> ((bend - f.from) / (f.to - f.from)).max(0.0).min(1.0)
+                None -> 0.0)
+            turns.push(whole)
+            moves.push(bone_to(whole, p.rest.at, at))
+        end for
+
+        Motion(bones, folds)
+    end moved
+end Rig
+
+// The parts of a tree, one bone each, for a skin that was drawn with them standing at `rest`.
+rig_of(tree: &Tree, rest: Buf[Place]) -> &Rig
+    val out: Buf[Part] = buf()
+
+    for i in 0..<rest.len() do out.push(Part(tree.joints[i].parent, rest[i], false, 0.0, 1, Vec3(0.0, 0.0, 1.0), None, None))
+
+    Rig(out)
+end rig_of
+
+// The bone that turns like this and brings the drawing's point `from` to `to`.
+private bone_to(turn: Quaternion[real], from: Vec3, to: Vec3, size: real = 1.0) -> Bone
+    val x = rotated(turn, Vec3(size, 0.0, 0.0))
+    val y = rotated(turn, Vec3(0.0, size, 0.0))
+    val z = rotated(turn, Vec3(0.0, 0.0, size))
+
+    Bone(x, y, z, to - (x * from.x + y * from.y + z * from.z))
+end bone_to
+
+// The shortest turn that takes one direction to another.
+shortest(a: Vec3, b: Vec3) -> Quaternion[real]
+    val (u, v) = (a.unit(), b.unit())
+    val axis = u.cross(v)
+    val s = axis.length()
+
+    if s < 1.0e-9 then (if u.dot(v) > 0.0 then HERE.turn else about(any_square_to(u), 180.0))
+    else about(axis * (1.0 / s), s.atan2(u.dot(v)) * 180.0 / pi)
+end shortest

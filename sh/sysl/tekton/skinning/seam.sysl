@@ -1,0 +1,133 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Joining a skin to another solid that it runs into, as a neck runs into a head that was made some other way.
+//
+// Two surfaces that merely cross show a line, since they face different ways where they cross. **So the skin is drawn onto the other's
+// surface before it ends**: it lies on it for a way, and then goes in under it so gradually that the two are nearly one where they cross.
+
+// How far outside the other's surface the skin lies before it goes in, and how far inside it ends.
+private const OUTSIDE: real = 0.8
+private const INSIDE: real = 2.5
+
+// How far along the skin lies on the other's surface, and from where it goes in, of the way to its end.
+private const LYING: real = 0.5
+private const GOING_IN: real = 0.6
+
+// The corners with those that near the end of the skin drawn onto `onto`. `along` is how far each is on that way, from 0, where the skin
+// is still its own, to 1 at its end.
+seated(corners: Buf[Vec3], along: Buf[real], onto: &Manifold) -> Buf[Vec3]
+    val out = corners.copy()
+    var low = Vec3(1.0e9, 1.0e9, 1.0e9)
+    var high = Vec3(-1.0e9, -1.0e9, -1.0e9)
+
+    for i in 0..<corners.len()
+        if along[i] <= 0.0 then continue
+
+        val p = corners[i]
+
+        low = Vec3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = Vec3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+
+    val near = faces_within(onto, low - NEAR_BY, high + NEAR_BY)
+
+    if near.len() == 0 then return out
+
+    for i in 0..<corners.len()
+        if along[i] <= 0.0 then continue
+
+        val p = corners[i]
+        var best = 1.0e18
+        var at = p
+        var facing = Vec3(0.0, 0.0, 1.0)
+
+        for f in near.view()
+            val q = nearest_on(f, p)
+            val d = (p - q).dot(p - q)
+
+            if d < best
+                best = d
+                at = q
+                facing = f.facing
+
+        val own = 1.0 - eased(along[i] / LYING)
+        val off = OUTSIDE - (OUTSIDE + INSIDE) * eased((along[i] - GOING_IN) / (1.0 - GOING_IN))
+
+        out[i] = p * own + (at + facing * off) * (1.0 - own)
+    end for
+
+    out
+end seated
+
+private val NEAR_BY: Vec3 = Vec3(40.0, 40.0, 40.0)
+
+private eased(t: real) -> real
+    val u = t.max(0.0).min(1.0)
+
+    u * u * (3.0 - 2.0 * u)
+
+private struct Face
+    a: Vec3
+    b: Vec3
+    c: Vec3
+    facing: Vec3
+
+// The faces of a solid that come into a box.
+private faces_within(solid: &Manifold, low: Vec3, high: Vec3) -> Buf[Face]
+    val mesh = solid.to_mesh64()
+    val stride = mesh.num_prop()
+    val props = mesh.vert_properties()
+    val sides = mesh.tri_verts()
+    val at = (i: usize) -> Vec3(props[usize(sides[i]) * stride], props[usize(sides[i]) * stride + 1], props[usize(sides[i]) * stride + 2])
+    val out: Buf[Face] = buf()
+
+    for t in 0..<sides.len() / 3
+        val (a, b, c) = (at(3 * t), at(3 * t + 1), at(3 * t + 2))
+        val apart = (p: real, q: real, r: real, from: real, to: real) -> p.max(q).max(r) < from || p.min(q).min(r) > to
+
+        if apart(a.x, b.x, c.x, low.x, high.x) || apart(a.y, b.y, c.y, low.y, high.y) || apart(a.z, b.z, c.z, low.z, high.z) then continue
+
+        val n = (b - a).cross(c - a)
+
+        if n.length() > 1.0e-12 then out.push(Face(a, b, c, n.unit()))
+    end for
+
+    out
+end faces_within
+
+// The point of a triangle that is nearest to `p` (Ericson, "Real-Time Collision Detection", 5.1.5).
+private nearest_on(f: Face, p: Vec3) -> Vec3
+    val (ab, ac, ap) = (f.b - f.a, f.c - f.a, p - f.a)
+    val (d1, d2) = (ab.dot(ap), ac.dot(ap))
+
+    if d1 <= 0.0 && d2 <= 0.0 then return f.a
+
+    val bp = p - f.b
+    val (d3, d4) = (ab.dot(bp), ac.dot(bp))
+
+    if d3 >= 0.0 && d4 <= d3 then return f.b
+
+    val vc = d1 * d4 - d3 * d2
+
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 then return f.a + ab * (d1 / (d1 - d3))
+
+    val cp = p - f.c
+    val (d5, d6) = (ab.dot(cp), ac.dot(cp))
+
+    if d6 >= 0.0 && d5 <= d6 then return f.c
+
+    val vb = d5 * d2 - d1 * d6
+
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 then return f.a + ac * (d2 / (d2 - d6))
+
+    val va = d3 * d6 - d5 * d4
+
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 then return f.b + (f.c - f.b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))
+
+    val whole = 1.0 / (va + vb + vc)
+
+    f.a + ab * (vb * whole) + ac * (vc * whole)
+end nearest_on

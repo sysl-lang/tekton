@@ -1,0 +1,104 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A loose layer over a skin, as a shirt is over a body: a part of the skin's own surface, and how far the layer lies off it at each corner.
+//
+// **It is bent as the surface under it and then laid on that**, so it never cuts into what it covers, however that bends, and
+// lies on whatever has come to face up, as cloth does, where it hung clear of it in the drawing.
+
+struct Layer
+    // The surface under the layer, no larger than the layer is.
+    under: &Skin
+
+    // From each corner of it to the layer's own corner, in the drawing.
+    lift: Buf[Vec3]
+
+    // The least it ever lies off the surface.
+    least: real
+
+    // How each corner of the surface faces in the drawing.
+    faces: Buf[Vec3]
+end Layer
+
+new_layer(under: &Skin, lift: Buf[Vec3], least: real) -> &Layer = Layer(under, lift, least, facings(under, under.at))
+
+// How often an edge is drawn even along itself, and how many corners inwards the surface follows it.
+private const EDGE_ROUNDS: int = 12
+private const FOLLOWING: int = 8
+
+// Where a layer's corners stand in this position.
+laid(rig: &Rig, motion: Motion, layer: &Layer) -> Buf[Vec3]
+    val skin = layer.under
+    val bent = skin.bent(motion)
+    val under = evened(rig, motion, skin, bent)
+    val over: Buf[Vec3] = buf()
+
+    for i in 0..<bent.len() do over.push(bent[i] + skin.moved(motion, i, layer.lift[i], false))
+
+    val out = with_even_edges(skin, evened(rig, motion, skin, over))
+    val now = facings(skin, under)
+
+    for i in 0..<out.len()
+        val off = (out[i] - under[i]).dot(now[i])
+        val least = layer.least.min(layer.lift[i].length())
+
+        // What faces up more than it did has the layer lying on it.
+        val lies = ((now[i].z - layer.faces[i].z) * 1.6).max(0.0).min(1.0)
+        val most = off + (least - off).min(0.0) * lies
+
+        out[i] = out[i] + now[i] * (most.max(least) - off)
+
+    out
+end laid
+
+// The corners with each edge drawn even along itself, which takes out its short waves and leaves its size, and the surface beside it
+// following.
+private with_even_edges(skin: &Skin, corners: Buf[Vec3]) -> Buf[Vec3]
+    val n = corners.len()
+    val held: []bool = [false; n]
+    var moved: Buf[Vec3] = buf()
+
+    for _ in 0..<n do moved.push(Vec3(0.0, 0.0, 0.0))
+
+    for rim in skin.rims.view()
+        val m = rim.len()
+        var line: Buf[Vec3] = buf()
+
+        for c in rim.view() do line.push(corners[usize(c)])
+
+        // Drawn in and let out again by turns, so that a ring does not shrink.
+        for round in 0..<2 * EDGE_ROUNDS
+            val rate = if round % 2 == 0 then 0.5 else -0.53
+            val to = line.copy()
+
+            for k in 0..<m do to[k] = line[k] + ((line[(k + 1) % m] + line[(k + m - 1) % m]) * 0.5 - line[k]) * rate
+
+            line = to
+
+        for k in 0..<m
+            val c = usize(rim[k])
+
+            held[c] = true
+            moved[c] = line[k] - corners[c]
+    end for
+
+    for _ in 0..<FOLLOWING
+        val sum: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+        val count: []real = [0.0; n]
+
+        for i in 0..<skin.triangles.len()
+            val a = usize(skin.triangles[i])
+
+            sum[a] = sum[a] + moved[usize(skin.triangles[after(i)])]
+            count[a] += 1.0
+
+        for i in 0..<n do if !held[i] && count[i] > 0.0 then moved[i] = sum[i] * (1.0 / count[i])
+
+    val out: Buf[Vec3] = buf()
+
+    for i in 0..<n do out.push(corners[i] + moved[i])
+
+    out
+end with_even_edges

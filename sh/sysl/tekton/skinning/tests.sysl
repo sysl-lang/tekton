@@ -1,0 +1,268 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.manifold.cube
+import sh.sysl.tekton.joints.{GROUND, HERE, Link, Place, Tree, about, closed_round, hinge, new_tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Skins that are no person: a tail of several joints, and a trunk that forks into two limbs.
+
+private const AROUND: int = 24
+private const LONG: real = 400.0
+private const THICK: real = 20.0
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+
+// A tail along x of `n` joints about y, a joint every 100 mm from x = 100.
+private tail(n: int, axis: Vec3 = Vec3(0.0, 1.0, 0.0)) -> &Tree
+    val t = new_tree()
+
+    for i in 0..<n do t.add(hinge(s"tail_${i}", i - 1, at(100.0, 0.0, 0.0), axis, -170.0, 170.0))
+
+    t
+
+private standing(t: &Tree) -> Buf[Place] = t.places(t.start())
+
+// A tube along x, open at both ends, each of whose corners goes with the bones on either side of the joint it is nearest.
+private tube(rig: &Rig, from: Vec3 = Vec3(0.0, 0.0, 0.0), every: real = 10.0) -> &Skin
+    val points: Buf[Vec3] = buf()
+    val bones: Buf[[4]u16] = buf()
+    val shares: Buf[[4]real] = buf()
+    val sides: Buf[u32] = buf()
+    val rings = int(LONG / every) + 1
+    val joints = int(rig.parts.len())
+
+    for r in 0..<rings
+        val x = real(r) * every
+
+        for k in 0..<AROUND
+            val angle = 2.0 * pi * real(k) / real(AROUND)
+
+            points.push(from + Vec3(x, THICK * angle.cos(), THICK * angle.sin()))
+
+            // Within 30 mm of a joint the skin goes over from the bone before it, by way of the one half way, to the one after.
+            val j = (int(x / 100.0 + 0.5) - 1).max(0).min(joints - 1)
+            val over = ((x - 100.0 * real(j + 1)) / 60.0 + 0.5).max(0.0).min(1.0)
+            val half = 1.0 - (2.0 * over - 1.0).abs()
+
+            bones.push([u16(rig.bone(rig.parts[usize(j)].parent)), u16(rig.half(j)), u16(rig.bone(j)), 0])
+            shares.push([(1.0 - over - half / 2.0).max(0.0), half, (over - half / 2.0).max(0.0), 0.0])
+
+    for r in 0..<rings - 1
+        for k in 0..<AROUND
+            val (a, b) = (u32(r * AROUND + k), u32(r * AROUND + (k + 1) % AROUND))
+            val (c, d) = (a + u32(AROUND), b + u32(AROUND))
+
+            for i in [a, c, b, b, c, d] do sides.push(i)
+
+    new_skin(points, bones, shares, sides)
+end tube
+
+private tail_rig(t: &Tree, half: bool = true) -> &Rig
+    val rig = rig_of(t, standing(t))
+
+    if half then for i in 0..<t.len() do rig.change(i, (p) -> p.halved())
+
+    rig
+end tail_rig
+
+private near(a: Vec3, b: Vec3, by: real, what: string) = assert((a - b).length() < by, s"${what}: (${a.x}, ${a.y}, ${a.z}) is not (${b.x}, ${b.y}, ${b.z})")
+
+@test("a skin whose joints are as they were drawn is as it was drawn")
+undisturbed()
+    val t = tail(3)
+    val rig = tail_rig(t)
+    val skin = tube(rig)
+    val out = skin.bent(rig.moved(standing(t)))
+
+    assert_eq(skin.rims.len(), 2, "a tube is open at both ends")
+    for i in 0..<out.len() do near(out[i], skin.at[i], 1.0e-9, "a corner")
+end undisturbed
+
+@test("a tail that curls round is one closed solid that keeps its volume, whichever way it goes")
+curled()
+    val t = tail(3)
+    val rig = tail_rig(t)
+    val skin = tube(rig)
+    val straight = solid_of(skin, skin.at).unwrap()
+
+    assert((straight.volume() / (LONG * pi * THICK * THICK) - 1.0).abs() < 0.03, s"${straight.volume()}")
+
+    for angles in [[60.0, 60.0, 60.0], [-90.0, 90.0, -90.0], [90.0, 80.0, 0.0]]
+        var pose = t.start()
+
+        for i in 0..<3 do pose = pose.with(i, [angles[i], 0.0, 0.0])
+
+        val bent = solid_of(skin, skin.bent(rig.moved(t.places(pose)))).unwrap()
+
+        assert(bent.status().ok(), "closed")
+        assert_eq(bent.decompose().len(), 1, "in one piece")
+        assert((bent.volume() / straight.volume() - 1.0).abs() < 0.10, s"${bent.volume()} of ${straight.volume()}")
+end curled
+
+@test("a joint with a bone half way through it is pinched less than one without")
+half_way_helps()
+    val t = tail(1)
+    val bent = t.places(t.start().with(0, [120.0, 0.0, 0.0]))
+    val thin = (half: bool) ->
+        val rig = tail_rig(t, half)
+        val skin = tube(rig)
+        val out = skin.bent(rig.moved(bent))
+        var least = 1000.0
+
+        // The ring at the joint, and how wide it is along the hinge's own line across the bend.
+        for k in 0..<AROUND / 2
+            val i = 10 * AROUND + k
+
+            least = least.min((out[usize(i)] - out[usize(i + AROUND / 2)]).length())
+
+        least
+
+    assert(thin(true) >= thin(false) - 1.0e-9, s"${thin(true)} with and ${thin(false)} without")
+end half_way_helps
+
+@test("a limb that is turned about itself is as thick all along when its bones share the turn")
+wrung()
+    val t = new_tree()
+
+    t.add(hinge("twist", GROUND, at(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), -180.0, 180.0))
+
+    val rig = rig_of(t, standing(t))
+
+    rig.change(0, (p) -> p.twisting(Vec3(1.0, 0.0, 0.0), 4))
+
+    val plain = tube(rig)
+
+    // The shares go along the limb from the first of its four bones to the last.
+    for i in 0..<plain.at.len()
+        val u = (plain.at[i].x / LONG * 3.0).min(2.999)
+        val k = int(u)
+
+        plain.bones[i] = [u16(rig.bone(0, k)), u16(rig.bone(0, k + 1)), 0, 0]
+        plain.shares[i] = [1.0 - (u - real(k)), u - real(k), 0.0, 0.0]
+
+    val out = plain.bent(rig.moved(t.places(t.start().with(0, [150.0, 0.0, 0.0]))))
+
+    for p in out.view()
+        val r = Vec3(0.0, p.y, p.z).length()
+
+        assert(r > THICK * 0.90 && r < THICK + 1.0e-6, s"at ${p.x} it is ${r} from the middle")
+
+    val end_ = out[out.len() - usize(AROUND)]
+
+    near(end_, Vec3(LONG, THICK * (150.0 * pi / 180.0).cos(), THICK * (150.0 * pi / 180.0).sin()), 1.0e-6, "its end has all of the turn")
+end wrung
+
+@test("the two limbs of a fork bend each by itself, and the ground carries both")
+forked()
+    val t = new_tree()
+
+    t.add(hinge("left", GROUND, at(100.0, 60.0, 0.0), Vec3(0.0, 1.0, 0.0), -170.0, 170.0))
+    t.add(hinge("right", GROUND, at(100.0, -60.0, 0.0), Vec3(0.0, 1.0, 0.0), -170.0, 170.0))
+
+    val rig = tail_rig(t)
+    val one = (part: int, y: real) ->
+        val skin = tube(rig, Vec3(0.0, y, 0.0))
+
+        for i in 0..<skin.at.len()
+            val over = ((skin.at[i].x - 100.0) / 60.0 + 0.5).max(0.0).min(1.0)
+
+            skin.bones[i] = [0, u16(rig.bone(part)), 0, 0]
+            skin.shares[i] = [1.0 - over, over, 0.0, 0.0]
+
+        skin
+    val (left, right) = (one(0, 60.0), one(1, -60.0))
+    val moved = rig.moved(t.places(t.start().with(0, [90.0, 0.0, 0.0]), at(0.0, 0.0, 50.0)), at(0.0, 0.0, 50.0))
+    val (l, r) = (left.bent(moved), right.bent(moved))
+
+    for i in 0..<r.len() do near(r[i], right.at[i] + Vec3(0.0, 0.0, 50.0), 1.0e-9, "the limb that was not set")
+    assert(l[l.len() - 1].z < -200.0, "the one that was hangs down")
+    assert(solid_of(left, l).unwrap().status().ok())
+end forked
+
+@test("a loose layer lies outside what it covers however that bends, on what has come to face up, and its edges stay whole")
+loose()
+    val t = tail(1)
+    val rig = tail_rig(t)
+
+    rig.change(0, (p) -> p.evened(Fold(30.0, 60.0, 80.0)))
+
+    val skin = tube(rig)
+    val lift: Buf[Vec3] = buf()
+
+    // It hangs 25 mm below the tube and lies 5 mm off it everywhere else.
+    for p in skin.at.view()
+        val out = Vec3(0.0, p.y, p.z).unit()
+
+        lift.push(out * (if out.z < -0.5 then 25.0 else 5.0))
+
+    val layer = new_layer(skin, lift, 5.0)
+
+    for angle in [0.0, 50.0, -100.0]
+        val motion = rig.moved(t.places(t.start().with(0, [angle, 0.0, 0.0])))
+        val under = evened(rig, motion, skin, skin.bent(motion))
+        val over = laid(rig, motion, layer)
+        val faces = facings(skin, under)
+
+        for i in 0..<over.len()
+            val off = (over[i] - under[i]).dot(faces[i])
+
+            assert(off > 4.99, s"bent by ${angle} it is ${off} off at ${i}")
+
+        assert(solid_of(skin, over).unwrap().status().ok())
+
+    // Turned right over, what hung below lies on top.
+    val over_ = Place(HERE.at, about(Vec3(1.0, 0.0, 0.0), 180.0))
+    val over = laid(rig, rig.moved(t.places(t.start(), over_), over_), layer)
+
+    for p in over.view() do assert(p.z < THICK + 6.0, s"it stands ${p.z - THICK} off on top")
+end loose
+
+@test("a skin that runs into another solid ends beneath its surface and lies on it before that")
+seamed()
+    val rig = tail_rig(tail(1))
+    val skin = tube(rig)
+    val block = cube(100.0, 44.0, 44.0).translate(330.0, -22.0, -22.0)
+    val along: Buf[real] = skin.at.iter().map((p) -> ((p.x - 340.0) / 60.0).max(0.0).min(1.0)).collect()
+    val out = seated(skin.at, along, block)
+
+    for i in 0..<out.len()
+        val p = out[i]
+        val off = p.y.abs().max(p.z.abs()) - 22.0
+
+        if along[i] <= 0.0 then near(p, skin.at[i], 1.0e-9, "what is not near the end")
+        elif along[i] > 0.5 && along[i] < 0.6 then assert((off - 0.8).abs() < 0.01, s"on the way it lies ${off} off")
+        elif along[i] > 0.999 then assert(off < -2.4, s"its end is ${off} off")
+end seamed
+
+@test("a chain of joints closes round a thing of any shape and only touches it")
+closes_round()
+    val t = tail(6)
+    val links: Buf[Link] = buf()
+
+    for i in 0..<6 do links.push(Link(i, Vec3(100.0, 0.0, 0.0), 10.0))
+
+    // A ball, and a square bar, both above the tail; the hinges turn it up for angles below nothing, so the things are below it.
+    val ball = (p: Vec3) -> (p - Vec3(180.0, 0.0, -90.0)).length() - 60.0
+    val bar = (p: Vec3) -> ((p.x - 180.0).abs() - 50.0).max((p.z + 80.0).abs() - 50.0)
+
+    for i in 0..<6 do t.joints[usize(i)].low[0] = -10.0
+
+    for (gap, name) in [(ball, "ball"), (bar, "bar")]
+        val pose = closed_round(t, t.start(), links, gap)
+        val places = t.places(pose)
+        var touching = 0
+
+        for i in 0..<6
+            var least = 1000.0
+
+            for k in 0..20 do least = least.min(gap(places[usize(i)].apply(Vec3(5.0 * real(k), 0.0, 0.0))))
+
+            assert(least > 7.0, s"part ${i} is ${least} from the ${name}")
+
+            if least < 11.0 then touching += 1
+
+        assert(touching >= 3, s"${touching} parts touch the ${name}")
+end closes_round

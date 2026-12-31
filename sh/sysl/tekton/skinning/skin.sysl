@@ -1,0 +1,252 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.manifold.{Manifold, mesh64, of_mesh64}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A surface that bends with a rig, and the solid it bounds.
+//
+// The surface may be open: **each of its edges is closed after it is bent**, by a lid that is made anew from the edge as it then is. So
+// a solid stays closed in every position, and an edge is as clean when it is bent as when it was cut.
+
+struct Skin
+    // Every corner where it was drawn, the bones it goes with, and how far it goes with each; four shares make one.
+    at: Buf[Vec3]
+    bones: Buf[[4]u16]
+    shares: Buf[[4]real]
+
+    // Three corners each, counterclockwise from outside.
+    triangles: Buf[u32]
+
+    // The open edges, each the numbers of its corners in the order a lid has them.
+    rims: Buf[Buf[u32]]
+
+    // Where the corners stand in this position.
+    bent(&self, motion: Motion) -> Buf[Vec3]
+        val out: Buf[Vec3] = buf()
+
+        out.reserve(self.at.len())
+        for i in 0..<self.at.len() do out.push(self.moved(motion, i, self.at[i], true))
+
+        out
+    end bent
+
+    // A point that goes with corner `i`, or a direction there.
+    private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3
+        val (b, s) = (self.bones[i], self.shares[i])
+        var q = Vec3(0.0, 0.0, 0.0)
+
+        for k in 0..<4
+            if s[k] > 0.0
+                val bone = motion.bones[usize(b[k])]
+
+                q = q + (if point then bone.apply(p) else bone.direction(p)) * s[k]
+
+        q
+    end moved
+end Skin
+
+new_skin(at: Buf[Vec3], bones: Buf[[4]u16], shares: Buf[[4]real], triangles: Buf[u32]) -> &Skin =
+    Skin(at, bones, shares, triangles, rims_of(triangles, at.len()))
+
+// The open edges of a surface.
+rims_of(triangles: Buf[u32], corners: usize) -> Buf[Buf[u32]]
+    // The sides that leave each corner, one corner after another.
+    val start: []u32 = [u32(0); corners + 1]
+    val ends: []u32 = [u32(0); triangles.len()]
+
+    for t in triangles.view() do start[usize(t) + 1] += 1
+    for i in 0..<corners do start[i + 1] += start[i]
+
+    val used: []u32 = [u32(0); corners]
+
+    for i in 0..<triangles.len()
+        val a = usize(triangles[i])
+
+        ends[usize(start[a] + used[a])] = triangles[after(i)]
+        used[a] += 1
+
+    // A side that no triangle has the other way is on an edge, and the lid there goes that way.
+    val none = u32(0xffffffff)
+    val next: []u32 = [none; corners]
+
+    for i in 0..<triangles.len()
+        val (a, b) = (triangles[i], triangles[after(i)])
+        var shared = false
+
+        for k in usize(start[usize(b)])..<usize(start[usize(b) + 1]) do if ends[k] == a then shared = true
+
+        if !shared then next[usize(b)] = a
+
+    val out: Buf[Buf[u32]] = buf()
+
+    for i in 0..<corners
+        if next[i] == none then continue
+
+        val rim: Buf[u32] = buf()
+        var at = u32(i)
+
+        while next[usize(at)] != none
+            val to = next[usize(at)]
+
+            rim.push(at)
+            next[usize(at)] = none
+            at = to
+
+        out.push(rim)
+    end for
+
+    out
+end rims_of
+
+// The next corner of the same triangle.
+private[skinning] after(i: usize) -> usize = if i % 3 == 2 then i - 2 else i + 1
+
+// How many rings of corners a lid has between its edge and its middle, so that none of its triangles is a sliver.
+private const LID_RINGS: usize = 3
+
+// The solid a surface bounds with its corners standing at `corners`. `sunk` is how far the middle of each edge's lid lies below the
+// edge, for a hollow that something else comes out of; those not given are flat.
+solid_of(skin: &Skin, corners: Buf[Vec3], sunk: Buf[real] = buf()) -> Result[&Manifold, string]
+    val points: Buf[real] = buf()
+    val sides: Buf[u64] = buf()
+
+    for p in corners.view() do put(points, p)
+    for t in skin.triangles.view() do sides.push(u64(t))
+
+    for r in 0..<skin.rims.len()
+        val rim = skin.rims[r]
+        val n = rim.len()
+        val at = (i: usize) -> corners[usize(rim[i % n])]
+        var middle = Vec3(0.0, 0.0, 0.0)
+        var facing = Vec3(0.0, 0.0, 0.0)
+
+        for i in 0..<n
+            middle = middle + at(i) * (1.0 / real(n))
+            facing = facing + at(i).cross(at(i + 1))
+
+        if r < sunk.len() && facing.length() > 0.0 then middle = middle - facing.unit() * sunk[r]
+
+        val first = points.len() / 3
+
+        for ring in 1..<LID_RINGS do for i in 0..<n do put(points, at(i) + (middle - at(i)) * (real(ring) / real(LID_RINGS)))
+
+        val center = u64(points.len() / 3)
+
+        put(points, middle)
+
+        // The corner `i` of a ring, of which the edge itself is the first.
+        val on = (ring: usize, i: usize) -> if ring == 0 then u64(rim[i % n]) else u64(first + (ring - 1) * n + i % n)
+
+        for i in 0..<n
+            for ring in 1..<LID_RINGS
+                three(sides, on(ring - 1, i), on(ring - 1, i + 1), on(ring, i + 1))
+                three(sides, on(ring - 1, i), on(ring, i + 1), on(ring, i))
+
+            three(sides, on(LID_RINGS - 1, i), on(LID_RINGS - 1, i + 1), center)
+    end for
+
+    val made = mesh64(3, points.view(), sides.view()) match
+        Ok(mesh) -> of_mesh64(mesh)
+        Err(status) -> Err(status)
+
+    made match
+        Ok(m) -> Ok(m)
+        Err(status) -> Err(status.describe())
+end solid_of
+
+private put(points: Buf[real], p: Vec3)
+    points.push(p.x)
+    points.push(p.y)
+    points.push(p.z)
+
+private three(sides: Buf[u64], a: u64, b: u64, c: u64)
+    sides.push(a)
+    sides.push(b)
+    sides.push(c)
+
+// How often a fold is drawn even, and how far a corner goes each time towards the middle of those round it.
+private const ROUNDS: int = 14
+private const RATE: real = 0.6
+
+// The corners with the skin drawn even round each joint that asks for it and is bent far. A limb that goes far pushes the skin at
+// its joint together, and corners that were side by side come to lie across each other.
+evened(rig: &Rig, motion: Motion, skin: &Skin, corners: Buf[Vec3]) -> Buf[Vec3]
+    val n = skin.at.len()
+    val some: []real = [0.0; n]
+    var any = false
+
+    for p in 0..<rig.parts.len()
+        val part = rig.parts[p]
+
+        part.fold match
+            Some(f) ->
+                if motion.folds[p] <= 0.0 then continue
+
+                any = true
+
+                for i in 0..<n
+                    val near = ((1.0 - (skin.at[i] - part.rest.at).length() / f.reach) * 2.0).max(0.0).min(1.0)
+
+                    some[i] = some[i].max(near * motion.folds[p])
+            None -> ()
+    end for
+
+    if any then drawn_even(skin, corners, some, ROUNDS, RATE) else corners
+end evened
+
+// The corners after each has gone `rounds` times towards the middle of its neighbours, by its part of `rate`. A corner on an edge
+// goes only towards those beside it on the edge.
+private[skinning] drawn_even(skin: &Skin, corners: Buf[Vec3], some: []real, rounds: int, rate: real) -> Buf[Vec3]
+    val n = corners.len()
+    var out = corners.copy()
+    val edge: []bool = [false; n]
+    val count: []real = [0.0; n]
+
+    for rim in skin.rims.view() do for c in rim.view() do edge[usize(c)] = true
+    for t in skin.triangles.view() do count[usize(t)] += 1.0
+
+    for _ in 0..<rounds
+        val sum: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+
+        // Inside, every side is in two triangles, one each way, so the next corner of each triangle is every neighbour once.
+        for i in 0..<skin.triangles.len()
+            val a = usize(skin.triangles[i])
+
+            sum[a] = sum[a] + out[usize(skin.triangles[after(i)])]
+
+        val to = out.copy()
+
+        for i in 0..<n do if !edge[i] && some[i] > 0.0 then to[i] = out[i] + (sum[i] * (1.0 / count[i]) - out[i]) * (some[i] * rate)
+
+        for rim in skin.rims.view()
+            for k in 0..<rim.len()
+                val i = usize(rim[k])
+                val beside = out[usize(rim[(k + 1) % rim.len()])] + out[usize(rim[(k + rim.len() - 1) % rim.len()])]
+
+                if some[i] > 0.0 then to[i] = out[i] + (beside * 0.5 - out[i]) * (some[i] * rate)
+
+        out = to
+    end for
+
+    out
+end drawn_even
+
+// Which way the surface faces at each corner.
+facings(skin: &Skin, corners: Buf[Vec3]) -> Buf[Vec3]
+    val out: Buf[Vec3] = buf()
+
+    for _ in 0..<corners.len() do out.push(Vec3(0.0, 0.0, 0.0))
+
+    for i in 0..<skin.triangles.len() / 3
+        val (a, b, c) = (usize(skin.triangles[3 * i]), usize(skin.triangles[3 * i + 1]), usize(skin.triangles[3 * i + 2]))
+        val n = (corners[b] - corners[a]).cross(corners[c] - corners[a])
+
+        out[a] = out[a] + n
+        out[b] = out[b] + n
+        out[c] = out[c] + n
+
+    for i in 0..<out.len() do if out[i].length() > 0.0 then out[i] = out[i].unit()
+
+    out
+end facings
