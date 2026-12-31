@@ -12,9 +12,9 @@ import sysl.slices.sort
 
 // The region each triangle belongs to: neighbours that lie in one plane are one region. Answers how many there are too.
 //
-// **The largest triangle not yet taken begins the next region and its plane is the region's**, so a sliver, whose own
-// plane is anybody's guess, goes to the wide face beside it, and the order the triangles come in decides nothing but
-// between equals.
+// **The largest triangle not yet taken begins the next region**, so a sliver, whose own plane is anybody's guess, goes to
+// the wide face beside it, and the order the triangles come in decides nothing but between equals. The region's plane is
+// that of all it has so far, since the plane of one small triangle, a hair out, is far out at the other end of the face.
 private[skin] flat_regions(ps: []const real, triangles: []const u32, twin: []const u32) -> ([]u32, usize)
     val count = triangles.len / 3
     val region: []u32 = [NONE; count]
@@ -32,29 +32,68 @@ private[skin] flat_regions(ps: []const real, triangles: []const u32, twin: []con
 
     var regions = 0usize
     val waiting: Buf[usize] = buf()
+    val turned_away: Buf[usize] = buf()
 
     for first in order.view()
         if region[usize(first.t)] != NONE then continue
 
-        val way = normals[usize(first.t)].unit()
-        val o = place_of(ps, usize(triangles[3 * usize(first.t)]))
+        var sum = Vec3(0.0, 0.0, 0.0)
+        var middles = Vec3(0.0, 0.0, 0.0)
+        var size = 0.0
+        var at = 0usize
+        var asked = 0.0
 
+        waiting.clear()
+        turned_away.clear()
         region[usize(first.t)] = u32(regions)
         waiting.push(usize(first.t))
 
+        // The plane is the sum of the areas, through the middle of them.
+        val take = (t: usize) ->
+            val n = normals[t].length()
+
+            sum = sum + normals[t]
+            size += n
+            middles = middles + (place_of(ps, usize(triangles[3 * t])) + place_of(ps, usize(triangles[3 * t + 1])) +
+                                 place_of(ps, usize(triangles[3 * t + 2]))) * (n / 3.0)
+
+        take(usize(first.t))
+
+        // The nearest first, so that it grows evenly. What did not lie in the plane of a few may lie in that of many, so
+        // the ones turned away are asked again once there is half as much again to say where the plane is.
         loop
-            val t = waiting.pop() match
-                Some(t) -> t
-                None -> break
+            if at == waiting.len() then
+                if turned_away.is_empty() || size < 1.5 * asked then break
+
+                asked = size
+
+                for s in turned_away.view()
+                    if region[s] == NONE && lies_in(ps, triangles, s, normals[s], sum.unit(), middles * (1.0 / size)) then
+                        region[s] = u32(regions)
+                        waiting.push(s)
+                        take(s)
+
+                if at == waiting.len() then break
+
+            val t = waiting[at]
+
+            at += 1
 
             for h in 3 * t..<3 * t + 3
                 if twin[h] == NONE then continue
 
                 val s = usize(twin[h]) / 3
 
-                if region[s] == NONE && lies_in(ps, triangles, s, normals[s], way, o) then
+                if region[s] != NONE then continue
+
+                val way = sum.unit()
+
+                if lies_in(ps, triangles, s, normals[s], way, middles * (1.0 / size)) then
                     region[s] = u32(regions)
                     waiting.push(s)
+                    take(s)
+                elif normals[s].dot(way) > SAME_WAY * normals[s].length() then
+                    turned_away.push(s)
 
         regions += 1
     end for
@@ -70,8 +109,9 @@ private struct Sized derives Eq
 impl Ord for Sized
     lt(self, o: Sized) -> bool = if self.size != o.size then self.size > o.size else self.t < o.t
 
-// Whether a triangle lies in the plane through `o` square to `way`, looking the same way. One too narrow for its own
-// normal to mean anything only has to lie there. The whole region is then within twice this of one plane.
+// Whether a triangle lies in the plane through `o` square to `way`, looking the same way: roughly, for one so narrow that
+// a hair turns it far, and one with no width at all only has to lie there. A narrow one at the rim of a finely made disc
+// lies as near to the plane of the side it touches as to its own, and only the way it looks tells which it belongs to.
 private lies_in(ps: []const real, triangles: []const u32, t: usize, normal: Vec3, way: Vec3, o: Vec3) -> bool
     var longest = 0.0
 
@@ -85,7 +125,7 @@ private lies_in(ps: []const real, triangles: []const u32, t: usize, normal: Vec3
 
     val size = normal.length()
 
-    size <= longest * NARROW || normal.dot(way) > SAME_WAY * size
+    size <= longest * TOUCH || normal.dot(way) > (if size <= longest * NARROW then 0.5 else SAME_WAY) * size
 end lies_in
 
 private const NARROW: real = 4.0 * FLAT
