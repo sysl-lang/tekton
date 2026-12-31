@@ -1,0 +1,160 @@
+module sh.sysl.tekton.figure
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.joints.Place
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{get_u16_le, get_u32_le}
+
+// The body of a person as a mesh, and what bends it: `person.bin`, whose source and licence are in `person.txt`.
+//
+// It is made for a person `USUAL_HEIGHT` high, in a space whose origin is the pelvis, with the arms half raised and the legs a little
+// apart, which is how it was drawn. The clothes and the skin are closed surfaces of their own, and nothing is under the clothes.
+//
+// The file is, in little-endian numbers, for the man and then the woman and for each the left side and then the right: 7 joints, 20
+// joints of the fingers (4 to a finger, the thumb first and the tips last) and 7 turns, as `f32`. Then for each surface the number of its corners
+// and of its triangles as `u32`; every corner's place in the man and in the woman, 6 `i16` in twentieths of a millimetre; the 4
+// bones each goes with, as `u8`; its shares of the first 3 in parts of 65535, the fourth having the rest; and the triangles, 3 `u16` each.
+
+private val PERSON: []const u8 = embed("person.bin")
+
+private[figure] const FINGER_JOINTS: int = 20
+
+// One side of the body as it was drawn: where its joints are, and how its parts are turned there. A part's own x, y and z are the skeleton's.
+private[figure] struct Drawn
+    shoulder: Vec3
+    elbow: Vec3
+    wrist: Vec3
+    hip: Vec3
+    knee: Vec3
+    ankle: Vec3
+    collar: Vec3
+    fingers: [20]Vec3
+    upper_arm: Quaternion[real]
+    forearm: Quaternion[real]
+
+    // The forearm at the wrist, which is turned about itself from what it is at the elbow.
+    forearm_low: Quaternion[real]
+    hand: Quaternion[real]
+    thigh: Quaternion[real]
+    shin: Quaternion[real]
+    foot: Quaternion[real]
+end Drawn
+
+// A closed surface: its corners, the four bones each goes with and how far, and its triangles.
+private[figure] struct Hide
+    at: Buf[Vec3]
+    bones: Buf[[4]u8]
+    shares: Buf[[4]real]
+    triangles: Buf[u64]
+
+// What a person is drawn from.
+private[figure] struct Pattern
+    sides: [2]Drawn
+    shirt: &Hide
+    shorts: &Hide
+    arms: &Hide
+    legs: &Hide
+    neck: &Hide
+end Pattern
+
+private struct Reader
+    at: usize
+
+    byte(*self) -> u8
+        self.at += 1
+        PERSON[self.at - 1]
+
+    short(*self) -> u16
+        self.at += 2
+        get_u16_le(PERSON[self.at - 2..<self.at]).unwrap()
+
+    word(*self) -> u32
+        self.at += 4
+        get_u32_le(PERSON[self.at - 4..<self.at]).unwrap()
+
+    number(*self) -> real = real(f32.from_bits(self.word()))
+
+    point(*self) -> Vec3
+        val x = self.number()
+        val y = self.number()
+
+        Vec3(x, y, self.number())
+
+    turn(*self) -> Quaternion[real]
+        val w = self.number()
+        val v = self.point()
+
+        Quaternion(w, v.x, v.y, v.z).normalize()
+
+    drawn(*self) -> Drawn
+        var joints: [7]Vec3 = [Vec3(0.0, 0.0, 0.0); 7]
+        var fingers: [20]Vec3 = [Vec3(0.0, 0.0, 0.0); 20]
+        var turns: [7]Quaternion[real] = [Quaternion(1.0, 0.0, 0.0, 0.0); 7]
+
+        for i in 0..<7 do joints[i] = self.point()
+        for i in 0..<FINGER_JOINTS do fingers[i] = self.point()
+        for i in 0..<7 do turns[i] = self.turn()
+
+        Drawn(joints[0], joints[1], joints[2], joints[3], joints[4], joints[5], joints[6], fingers, turns[0], turns[1], turns[2], turns[3], turns[4],
+              turns[5], turns[6])
+    end drawn
+
+    hide(*self, woman: bool) -> &Hide
+        val corners = usize(self.word())
+        val triangles = usize(self.word())
+        val at: Buf[Vec3] = buf()
+        val bones: Buf[[4]u8] = buf()
+        val shares: Buf[[4]real] = buf()
+        val out: Buf[u64] = buf()
+
+        at.reserve(corners)
+        bones.reserve(corners)
+        shares.reserve(corners)
+        out.reserve(3 * triangles)
+
+        for _ in 0..<corners
+            var n: [6]real = [0.0; 6]
+
+            for i in 0..<6 do n[i] = real(self.signed()) / 20.0
+
+            at.push(if woman then Vec3(n[3], n[4], n[5]) else Vec3(n[0], n[1], n[2]))
+
+        for _ in 0..<corners
+            var b: [4]u8 = [0; 4]
+
+            for i in 0..<4 do b[i] = self.byte()
+
+            bones.push(b)
+
+        for _ in 0..<corners
+            var s: [4]real = [0.0, 0.0, 0.0, 1.0]
+
+            for i in 0..<3
+                s[i] = real(self.short()) / 65535.0
+                s[3] -= s[i]
+
+            shares.push(s)
+
+        for _ in 0..<3 * triangles do out.push(u64(self.short()))
+
+        Hide(at, bones, shares, out)
+    end hide
+
+    signed(*self) -> int
+        val n = int(self.short())
+
+        if n >= 32768 then n - 65536 else n
+end Reader
+
+private[figure] pattern(woman: bool) -> &Pattern
+    var r = Reader(0)
+    val man = [r.drawn(), r.drawn()]
+    val other = [r.drawn(), r.drawn()]
+    val shirt = r.hide(woman)
+    val shorts = r.hide(woman)
+    val arms = r.hide(woman)
+    val legs = r.hide(woman)
+
+    Pattern(if woman then other else man, shirt, shorts, arms, legs, r.hide(woman))
+end pattern
