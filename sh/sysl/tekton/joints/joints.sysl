@@ -1,0 +1,344 @@
+module sh.sysl.tekton.joints
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Rigid parts joined by named joints: an arm of a robot, a figure's skeleton, a chain of atoms.
+//
+// **What is here is geometry alone.** It knows no solid, no document and no script, and nothing of what the parts are: a
+// `Tree` says how the parts are joined, a `Pose` what every joint is set to, and `places` where each part then stands.
+//
+// **Every part has one joint, the one that joins it to the part that carries it**, so a part and its joint share a name and
+// a number, and a part is listed after the one that carries it. What the first of them stand on is called the ground here;
+// whoever uses a tree puts the ground wherever it wants it.
+//
+// **One rule for ranges**: a value somebody gives is refused where it is out of its joint's range (`problem`), and a value
+// found here, by reaching or by blending, is held at the end of the range and never past it (`held`).
+//
+// **A tree has no loops.** A linkage whose parts close a ring, a joint that drives another as a gear does, and forces are
+// none of them here. A ring would be a tree with one joint left out and that joint's two sides brought together by
+// `reach`; a gear would set one joint from another's value before `places`, as `figure` does with a collar bone.
+
+enum Kind
+    // Nothing moves.
+    Fixed
+
+    // A turn about one axis.
+    Hinge
+
+    // A distance along one axis.
+    Slider
+
+    // A turn every way.
+    Ball
+end Kind
+
+// How far a joint goes where nothing stops it.
+const ENDLESS: real = real.infinity()
+
+// A joint and the part it carries.
+struct Joint
+    name: string
+    kind: Kind
+
+    // The number of the part that carries it, or `GROUND`.
+    parent: int
+
+    // Where its part stands on the one that carries it when every value of the joint is nothing.
+    rest: Place
+
+    // Its axes, each of length one, in its part's own space as it stands at rest. A hinge turns about the first and a slider goes
+    // along it. **A ball turns by three angles**: about the third axis, then about the second, then about the first, each
+    // axis where it was at rest. So the third is the line a limb or a stick lies along and its angle a twist, and the other
+    // two say which way the stick points. They are square to one another, and may be left-handed, so that a left arm and a
+    // right one take the same three angles.
+    axes: [3]Vec3
+
+    // The least and most of each value: degrees, and millimetres of a slider. A hinge and a slider have the first alone.
+    low: [3]real
+    high: [3]real
+
+    // How far a ball's third axis may point away from where it points at rest, in degrees; 180 is every way.
+    cone: real
+
+    // What the joint is set to before anything is said of it.
+    start: [3]real
+
+    // How many values it has.
+    freedom(self) -> int =
+        self.kind match
+            Fixed -> 0
+            Hinge -> 1
+            Slider -> 1
+            Ball -> 3
+end Joint
+
+const GROUND: int = -1
+
+private val NOTHING: [3]real = [0.0, 0.0, 0.0]
+
+// The axes of a ball whose third is `along`.
+ball_axes(along: Vec3) -> [3]Vec3
+    val a = any_square_to(along)
+
+    [a, along.cross(a), along]
+
+fixed(name: string, parent: int, rest: Place) -> Joint =
+    Joint(name, Kind.Fixed, parent, rest, ball_axes(Vec3(0.0, 0.0, 1.0)), NOTHING, NOTHING, 180.0, NOTHING)
+
+// A hinge about `axis`, from `low` to `high` degrees, either of which may be `ENDLESS`.
+hinge(name: string, parent: int, rest: Place, axis: Vec3, low: real, high: real, start: real = 0.0) -> Joint =
+    Joint(name, Kind.Hinge, parent, rest, [axis, axis, axis], [low, 0.0, 0.0], [high, 0.0, 0.0], 180.0, [start, 0.0, 0.0])
+
+// A slider along `axis`, from `low` to `high` millimetres.
+slider(name: string, parent: int, rest: Place, axis: Vec3, low: real, high: real, start: real = 0.0) -> Joint =
+    Joint(name, Kind.Slider, parent, rest, [axis, axis, axis], [low, 0.0, 0.0], [high, 0.0, 0.0], 180.0, [start, 0.0, 0.0])
+
+// A ball whose stick, `along`, points at most `cone` degrees away from where it rests, and twists at most `twist` either way.
+ball(name: string, parent: int, rest: Place, along: Vec3, cone: real, twist: real) -> Joint
+    val side = if cone < 90.0 then cone else 90.0
+    val round = if cone < 90.0 then cone else 180.0
+
+    Joint(name, Kind.Ball, parent, rest, ball_axes(along), [-round, -side, -twist], [round, side, twist], cone, NOTHING)
+end ball
+
+// A ball with a range for each of its three angles.
+ball_within(name: string, parent: int, rest: Place, axes: [3]Vec3, low: [3]real, high: [3]real) -> Joint =
+    Joint(name, Kind.Ball, parent, rest, axes, low, high, 180.0, NOTHING)
+
+// How far a value may be past the end of a range and still be at it: the rounding of the arithmetic here.
+private const ROUNDING: real = 1.0e-9
+
+// What every joint of a tree is set to: three numbers a joint, of which a hinge and a slider use the first. **It is a value**:
+// what changes one answers another.
+struct Pose
+    values: Buf[real]
+
+    of(self, joint: int) -> [3]real
+        val i = usize(joint) * 3
+
+        [self.values[i], self.values[i + 1], self.values[i + 2]]
+
+    // The same with one joint set otherwise, whatever its range.
+    with(self, joint: int, value: [3]real) -> Pose
+        val out = self.values.copy()
+
+        for k in 0..<3 do out[usize(joint) * 3 + usize(k)] = value[k]
+
+        Pose(out)
+    end with
+
+    // Whether every joint is set the same, to within `by` of a degree or a millimetre.
+    is_near(self, other: Pose, by: real) -> bool
+        if self.values.len() != other.values.len() then return false
+
+        for i in 0..<self.values.len() do if !((self.values[i] - other.values[i]).abs() <= by) then return false
+
+        true
+    end is_near
+end Pose
+
+impl Eq for Pose
+    eq(self, other: Pose) -> bool = self.values == other.values
+
+struct Tree
+    joints: Buf[Joint]
+
+    len(&self) -> int = int(self.joints.len())
+
+    // The number of the joint, or the part, of this name.
+    find(&self, name: string) -> Option[int]
+        for i in 0..<self.joints.len() do if self.joints[i].name == name then return Some(int(i))
+
+        None
+    end find
+
+    // Add a joint to a part already there, and answer its number. Whoever calls sees to its name and its axes.
+    add(&self, joint: Joint) -> int
+        assert(joint.parent >= GROUND && joint.parent < self.len(), "a part is joined to one listed before it")
+        self.joints.push(joint)
+        self.len() - 1
+    end add
+
+    // Every joint as it is before anything is said of it.
+    start(&self) -> Pose
+        var out: Buf[real] = buf()
+
+        for j in self.joints.view() do out.extend(j.start[..])
+
+        Pose(out)
+    end start
+
+    // Where every part stands, by its number, when the ground stands at `ground`.
+    places(&self, pose: Pose, ground: Place = HERE) -> Buf[Place]
+        var out: Buf[Place] = buf()
+
+        for i in 0..<self.len()
+            val j = self.joints[usize(i)]
+            val under = if j.parent == GROUND then ground else out[usize(j.parent)]
+
+            out.push(under.carrying(j.rest).carrying(moved_by(j, pose.of(i))))
+
+        out
+    end places
+
+    // The numbers of the joints between the ground and a part, the nearest to the ground first.
+    chain(&self, part: int) -> Buf[int]
+        var back: Buf[int] = buf()
+        var at = part
+
+        while at != GROUND
+            back.push(at)
+            at = self.joints[usize(at)].parent
+
+        var out: Buf[int] = buf()
+
+        for i in 0..<back.len() do out.push(back[back.len() - 1 - i])
+
+        out
+    end chain
+
+    // The part `t` of the way from one pose to another. **Every joint turns or slides, and nothing is stretched.** A ball goes
+    // the short way round where that stays within its range all the way, and otherwise by its three angles, which always do.
+    blend(&self, a: Pose, b: Pose, t: real) -> Pose
+        var out: Buf[real] = buf()
+
+        for i in 0..<self.len()
+            val j = self.joints[usize(i)]
+            val (from, to) = (a.of(i), b.of(i))
+            val v = if t <= 0.0 then from elif t >= 1.0 then to
+                    elif j.kind == Kind.Ball && from != to && turns_freely(j, from, to) then ball_between(j, from, to, t)
+                    else mixed(from, to, t)
+
+            out.extend(v[..])
+
+        Pose(out)
+    end blend
+end Tree
+
+new_tree() -> &Tree = Tree(buf())
+
+private mixed(a: [3]real, b: [3]real, t: real) -> [3]real =
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+
+private ball_between(j: Joint, a: [3]real, b: [3]real, t: real) -> [3]real =
+    angles_of(j, between_turns(moved_by(j, a).turn, moved_by(j, b).turn, t))
+
+private turns_freely(j: Joint, a: [3]real, b: [3]real) -> bool
+    for k in 1..<12 do if problem(j, ball_between(j, a, b, real(k) / 12.0)).is_some() then return false
+
+    true
+
+// What a joint does to its part when it is set to this.
+moved_by(j: Joint, value: [3]real) -> Place =
+    j.kind match
+        Fixed -> HERE
+        Hinge -> Place(HERE.at, about(j.axes[0], value[0]))
+        Slider -> Place(j.axes[0] * value[0], HERE.turn)
+        Ball -> Place(HERE.at, about(j.axes[0], value[0]) * about(j.axes[1], value[1]) * about(j.axes[2], value[2]))
+
+// The three angles of a ball turned like this: of the two ways to say it, the one nearer to the ball's range.
+angles_of(j: Joint, turn: Quaternion[real]) -> [3]real
+    val hand = if j.axes[0].cross(j.axes[1]).dot(j.axes[2]) < 0.0 then -1.0 else 1.0
+    val (x, y, z) = (rotated(turn, j.axes[0]), rotated(turn, j.axes[1]), rotated(turn, j.axes[2]))
+    val s = z.dot(j.axes[0]) * hand
+    val flat = x.dot(j.axes[0]).hypot(y.dot(j.axes[0]))
+    val b = s.atan2(flat)
+
+    // Where the second angle is a right angle, the first and the third are one turn, and it is given to the first.
+    val (a, c) = if flat < 1.0e-9
+                     ((y.dot(j.axes[2]) * hand).atan2(y.dot(j.axes[1])), 0.0)
+                 else
+                     ((-z.dot(j.axes[1]) * hand).atan2(z.dot(j.axes[2])), (-y.dot(j.axes[0]) * hand).atan2(x.dot(j.axes[0])))
+    val one = fitted(j, [a / DEGREE, b / DEGREE, c / DEGREE])
+    val other = fitted(j, [a / DEGREE + 180.0, 180.0 - b / DEGREE, c / DEGREE + 180.0])
+
+    if past_ranges(j, other) < past_ranges(j, one) then other else one
+end angles_of
+
+// Each angle by the whole turns that bring it nearest to its range.
+private fitted(j: Joint, v: [3]real) -> [3]real
+    var out = v
+
+    for k in 0..<3
+        val middle = (j.low[k] + j.high[k]) / 2.0
+
+        if middle.is_finite() then out[k] = v[k] - ((v[k] - middle) / 360.0).round() * 360.0
+
+    out
+end fitted
+
+// How far, in degrees, the angles are past the ends of their ranges, all three together.
+private past_ranges(j: Joint, v: [3]real) -> real
+    var out = 0.0
+
+    for k in 0..<3 do out += (j.low[k] - v[k]).max(v[k] - j.high[k]).max(0.0)
+
+    out
+end past_ranges
+
+// How far a ball's third axis points away from where it rests, in degrees.
+private leaning(v: [3]real) -> real
+    val (a, b) = (v[0] * DEGREE, v[1] * DEGREE)
+
+    // The sine and cosine of the angle, so that a small one is not lost in rounding.
+    b.sin().hypot(a.sin() * b.cos()).atan2(a.cos() * b.cos()) / DEGREE
+end leaning
+
+// How far past its range a joint is set like this, in degrees or millimetres, and nothing where it is within it.
+beyond(j: Joint, value: [3]real) -> real
+    var out = 0.0
+
+    for k in 0..<j.freedom() do out += (j.low[k] - value[k]).max(value[k] - j.high[k]).max(0.0)
+
+    if j.kind == Kind.Ball && j.cone < 180.0 then out += (leaning(value) - j.cone).max(0.0)
+
+    if out <= ROUNDING then 0.0 else out
+end beyond
+
+// Why a joint cannot be set to this, if it cannot.
+problem(j: Joint, value: [3]real) -> Option[Fault]
+    for k in 0..<j.freedom()
+        if !value[k].is_finite() then return Some(Fault.NotANumber(k))
+
+    if j.kind == Kind.Ball && j.cone < 180.0 && leaning(value) > j.cone + ROUNDING then return Some(Fault.PastCone(leaning(value)))
+
+    for k in 0..<j.freedom()
+        if value[k] < j.low[k] - ROUNDING || value[k] > j.high[k] + ROUNDING then return Some(Fault.PastRange(k))
+
+    None
+end problem
+
+// What is wrong with a value: which of the joint's values, or how far a ball leans.
+enum Fault derives Eq
+    NotANumber(which: int)
+    PastRange(which: int)
+    PastCone(leaning: real)
+
+// The nearest a joint may be set to this.
+held(j: Joint, value: [3]real) -> [3]real
+    var out: [3]real = [0.0; 3]
+
+    for k in 0..<j.freedom() do out[k] = value[k].max(j.low[k]).min(j.high[k])
+
+    // A stick past its cone is brought straight back to the rim, keeping its twist.
+    if j.kind == Kind.Ball && j.cone < 180.0
+        val by = leaning(out)
+
+        if by > j.cone
+            val z = rotated(moved_by(j, out).turn, j.axes[2])
+            val away = square_to(z, j.axes[2])
+            val side = if away.length() < 1.0e-9 then j.axes[1] else away.unit()
+            val on = j.axes[2] * (j.cone * DEGREE).cos() + side * (j.cone * DEGREE).sin()
+            val hand = if j.axes[0].cross(j.axes[1]).dot(j.axes[2]) < 0.0 then -1.0 else 1.0
+            val s = (on.dot(j.axes[0]) * hand).max(-1.0).min(1.0)
+
+            out[0] = (-on.dot(j.axes[1]) * hand).atan2(on.dot(j.axes[2])) / DEGREE
+            out[1] = s.asin() / DEGREE
+        end if
+    end if
+
+    out
+end held

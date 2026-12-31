@@ -1,0 +1,315 @@
+module sh.sysl.tekton.joints
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Reaching: the joints of a chain set so that a point of its last part comes to a target, and the part turned a given way.
+//
+// **The method is Levenberg and Marquardt's damped least squares** (Wampler 1986 and Nakamura and Hanafusa 1986 brought it
+// to robot arms): each step solves for the small turns and slides that would close what is left of the gap, damped so
+// that near a stretched arm, where no small turn helps, the step stays small. A joint at the end of its range that would
+// go past it is left out of the step and the rest take its share. A step that does not come nearer is taken again more
+// heavily damped, so the gap only ever shrinks.
+//
+// **It always ends and always answers the same**: it takes at most `MAX_STEPS` steps from each of a few fixed beginnings, the
+// first being the pose it is given, and stops at the first that arrives. So a target that moves a little moves the
+// joints a little. Where none arrives, the answer is the nearest it came, and how near.
+
+// Where a reach ended.
+struct Reached
+    pose: Pose
+
+    // How far the point is from the target, in millimetres, and how far the part is from the turn it was to have, in degrees.
+    gap: real
+    turn_gap: real
+
+    // Whether it arrived, to the rounding of what is worth saying.
+    arrived(self) -> bool = self.gap <= NEAR && self.turn_gap <= NEAR
+end Reached
+
+// How near is there, in millimetres and in degrees.
+const NEAR: real = 1.0e-3
+
+private const MAX_STEPS: int = 200
+
+// How near a search goes on to, as a part of the chain's length.
+private const EXACT: real = 1.0e-10
+
+// Bring the point `tip` of a part to `target`, both the point in the part's own space and the target in the ground's, and
+// turn the part to `turn` where one is given. Only the joints between the part and the ground move.
+reach(tree: &Tree, pose: Pose, part: int, tip: Vec3, target: Vec3, turn: Option[Quaternion[real]] = None) -> Reached
+    val chain = tree.chain(part)
+    val length = chain_length(tree, chain, tip)
+    val goal = Goal(part, tip, target, turn, length)
+    var best = search(tree, chain, pose, goal)
+
+    // The pose given, then how the tree starts, then each joint some way along its range, one joint one way and the next the other.
+    for k in 0..<9
+        if best.arrived() then return best
+
+        val again = search(tree, chain, if k == 0 then other_joints(chain, pose, tree.start()) else spread(tree, chain, pose, k), goal)
+
+        // Only a real gain is worth another way of standing.
+        if cost_of(again, goal) < cost_of(best, goal) * (1.0 - 1.0e-6) - 1.0e-12 * length * length then best = again
+
+    best
+end reach
+
+private struct Goal
+    part: int
+    tip: Vec3
+    target: Vec3
+    turn: Option[Quaternion[real]]
+
+    // The length of the chain. It makes a degree and a millimetre comparable: a turn counts as the arc it makes at a third of
+    // this.
+    length: real
+
+    arm(self) -> real = self.length / 3.0
+end Goal
+
+private cost_of(r: Reached, goal: Goal) -> real
+    val turned = r.turn_gap * DEGREE * goal.arm()
+
+    r.gap * r.gap + turned * turned
+
+// How far the tip could be from the ground at most, sliders aside, and never nothing.
+private chain_length(tree: &Tree, chain: Buf[int], tip: Vec3) -> real
+    var out = tip.length()
+
+    for i in 1..<chain.len() do out += tree.joints[usize(chain[i])].rest.at.length()
+    for i in chain.view()
+        val j = tree.joints[usize(i)]
+
+        if j.kind == Kind.Slider && (j.high[0] - j.low[0]).is_finite() then out += j.high[0] - j.low[0]
+
+    if out > 1.0e-6 then out else 1.0
+end chain_length
+
+// `pose` with the joints of the chain as another has them.
+private other_joints(chain: Buf[int], pose: Pose, other: Pose) -> Pose
+    var out = pose
+
+    for i in chain.view() do out = out.with(i, other.of(i))
+
+    out
+end other_joints
+
+private spread(tree: &Tree, chain: Buf[int], pose: Pose, k: int) -> Pose
+    var out = pose
+
+    for n in 0..<chain.len()
+        val j = tree.joints[usize(chain[n])]
+        var v: [3]real = [0.0; 3]
+
+        for f in 0..<j.freedom()
+            // A joint with no end is spread over one turn, or over the length of a finger.
+            val open = if j.kind == Kind.Slider then 50.0 else 180.0
+            val low = if j.low[f].is_finite() then j.low[f] else -open
+            val high = if j.high[f].is_finite() then j.high[f] else open
+            val step = (k * 3 + int(n) * (k + 1) + f * 2) % 5
+
+            v[f] = low + (high - low) * (0.1 + 0.2 * real(step))
+
+        out = out.with(chain[n], held(j, v))
+
+    out
+end spread
+
+// One way a joint can move its part: about an axis or along it, both in the ground's space.
+private struct Freedom
+    joint: int
+    which: int
+    slides: bool
+    axis: Vec3
+    at: Vec3
+
+private freedoms(tree: &Tree, chain: Buf[int], pose: Pose, places: Buf[Place]) -> Buf[Freedom]
+    var out: Buf[Freedom] = buf()
+
+    for i in chain.view()
+        val j = tree.joints[usize(i)]
+        val under = if j.parent == GROUND then HERE else places[usize(j.parent)]
+        val rest = under.carrying(j.rest)
+        val v = pose.of(i)
+
+        j.kind match
+            Fixed -> ()
+            Hinge -> out.push(Freedom(i, 0, false, rest.direction(j.axes[0]), rest.at))
+            Slider -> out.push(Freedom(i, 0, true, rest.direction(j.axes[0]), rest.at))
+            Ball ->
+                val first = rest.turn * about(j.axes[0], v[0])
+                val second = first * about(j.axes[1], v[1])
+
+                out.push(Freedom(i, 0, false, rest.direction(j.axes[0]), rest.at))
+                out.push(Freedom(i, 1, false, rotated(first, j.axes[1]), rest.at))
+                out.push(Freedom(i, 2, false, rotated(second, j.axes[2]), rest.at))
+    end for
+
+    out
+end freedoms
+
+// What is left to go: three numbers of the point, and three of the turn as lengths.
+private struct Left
+    by: [6]real
+    gap: real
+    turn_gap: real
+
+    cost(self) -> real
+        var out = 0.0
+
+        for x in self.by do out += x * x
+
+        out
+    end cost
+end Left
+
+private left_to_go(places: Buf[Place], goal: Goal) -> Left
+    val part = places[usize(goal.part)]
+    val away = goal.target - part.apply(goal.tip)
+    val turn = goal.turn match
+        Some(q) -> turning(q * part.turn.conjugate())
+        None -> Vec3(0.0, 0.0, 0.0)
+    val arc = turn * goal.arm()
+
+    Left([away.x, away.y, away.z, arc.x, arc.y, arc.z], away.length(), turn.length() / DEGREE)
+end left_to_go
+
+private search(tree: &Tree, chain: Buf[int], from: Pose, goal: Goal) -> Reached
+    var pose = from
+    var places = tree.places(pose)
+    var left = left_to_go(places, goal)
+    var damping = 1.0e-2
+    var still = 0
+
+    for _ in 0..<MAX_STEPS
+        if left.cost() <= (EXACT * goal.length) * (EXACT * goal.length) || still == 4 || damping > 1.0e9 then break
+
+        val next = stepped(tree, freedoms(tree, chain, pose, places), pose, places, goal, left, damping)
+        val then_places = tree.places(next)
+        val then_left = left_to_go(then_places, goal)
+
+        if then_left.cost() < left.cost()
+            still = if then_left.cost() > left.cost() * (1.0 - 1.0e-9) then still + 1 else 0
+            pose = next
+            places = then_places
+            left = then_left
+            damping = (damping * 0.25).max(1.0e-14)
+        else
+            damping *= 4.0
+    end for
+
+    Reached(pose, left.gap, left.turn_gap)
+end search
+
+// The pose one damped step on.
+private stepped(tree: &Tree, ways: Buf[Freedom], pose: Pose, places: Buf[Place], goal: Goal, left: Left, damping: real) -> Pose
+    val n = ways.len()
+    val tip = places[usize(goal.part)].apply(goal.tip)
+    var columns: Buf[[6]real] = buf()
+
+    // What a turn of one radian does is taken as what moving by the chain's length would, so a turn and a slide weigh alike.
+    for w in ways.view()
+        val moves = if w.slides then w.axis else w.axis.cross(tip - w.at) * (1.0 / goal.length)
+        val turns = if w.slides || goal.turn.is_none() then Vec3(0.0, 0.0, 0.0) else w.axis * (goal.arm() / goal.length)
+
+        columns.push([moves.x, moves.y, moves.z, turns.x, turns.y, turns.z])
+
+    var stuck: Buf[bool] = buf()
+
+    for _ in 0..<n do stuck.push(false)
+
+    var steps: Buf[real] = buf()
+
+    // Each time round takes out at least one joint that would go past the end of its range, or ends.
+    for _ in 0..n
+        steps = damped_steps(columns, stuck, left.by, damping)
+
+        var more = false
+
+        for i in 0..<n
+            if stuck[i] then continue
+
+            val j = tree.joints[usize(ways[i].joint)]
+            val v = pose.of(ways[i].joint)[ways[i].which]
+
+            if (v <= j.low[ways[i].which] && steps[i] < 0.0) || (v >= j.high[ways[i].which] && steps[i] > 0.0)
+                stuck[i] = true
+                more = true
+
+        if !more then break
+    end for
+
+    var out = pose
+
+    for i in 0..<n
+        if stuck[i] then continue
+
+        val w = ways[i]
+        var v = out.of(w.joint)
+
+        // No step turns a joint more than a quarter of a circle.
+        v[w.which] += if w.slides then steps[i] else (steps[i] / goal.length).max(-1.5).min(1.5) / DEGREE
+        out = out.with(w.joint, v)
+
+    for i in 0..<n
+        val k = ways[i].joint
+
+        if ways[i].which == 0 then out = out.with(k, held(tree.joints[usize(k)], out.of(k)))
+
+    out
+end stepped
+
+// The steps d that make |J d - e|^2 + damping |d|^2 least: d = J' (J J' + damping)^-1 e.
+private damped_steps(columns: Buf[[6]real], stuck: Buf[bool], e: [6]real, damping: real) -> Buf[real]
+    var m: [6][6]real = [[0.0; 6]; 6]
+
+    for i in 0..<columns.len()
+        if stuck[i] then continue
+
+        for r in 0..<6
+            for c in 0..<6 do m[r][c] += columns[i][r] * columns[i][c]
+
+    for r in 0..<6 do m[r][r] += damping
+
+    val y = solved(m, e)
+    var out: Buf[real] = buf()
+
+    for i in 0..<columns.len()
+        var d = 0.0
+
+        for r in 0..<6 do d += columns[i][r] * y[r]
+
+        out.push(if stuck[i] then 0.0 else d)
+
+    out
+end damped_steps
+
+// x where m x = e, for a matrix that is its own mirror image and positive, by Cholesky's factors.
+private solved(m: [6][6]real, e: [6]real) -> [6]real
+    var l: [6][6]real = [[0.0; 6]; 6]
+    var x = e
+
+    for r in 0..<6
+        for c in 0..r
+            var sum = m[r][c]
+
+            for k in 0..<c do sum -= l[r][k] * l[c][k]
+
+            l[r][c] = if r == c then sum.max(1.0e-300).sqrt() else sum / l[c][c]
+
+    for r in 0..<6
+        for k in 0..<r do x[r] -= l[r][k] * x[k]
+
+        x[r] /= l[r][r]
+
+    for back in 0..<6
+        val r = 5 - back
+
+        for k in r + 1..<6 do x[r] -= l[k][r] * x[k]
+
+        x[r] /= l[r][r]
+
+    x
+end solved

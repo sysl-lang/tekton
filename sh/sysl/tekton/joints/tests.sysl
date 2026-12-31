@@ -1,0 +1,297 @@
+module sh.sysl.tekton.joints
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+private val X = Vec3(1.0, 0.0, 0.0)
+private val Y = Vec3(0.0, 1.0, 0.0)
+private val Z = Vec3(0.0, 0.0, 1.0)
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+
+private near(a: Vec3, b: Vec3, what: string) = assert((a - b).length() < 1.0e-6, s"${what}: (${a.x}, ${a.y}, ${a.z}) is not (${b.x}, ${b.y}, ${b.z})")
+
+private one(v: real) -> [3]real = [v, 0.0, 0.0]
+
+// Six hinges, as most robot arms have: about the upright, three square to it, and a wrist that turns and tilts.
+private robot() -> &Tree
+    val t = new_tree()
+    val waist = t.add(hinge("waist", GROUND, at(0.0, 0.0, 100.0), Z, -170.0, 170.0))
+    val shoulder = t.add(hinge("shoulder", waist, at(0.0, 0.0, 50.0), Y, -100.0, 100.0, 10.0))
+    val elbow = t.add(hinge("elbow", shoulder, at(0.0, 0.0, 300.0), Y, -10.0, 150.0, 40.0))
+    val roll = t.add(hinge("roll", elbow, at(0.0, 0.0, 120.0), Z, -180.0, 180.0))
+    val tilt = t.add(hinge("tilt", roll, at(0.0, 0.0, 130.0), Y, -120.0, 120.0, 20.0))
+
+    t.add(hinge("flange", tilt, at(0.0, 0.0, 60.0), Z, -ENDLESS, ENDLESS))
+    t
+end robot
+
+@test
+a_part_stands_where_its_joint_and_those_under_it_put_it()
+    val t = new_tree()
+    val arm = t.add(hinge("arm", GROUND, at(0.0, 0.0, 10.0), Y, -90.0, 90.0))
+    val jaw = t.add(slider("jaw", arm, at(0.0, 0.0, 20.0), X, 0.0, 5.0))
+
+    t.add(fixed("tip", jaw, Place(Vec3(0.0, 0.0, 3.0), about(Z, 90.0))))
+
+    val pose = t.start().with(arm, one(90.0)).with(jaw, one(4.0))
+    val places = t.places(pose)
+
+    // The arm lies along x, so what was along its x is now down.
+    near(places[0].at, Vec3(0.0, 0.0, 10.0), "the arm's joint does not move")
+    near(places[1].at, Vec3(20.0, 0.0, 6.0), "the jaw")
+    near(places[2].at, Vec3(23.0, 0.0, 6.0), "the tip")
+    near(places[2].direction(X), Y, "the tip is turned on the jaw first, and y is what the arm turns about")
+
+    // The ground may stand anywhere.
+    near(t.places(pose, Place(Vec3(100.0, 0.0, 0.0), about(Z, 90.0)))[2].at, Vec3(100.0, 23.0, 6.0), "all of it moved with the ground")
+end a_part_stands_where_its_joint_and_those_under_it_put_it
+
+@test
+a_pose_is_a_value()
+    val t = robot()
+    val a = t.start()
+    val b = a.with(1, one(30.0))
+
+    assert_eq(a.of(1)[0], 10.0, "changing one answers another")
+    assert_eq(b.of(1)[0], 30.0, "the one that is changed")
+    assert(a != b, "they differ")
+    assert(b.with(1, one(10.0)) == a, "and are equal when they hold the same")
+    assert(a.is_near(a.with(2, one(40.0005)), 0.001) && !a.is_near(b, 1.0), "near")
+end a_pose_is_a_value
+
+@test
+a_joint_is_found_by_its_name()
+    assert_eq(robot().find("elbow"), Some(2), "by name")
+    assert_eq(robot().find("knee"), None, "one it has not")
+    assert(robot().chain(2).view() == [0, 1, 2], "from the ground out")
+
+@test
+a_value_out_of_range_is_a_fault_and_is_held_at_the_end()
+    val h = hinge("h", GROUND, HERE, X, -10.0, 90.0)
+
+    assert_eq(problem(h, one(90.0)), None, "the end is in range")
+    assert_eq(problem(h, one(90.1)), Some(Fault.PastRange(0)), "past it is not")
+    assert_eq(problem(h, one(real.nan())), Some(Fault.NotANumber(0)), "nor is what is no number")
+    assert_eq(held(h, one(120.0))[0], 90.0, "held at the top")
+    assert_eq(held(h, one(-20.0))[0], -10.0, "and at the bottom")
+    assert_eq(beyond(h, one(95.0)), 5.0, "how far past")
+
+    val free = hinge("f", GROUND, HERE, X, -ENDLESS, ENDLESS)
+
+    assert_eq(problem(free, one(7200.0)), None, "a hinge with no end turns as often as it likes")
+    assert_eq(held(free, one(7200.0))[0], 7200.0, "and keeps count")
+    assert_eq(held(fixed("x", GROUND, HERE), one(5.0))[0], 0.0, "a fixed joint has no value")
+end a_value_out_of_range_is_a_fault_and_is_held_at_the_end
+
+@test
+a_ball_turns_within_its_cone_and_its_twist()
+    val b = ball("b", GROUND, HERE, Z, 30.0, 45.0)
+
+    assert_eq(problem(b, [20.0, 20.0, 45.0]), None, "leaning 28 degrees")
+    assert(problem(b, [25.0, 25.0, 0.0]).is_some(), "each angle is within 30 and together they are past it")
+    assert_eq(problem(b, [0.0, 0.0, 46.0]), Some(Fault.PastRange(2)), "a twist too far")
+
+    val back = held(b, [25.0, 25.0, 10.0])
+    val stick = rotated(moved_by(b, back).turn, Z)
+
+    assert((stick.dot(Z).acos() / DEGREE - 30.0).abs() < 1.0e-6, "brought back to the rim")
+    assert_eq(back[2], 10.0, "with its twist")
+
+    // The same way out, and only less far.
+    val asked = rotated(moved_by(b, [25.0, 25.0, 0.0]).turn, Z)
+
+    assert(square_to(asked, Z).unit().dot(square_to(stick, Z).unit()) > 0.999999, "straight back")
+    assert_eq(problem(b, back), None, "and what is held is no fault")
+
+    // A cone wider than a half circle lets the stick point back.
+    assert_eq(problem(ball("w", GROUND, HERE, Z, 120.0, 0.0), [110.0, 0.0, 0.0]), None, "110 of 120")
+    assert(problem(ball("w", GROUND, HERE, Z, 120.0, 0.0), [125.0, 0.0, 0.0]).is_some(), "125 of 120")
+end a_ball_turns_within_its_cone_and_its_twist
+
+@test
+the_angles_of_a_ball_are_found_again_from_its_turn()
+    val right = ball_within("r", GROUND, HERE, [X, Y, Z], [-60.0, -45.0, -90.0], [180.0, 180.0, 90.0])
+    val left = ball_within("l", GROUND, HERE, [X * -1.0, Y, Z], [-60.0, -45.0, -90.0], [180.0, 180.0, 90.0])
+
+    for j in [right, left]
+        for v in [[10.0, 20.0, 30.0], [170.0, 5.0, -80.0], [-50.0, -40.0, 85.0], [0.0, 120.0, 0.0], [95.0, 89.0, 10.0]]
+            val got = angles_of(j, moved_by(j, v).turn)
+
+            assert(moved_by(j, got).turn.same_rotation(moved_by(j, v).turn, 1.0e-9), "the same turn")
+            assert_eq(beyond(j, got), 0.0, "said within the range")
+
+    val straight = angles_of(right, moved_by(right, [30.0, 90.0, 20.0]).turn)
+
+    assert(moved_by(right, straight).turn.same_rotation(moved_by(right, [30.0, 90.0, 20.0]).turn, 1.0e-6), "where two axes fall together")
+end the_angles_of_a_ball_are_found_again_from_its_turn
+
+@test
+a_blend_turns_every_joint_and_stretches_nothing()
+    val t = robot()
+    val a = t.start()
+    val b = a.with(0, one(90.0)).with(1, one(-40.0)).with(2, one(120.0)).with(5, one(720.0))
+
+    assert(t.blend(a, b, 0.0) == a && t.blend(a, b, 1.0) == b, "its two ends")
+    assert(t.blend(a, a, 0.3) == a, "a pose with itself")
+
+    val half = t.blend(a, b, 0.5)
+
+    assert_eq(half.of(0)[0], 45.0, "half way")
+    assert_eq(half.of(5)[0], 360.0, "two turns are two turns")
+
+    for (from, to) in [(0, 1), (1, 2), (3, 4)]
+        val places = t.places(half)
+        val rest = t.places(a)
+
+        assert(((places[to].at - places[from].at).length() - (rest[to].at - rest[from].at).length()).abs() < 1.0e-9, "as long as before")
+end a_blend_turns_every_joint_and_stretches_nothing
+
+@test
+a_blend_of_a_ball_goes_the_short_way_where_its_range_lets_it()
+    val t = new_tree()
+
+    t.add(ball_within("free", GROUND, HERE, [X, Y, Z], [-180.0, -180.0, -180.0], [180.0, 180.0, 180.0]))
+    t.add(ball_within("stopped", GROUND, HERE, [X, Y, Z], [-60.0, -10.0, 0.0], [180.0, 10.0, 0.0]))
+
+    val a = t.start()
+    val b = a.with(0, [0.0, 80.0, 0.0]).with(0, [170.0, 0.0, 0.0]).with(1, [180.0, 0.0, 0.0])
+
+    // From straight up to straight down is as far one way as the other, and only one way is allowed.
+    for k in 1..<10 do assert_eq(problem(t.joints[1], t.blend(a, b, real(k) / 10.0).of(1)), None, "in range all the way")
+
+    val from = moved_by(t.joints[0], a.of(0)).turn
+    val mid = moved_by(t.joints[0], t.blend(a, b, 0.5).of(0)).turn
+
+    assert((turning(mid * from.conjugate()).length() / DEGREE - 85.0).abs() < 1.0e-6, "half of 170 degrees")
+end a_blend_of_a_ball_goes_the_short_way_where_its_range_lets_it
+
+private tip_of(t: &Tree, pose: Pose, part: int, tip: Vec3) -> Vec3 = t.places(pose)[usize(part)].apply(tip)
+
+private within_ranges(t: &Tree, pose: Pose) -> bool
+    for i in 0..<t.len() do if beyond(t.joints[usize(i)], pose.of(i)) > 0.0 then return false
+
+    true
+
+@test
+a_robot_arm_brings_its_flange_to_a_point_turned_as_asked()
+    val t = robot()
+    val tool = Vec3(0.0, 0.0, 40.0)
+    val down = about(X, 180.0)
+
+    for target in [Vec3(300.0, 0.0, 200.0), Vec3(0.0, 350.0, 150.0), Vec3(-250.0, -200.0, 300.0), Vec3(200.0, 100.0, 50.0)]
+        val r = reach(t, t.start(), 5, tool, target, Some(down))
+
+        assert(r.arrived(), s"it arrives at (${target.x}, ${target.y}, ${target.z}), and is ${r.gap} mm and ${r.turn_gap} degrees away")
+        near(tip_of(t, r.pose, 5, tool), target, "the tool is at the target")
+        assert(t.places(r.pose)[5].turn.same_rotation(down, 1.0e-6), "and points down")
+        assert(within_ranges(t, r.pose), "every hinge within its range")
+        assert(r.pose == reach(t, t.start(), 5, tool, target, Some(down)).pose, "the same answer every time")
+end a_robot_arm_brings_its_flange_to_a_point_turned_as_asked
+
+@test
+a_target_out_of_reach_is_come_as_near_to_as_can_be()
+    val t = robot()
+    val r = reach(t, t.start(), 5, Vec3(0.0, 0.0, 40.0), Vec3(2000.0, 0.0, 150.0))
+
+    // Stretched level from the shoulder: 300 + 250 + 60 + 40.
+    assert(!r.arrived(), "it does not arrive")
+    assert((r.gap - 1350.0).abs() < 0.01, s"it is stretched straight at it, ${r.gap} mm short")
+    assert(within_ranges(t, r.pose), "in range")
+end a_target_out_of_reach_is_come_as_near_to_as_can_be
+
+@test
+a_straight_arm_reaches_for_a_point_along_itself()
+    val t = new_tree()
+    val a = t.add(hinge("a", GROUND, HERE, Y, -170.0, 170.0))
+    val b = t.add(hinge("b", a, at(0.0, 0.0, 100.0), Y, -170.0, 170.0))
+    val r = reach(t, t.start(), b, Vec3(0.0, 0.0, 100.0), Vec3(0.0, 0.0, 120.0))
+
+    assert(r.arrived(), "no small turn helps, and it finds the way")
+end a_straight_arm_reaches_for_a_point_along_itself
+
+@test
+reaching_holds_a_joint_at_the_end_of_its_range()
+    val t = new_tree()
+    val a = t.add(hinge("a", GROUND, HERE, Y, -170.0, 170.0))
+    val b = t.add(hinge("b", a, at(0.0, 0.0, 100.0), Y, 0.0, 60.0))
+    val tip = Vec3(0.0, 0.0, 100.0)
+    val r = reach(t, t.start(), b, tip, Vec3(20.0, 0.0, 0.0))
+
+    // Bent by 60 the tip is 173.2 from the ground, which is as near as it comes.
+    assert((r.pose.of(b)[0] - 60.0).abs() < 1.0e-6, "bent as far as it goes")
+    assert((r.gap - (200.0 * 30.0.to_radians().cos() - 20.0)).abs() < 1.0e-6, s"as near as can be, ${r.gap} mm away")
+end reaching_holds_a_joint_at_the_end_of_its_range
+
+@test
+sliders_and_balls_reach_too()
+    val t = new_tree()
+    val rail = t.add(slider("rail", GROUND, HERE, X, 0.0, 500.0))
+    val post = t.add(ball("post", rail, at(0.0, 0.0, 50.0), Z, 40.0, 0.0))
+    val r = reach(t, t.start(), post, Vec3(0.0, 0.0, 100.0), Vec3(400.0, 30.0, 50.0 + (10000.0 - 900.0 - 400.0).sqrt()))
+
+    assert(r.arrived(), s"it arrives, ${r.gap} mm away")
+    assert(within_ranges(t, r.pose), "in range")
+
+    // One that lies on the ground is past the cone.
+    val low = reach(t, t.start(), post, Vec3(0.0, 0.0, 100.0), Vec3(400.0, 100.0, 50.0))
+
+    assert(!low.arrived() && within_ranges(t, low.pose), "as near as the cone lets it")
+    assert(leans(t, low.pose, post) > 39.9, "leaning on the rim")
+end sliders_and_balls_reach_too
+
+private leans(t: &Tree, pose: Pose, part: int) -> real =
+    t.places(pose)[usize(part)].direction(Z).dot(Z).acos() / DEGREE
+
+// Ten carbon atoms in a row. Each bond is 1.54 long and leaves the one before it at 109.5 degrees, and all that moves is
+// a turn about a bond.
+@test
+a_chain_of_atoms_turns_about_its_bonds()
+    val t = new_tree()
+    var last = GROUND
+
+    for i in 0..<10
+        val bend = about(X, 180.0 - 109.5)
+        val rest = if i == 0 then HERE else Place(Vec3(0.0, 0.0, 1.54), bend)
+
+        last = t.add(hinge(s"c${i}", last, rest, Z, -ENDLESS, ENDLESS, if i == 0 then 0.0 else 180.0))
+
+    val start = t.places(t.start())
+    val r = reach(t, t.start(), last, Vec3(0.0, 0.0, 0.0), Vec3(3.0, 2.0, 4.0))
+    val places = t.places(r.pose)
+
+    assert(r.arrived(), s"the last atom comes where it is asked, ${r.gap} away")
+
+    for i in 0..<9
+        assert(((places[i + 1].at - places[i].at).length() - 1.54).abs() < 1.0e-9, "every bond is as long as it was")
+
+    for i in 0..<8
+        val (a, b, c) = (places[i].at, places[i + 1].at, places[i + 2].at)
+
+        assert(((a - b).unit().dot((c - b).unit()).acos() / DEGREE - 109.5).abs() < 1.0e-6, "and every angle between two bonds")
+
+    assert((places[9].at - start[9].at).length() > 1.0, "and it did move")
+end a_chain_of_atoms_turns_about_its_bonds
+
+@test
+only_the_chain_moves_when_a_part_reaches()
+    val t = robot()
+    val other = t.add(hinge("lamp", 0, at(50.0, 0.0, 0.0), Z, -90.0, 90.0, 33.0))
+    val r = reach(t, t.start(), 5, Vec3(0.0, 0.0, 0.0), Vec3(200.0, 100.0, 200.0))
+
+    assert_eq(r.pose.of(other)[0], 33.0, "a branch keeps what it is set to")
+
+@test
+places_undo_and_blend()
+    val a = Place(Vec3(1.0, 2.0, 3.0), about(Z, 40.0))
+    val b = Place(Vec3(5.0, 2.0, 3.0), about(Z, 80.0))
+
+    near(a.undone().apply(a.apply(Vec3(7.0, 8.0, 9.0))), Vec3(7.0, 8.0, 9.0), "there and back")
+
+    val mid = between_places(a, b, 0.25)
+
+    near(mid.at, Vec3(2.0, 2.0, 3.0), "a quarter of the way")
+    assert(mid.turn.same_rotation(about(Z, 50.0), 1.0e-9), "and of the turn")
+    assert(turn_to(Y, X * -1.0, Z).same_rotation(about(Z, 90.0), 1.0e-9), "the turn that takes the axes there")
+end places_undo_and_blend
