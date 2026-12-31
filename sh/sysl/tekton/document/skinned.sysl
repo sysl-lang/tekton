@@ -1,0 +1,76 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.skin.{Skin, skin_of_solid}
+import sh.sysl.tekton.space.Vec3
+import sysl.encoding.json.quoted
+import sysl.path.stem
+
+// Editable meshes: things turned into a skin of flat faces (`skin.Skin`), whose faces, edges and corners are then moved.
+//
+// **An editable mesh keeps the origin it was made with**, wherever its corners go, so an edit moves only what was picked:
+// no other corner stands anywhere else on the board, and the item's position and turn stay the numbers they were. That is
+// why it is not a mesh read from a file, whose origin is the middle of its base.
+//
+// **It never has a mirror, a clearance or a script.** Mirroring one makes another of reflected faces, since a node's own
+// mirror stands in the middle of its box, which every edit would move.
+
+// What a file and a driver call one, and what a person is told it is.
+const EDITABLE_KIND: string = "editable_mesh"
+const EDITABLE_NAME: string = "Editable Mesh"
+
+// The skin of a node's own solid, at its real size, in the space about its origin and turned as it is. A hole with a
+// clearance is where it cuts, which is `cut` and not `t`.
+private[document] skin_as_it_stands(solid: &Manifold, t: Transform, cut: Transform) -> Result[&Skin, string]
+    val s = cut.scale
+    val sized = if s == Vec3(1.0, 1.0, 1.0) then solid else solid.scale(s.x, s.y, s.z)
+
+    if cut.translation == t.translation then return skin_of_solid(sized)
+
+    val by = Transform(t.translation, t.rotation, Vec3(1.0, 1.0, 1.0)).unapply(cut.translation)
+
+    skin_of_solid(sized.translate(by.x, by.y, by.z))
+end skin_as_it_stands
+
+// An editable mesh of this skin in the place of a node.
+private[document] skinned_node(node: &Node, skin: &Skin) -> &Node =
+    restored_skin(node.id, skin, name_as_mesh(node), Transform(node.transform.translation, node.transform.rotation, Vec3(1.0, 1.0, 1.0)),
+                  node.tint, node.hole)
+
+// What a node is called once it is an editable mesh: its own name, or else what kind of thing it was.
+private name_as_mesh(node: &Node) -> string
+    node.script match
+        Some(script) -> return stem(script.name).filter(s -> s != "").unwrap_or(script.name)
+        None -> ()
+
+    node.operation match
+        Shape(p, _, _, _) -> primitive_name(p)
+        Group(intersect) -> if intersect then "Intersection" else "Group"
+        Sketch(_, _, making) -> making_name(making)
+        Imported(_, name) -> name
+        Skinned(_, name) -> name
+end name_as_mesh
+
+// Where a skin's reflection stands, its own axes reflected at nothing, so that it is where a node reflected through the
+// middle of its box and placed by `t` would be.
+private[document] reflected_place(skin: &Skin, t: Transform, m: Mirror) -> Transform
+    val twice = skin.bounds.center().times(t.scale) * 2.0
+    var by = Vec3(0.0, 0.0, 0.0)
+
+    for axis in 0..<3 do if m.on(axis) then by = by.with_axis(axis, twice.axis(axis))
+
+    Transform(t.translation + t.turned(by), t.rotation, t.scale)
+end reflected_place
+
+// The direction on the board of one of an item's own that is square to its surface, as `Skin.outward` answers it, at length
+// one.
+outward_on_board(node: &Node, own: Vec3) -> Vec3
+    val s = node.transform.scale
+
+    node.transform.turned(Vec3(own.x / s.x, own.y / s.y, own.z / s.z)).unit()
+end outward_on_board
+
+// What makes an editable mesh's solid, as text. A skin's number stands for its corners and faces.
+private[document] skin_shape_text(skin: &Skin) -> string = s"${EDITABLE_NAME}/${skin.face_count()}/${skin.digest}"
+
+private[document] skin_text(skin: &Skin, name: string) -> string = s"${skin_shape_text(skin)}/${quoted(name)}"

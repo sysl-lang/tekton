@@ -4,7 +4,7 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptModel, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, held_shapes, is_round, making_key, model_called, new_script, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, shared_items, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, EDITABLE_KIND, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptModel, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, held_shapes, is_round, making_key, model_called, new_script, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, restored_skin, shared_items, takes_edges}
 import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.script.run_items
 import sh.sysl.tekton.space.Vec3
@@ -106,10 +106,14 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // Format 9 added the model files of a script. The document lists them as `models`, between its nodes and its `meshes`, which
 // their parts are made of (`held.sysl`), and a script says which it holds as `models = [1, 2]`.
 
+// Format 10 added the editable mesh, an `editable_mesh`: it says its `name` and, as `skin`, the id of the corners and faces
+// it is among the document's `skins`, which stand last (`skins.sysl`).
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 9
+const FORMAT_VERSION: long = 10
+const HELD_FORMAT: long = 9
 const MESH_FORMAT: long = 8
 const SCRIPT_FORMAT: long = 7
 const LOFT_FORMAT: long = 6
@@ -212,7 +216,7 @@ private[files] numbers_text(values: []const real) -> string
     b.finish()
 end numbers_text
 
-private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes, models: &Models)
+private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes, models: &Models, skins: &Skins)
     val inner = indent + "  "
     val t = node.transform
     val q = t.rotation
@@ -221,6 +225,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
         Group(_) -> if node.script.is_some() then SCRIPT_KIND else "group"
         Sketch(_, _, making) -> making_key(making)
         Imported(_, _) -> MESH_KIND
+        Skinned(_, _) -> EDITABLE_KIND
 
     b.push(s"${indent}{\n${inner}id = ${node.id}\n${inner}kind = ${kind}\n")
 
@@ -249,6 +254,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
 
     node.operation match
         Imported(shape, name) -> b.push(s"${inner}name = ${quoted(name)}\n${inner}mesh = ${shapes.id_of(shape)}\n")
+        Skinned(skin, name) -> b.push(s"${inner}name = ${quoted(name)}\n${inner}skin = ${skins.id_of(skin)}\n")
         _ -> ()
 
     // A box with finished edges says its segments while they are chamfered too, so a choice of round comes back.
@@ -292,7 +298,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
             if node.is_group
                 b.push(s"${inner}parts = [\n")
 
-                for child in node.children.view() do write_node(b, child, inner + "  ", shapes, models)
+                for child in node.children.view() do write_node(b, child, inner + "  ", shapes, models, skins)
 
                 b.push(s"${inner}]\n")
 
@@ -335,7 +341,9 @@ document_text(doc: &Document) -> string
     val scripted = needs_format_7(doc.root)
     val shapes = shapes_under(doc.root)
     val models = models_under(doc.root)
-    val format = if models.any() then FORMAT_VERSION
+    val skins = skins_under(doc.root)
+    val format = if skins.any() then FORMAT_VERSION
+                 elif models.any() then HELD_FORMAT
                  elif shapes.any() then MESH_FORMAT
                  elif scripted then SCRIPT_FORMAT
                  elif needs_format_6(doc.root) then LOFT_FORMAT
@@ -357,12 +365,13 @@ document_text(doc: &Document) -> string
     else
         b.push("nodes = [\n")
 
-        for item in doc.items() do write_node(b, item, "  ", shapes, models)
+        for item in doc.items() do write_node(b, item, "  ", shapes, models, skins)
 
         b.push("]\n")
 
     if models.any() then models.write(b, shapes)
     if shapes.any() then shapes.write(b)
+    if skins.any() then skins.write(b)
 
     b.finish()
 end document_text
@@ -381,6 +390,9 @@ private struct Reading
 
     // The models its scripts hold.
     models: &KeptModels
+
+    // What the file's editable meshes are.
+    skins: &KeptSkins
 
     line_of(&self, s: Span) -> usize = self.src.locate(s.start).line
 
@@ -483,8 +495,9 @@ private struct Reading
 
         if kind == SCRIPT_KIND then return self.scripted(v, id, t, tint, hole, mirror)
         if kind == MESH_KIND then return self.mesh(v, id, t, tint, hole, mirror)
+        if kind == EDITABLE_KIND then return self.editable(v, id, t, tint, hole)
 
-        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source", "mesh", "models"])?
+        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source", "mesh", "models", "skin"])?
 
         val parts = v.get("parts")
 
@@ -588,7 +601,7 @@ private struct Reading
     // A scripted item, its script not run yet and so without parts.
     private scripted(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
         self.none_of(v, "a script", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
-                                     "mesh", "outline", "top_outline", "height", "top", "angle"])?
+                                     "mesh", "skin", "outline", "top_outline", "height", "top", "angle"])?
 
         val name = self.text(v, "name")?
         val source = self.text(v, "source")?
@@ -628,7 +641,7 @@ private struct Reading
     // A shape read from a model file, by the id the file's `meshes` gives it.
     private mesh(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
         self.none_of(v, "a mesh", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
-                                   "outline", "top_outline", "height", "top", "angle", "values", "source", "models"])?
+                                   "outline", "top_outline", "height", "top", "angle", "values", "source", "models", "skin"])?
 
         val name = self.text(v, "name")?
         val wanted = self.count(v, "mesh")?
@@ -636,6 +649,19 @@ private struct Reading
 
         Ok(restored_mesh(id, shape, name, t, tint, hole, mirror, self.shell(v)?))
     end mesh
+
+    // An editable mesh, by the id the file's `skins` gives its corners and faces.
+    private editable(&self, v: Value, id: int, t: Transform, tint: int, hole: bool) -> Result[&Node, string]
+        self.none_of(v, "an editable mesh", ["parts", "mode", "mirror", "segments", "sides", "tube_wall", "clearance", "edge_radius",
+                                             "edge_style", "outline", "top_outline", "height", "top", "angle", "values", "source",
+                                             "models", "mesh"])?
+
+        val name = self.text(v, "name")?
+        val wanted = self.count(v, "skin")?
+        val skin = self.skins.skin(wanted).ok_or(self.refusal(v.get("skin").unwrap().span, s"there is no skin ${wanted}"))?
+
+        Ok(restored_skin(id, skin, name, t, tint, hole, self.shell(v)?))
+    end editable
 
     private text(&self, v: Value, key: string) -> Result[string, string]
         val given = self.needed(v, key)?
@@ -794,7 +820,7 @@ end color_text
 
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models", "skin"]
         if k == key then return true
 
     false
@@ -975,7 +1001,8 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
     val root = parsed.root
 
     for f in root.fields().view()
-        if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes" && f.key != "meshes" && f.key != "models"
+        if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes" && f.key != "meshes" && f.key != "models" &&
+            f.key != "skins"
             return Err(s"line ${src.locate(f.key_span.start).line}: unknown key `${f.key}`")
 
     val next_value = root.get("next").ok_or("line 1: this document has no `next`")?
@@ -987,7 +1014,7 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
 
     val replaced = like.map(d -> d.root)
     val shapes = kept_shapes(root, src, replaced.map(r -> held_shapes(r)))?
-    val reading: &Reading = Reading(src, buf(), set[int](), next_id, shapes, kept_models(root, src, shapes)?)
+    val reading: &Reading = Reading(src, buf(), set[int](), next_id, shapes, kept_models(root, src, shapes)?, kept_skins(root, src)?)
 
     if !nodes.is_arr() then return Err(reading.refusal(nodes.span, "`nodes` must be a list"))
 
@@ -1001,6 +1028,10 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
 
     reading.kept.unused() match
         Some((id, line)) -> return Err(s"line ${line}: nothing is made of mesh ${id}")
+        None -> ()
+
+    reading.skins.unused() match
+        Some((id, line)) -> return Err(s"line ${line}: nothing is made of skin ${id}")
         None -> ()
 
     var last: Option[int] = None
