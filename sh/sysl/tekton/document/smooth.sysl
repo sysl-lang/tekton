@@ -1,0 +1,87 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Meshes that are drawn as the smooth surfaces their triangles stand for: a body, whose shape says it is one.
+//
+// **A normal is one direction for all the faces round a corner that lie within `CREASE` of each other**, and where they do
+// not, as at the hem of a sleeve, the corner is there once for each side of the crease. So a fold is as sharp as it is.
+
+// The angle at which two faces no longer pass for one surface, in degrees.
+private const CREASE: real = 40.0
+
+// Whether this node, or any part of it, is a shape that is drawn smooth.
+private[document] is_smooth(node: &Node) -> bool
+    node.shape match
+        Some(s) -> if s.smooth then return true
+        None -> ()
+
+    for child in node.children.view() do if is_smooth(child) then return true
+
+    false
+end is_smooth
+
+// A solid's triangles with a normal at each corner that is the surface's there.
+private[document] smooth_mesh(solid: &Manifold, bounds: Aabb, revision: int) -> &Mesh
+    val out = solid.to_mesh()
+    val stride = out.num_prop()
+    val props = out.vert_properties()
+    val given = out.tri_verts()
+    val count = props.len() / stride
+    val limit = (CREASE * pi / 180.0).cos()
+    var vertices: Buf[f32] = buf()
+    var indices: Buf[u32] = buf()
+
+    // For each corner of the solid the first of its sides, and for each side its sum of faces and the next one.
+    val none = u32(0xffffffff)
+    val first: []u32 = [none; count]
+    var next: Buf[u32] = buf()
+    var sums: Buf[Vec3] = buf()
+
+    vertices.reserve(count * FLOATS_PER_VERTEX)
+    indices.reserve(given.len())
+
+    for t in 0..<given.len() / 3
+        val a = corner_at(props, stride, given[3 * t])
+        val b = corner_at(props, stride, given[3 * t + 1])
+        val c = corner_at(props, stride, given[3 * t + 2])
+        val area = (b - a).cross(c - a)
+        val face = area.unit()
+
+        for k in 0..<3
+            val corner = usize(given[3 * t + usize(k)])
+            var side = first[corner]
+
+            while side != none && sums[usize(side)].unit().dot(face) < limit do side = next[usize(side)]
+
+            if side == none
+                side = u32(sums.len())
+                next.push(first[corner])
+                first[corner] = side
+                sums.push(area)
+
+                for i in 0..<3 do vertices.push(props[corner * stride + usize(i)])
+                for i in 0..<3 do vertices.push(0.0)
+            else
+                sums[usize(side)] += area
+
+            indices.push(side)
+    end for
+
+    for i in 0..<sums.len()
+        val n = sums[i].unit()
+
+        vertices[i * FLOATS_PER_VERTEX + 3] = f32(n.x)
+        vertices[i * FLOATS_PER_VERTEX + 4] = f32(n.y)
+        vertices[i * FLOATS_PER_VERTEX + 5] = f32(n.z)
+
+    Mesh(vertices, indices, bounds, revision, true)
+end smooth_mesh
+
+private corner_at(props: Buf[f32], stride: usize, i: u32) -> Vec3
+    val at = usize(i) * stride
+
+    Vec3(real(props[at]), real(props[at + 1]), real(props[at + 2]))

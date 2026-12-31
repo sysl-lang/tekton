@@ -1,0 +1,175 @@
+module sh.sysl.tekton.figure
+
+import sh.sysl.manifold.{Manifold, Vec3 as Point, box, level_set}
+import sh.sysl.tekton.joints.{Place, square_to}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+
+// Smooth bodies made of lumps that run into one another.
+//
+// **A lump is a limb by itself**: an oval drawn along a line, as wide and as deep at each of `KNOTS` places along it as a
+// muscle is there, and round at both ends. A body is the surface where the distance to its lumps is nothing, and where two lumps
+// meet, the distances are blended (Quilez's smooth minimum), so that a thigh runs into a hip with no seam whichever way it is
+// turned. How far the blend reaches fades with the distance from the joint the two share, so a calf that is folded against a thigh
+// touches it and does not melt into it.
+
+const KNOTS: int = 6
+
+// The widths, the depths, and how far the middle of the oval is from the line, sideways and in depth, at places evenly
+// along a lump.
+struct Girth
+    wide: [6]real
+    deep: [6]real
+    aside: [6]real
+    behind: [6]real
+
+private val NONE: [6]real = [0.0; 6]
+
+girth(wide: [6]real, deep: [6]real, behind: [6]real = NONE, aside: [6]real = NONE) -> Girth = Girth(wide, deep, aside, behind)
+
+even(wide: real, deep: real) -> Girth = Girth([wide; 6], [deep; 6], NONE, NONE)
+
+struct Lump
+    // Where it begins, the axes of its oval and the way it goes, and how far.
+    from: Vec3
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    long: real
+    girth: Girth
+
+    // How far its round ends reach past the line at its beginning and its end.
+    first: real
+    last: real
+
+    // How widely it blends with the lumps before it, and where from: past `fades` from `joint` it blends hardly at all.
+    blend: real
+    joint: Vec3
+    fades: real
+
+    // A ball round all of it.
+    middle: Vec3
+    reach: real
+end Lump
+
+// A lump from one point to another, both in `place`, the width of its oval along the x of that place as nearly as can be.
+lump(place: Place, from: Vec3, to: Vec3, g: Girth, blend: real, ends: real = 0.0, side: Vec3 = Vec3(1.0, 0.0, 0.0)) -> Lump
+    val (a, b) = (place.apply(from), place.apply(to))
+    val way = b - a
+    val long = way.length()
+    val z = if long < 1.0e-9 then place.direction(Vec3(0.0, 0.0, 1.0)) else way.unit()
+    val x = square_to(place.direction(side), z).unit()
+    var most = 0.0
+
+    for k in 0..<KNOTS do most = most.max(g.wide[k].max(g.deep[k]) + g.aside[k].abs().hypot(g.behind[k]))
+
+    val first = if ends > 0.0 then ends else g.wide[0].min(g.deep[0])
+    val last = if ends > 0.0 then ends else g.wide[KNOTS - 1].min(g.deep[KNOTS - 1])
+
+    Lump(a, x, z.cross(x), z, long, g, first, last, blend, a, 0.0, a + way * 0.5, (long / 2.0 + first.max(last)).hypot(most * 1.05))
+end lump
+
+// An egg about a point of `place`.
+egg(place: Place, middle: Vec3, half: Vec3, blend: real) -> Lump
+    var l = lump(place, middle, middle, even(half.x, half.y), blend, half.z)
+
+    l.y = place.direction(Vec3(0.0, 1.0, 0.0))
+    l
+
+// The same lump blending fully near `joint` alone, and hardly at all past `fades` from it.
+near_joint(l: Lump, joint: Vec3, fades: real) -> Lump
+    var out = l
+
+    out.joint = joint
+    out.fades = fades
+    out
+end near_joint
+
+// The value at `t`, from 0 to 1, of the curve through these knots.
+private knot(v: *const [6]real, i: int, u: real) -> real
+    val p1 = (*v)[i]
+    val p2 = (*v)[i + 1]
+    val p0 = if i == 0 then 2.0 * p1 - p2 else (*v)[i - 1]
+    val p3 = if i + 2 == KNOTS then 2.0 * p2 - p1 else (*v)[i + 2]
+
+    p1 + 0.5 * u * (p2 - p0 + u * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + u * (3.0 * (p1 - p2) + p3 - p0)))
+end knot
+
+// About how far a point is from a lump, less than nothing inside it, and exactly nothing on its skin.
+private from_lump(l: *const Lump, p: Vec3) -> real
+    val q = p - (*l).from
+    val along = q.dot((*l).z)
+    var i = 0
+    var u = 0.0
+
+    if (*l).long > 0.0
+        val t = (along / (*l).long).max(0.0).min(1.0) * real(KNOTS - 1)
+
+        i = int(t)
+        if i > KNOTS - 2 then i = KNOTS - 2
+        u = t - real(i)
+
+    val g = &(*l).girth
+    val (w, d) = (knot(&(*g).wide, i, u), knot(&(*g).deep, i, u))
+    val x = q.dot((*l).x) - knot(&(*g).aside, i, u)
+    val y = q.dot((*l).y) - knot(&(*g).behind, i, u)
+    val past = if along < 0.0 then along / (*l).first elif along > (*l).long then (along - (*l).long) / (*l).last else 0.0
+    val end = if along < 0.0 then (*l).first else (*l).last
+    val (a, b) = (x / w, y / d)
+    val k = (a * a + b * b + past * past).sqrt()
+
+    if k < 1.0e-6 then return -w.min(d)
+
+    val slope = ((a / w) * (a / w) + (b / d) * (b / d) + (past / end) * (past / end)).sqrt()
+
+    k * (k - 1.0) / slope
+end from_lump
+
+// How far a point is from a body: about that far, less than nothing inside it, and exactly nothing on its skin.
+private[figure] from_body(lumps: *const Lump, n: int, p: Vec3) -> real
+    var out = 1.0e9
+
+    for i in 0..<n
+        val l = &lumps[i]
+        val away = (p - (*l).middle).length() - (*l).reach
+
+        // Too far away to touch what there is already.
+        if away > out + (*l).blend then continue
+
+        val d = from_lump(l, p)
+        val k = if (*l).fades == 0.0 then (*l).blend
+                else
+                    val t = ((p - (*l).joint).length() / (*l).fades).min(1.0)
+                    val s = 1.0 - t * t
+
+                    (*l).blend * s * s + 1.0e-3
+        val h = (k - (out - d).abs()).max(0.0)
+
+        out = out.min(d) - (if k > 0.0 then h * h / (4.0 * k) else 0.0)
+    end for
+
+    out
+end from_body
+
+// The skin of these lumps as a solid, of triangles about `fine` across.
+solid_of_lumps(lumps: Buf[Lump], fine: real) -> &Manifold
+    var low = Vec3(1.0e9, 1.0e9, 1.0e9)
+    var high = low * -1.0
+
+    for l in lumps.view()
+        // A round lump's box is tighter than its ball's.
+        val more = l.blend / 4.0 + fine
+        var most = l.first.max(l.last)
+
+        for k in 0..<KNOTS do most = most.max(l.girth.wide[k].max(l.girth.deep[k]) * 1.05 + l.girth.aside[k].abs().hypot(l.girth.behind[k]))
+
+        for end in [l.from, l.from + l.z * l.long]
+            low = Vec3(low.x.min(end.x - most - more), low.y.min(end.y - most - more), low.z.min(end.z - most - more))
+            high = Vec3(high.x.max(end.x + most + more), high.y.max(end.y + most + more), high.z.max(end.z + most + more))
+
+    val held = as_ptr(lumps.view())
+    val n = int(lumps.len())
+
+    level_set(p -> 0.0 - from_body(held, n, Vec3(p.x, p.y, p.z)), box(Point(low.x, low.y, low.z), Point(high.x, high.y, high.z)), fine)
+end solid_of_lumps

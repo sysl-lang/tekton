@@ -1,0 +1,267 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, Field, HostValue, Slate}
+import sh.sysl.tekton.figure.{ANKLE, Build, Figure, Footing, LOWER_SPINE, MAX_HEIGHT, MIN_HEIGHT, POSE_NAMES, Put, SIDES, Shape, Side, TOES, Turned, UPPER_SPINE,
+                              USUAL_HEIGHT, WRIST, Wish, blend as blend_figures, holding, holding_both, mirrored as mirrored_figure, new_figure, posed, put_foot,
+                              put_hand, put_pelvis, set_joint, side_base, side_sign}
+import sh.sysl.tekton.joints.{HERE, Place, about}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The words for a person: making one, the positions with a name, the pelvis, hands and feet put where they are to be, and what a hand
+// holds.
+
+private[script] define_figure(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "figure", args ->
+        val c = call(session, "`figure`", args, 0, 0, 0, "only options", ["height", "build", "skin", "hair", "shirt", "shorts", "shoes"])?
+        val height = number_option(c, "height")?.unwrap_or(USUAL_HEIGHT)
+        val shape = c.option("build") match
+            Some(Text("man")) -> Shape.Man
+            Some(Text("woman")) -> Shape.Woman
+            Some(v) -> return Err(s"`build` of `figure` must be \"man\" or \"woman\", and this is ${said(session, v)}")
+            None -> Shape.Man
+        val usual = Look()
+
+        if height < MIN_HEIGHT || height > MAX_HEIGHT
+            return Err(s"`height` of `figure` must be from ${plain(MIN_HEIGHT)} to ${plain(MAX_HEIGHT)} mm, and this is ${plain(height)}")
+
+        val look = Look(color_option(c, "skin", usual.skin)?, color_option(c, "hair", usual.hair)?, color_option(c, "shirt", usual.shirt)?,
+                        color_option(c, "shorts", usual.shorts)?, color_option(c, "shoes", usual.shoes)?)
+
+        session.charge(4, 0)?
+        session.kept_jointed(Jointed(Thing.Person(new_figure(Build(height, shape)), look), HERE)))?
+
+    define(s, session, "jointed_posed", args ->
+        val c = call(session, "`.posed`", args, 1, 1, 1, "the name of a position", [])?
+        val (j, f, look) = person(c)?
+        val made = c.at(0) match
+            Text(name) -> posed(f, name)
+            _ -> None
+
+        session.charge(4, 0)?
+        session.kept_jointed(Jointed(Thing.Person(made.ok_or(s"`.posed` takes ${choices(POSE_NAMES)}, and this is ${c.given(0)}")?, look), j.place)))?
+
+    define(s, session, "jointed_pelvis", args ->
+        val c = call(session, "`.pelvis`", args, 1, 0, 1, "the point between the hips, or only options", ["lean", "side", "turn"])?
+        val (j, f, look) = person(c)?
+        val was = f.now.pelvis
+        val at = if c.count == 1 then vector(session, c.at(0), "the point of `.pelvis`")? else was.at
+        val (lean, side, turn) = (number_option(c, "lean")?, number_option(c, "side")?, number_option(c, "turn")?)
+        val turned = if lean.is_none() && side.is_none() && turn.is_none() then was.turn
+                     else about(Vec3(0.0, 0.0, 1.0), turn.unwrap_or(0.0)) * about(Vec3(0.0, 1.0, 0.0), side.unwrap_or(0.0)) *
+                          about(Vec3(1.0, 0.0, 0.0), lean.unwrap_or(0.0))
+
+        session.charge(4, 0)?
+
+        val put = put_pelvis(f, Place(at, turned))
+
+        tell(session, "a hand or a foot that was to stay", put)
+        session.kept_jointed(Jointed(Thing.Person(put.figure, look), j.place)))?
+
+    define(s, session, "jointed_mirrored", args ->
+        val c = call(session, "`.mirrored`", args, 1, 0, 0, "nothing after a figure, whose left and right it changes over", [])?
+        val (j, f, look) = person(c)?
+
+        session.kept_jointed(Jointed(Thing.Person(mirrored_figure(f), look), j.place)))?
+
+    Ok(())
+end define_figure
+
+// The figure before the dot.
+private person(c: Call) -> Result[(&Jointed, Figure, Look), string]
+    val j = jointed_subject(c)?
+
+    j.thing match
+        Person(f, look) -> Ok((j, f, look))
+        _ -> Err(s"${c.spoken} is for a figure, and this is a machine")
+end person
+
+private color_option(c: Call, name: string, usual: int) -> Result[int, string] =
+    c.option(name) match
+        Some(Text(text)) -> color_of(text).ok_or(s"`${name}` of ${c.spoken} takes a colour such as \"#ff8800\", and this is the text \"${text}\"")
+        Some(v) -> Err(s"`${name}` of ${c.spoken} takes a colour such as \"#ff8800\", and this is ${said(c.session, v)}")
+        None -> Ok(usual)
+
+// Names in a sentence: "a", "b" or "c".
+private choices(names: []const string) -> string
+    var out = ""
+
+    for i in 0..<names.len
+        out = out + (if i == 0 then "" elif i + 1 == names.len then " or " else ", ") + s"\"${names[i]}\""
+
+    out
+end choices
+
+private[script] blend_people(a: Figure, b: Figure, t: real) -> Result[Figure, string] =
+    if a.build == b.build then Ok(blend_figures(a, b, t))
+    else Err("`blend` goes between two positions of one figure, and these two are not built alike")
+
+// ## Setting joints
+
+// The joints that come in twos, as they are called when both are meant.
+private val PAIRS: []const (string, string) = [("shoulders", "shoulder"), ("elbows", "elbow"), ("forearms", "forearm"), ("wrists", "wrist"),
+                                               ("hips", "hip"), ("knees", "knee"), ("ankles", "ankle"), ("toes", "toes")]
+
+private[script] set_figure(session: &Session, f: Figure, fields: Buf[Field]) -> Result[Figure, string]
+    var out = f
+
+    for field in fields.view()
+        if field.name == "grip" || field.name == "left_grip" || field.name == "right_grip"
+            val g = grip_in(session, field.value, s"`${field.name}`")?
+
+            for side in SIDES
+                if field.name == "grip" || (field.name == "left_grip") == (side == Side.Left) then out = out.doing(out.now.with_grip(side, g))
+
+            continue
+        end if
+
+        val joints = joints_named(out, field.name)?
+
+        for i in joints.view()
+            out = set_joint(out, i, joint_value(session, out.tree.joints[usize(i)], field.name, field.value, out.now.pose.of(i))?)
+    end for
+
+    Ok(out)
+end set_figure
+
+private joints_named(f: Figure, name: string) -> Result[Buf[int], string]
+    var out: Buf[int] = buf()
+
+    for (both, one) in PAIRS
+        if both == name
+            for side in SIDES do out.push(f.tree.find((if side == Side.Left then "left_" else "right_") + one).unwrap())
+
+            return Ok(out)
+
+    // A collar goes where its arm takes it, so it is not anyone's to set.
+    f.tree.find(name) match
+        Some(i) -> if !name.ends_with("_collar")
+            out.push(i)
+            return Ok(out)
+        None -> ()
+
+    Err(s"a figure has no joint `${name}`: it has `lower_spine`, `upper_spine`, `neck`, and, with `left_` or `right_` before them or an `s` after " +
+        "them for both, `shoulder`, `elbow`, `forearm`, `wrist`, `hip`, `knee`, `ankle`, and `toes`; and `grip`")
+end joints_named
+
+private grip_in(session: &Session, v: HostValue, what: string) -> Result[real, string]
+    val g = number_in(session, v, what)?
+
+    if g >= 0.0 && g <= 1.0 then Ok(g) else Err(s"${what} must be from 0, an open hand, to 1, a closed one, and this is ${plain(g)}")
+
+// ## Reaching
+
+private val REACHERS: []const string = ["left_hand", "right_hand", "hands", "left_foot", "right_foot", "feet"]
+
+private[script] reach_figure(c: Call, f: Figure, name: string, to: Vec3) -> Result[Figure, string]
+    if !REACHERS.contains(name) then return Err(s"a figure's `.reach` takes ${choices(REACHERS)}, and this is \"${name}\"")
+
+    val foot = name.ends_with("foot") || name == "feet"
+    val both = name == "hands" || name == "feet"
+    var out = f
+
+    for word in ["point", "turn"] do if c.option(word).is_some() then return Err(s"`${word}` is for a machine, and this is a figure")
+    for word in if foot then ["palm", "thumb", "fingers", "elbow", "grip"][..] else ["toes", "heel", "knee"][..]
+        if c.option(word).is_some() then return Err(s"`${word}` is for a ${if foot then "hand, and this is a foot" else "foot, and this is a hand"}")
+
+    c.session.charge(20, 0)?
+
+    for side in SIDES
+        val left = side == Side.Left
+
+        if !both && name.starts_with("left") != left then continue
+
+        // Both reach for points that are each other's mirror image.
+        val at = if both && !left then Vec3(-to.x, to.y, to.z) else to
+        val put = if foot then foot_put(c, out, side, at)? else hand_put(c, out, side, at)?
+
+        tell(c.session, s"the ${if left then "left" else "right"} ${if foot then "foot" else "hand"}", put)
+        out = put.figure
+    end for
+
+    Ok(out)
+end reach_figure
+
+// Say that something did not come where it was sent, where it did not. What cannot be seen is not said.
+private tell(session: &Session, what: string, put: Put)
+    if put.gap > put.figure.build.height * 0.0005 || put.turn_gap > 1.0 then session.print(s"${what} cannot get there: ${short_of(put.gap, put.turn_gap)}")
+
+private foot_put(c: Call, f: Figure, side: Side, at: Vec3) -> Result[Put, string]
+    val toes = number_option(c, "toes")?.unwrap_or(0.0)
+    val heel = number_option(c, "heel")?.unwrap_or(0.0)
+    val knee = direction_option(c, "knee", side)?
+
+    if toes.abs() > 90.0 then return Err(s"`toes` of `.reach` must be from -90 to 90 degrees out, and this is ${plain(toes)}")
+    if heel < 0.0 || heel > 90.0 then return Err(s"`heel` of `.reach` must be raised by 0 to 90 degrees, and this is ${plain(heel)}")
+
+    Ok(put_foot(f, side, at, Footing(toes, heel), knee))
+end foot_put
+
+private hand_put(c: Call, f: Figure, side: Side, at: Vec3) -> Result[Put, string]
+    val (palm, thumb, fingers) = (direction_option(c, "palm", side)?, direction_option(c, "thumb", side)?, direction_option(c, "fingers", side)?)
+
+    if thumb.is_some() && (palm.is_some() || fingers.is_some())
+        return Err("`thumb` says all of how a hand is turned, so `palm` and `fingers` do not go with it")
+
+    val turned = (thumb, palm) match
+        (Some(t), _) -> Turned.Thumb(t)
+        (_, Some(p)) ->
+            if fingers.is_some() && fingers.unwrap().unit().cross(p.unit()).length() < 0.1
+                return Err("`fingers` must point along the hand, and this is the way `palm` faces")
+
+            Turned.Palm(p, fingers)
+        _ -> if fingers.is_some() then return Err("`fingers` goes with `palm`, which says which way the hand faces") else Turned.AsSet
+
+    // A hand that is turned is one that holds something, unless its grip is said.
+    val grip = c.option("grip") match
+        Some(v) -> Some(grip_in(c.session, v, "`grip` of `.reach`")?)
+        None -> if turned match { AsSet -> false; _ -> true } then Some(1.0) else None
+    val hand = grip match
+        Some(g) -> f.doing(f.now.with_grip(side, g))
+        None -> f
+
+    Ok(put_hand(hand, side, Wish(at, direction_option(c, "elbow", side)?, turned)))
+end hand_put
+
+private val WAYS: []const string = ["in", "out", "up", "down", "front", "back"]
+
+// A direction by its name, where `in` is to the middle of the body, or as three numbers.
+private direction_option(c: Call, name: string, side: Side) -> Result[Option[Vec3], string]
+    val v = c.option(name) match
+        Some(v) -> v
+        None -> return Ok(None)
+    val s = side_sign(side)
+
+    v match
+        Text("in") -> Ok(Some(Vec3(-s, 0.0, 0.0)))
+        Text("out") -> Ok(Some(Vec3(s, 0.0, 0.0)))
+        Text("up") -> Ok(Some(Vec3(0.0, 0.0, 1.0)))
+        Text("down") -> Ok(Some(Vec3(0.0, 0.0, -1.0)))
+        Text("front") -> Ok(Some(Vec3(0.0, -1.0, 0.0)))
+        Text("back") -> Ok(Some(Vec3(0.0, 1.0, 0.0)))
+        List(_) ->
+            val d = vector(c.session, v, s"`${name}` of ${c.spoken}")?
+
+            if d.length() < 1.0e-9 then return Err(s"`${name}` of ${c.spoken} must point somewhere, and this is [0, 0, 0]")
+
+            // As a point is, a direction is the left side's, and the right side has its mirror image when both are meant.
+            Ok(Some(if c.at(0).as_text() == Some("hands") || c.at(0).as_text() == Some("feet") then Vec3(d.x * s, d.y, d.z) else d))
+        _ -> Err(s"`${name}` of ${c.spoken} takes ${choices(WAYS)}, or a list of three numbers, and this is ${said(c.session, v)}")
+end direction_option
+
+// Where a part of a figure is: a joint, a hand by the middle of what it holds, both hands, or a foot by the ground under its ankle.
+private[script] place_on_figure(f: Figure, name: string) -> Result[Place, string]
+    if name == "hands" then return Ok(holding_both(f))
+
+    for side in SIDES
+        val before = if side == Side.Left then "left_" else "right_"
+
+        if name == before + "hand" then return Ok(holding(f, side))
+
+    if name == "pelvis" then return Ok(f.now.pelvis)
+
+    f.tree.find(name) match
+        Some(i) -> Ok(f.places()[usize(i)])
+        None -> Err(s"a figure has no `${name}` to be at: it has \"left_hand\", \"right_hand\", \"hands\", \"pelvis\", \"lower_spine\", \"upper_spine\", \"neck\" " +
+                    "and the joints of its limbs, such as \"left_knee\"")
+end place_on_figure
