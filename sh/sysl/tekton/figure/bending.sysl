@@ -13,7 +13,7 @@ import sysl.math.pi
 // where it turns. There are therefore more bones than joints: one between the two at each joint that has half the bend, and
 // three or four along a limb that each have a part of its turn. A corner then only ever goes between two that are nearly alike.
 
-// The bones by their numbers. A side's are at the same distance from `LEFT_BONES` and from `RIGHT_BONES`.
+// The bones by their numbers. A side's begin at `LEFT_BONES`, and the right ones `SIDE_BONES` after them.
 private[figure] const LEFT_BONES: int = 4
 private[figure] const SIDE_BONES: int = 35
 private[figure] const BONES: int = 74
@@ -138,12 +138,56 @@ private add_arm(out: Buf[Bone], d: *const Drawn, upper: Place, upper_rest: Vec3,
     out.push(bone(hand, (*d).wrist, wrist.at))
 end add_arm
 
-// The fingers' bend at each joint: open, and what a fist adds.
-private val OPEN: [3]real = [-4.0, 2.0, 2.0]
-private val FIST: [3]real = [80.0, 84.0, 36.0]
+// How far the bones of an open hand's finger are turned from where they were drawn, in degrees.
+private val OPEN: [3]real = [-4.0, -2.0, 0.0]
+
+// What a closed hand holds: its middle out of the palm and along the hand from the wrist, as a body of the usual height has it, and
+// its half thickness. How far the middle of each finger is from what it lies on, from the first finger to the little one.
+private val HELD: [2]real = [23.6, 84.0]
+private const HANDLE: real = 14.0
+private val FINGER: [4]real = [7.5, 7.5, 7.0, 6.0]
+
+// How much the drawn spread of the fingers is taken back, in an open hand and in a closed one.
+private val TOGETHER: [2]real = [0.35, 1.10]
+
+// The most one bone of a finger is folded against the one before it, in degrees.
+private const MOST_FOLD: real = 95.0
 
 // Which way each bone of the thumb goes in a fist: out of the palm, back from the front, and down the hand.
-private val THUMB_FIST: [3]Vec3 = [Vec3(0.62, -0.42, 0.66), Vec3(0.72, 0.30, 0.62), Vec3(0.05, 0.98, 0.20)]
+private val THUMB_FIST: [3]Vec3 = [Vec3(0.861, 0.432, 0.271), Vec3(0.732, -0.286, 0.618), Vec3(-0.099, 0.118, 0.988)]
+
+// How far each bone of a finger is turned, in degrees, to lie round a handle. **Each bone in its turn just touches the handle**, so a finger
+// goes round it and never into it, whatever its length. `x` and `z` are the hand's own, and `out` the sign of its palm's side along `x`.
+private round_a_handle(joints: [4]Vec3, wrist: Vec3, x: Vec3, z: Vec3, out: real, together: Quaternion[real], thick: real) -> [3]real
+    val flat = (v: Vec3) -> (v.dot(x) * out, -v.dot(z))
+    val degrees = 180.0 / pi
+    val start = flat(joints[0] - wrist)
+    var folds = [0.0, 0.0, 0.0]
+    var (away, along) = (start.0 - HELD[0], start.1 - HELD[1])
+    var last = 0.0
+
+    for k in 0..<3
+        val (a, b) = flat(rotated(together, joints[k + 1] - joints[k]))
+        val own = a.atan2(b) * degrees
+        val far = (away * away + along * along).sqrt()
+        val near = ((HANDLE + thick) / far).min(0.999)
+        var to = ((-away).atan2(-along) - near.asin()) * degrees - own
+
+        // The turn that carries on from the bone before, of those that are whole turns apart.
+        while to < last - 130.0 do to += 360.0
+        while to > last + 230.0 do to -= 360.0
+
+        last = to.max(last).min(last + MOST_FOLD)
+        folds[k] = last
+
+        val long = (a * a + b * b).sqrt()
+
+        away += long * ((own + last) / degrees).sin()
+        along += long * ((own + last) / degrees).cos()
+    end for
+
+    folds
+end round_a_handle
 
 private add_hand_bones(out: Buf[Bone], d: *const Drawn, wrist: Place, sign: real, grip: real)
     val hand = (*d).hand
@@ -156,7 +200,9 @@ private add_hand_bones(out: Buf[Bone], d: *const Drawn, wrist: Place, sign: real
         val way = joint(3) - joint(0)
         val spread = way.dot(y).atan2(-way.dot(z)) * 180.0 / pi
         var turn = HERE.turn
-        var fold = 0.0
+        val joints = [joint(0), joint(1), joint(2), joint(3)]
+        val held = if f == 0 then [0.0, 0.0, 0.0]
+                   else round_a_handle(joints, (*d).wrist, x, z, -sign, about(x, -spread * TOGETHER[1]), FINGER[f - 1])
         var from = joint(0)
         var to = from
 
@@ -171,8 +217,9 @@ private add_hand_bones(out: Buf[Bone], d: *const Drawn, wrist: Place, sign: real
                 turn = shortest(bone_way, (bone_way * (1.0 - grip) + fist * grip).unit())
             else
                 // The fingers lie side by side in a fist and a little apart in an open hand, and fold after they are brought together.
-                fold += (OPEN[k] + FIST[k] * grip) * sign
-                turn = about(y, fold) * about(x, spread * -(0.35 + 0.75 * grip))
+                val fold = (OPEN[k] * (1.0 - grip) + held[k] * grip) * sign
+
+                turn = about(y, fold) * about(x, -spread * (TOGETHER[0] + (TOGETHER[1] - TOGETHER[0]) * grip))
 
             out.push(bone(on.turn * turn, from, on.apply(to)))
         end for
@@ -218,23 +265,35 @@ end bent
 private const SMOOTHINGS: int = 14
 private const SMOOTHING: real = 0.6
 
-// The corners of a surface with the folds over raised shoulders smoothed. An arm that goes up pushes the cloth on top of the shoulder
-// together, and corners that were side by side come to lie across each other: it is drawn even again, the more the higher the arm.
-private[figure] smoothed_over(hide: &Hide, corners: Buf[real], raised: [2]real)
+// How far each thigh is folded up to the front, from nothing where it is little to one where it is level.
+private[figure] folded_thighs(bones: Buf[Bone]) -> [2]real
+    val up = (b: int) -> bones[usize(b)].z.unit()
+    val fold = (first: int) -> ((0.75 - up(first + THIGH + 2).dot(up(0))) / 0.6).max(0.0).min(1.0)
+
+    [fold(LEFT_BONES), fold(LEFT_BONES + SIDE_BONES)]
+end folded_thighs
+
+// The corners of a surface with the folds at two joints smoothed, raised shoulders or folded hips. A limb that goes far pushes the cloth
+// at its joint together, and corners that were side by side come to lie across each other: it is drawn even again, the more the further.
+private[figure] smoothed_over(hide: &Hide, corners: Buf[real], raised: [2]real, hips: bool = false)
     val n = hide.at.len()
     val some: []real = [0.0; n]
     val count: []real = [0.0; n]
 
     for i in 0..<n
+        // Over a hip only what is behind and between the legs: the front of a thigh has to stay outside the skin.
+        val here = if hips then ((hide.at[i].y + 40.0) / 40.0).max(0.0).min(1.0) else 1.0
+
         for k in 0..<4
             for side in 0..<2
                 val first = LEFT_BONES + side * SIDE_BONES
                 val b = int(hide.bones[i][k]) - first
-                val part = if b == HALF_SHOULDER then 1.4 elif b == COLLAR_BONE || b == UPPER_ARM then 0.7 else 0.0
+                val part = if hips then (if b == HALF_HIP then 1.4 elif b == THIGH then 0.5 else 0.0)
+                           elif b == HALF_SHOULDER then 1.4 elif b == COLLAR_BONE || b == UPPER_ARM then 0.7 else 0.0
 
                 some[i] += part * hide.shares[i][k] * raised[side]
 
-        some[i] = some[i].min(1.0) * SMOOTHING
+        some[i] = some[i].min(1.0) * here * SMOOTHING
 
     val t = hide.triangles
 
