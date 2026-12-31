@@ -254,8 +254,8 @@ look up.
 - **All that tie are answered.** `faces largest` of a box may be two; a further filter chooses between them.
 - `picked` is what is picked now, and what an edit took hold of is picked after it.
 - **An answer is never empty.** Where a filter leaves nothing, the sentence says which one and names the three parts that came
-  nearest, each with its middle, so that `at` finds it: ``Nothing answers "faces up at 0,0,5": none of the 1 faces left is "at 0
-  0 5". The nearest to it: the face at 0,0,10 looking 0,0,1``. A question that cannot be read says what should be where it went wrong.
+  nearest, each with its middle, so that `at` finds it: `Nothing answers "faces up at 0,0,5": the only one of the
+  faces left is not "at 0 0 5". It is the face at 0,0,10 looking 0,0,1`. A question that cannot be read says what should be where it went wrong.
 
 **The facts of a part** are the `middle` of all three kinds; of a face also the direction it `looks`, its `area`, the `size` of
 the box round it and how many `edges` and `openings` it has; of an edge its `ends`, `length` and the `angle` between its faces;
