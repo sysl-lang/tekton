@@ -1,0 +1,139 @@
+module sh.sysl.tekton.skin
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.slices.reverse
+
+// Corners and faces from a file, none of them believed.
+
+private faces_from(faces: []const []const u32) -> Buf[Buf[Buf[u32]]]
+    val out: Buf[Buf[Buf[u32]]] = buf()
+
+    for f in faces
+        val loops: Buf[Buf[u32]] = buf()
+        val round: Buf[u32] = buf()
+
+        round.extend(f)
+        loops.push(round)
+        out.push(loops)
+
+    out
+end faces_from
+
+private cube_loops() -> Buf[Buf[Buf[u32]]] =
+    faces_from([[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]])
+
+private cube_corners(size: real = 10.0) -> Buf[real]
+    val out: Buf[real] = buf()
+
+    for i in 0..<8 do out.extend([if i % 2 == 0 then 0.0 else size, if i / 2 % 2 == 0 then 0.0 else size, if i / 4 == 0 then 0.0 else size])
+
+    out
+end cube_corners
+
+@test
+corners_that_are_none_are_refused()
+    val far_ = cube_corners()
+
+    assert(close(kept_skin(cube_corners(), cube_loops()).unwrap().volume, 1000.0))
+    far_[4] = 1.0e10
+    assert_eq(refused(kept_skin(far_, cube_loops())), "Corner 1 is too far away or is no place")
+    far_[4] = real.nan()
+    assert_eq(refused(kept_skin(far_, cube_loops())), "Corner 1 is too far away or is no place")
+
+    val cut = cube_corners()
+
+    cut.pop()
+    assert_eq(refused(kept_skin(cut, cube_loops())), "23 numbers are not three for each corner")
+
+    val spare = cube_corners()
+
+    spare.extend([1.0, 2.0, 3.0])
+    assert_eq(refused(kept_skin(spare, cube_loops())), "Corner 8 is no face's")
+end corners_that_are_none_are_refused
+
+@test
+faces_that_are_none_are_refused()
+    val corners = cube_corners()
+    val past = cube_loops()
+    val short = cube_loops()
+    val none = cube_loops()
+    val many: Buf[Buf[Buf[u32]]] = buf()
+
+    past[2][0][1] = 9
+    short[1][0].pop()
+    short[1][0].pop()
+    none[3] = buf()
+
+    for _ in 0..MAX_FACES do many.push(cube_loops()[0])
+
+    assert_eq(refused(kept_skin(corners, buf())), "There are no faces")
+    assert_eq(refused(kept_skin(corners, past)), "Face 2 has corner 9, and there are 8")
+    assert_eq(refused(kept_skin(corners, short)), "Face 1 has a loop of 2 corners, and three is the fewest")
+    assert_eq(refused(kept_skin(corners, none)), "Face 3 has no corners")
+    assert_eq(refused(kept_skin(corners, many)), "There are 10001 faces, and the most is 10000")
+end faces_that_are_none_are_refused
+
+@test
+a_surface_that_encloses_nothing_is_refused()
+    val corners = cube_corners()
+    val open = cube_loops()
+    val bent = cube_corners()
+    val twisted = cube_loops()
+    val over = cube_loops()
+    val split = cube_loops()
+
+    open.pop()
+    bent[23] = 11.0
+    twisted[0][0][0] = 2
+    twisted[0][0][1] = 0
+
+    for f in over.view()
+        var round = f[0]
+
+        reverse(round.view_mut())
+
+    // An opening that lies elsewhere.
+    split[0].push(cube_loops()[1][0])
+
+    assert(refused(kept_skin(corners, open)).starts_with("The faces do not close, or touch or cross each other, near (10, "))
+    assert_eq(refused(kept_skin(bent, cube_loops())), "Face 1 is not flat")
+    assert_eq(refused(kept_skin(corners, twisted)), "Face 0 crosses itself or has no width")
+    assert_eq(refused(kept_skin(corners, over)), "It is inside out")
+    assert_eq(refused(kept_skin(cube_corners(0.000001), cube_loops())), "Face 0 crosses itself or has no width")
+    assert(refused(kept_skin(corners, split)).starts_with("Face 0 "))
+end a_surface_that_encloses_nothing_is_refused
+
+// A cube of 10 and one of 5 moved by some offset.
+private two_cubes(by: Vec3) -> Result[&Skin, string]
+    val ps = cube_corners()
+    val loops = cube_loops()
+
+    for i in 0..<8 do ps.extend([ps[3 * i] * 0.5 + by.x, ps[3 * i + 1] * 0.5 + by.y, ps[3 * i + 2] * 0.5 + by.z])
+
+    for f in cube_loops().view()
+        for i in 0..<4 do f[0][i] += 8
+
+        loops.push(f)
+
+    kept_skin(ps, loops)
+end two_cubes
+
+@test
+two_pieces_in_a_file_stand_apart()
+    assert(close(two_cubes(Vec3(20.0, 0.0, 0.0)).unwrap().volume, 1125.0))
+    assert(refused(two_cubes(Vec3(8.0, 1.0, 1.0))).starts_with("The faces do not close, or touch"), "through each other")
+    assert(refused(two_cubes(Vec3(10.0, 1.0, 1.0))).starts_with("The faces do not close, or touch"), "face to face")
+    assert_eq(refused(two_cubes(Vec3(1.0, 1.0, 1.0))), "It is inside out", "one in the other")
+end two_pieces_in_a_file_stand_apart
+
+// Two pyramids whose points are one corner.
+@test
+pieces_that_share_only_a_corner_are_refused()
+    val ps: Buf[real] = buf()
+
+    ps.extend([0.0, 0.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0, 5.0, -5.0, -5.0, 5.0, 5.0, 0.0, -5.0, 0.0, 5.0, -5.0, -5.0, -5.0, -5.0])
+    assert_eq(refused(kept_skin(ps, faces_from([[1, 2, 3], [0, 2, 1], [0, 3, 2], [0, 1, 3], [4, 6, 5], [0, 4, 5], [0, 5, 6], [0, 6, 4]]))),
+              "The faces do not close, or touch or cross each other, near (0, 0, 0)")
+end pieces_that_share_only_a_corner_are_refused

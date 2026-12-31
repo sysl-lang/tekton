@@ -1,0 +1,307 @@
+module sh.sysl.tekton.skin
+@tests
+
+import sh.sysl.manifold.{cube, cylinder}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Moving, turning and stretching faces, edges and corners, and what the faces beside them become.
+
+private at_top(s: &Skin, x: real, y: real) -> int = corner_at(s, Vec3(x, y, 10.0))
+
+// How many corners each face has, in order of size.
+private sizes(s: &Skin) -> string
+    var out = ""
+
+    for n in 3usize..100
+        for f in s.faces.view() do if f.size() == n then out = s"${out}${n} "
+
+    out
+end sizes
+
+private const THROUGH_ITSELF: string = "That would make the surface touch or pass through itself"
+private const NO_SIZE: string = "That would leave an edge or a face with no size"
+private const INSIDE_OUT: string = "That would turn the object, or a part of it, inside out"
+
+// Two walls 10 apart, 15 high, on a floor of 5.
+private trough() -> &Skin =
+    skin_of_solid(cube(30.0, 10.0, 20.0).difference(cube(10.0, 30.0, 30.0).translate(10.0, -5.0, 5.0))).unwrap()
+
+@test
+a_face_moved_whole_keeps_every_face_whole()
+    val s = box()
+    val top = picked_faces([face_to(s, UP)])
+    val e = edited(moved(s, top, Vec3(0.0, 0.0, 5.0)))
+
+    assert_eq((counts(e.skin), e.picked), ((8usize, 12usize, 6usize), picked_faces([face_to(e.skin, UP)])))
+    assert(close(e.skin.volume, 9000.0))
+
+    // Sideways the two sides it leans over stay flat too.
+    val leaning = edited(moved(s, top, Vec3(7.0, 0.0, 0.0)))
+
+    assert_eq(counts(leaning.skin), (8usize, 12usize, 6usize))
+    assert(close(leaning.skin.volume, 6000.0))
+end a_face_moved_whole_keeps_every_face_whole
+
+@test
+a_corner_pulled_up_splits_only_the_top()
+    val s = box()
+
+    for (x, y) in [(20.0, 30.0), (0.0, 0.0), (20.0, 0.0), (0.0, 30.0)]
+        val e = edited(moved(s, picked_corners([at_top(s, x, y)]), Vec3(0.0, 0.0, 6.0)))
+
+        assert_eq((counts(e.skin), sizes(e.skin)), ((8usize, 13usize, 7usize), "3 3 4 4 4 4 4 "))
+        assert(close(e.skin.volume, 6600.0), s"${e.skin.volume}")
+        assert(near(e.skin.corner(e.picked.corners[0]), Vec3(x, y, 16.0)))
+
+        // The new edge joins the two corners beside the one that moved.
+        assert(e.skin.edges().contains(skin_edge(at_top(e.skin, 20.0 - x, y), at_top(e.skin, x, 30.0 - y))))
+end a_corner_pulled_up_splits_only_the_top
+
+@test
+a_corner_pulled_every_way_splits_the_three_faces_it_is_of()
+    val s = box()
+    val e = edited(moved(s, picked_corners([at_top(s, 20.0, 30.0)]), Vec3(1.0, 2.0, 3.0)))
+
+    assert_eq((counts(e.skin), sizes(e.skin)), ((8usize, 15usize, 9usize), "3 3 3 3 3 3 4 4 4 "))
+end a_corner_pulled_every_way_splits_the_three_faces_it_is_of
+
+@test
+an_edge_pulled_up_leaves_every_face_whole()
+    val s = box()
+    val edge = skin_edge(at_top(s, 0.0, 0.0), at_top(s, 0.0, 30.0))
+    val e = edited(moved(s, picked_edges([edge]), Vec3(0.0, 0.0, 4.0)))
+
+    assert_eq((counts(e.skin), e.picked), ((8usize, 12usize, 6usize), picked_edges([edge])))
+    assert(close(e.skin.volume, 7200.0))
+end an_edge_pulled_up_leaves_every_face_whole
+
+@test
+two_corners_across_from_each_other_leave_two_triangles()
+    val s = box()
+    val e = edited(moved(s, picked_corners([at_top(s, 0.0, 0.0), at_top(s, 20.0, 30.0)]), Vec3(0.0, 0.0, 3.0)))
+
+    assert_eq(sizes(e.skin), "3 3 4 4 4 4 4 ")
+    assert(e.skin.edges().contains(skin_edge(at_top(e.skin, 20.0, 0.0), at_top(e.skin, 0.0, 30.0))))
+end two_corners_across_from_each_other_leave_two_triangles
+
+@test
+the_part_of_a_face_that_does_not_move_stays_one()
+    val s = skin_of_solid(cylinder(10.0, 20.0, 20.0, 12)).unwrap()
+    val e = edited(moved(s, picked_corners([at_top(s, 20.0, 0.0)]), Vec3(0.0, 0.0, 5.0)))
+
+    assert_eq((e.skin.face_count(), e.skin.faces[usize(face_to(e.skin, UP))].size()), (15usize, 11usize))
+end the_part_of_a_face_that_does_not_move_stays_one
+
+// Three corners in a row are tilted: they are cut off along one line, which leaves the rest one face.
+@test
+a_run_of_corners_is_cut_off_along_one_line()
+    val s = skin_of_solid(cylinder(10.0, 20.0, 20.0, 12)).unwrap()
+    val x = 20.0 * (pi / 6.0).cos()
+    val some = picked_corners([at_top(s, 20.0, 0.0), at_top(s, x, 10.0), at_top(s, x, -10.0)])
+    val e = edited(turned(s, some, Quaternion.from_axis_angle([1.0, 0.0, 0.0], 0.3), Vec3(x, 0.0, 10.0), ONE))
+
+    assert_eq(e.skin.faces[usize(face_to(e.skin, UP))].size(), 9)
+end a_run_of_corners_is_cut_off_along_one_line
+
+private rim(s: &Skin) -> Picked =
+    picked_corners([at_top(s, 4.0, 4.0), at_top(s, 10.0, 4.0), at_top(s, 10.0, 10.0), at_top(s, 4.0, 10.0)])
+
+@test
+a_corner_of_an_opening_pulled_up_keeps_what_it_can_of_the_face()
+    val s = holed()
+    val e = edited(moved(s, picked_corners([at_top(s, 10.0, 10.0)]), Vec3(0.0, 0.0, 2.0)))
+    var level = 0
+
+    for f in 0..<int(e.skin.face_count()) do if near(e.skin.outward(f), UP) then level += 1
+
+    assert_eq(level, 1, "all of the top that did not move is one face")
+    assert(e.skin.volume > s.volume)
+
+    // The whole rim, which has no neighbour that stays.
+    val raised = edited(moved(s, rim(s), Vec3(0.0, 0.0, 2.0)))
+
+    assert(raised.skin.volume > s.volume)
+    assert_eq(raised.skin.corner_count(), 16)
+
+    // Within the plane the face stays one, its opening elsewhere.
+    val shifted = edited(moved(s, rim(s), Vec3(3.0, 0.0, 0.0)))
+
+    assert_eq(shifted.skin.faces[usize(face_to(shifted.skin, UP))].loops.len(), 2)
+end a_corner_of_an_opening_pulled_up_keeps_what_it_can_of_the_face
+
+@test
+an_opening_cannot_leave_its_face()
+    val s = holed()
+
+    assert_eq(refused(moved(s, rim(s), Vec3(-4.0, 0.0, 0.0))), NO_SIZE)
+    assert_eq(refused(moved(s, rim(s), Vec3(-6.0, 0.0, 0.0))), NO_SIZE)
+end an_opening_cannot_leave_its_face
+
+@test
+the_order_things_are_picked_in_changes_nothing()
+    val s = holed()
+    val some = [at_top(s, 0.0, 0.0), at_top(s, 10.0, 10.0), at_top(s, 20.0, 30.0), at_top(s, 4.0, 10.0)]
+    val by = Vec3(0.5, -1.0, 2.0)
+    val one = edited(moved(s, picked_corners(some), by)).skin
+
+    assert(edited(moved(s, picked_corners([some[2], some[0], some[3], some[1], some[0]]), by)).skin.same_as(one))
+end the_order_things_are_picked_in_changes_nothing
+
+@test
+a_move_of_nothing_is_the_same_skin()
+    val s = holed()
+    val p = picked_corners([3])
+    val e = moved(s, p, Vec3(0.0, 0.0, 0.0)).unwrap()
+
+    assert(e.skin === s && e.picked == p)
+end a_move_of_nothing_is_the_same_skin
+
+@test
+faces_that_come_to_lie_in_one_plane_are_one()
+    val s = box()
+    val up = edited(moved(s, picked_corners([at_top(s, 20.0, 30.0)]), Vec3(0.0, 0.0, 6.0)))
+    val back = edited(moved(up.skin, up.picked, Vec3(0.0, 0.0, -6.0)))
+
+    assert_eq(counts(back.skin), (8usize, 12usize, 6usize))
+    assert(near(back.skin.corner(back.picked.corners[0]), Vec3(20.0, 30.0, 10.0)))
+end faces_that_come_to_lie_in_one_plane_are_one
+
+// A house whose ridge is pressed down to the level of its walls is a box, with nothing left of the ridge.
+@test
+a_ridge_pressed_flat_leaves_no_edge_and_no_corner()
+    val wall = cube(20.0, 30.0, 40.0)
+    val house = wall.trim_by_plane(-0.6, 0.0, -0.8, -20.0).trim_by_plane(0.6, 0.0, -0.8, -8.0)
+    val s = skin_of_solid(house).unwrap()
+
+    assert_eq(counts(s), (10usize, 15usize, 7usize))
+
+    val top = s.bounds.max.z
+    val eaves = corner_at(s, Vec3(0.0, 0.0, 10.0))
+    val ridge = picked_edges([skin_edge(corner_at(s, Vec3(10.0, 0.0, top)), corner_at(s, Vec3(10.0, 30.0, top)))])
+    val flat = edited(moved(s, ridge, Vec3(0.0, 0.0, 10.0 - top)))
+
+    assert(eaves >= 0)
+    assert_eq(counts(flat.skin), (8usize, 12usize, 6usize))
+    assert(flat.picked.is_empty(), "the edge is gone")
+end a_ridge_pressed_flat_leaves_no_edge_and_no_corner
+
+@test
+an_edit_that_breaks_the_solid_is_refused_and_changes_nothing()
+    val s = box()
+    val corner = picked_corners([at_top(s, 20.0, 30.0)])
+    val top = picked_faces([face_to(s, UP)])
+
+    // Down onto the bottom, and past it.
+    assert_eq(refused(moved(s, corner, Vec3(-5.0, -5.0, -10.0))), THROUGH_ITSELF)
+    assert_eq(refused(moved(s, corner, Vec3(-5.0, -5.0, -12.0))), THROUGH_ITSELF)
+
+    // Onto a neighbour, the top level with the bottom, and under it.
+    assert_eq(refused(moved(s, corner, Vec3(0.0, 0.0, -10.0))), NO_SIZE)
+    assert_eq(refused(moved(s, top, Vec3(0.0, 0.0, -10.0))), NO_SIZE)
+    assert_eq(refused(moved(s, top, Vec3(0.0, 0.0, -14.0))), INSIDE_OUT)
+    assert_eq(refused(moved(s, corner, Vec3(1.0e308, 0.0, 0.0) * 10.0)), "That is too far away")
+    assert(s.same_as(box()))
+end an_edit_that_breaks_the_solid_is_refused_and_changes_nothing
+
+@test
+parts_may_come_close_and_not_touch()
+    val s = trough()
+    val upper = picked_edges([skin_edge(corner_at(s, Vec3(10.0, 0.0, 20.0)), corner_at(s, Vec3(10.0, 10.0, 20.0)))])
+
+    assert(close(edited(moved(s, upper, Vec3(9.99, 0.0, 0.0))).skin.volume, s.volume + 9.99 * 15.0 / 2.0 * 10.0))
+    assert_eq(refused(moved(s, upper, Vec3(10.0, 0.0, 0.0))), THROUGH_ITSELF)
+    assert_eq(refused(moved(s, upper, Vec3(12.0, 0.0, 0.0))), THROUGH_ITSELF)
+end parts_may_come_close_and_not_touch
+
+private corners_where(s: &Skin, is_one: (Vec3) -> bool) -> Picked
+    val out: Buf[int] = buf()
+
+    for i in 0..<int(s.corner_count()) do if is_one(s.corner(i)) then out.push(i)
+
+    picked_corners(out.view())
+end corners_where
+
+@test
+a_hollow_stays_inside_and_a_piece_outside()
+    val hollow = skin_of_solid(cube(20.0, 20.0, 20.0).difference(cube(4.0, 4.0, 4.0).translate(8.0, 8.0, 8.0))).unwrap()
+    val inner = corners_where(hollow, p -> p.x > 1.0 && p.x < 19.0)
+
+    assert_eq(inner.corners.len(), 8)
+    assert(close(edited(moved(hollow, inner, Vec3(5.0, 0.0, 0.0))).skin.volume, hollow.volume))
+    assert_eq(refused(moved(hollow, inner, Vec3(30.0, 0.0, 0.0))), INSIDE_OUT)
+    assert_eq(refused(moved(hollow, inner, Vec3(10.0, 0.0, 0.0))), THROUGH_ITSELF)
+
+    val apart = skin_of_solid(cube(20.0, 20.0, 20.0).union(cube(4.0, 4.0, 4.0).translate(30.0, 8.0, 8.0))).unwrap()
+
+    assert_eq(refused(moved(apart, corners_where(apart, p -> p.x > 25.0), Vec3(-22.0, 0.0, 0.0))), INSIDE_OUT)
+end a_hollow_stays_inside_and_a_piece_outside
+
+@test
+a_face_is_turned_and_stretched_about_its_middle()
+    val s = box()
+    val top = picked_faces([face_to(s, UP)])
+    val about = s.middle_of(top).unwrap()
+    val small = edited(stretched(s, top, Vec3(0.5, 0.5, 1.0), about))
+
+    // The frustum of a pyramid.
+    assert_eq(counts(small.skin), (8usize, 12usize, 6usize))
+    assert(close(small.skin.volume, 10.0 / 3.0 * (600.0 + 150.0 + 300.0)), s"${small.skin.volume}")
+
+    val tilted = edited(turned(s, top, Quaternion.from_axis_angle([1.0, 0.0, 0.0], 0.2), about, ONE))
+
+    assert_eq(tilted.skin.face_count(), 6)
+
+    // Twisted, the sides are not flat any more, and each is two.
+    assert_eq(edited(turned(s, top, Quaternion.from_axis_angle([0.0, 0.0, 1.0], 0.3), about, ONE)).skin.face_count(), 10)
+    assert_eq(refused(stretched(s, top, Vec3(0.0, 1.0, 1.0), about)), "A size must be above zero")
+    assert_eq(refused(stretched(s, top, Vec3(1.0e-9, 1.0, 1.0), about)), NO_SIZE)
+end a_face_is_turned_and_stretched_about_its_middle
+
+// Seen half as wide again as it is, the top is a square of 30, which a quarter turn takes to itself.
+@test
+what_is_seen_stretched_is_turned_as_it_is_seen()
+    val s = box()
+    val e = turned(s, picked_faces([face_to(s, UP)]), Quaternion.from_axis_angle([0.0, 0.0, 1.0], pi / 2.0), Vec3(10.0, 15.0, 10.0),
+                   Vec3(1.5, 1.0, 1.0)).unwrap()
+
+    for p in e.skin.outline(e.picked.faces[0])[0].view()
+        assert(near(p, Vec3(if p.x < 10.0 then 0.0 else 20.0, if p.y < 15.0 then 0.0 else 30.0, 10.0)), s"${p.x} ${p.y}")
+end what_is_seen_stretched_is_turned_as_it_is_seen
+
+// Any edits one after another: what an edit takes has everything asked of it again by a reader who trusts nothing.
+@test
+whatever_is_done_the_result_is_a_solid()
+    val chance: &Chance = Chance(777)
+    var taken = 0
+    var turned_down = 0
+
+    for round in 0..<12
+        var s = if round % 3 == 0 then box() elif round % 3 == 1 then holed() else skin_of_solid(cylinder(20.0, 15.0, 8.0, 9)).unwrap()
+
+        for _ in 0..<25
+            val by = Vec3(chance.next() * 8.0 - 4.0, chance.next() * 8.0 - 4.0, chance.next() * 8.0 - 4.0)
+            val f = int(chance.next() * real(s.face_count()))
+            val c = int(chance.next() * real(s.corner_count()))
+            val edges = s.edges()
+            val k = chance.next()
+            val answer = if k < 0.3 then extruded(s, picked_faces([f]), chance.next() * 12.0 - 5.0, ONE, chance.next() < 0.5)
+                         elif k < 0.5 then moved(s, picked_corners([c]), by)
+                         elif k < 0.7 then moved(s, picked_edges([edges[usize(chance.next() * real(edges.len()))]]), by)
+                         elif k < 0.85 then moved(s, picked_faces([f]), by)
+                         else stretched(s, picked_faces([f]), Vec3(0.7, 1.2, 0.9), s.middle(f))
+
+            answer match
+                Ok(e) ->
+                    taken += 1
+                    asked_again(e.skin)
+                    assert(close(e.skin.solid.volume(), e.skin.volume), "the kernel has the same solid")
+                    s = e.skin
+                Err(why) ->
+                    turned_down += 1
+                    assert(!why.contains("cannot be made"), why)
+
+    assert(taken > 150 && turned_down > 10, s"${taken} taken and ${turned_down} turned down")
+end whatever_is_done_the_result_is_a_solid

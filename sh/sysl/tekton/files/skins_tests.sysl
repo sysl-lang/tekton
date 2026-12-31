@@ -1,0 +1,154 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.tekton.document.{Document, Primitive, new_document}
+import sh.sysl.tekton.skin.{picked_corners, picked_faces}
+import sh.sysl.tekton.space.Vec3
+import sysl.text.replace_all
+
+// Editable meshes in a file: every corner and face as it was, and nothing it says believed.
+
+private refusal(text: string) -> string =
+    document_from_text(text) match
+        Ok(_) -> panic(s"expected a refusal of:\n${text}")
+        Err(why) -> why
+
+private with_box() -> &Document
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.make_editable(id).unwrap()
+    doc
+end with_box
+
+private const HEAD: string =
+    "tekton = 10\nnext = 2\nlast = 1\nnodes = [\n  {\n    id = 1\n    kind = editable_mesh\n    tint = 0\n    hole = false\n" +
+    "    at = [0.0, 0.0, 0.0]\n    turn = [1.0, 0.0, 0.0, 0.0]\n    scale = [1.0, 1.0, 1.0]\n    name = \"Box\"\n    skin = 1\n  }\n]\n"
+
+// A pyramid of four corners.
+private const PYRAMID_SKIN: string =
+    "skins = [\n  {\n    id = 1\n    corners = [\n      [0.0, 0.0, 0.0]\n      [10.0, 0.0, 0.0]\n      [0.0, 10.0, 0.0]\n      [0.0, 0.0, 10.0]\n    ]\n" +
+    "    faces = [\n      [[0, 2, 1]]\n      [[0, 1, 3]]\n      [[1, 2, 3]]\n      [[0, 3, 2]]\n    ]\n  }\n]\n"
+
+@test
+an_editable_mesh_is_written_as_its_corners_and_faces()
+    val doc = document_from_text(HEAD + PYRAMID_SKIN).unwrap()
+
+    assert_eq(document_text(doc), HEAD + PYRAMID_SKIN)
+    assert((doc.solid_of(doc.items()[0]).volume() - 1000.0 / 6.0).abs() < 1.0e-9)
+
+    val text = document_text(with_box())
+
+    assert(text.starts_with(HEAD + "skins = [\n  {\n    id = 1\n    corners = [\n      ["), text)
+end an_editable_mesh_is_written_as_its_corners_and_faces
+
+@test
+one_that_was_edited_comes_back_in_every_number()
+    val doc = with_box()
+    val s = doc.editable_skin(1).unwrap()
+
+    doc.move_picked(1, s, picked_corners([6]), Vec3(0.1, 1.0 / 3.0, 0.7)).unwrap()
+    doc.extrude_picked(1, doc.editable_skin(1).unwrap(), picked_faces([2]), 1.0 / 7.0, new_block = true).unwrap()
+    doc.resize_to(1, Vec3(33.0, 21.0, 17.0)).unwrap()
+    doc.set_hole(true).unwrap()
+
+    val text = document_text(doc)
+    val back = document_from_text(text).unwrap()
+    val was = doc.find(1).unwrap()
+    val n = back.find(1).unwrap()
+
+    assert(n.skin.unwrap().same_as(was.skin.unwrap()) && n.hole && n.mesh_name == Some("Box"))
+    assert_eq(document_text(back), text)
+    assert_eq(back.solid_of(n).volume(), doc.solid_of(was).volume())
+    assert(!back.is_dirty())
+end one_that_was_edited_comes_back_in_every_number
+
+@test
+one_with_openings_and_a_hollow_comes_back()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Tube)
+
+    doc.make_editable(id).unwrap()
+    doc.hollow_selected(0.5, false).unwrap()
+
+    val text = document_text(doc)
+    val back = document_from_text(text).unwrap()
+
+    assert(text.contains("], ["), "a face has a loop for its opening")
+    assert_eq((document_text(back), back.find(id).unwrap().is_hollow), (text, true))
+end one_with_openings_and_a_hollow_comes_back
+
+@test
+copies_are_written_with_one_skin()
+    val doc = with_box()
+
+    doc.duplicate_selected(30.0).unwrap()
+    doc.make_editable(doc.add_shape(Primitive.Wedge)).unwrap()
+
+    val text = document_text(doc)
+    val back = document_from_text(text).unwrap()
+
+    assert(text.contains("skin = 2") && !text.contains("skin = 3") && !text.contains("id = 3\n    corners"))
+    assert_eq(document_text(back), text)
+    assert(back.items()[0].skin.unwrap() === back.items()[1].skin.unwrap())
+end copies_are_written_with_one_skin
+
+@test
+a_document_with_none_left_is_written_as_before()
+    val doc = with_box()
+
+    assert(doc.undo())
+
+    val plain = new_document()
+
+    plain.add_shape(Primitive.Box)
+    assert_eq(document_text(doc), document_text(plain))
+end a_document_with_none_left_is_written_as_before
+
+private changed(from: string, to: string) -> string
+    val whole = HEAD + PYRAMID_SKIN
+
+    assert(whole.contains(from), from)
+    replace_all(whole, from, to)
+end changed
+
+@test
+what_a_skin_says_is_looked_at_and_refused_with_its_line()
+    assert_eq(refusal(HEAD + "skins = 3\n"), "line 17: `skins` must be a list")
+    assert_eq(refusal(HEAD + "skins = [3]\n"), "line 17: a skin must be an object")
+    assert_eq(refusal(changed("    corners = [", "    colour = 3\n    corners = [")), "line 20: unknown key `colour`")
+    assert_eq(refusal(changed("    id = 1\n    corners", "    id = 0\n    corners")), "line 19: the `id` of a skin must be a whole number above zero")
+    assert_eq(refusal(changed("    id = 1\n    corners", "    corners")), "line 18: this skin has no `id`")
+    assert_eq(refusal(HEAD + "skins = [{ id = 1, faces = [] }]\n"), "line 17: this skin has no `corners`")
+    assert_eq(refusal(HEAD + "skins = [{ id = 1, corners = [] }]\n"), "line 17: this skin has no `faces`")
+    assert_eq(refusal(HEAD + "skins = [{ id = 1, corners = 1, faces = [] }]\n"), "line 17: `corners` must be a list")
+    assert_eq(refusal(HEAD + "skins = [{ id = 1, corners = [], faces = 1 }]\n"), "line 17: `faces` must be a list")
+    assert_eq(refusal(changed("[10.0, 0.0, 0.0]", "[10.0, 0.0]")), "line 22: a corner must be three numbers")
+    assert_eq(refusal(changed("[10.0, 0.0, 0.0]", "[10.0, 0.0, up]")), "line 22: a corner must be three numbers")
+    assert_eq(refusal(changed("[10.0, 0.0, 0.0]", "[1.0e999, 0.0, 0.0]")), "line 22: a corner must be three numbers")
+
+    for wrong in ["[0, 2, 1]", "7", "[[0, 2, 1.5]]", "[[0, 2, -1]]", "[[0, 2, 99999999999]]"]
+        assert_eq(refusal(changed("[[0, 2, 1]]", wrong)), "line 27: a face must be a list of loops, each a list of corner numbers")
+
+    assert_eq(refusal(changed("[[0, 2, 1]]", "[[0, 2, 4]]")), "line 18: skin 1 cannot be used. Face 0 has corner 4, and there are 4")
+    assert(refusal(changed("      [[0, 3, 2]]\n", "")).starts_with("line 18: skin 1 cannot be used. The faces do not close"))
+end what_a_skin_says_is_looked_at_and_refused_with_its_line
+
+@test
+a_skin_that_is_missing_unused_or_there_twice_is_refused()
+    assert_eq(refusal(changed("    skin = 1", "    skin = 2")), "line 14: there is no skin 2")
+    assert_eq(refusal(HEAD), "line 14: there is no skin 1")
+    assert_eq(refusal("tekton = 10\nnext = 1\nnodes = []\n" + PYRAMID_SKIN), "line 5: nothing is made of skin 1")
+
+    val one = PYRAMID_SKIN["skins = [\n".len..<PYRAMID_SKIN.len - 2]
+
+    assert_eq(refusal(HEAD + "skins = [\n" + one + one + "]\n"), "line 34: skin 1 is there twice")
+end a_skin_that_is_missing_unused_or_there_twice_is_refused
+
+@test
+an_editable_mesh_says_only_what_it_has()
+    for (key, what) in [("mirror", "[true, false, false]"), ("clearance", "0.2"), ("segments", "8"), ("mesh", "1"), ("parts", "[]"), ("source", "\"\"")]
+        assert_eq(refusal(changed("    skin = 1", s"    skin = 1\n    ${key} = ${what}")), s"line 15: an editable mesh has no `${key}`")
+
+    assert_eq(refusal(changed("kind = editable_mesh\n    tint = 0\n    hole = false", "kind = box\n    tint = 0\n    hole = false")), "line 13: a box has no `name`")
+end an_editable_mesh_says_only_what_it_has

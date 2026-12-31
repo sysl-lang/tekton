@@ -1,0 +1,513 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.manifold.{Manifold, Op, batch, cube}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.skin.{NOT_THERE, Picked, Skin, picked_corners, picked_faces}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Things turned into editable meshes, and their faces, edges and corners changed where they stand.
+
+private close(a: real, b: real) -> bool = (a - b).abs() <= 1.0e-6 * b.abs().max(1.0)
+
+private near(a: Vec3, b: Vec3) -> bool = (a - b).length() < 1.0e-6
+
+private refused[T](r: Result[T, string]) -> string =
+    r match
+        Ok(_) -> panic("expected a refusal")
+        Err(why) -> why
+
+private node(doc: &Document, id: int) -> &Node = doc.find(id).unwrap()
+
+private solid(doc: &Document, id: int) -> &Manifold = doc.solid_of(node(doc, id))
+
+private assert_same_solid(a: &Manifold, b: &Manifold)
+    val shared = a.intersection(b).volume()
+
+    assert((a.volume() - shared).abs() < 0.001 && (b.volume() - shared).abs() < 0.001, s"${a.volume()}, ${b.volume()}, ${shared}")
+
+// Turn a thing into an editable mesh, and see that it is the very solid it was, where it was, and that undo brings back
+// what it was.
+private editable(doc: &Document, id: int) -> &Skin
+    val was = node(doc, id)
+    val before = solid(doc, id)
+    val text = doc.describe()
+
+    doc.make_editable(id).unwrap()
+
+    val now = node(doc, id)
+    val after = doc.describe()
+
+    assert_same_solid(before, solid(doc, id))
+    assert_eq((now.id, now.tint, now.hole, now.children.len()), (was.id, was.tint, was.hole, 0usize))
+    assert(now.transform.translation == was.transform.translation && now.transform.rotation == was.transform.rotation)
+    assert(now.transform.scale == Vec3(1.0, 1.0, 1.0) && !now.mirror.any && !now.is_hollow && now.clearance == 0.0 && now.script.is_none())
+    assert(doc.undo())
+    assert_eq(doc.describe(), text)
+    assert(doc.redo())
+    assert_eq(doc.describe(), after)
+    now.skin.unwrap()
+end editable
+
+private a_turn() -> Quaternion[real] = Quaternion.from_axis_angle([0.6, 0.0, 0.8], 0.7)
+
+// A box of 40 x 10 x 30, turned, away from the middle, the only thing there.
+private slab(doc: &Document) -> int
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.resize_to(id, Vec3(40.0, 10.0, 30.0)).unwrap()
+    doc.rotate_to(id, a_turn()).unwrap()
+    doc.move_to(id, Vec3(30.0, -20.0, 25.0)).unwrap()
+    id
+end slab
+
+private face_to(s: &Skin, way: Vec3) -> int
+    for f in 0..<int(s.face_count()) do if s.outward(f).dot(way) > 0.999 then return f
+
+    panic("no face looks that way")
+end face_to
+
+// Where a skin's corners are on the board.
+private places(doc: &Document, id: int) -> Buf[Vec3]
+    val out: Buf[Vec3] = buf()
+    val n = node(doc, id)
+
+    for i in 0..<int(n.skin.unwrap().corner_count()) do out.push(n.transform.apply(n.skin.unwrap().corner(i)))
+
+    out
+end places
+
+// -- Turning things into one ---------------------------------------------------------------------------------------
+
+@test
+a_palette_shape_becomes_a_mesh_of_its_faces()
+    val doc = new_document(rigid = false)
+    val s = editable(doc, slab(doc))
+
+    assert_eq((s.corner_count(), s.edges().len(), s.face_count()), (8usize, 12usize, 6usize))
+    assert_eq(node(doc, 1).mesh_name, Some("Box"))
+    assert(near(s.bounds.size(), Vec3(40.0, 10.0, 30.0)), "its own space is in millimetres")
+    assert_eq(refused(doc.set_segments(1, 12)), "Only a round shape has segments")
+    assert(doc.set_clearance(1, 1.0).is_err() && doc.set_edge_radius(1, 1.0).is_err() && !has_outline(node(doc, 1)))
+
+    // It is one already.
+    val text = doc.describe()
+
+    doc.make_editable(1).unwrap()
+    assert_eq(doc.describe(), text)
+    assert(doc.undo())
+    assert(node(doc, 1).skin.is_none(), "and that was no step")
+end a_palette_shape_becomes_a_mesh_of_its_faces
+
+@test
+every_palette_shape_can_be_one()
+    for p in PRIMITIVES
+        val doc = new_document()
+        val s = editable(doc, doc.add_shape(p))
+
+        assert_eq(node(doc, 1).mesh_name, Some(primitive_name(p)))
+        assert(s.face_count() > 3)
+end every_palette_shape_can_be_one
+
+@test
+a_hole_stays_a_hole_as_large_as_it_cuts()
+    val doc = new_document(rigid = false)
+    val id = slab(doc)
+
+    doc.set_hole(true).unwrap()
+    doc.set_clearance(id, 0.5).unwrap()
+
+    val s = editable(doc, id)
+
+    assert(near(s.bounds.size(), Vec3(41.0, 11.0, 31.0)), "the clearance is in its faces")
+
+    // One that is solid has the clearance it would cut with, and is not larger for it.
+    val other = new_document(rigid = false)
+
+    slab(other)
+    other.set_clearance(1, 0.5).unwrap()
+    assert(near(editable(other, 1).bounds.size(), Vec3(40.0, 10.0, 30.0)))
+end a_hole_stays_a_hole_as_large_as_it_cuts
+
+@test
+a_group_becomes_one_mesh_of_what_it_comes_to()
+    val doc = new_document(rigid = false)
+    val a = doc.add_shape(Primitive.Box)
+    val b = doc.add_shape(Primitive.Cylinder)
+    val c = doc.add_shape(Primitive.Box)
+
+    doc.move_to(b, Vec3(5.0, 5.0, 0.0)).unwrap()
+    doc.move_to(c, Vec3(-8.0, -8.0, 5.0)).unwrap()
+    doc.set_hole(true).unwrap()
+    doc.select(Some(a))
+    doc.toggle_selected(b)
+    doc.toggle_selected(c)
+
+    val id = doc.group_selected().unwrap()
+
+    doc.mirror_selected(0).unwrap()
+    doc.resize_to(id, Vec3(50.0, 25.0, 40.0)).unwrap()
+    doc.rotate_to(id, a_turn()).unwrap()
+    editable(doc, id)
+    assert_eq((node(doc, id).mesh_name, doc.items().len), (Some("Group"), 1usize))
+end a_group_becomes_one_mesh_of_what_it_comes_to
+
+@test
+the_inside_of_a_hollow_object_is_faces()
+    val doc = new_document(rigid = false)
+    val id = slab(doc)
+
+    doc.hollow_selected(2.0, false).unwrap()
+    assert_eq(editable(doc, id).face_count(), 12)
+
+    // Hollowed after, it is one again with the new hollow, and until then its faces are not changed.
+    val solid_one = new_document(rigid = false)
+
+    slab(solid_one)
+
+    val s = editable(solid_one, 1)
+
+    solid_one.hollow_selected(2.0, false).unwrap()
+    assert(refused(solid_one.move_picked(1, s, picked_faces([0]), Vec3(1.0, 0.0, 0.0))).starts_with("Its faces cannot be changed while it is hollowed"))
+    assert_eq(editable(solid_one, 1).face_count(), 12)
+end the_inside_of_a_hollow_object_is_faces
+
+private a_part() -> Buf[&Node]
+    val parts: Buf[&Node] = buf()
+
+    parts.push(restored_shape(1, Primitive.Wedge, identity_transform(), 3, false))
+    parts
+end a_part
+
+@test
+a_scripted_item_gives_up_its_script()
+    val doc = new_document()
+    val id = doc.add_script_item(new_script("lid.v2.sl", "", buf()), a_part()).unwrap()
+
+    assert(refused(doc.make_editable(id + 1)).starts_with("This part is made by the script"))
+    editable(doc, id)
+    assert_eq(node(doc, id).mesh_name, Some("lid.v2"))
+end a_scripted_item_gives_up_its_script
+
+@test
+what_cannot_be_one_is_refused_and_stays_as_it_was()
+    val doc = new_document(rigid = false)
+    val a = doc.add_shape(Primitive.Box)
+    val b = doc.add_shape(Primitive.Box)
+
+    // Corner to corner.
+    doc.move_to(b, node(doc, a).transform.translation + Vec3(20.0, 20.0, 0.0)).unwrap()
+    doc.select_all()
+
+    val id = doc.group_selected().unwrap()
+    val text = doc.describe()
+
+    assert(refused(doc.make_editable(id)).starts_with("This object touches or passes through itself near ("))
+    assert_eq(refused(doc.make_editable(a)), "This is part of a group: ungroup it first")
+    assert_eq(refused(doc.make_editable(99)), "Nothing is selected")
+    assert_eq(doc.describe(), text)
+end what_cannot_be_one_is_refused_and_stays_as_it_was
+
+// -- Changing one --------------------------------------------------------------------------------------------------
+
+// However the item is turned, stretched and mirrored, what is picked goes where it is sent on the board and nothing else
+// goes anywhere.
+@test
+only_what_is_picked_moves_and_by_what_is_said()
+    for how in 0..<4
+        val doc = new_document(rigid = false)
+        val id = slab(doc)
+
+        editable(doc, id)
+        doc.select(Some(id))
+
+        if how % 2 == 1 then doc.resize_to(id, Vec3(20.0, 30.0, 15.0)).unwrap()
+        if how >= 2 then doc.mirror_selected(0).unwrap()
+
+        val t = node(doc, id).transform
+        val s = doc.editable_skin(id).unwrap()
+        val before = places(doc, id)
+        val by = Vec3(1.0, 2.0, -3.0)
+        val picked = doc.move_picked(id, s, picked_corners([5]), by).unwrap()
+        val after = places(doc, id)
+
+        assert(node(doc, id).transform == t, "the item's numbers stay")
+        assert_eq(picked, picked_corners([5]))
+
+        for i in 0..<8 do assert(near(after[i], before[i] + (if i == 5 then by else Vec3(0.0, 0.0, 0.0))), s"${how}: corner ${i}")
+
+        assert(doc.undo())
+
+        for i in 0..<8 do assert(near(places(doc, id)[i], before[i]))
+end only_what_is_picked_moves_and_by_what_is_said
+
+@test
+a_pull_is_square_and_as_long_as_is_said_on_the_board()
+    val doc = new_document(rigid = false)
+    val id = slab(doc)
+
+    editable(doc, id)
+    doc.resize_to(id, Vec3(20.0, 30.0, 15.0)).unwrap()
+
+    val s = doc.editable_skin(id).unwrap()
+    val end_ = face_to(s, Vec3(1.0, 0.0, 0.0))
+    val way = outward_on_board(node(doc, id), s.outward(end_))
+    val from = node(doc, id).transform.apply(s.middle(end_))
+    val picked = doc.extrude_picked(id, s, picked_faces([end_]), 7.0).unwrap()
+    val now = doc.editable_skin(id).unwrap()
+
+    assert(near(way, node(doc, id).transform.turned(Vec3(1.0, 0.0, 0.0))))
+    assert(near(node(doc, id).transform.apply(now.middle(picked.faces[0])), from + way * 7.0))
+    assert(close(solid(doc, id).volume(), 27.0 * 30.0 * 15.0))
+    assert_eq(now.face_count(), 6)
+
+    // From the skin it had, as a block of its own.
+    doc.extrude_picked(id, s, picked_faces([end_]), 7.0, new_block = true).unwrap()
+    assert_eq(doc.editable_skin(id).unwrap().face_count(), 10)
+end a_pull_is_square_and_as_long_as_is_said_on_the_board
+
+@test
+what_is_picked_turns_and_stretches_on_the_board()
+    val doc = new_document(rigid = false)
+    val id = slab(doc)
+
+    editable(doc, id)
+    doc.resize_to(id, Vec3(20.0, 30.0, 15.0)).unwrap()
+
+    val s = doc.editable_skin(id).unwrap()
+    val top = face_to(s, Vec3(0.0, 0.0, 1.0))
+    val n = node(doc, id)
+    val about = n.transform.apply(s.middle(top))
+    val turn = Quaternion.from_axis_angle([0.0, 1.0, 0.0], 0.1)
+    val corner_ = int(s.faces[usize(top)].loops[0][0])
+    val was = n.transform.apply(s.corner(corner_))
+
+    doc.turn_picked(id, s, picked_faces([top]), turn).unwrap()
+
+    val r = was - about
+    val expected = about + Vec3(r.x * (0.1).cos() + r.z * (0.1).sin(), r.y, r.z * (0.1).cos() - r.x * (0.1).sin())
+
+    assert(near(places(doc, id)[usize(corner_)], expected))
+    doc.stretch_picked(id, s, picked_faces([top]), Vec3(0.5, 1.0, 1.0)).unwrap()
+    assert(close(solid(doc, id).volume(), 0.75 * 20.0 * 30.0 * 15.0))
+    assert_eq(refused(doc.turn_picked(id, s, picked_faces([top]), Quaternion(0.0, 0.0, 0.0, 0.0))), "Rotation must be a number of degrees")
+    assert_eq(refused(doc.stretch_picked(id, s, picked_faces([top]), Vec3(real.nan(), 1.0, 1.0))), "A size must be a number")
+    assert_eq(refused(doc.move_picked(id, s, picked_faces([top]), Vec3(real.nan(), 1.0, 1.0))), "A distance must be a number of millimetres")
+end what_is_picked_turns_and_stretches_on_the_board
+
+@test
+a_drag_is_one_step_worked_out_from_where_it_began()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+    val s = editable(doc, id)
+    val text = doc.describe()
+    val some = picked_corners([7])
+
+    doc.begin_step()
+    doc.move_picked(id, s, some, Vec3(1.0, 1.0, 1.0)).unwrap()
+    doc.move_picked(id, s, some, Vec3(2.0, 3.0, 4.0)).unwrap()
+
+    val good = doc.describe()
+
+    // One step of it that cannot be is passed over.
+    assert(doc.move_picked(id, s, some, Vec3(-40.0, -40.0, -40.0)).is_err())
+    assert_eq(doc.describe(), good)
+    doc.end_step()
+    assert(near(node(doc, id).skin.unwrap().corner(7), s.corner(7) + Vec3(2.0, 3.0, 4.0)))
+    assert(doc.undo())
+    assert_eq(doc.describe(), text)
+    assert(doc.redo())
+    assert_eq(doc.describe(), good)
+    assert(doc.undo())
+
+    // Out and back is nothing at all.
+    val steps = doc.undos.len()
+
+    doc.begin_step()
+    doc.move_picked(id, s, some, Vec3(2.0, 3.0, 4.0)).unwrap()
+    doc.move_picked(id, s, some, Vec3(0.0, 0.0, 0.0)).unwrap()
+    doc.end_step()
+    assert_eq((doc.describe(), doc.undos.len()), (text, steps))
+    assert(node(doc, id).skin.unwrap().same_as(s))
+end a_drag_is_one_step_worked_out_from_where_it_began
+
+@test
+a_refused_change_is_no_step()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+
+    assert_eq(refused(doc.editable_skin(id)), "Turn this into an editable mesh first")
+
+    val s = editable(doc, id)
+    val steps = doc.undos.len()
+    val text = doc.describe()
+
+    assert(doc.extrude_picked(id, s, picked_faces([0]), -20.0).is_err())
+    assert(doc.extrude_picked(id, s, picked_faces([0]), 0.0).is_ok())
+    assert_eq(refused(doc.move_picked(id, s, picked_corners([8]), Vec3(1.0, 0.0, 0.0))), NOT_THERE)
+    assert_eq(refused(doc.extrude_picked(id, s, picked_faces([0]), 30000.0)), "Size must be from 0.1 to 20000 mm")
+    assert_eq((doc.describe(), doc.undos.len()), (text, steps))
+end a_refused_change_is_no_step
+
+@test
+with_rigid_on_a_change_does_not_press_into_a_solid()
+    val doc = new_document()
+    val a = doc.add_shape(Primitive.Box)
+    val b = doc.add_shape(Primitive.Box)
+    val s = editable(doc, a)
+    val side = picked_faces([face_to(s, Vec3(1.0, 0.0, 0.0))])
+    val gap = doc.bounds_of(node(doc, b)).min.x - doc.bounds_of(node(doc, a)).max.x
+
+    doc.extrude_picked(a, s, side, gap).unwrap()
+    assert_eq(refused(doc.extrude_picked(a, s, side, gap + 1.0)),
+              s"This would press into shape ${b}: move one of them, or turn off Arrange → Rigid")
+    doc.set_rigid(false)
+    doc.extrude_picked(a, s, side, gap + 1.0).unwrap()
+    doc.set_rigid(true)
+
+    // It may go on where it already is, and come out.
+    doc.extrude_picked(a, s, side, gap + 0.5).unwrap()
+end with_rigid_on_a_change_does_not_press_into_a_solid
+
+// -- An item like any other ----------------------------------------------------------------------------------------
+
+// A lopsided one: a box with one corner of its top raised.
+private lopsided(doc: &Document) -> int
+    val id = doc.add_shape(Primitive.Box)
+    val s = editable(doc, id)
+
+    for i in 0..<8
+        if s.corner(i).x > 0.0 && s.corner(i).y > 0.0 && s.corner(i).z > 0.0 then
+            doc.move_picked(id, s, picked_corners([i]), Vec3(4.0, 0.0, 9.0)).unwrap()
+
+    id
+end lopsided
+
+@test
+a_mirrored_one_is_a_mirror_image_where_it_stood()
+    val doc = new_document(rigid = false)
+    val id = lopsided(doc)
+
+    doc.rotate_to(id, a_turn()).unwrap()
+    doc.resize_to(id, Vec3(30.0, 20.0, 40.0)).unwrap()
+
+    val box = doc.bounds_of(node(doc, id))
+    val before = solid(doc, id)
+    val m = box.center().x
+
+    doc.mirror_selected(0).unwrap()
+
+    val expected = before.translate(-m, 0.0, 0.0).mirror(1.0, 0.0, 0.0).translate(m, 0.0, 0.0)
+
+    assert_same_solid(solid(doc, id), expected)
+    assert(!node(doc, id).mirror.any && !solid(doc, id).is_empty())
+    doc.mirror_selected(0).unwrap()
+    assert_same_solid(solid(doc, id), before)
+end a_mirrored_one_is_a_mirror_image_where_it_stood
+
+@test
+one_is_cut_grouped_copied_and_split()
+    val doc = new_document(rigid = false)
+    val id = lopsided(doc)
+    val whole = solid(doc, id).volume()
+    val at = node(doc, id).transform.translation
+
+    doc.duplicate_selected(60.0).unwrap()
+
+    val copy = doc.selected.unwrap()
+
+    assert(node(doc, copy).skin.unwrap() === node(doc, id).skin.unwrap(), "a copy is of the same faces")
+    assert(doc.mesh_of(node(doc, copy)) === doc.mesh_of(node(doc, id)))
+    doc.select(Some(id))
+
+    val post = doc.add_shape(Primitive.Cylinder)
+
+    doc.resize_to(post, Vec3(6.0, 6.0, 60.0)).unwrap()
+    doc.move_to(post, at).unwrap()
+    doc.set_hole(true).unwrap()
+    doc.select(Some(id))
+    doc.toggle_selected(post)
+
+    val group = doc.group_selected().unwrap()
+
+    assert(solid(doc, group).volume() < whole - 100.0, "a hole cuts it")
+    assert_eq(refused(doc.editable_skin(id)), "This is part of a group: ungroup it first")
+    doc.ungroup_selected().unwrap()
+    assert(close(solid(doc, id).volume(), whole))
+    doc.select(Some(id))
+    doc.split_selected(0).unwrap()
+
+    var halves = 0.0
+
+    for h in doc.selection.view() do halves += solid(doc, h).volume()
+
+    assert((halves - whole).abs() < 0.001)
+    assert(doc.final_solid().is_ok())
+end one_is_cut_grouped_copied_and_split
+
+// A cut one in a group that is mirrored comes out of it as it stood.
+@test
+one_in_a_mirrored_group_comes_out_as_it_stood()
+    val doc = new_document(rigid = false)
+    val id = lopsided(doc)
+    val other = doc.add_shape(Primitive.Sphere)
+
+    doc.select(Some(id))
+    doc.toggle_selected(other)
+
+    val group = doc.group_selected().unwrap()
+
+    doc.mirror_selected(1).unwrap()
+
+    val before = solid(doc, group)
+
+    doc.ungroup_selected().unwrap()
+
+    val parts: Buf[&Manifold] = buf()
+
+    for i in doc.items() do parts.push(doc.solid_of(i))
+
+    assert_same_solid(batch(parts.view(), Op.Add), before)
+end one_in_a_mirrored_group_comes_out_as_it_stood
+
+@test
+the_triangles_drawn_are_the_skins_own()
+    val doc = new_document()
+    val id = lopsided(doc)
+    val s = node(doc, id).skin.unwrap()
+    val m = doc.mesh_of(node(doc, id))
+
+    assert(m.indices == s.triangles)
+    assert(close(m.volume(), s.volume) && m.bounds == s.bounds)
+
+    for i in 0..<int(s.corner_count()) do assert((m.position(u32(i)) - s.corner(i)).length() < 1.0e-4)
+end the_triangles_drawn_are_the_skins_own
+
+@test
+one_is_unsaved_until_it_is_what_the_file_holds()
+    val doc = new_document()
+    val id = lopsided(doc)
+
+    doc.mark_saved()
+
+    val s = doc.editable_skin(id).unwrap()
+
+    doc.move_picked(id, s, picked_faces([0]), Vec3(0.0, 0.5, 0.0)).unwrap()
+    assert(doc.is_dirty())
+    assert(doc.undo())
+    assert(!doc.is_dirty())
+end one_is_unsaved_until_it_is_what_the_file_holds
+
+// Edits of a large one do not fill the memory with what it was: old steps are given up for it.
+@test
+the_history_counts_what_the_skins_in_it_take()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Sphere)
+
+    val s = editable(doc, id)
+
+    doc.mesh_of(node(doc, id))
+    assert(doc.held_mesh_bytes() > s.bytes())
+end the_history_counts_what_the_skins_in_it_take
