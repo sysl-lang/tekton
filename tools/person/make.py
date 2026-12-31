@@ -145,16 +145,24 @@ def everything(source):
         want=(D[a,b]*(1-v)+D[a,c]*v)*(1-u)+(D[a+1,b]*(1-v)+D[a+1,c]*v)*u; much=np.clip((.35-arms)/.3,0,1)*ease(460,370,p[:,2])*(trunk>.6)
         k=1+np.where(want>r,(want-r)*np.maximum(much,flatter),(want-r)*flatter)/np.maximum(r,1); out=p.copy(); out[:,:2]*=k[:,None]; return even(smooth(out,E,5,.5,trunk*(1-flatter)))
     shirt=[straight(hung(p),J) for p,J in zip(shirt,Js)]
-    piece('shirt',soft,[np.where(ar,(SLEEVE-ta)*100,big),np.where(ar,big,z-HEM),-neck],shirt)
+    def beneath(p,c):
+        """The skin drawn in to where the cloth lies well clear of it. It is never seen there: only the cloth is laid on it"""
+        q=p
+        for _ in range(3):
+            n=normals(q,F); near=np.maximum(5-((c-q)*n).sum(1),0)*(trunk>.6)*np.clip((.35-arms)/.2,0,1)*ease(HEM+10,HEM+40,z)*ease(-20,-60,neck); wide=near
+            for _ in range(6): wide=np.maximum(near,smooth(wide[:,None],E,2,.5)[:,0])
+            q=q-n*smooth(wide[:,None],E,3,.5)
+        return even(q)
+    piece('shirt',[beneath(p,c) for p,c in zip(soft,shirt)],[np.where(ar,(SLEEVE-ta)*100,big),np.where(ar,big,z-HEM),-neck],shirt)
     # the legs of the shorts are full on the inside, and the seat hangs a little
     short=cloth_of(4+7*ease(.2,.55,np.where(lg,tl,0)))
     def fuller(p):
         """The seat of the shorts drawn smooth, and then their legs brought together, by what is left between them at each height"""
         n=normals(p,F); g=np.clip(-n[:,0]*np.sign(p[:,0]),0,1)*lg*(5+9*ease(.60,.3,tl)); low=np.exp(-(p[:,0]/42)**2)*ease(-20,-75,p[:,2])*(tl<.4)*24; q=p+n*g[:,None]; q[:,2]-=low; q[:,:2]*=(1-.07*ease(HEM-3,HEM+12,q[:,2]))[:,None]
-        seat=np.exp(-(p[:,0]/70)**2)*ease(20,-20,p[:,2])*(tl<.5); q=smooth(smooth(q,E,4,.5),E,24,.5,seat); zs=np.arange(-250,-90,10.)
+        seat=np.exp(-(p[:,0]/70)**2)*ease(20,-20,p[:,2])*(tl<.5); q=smooth(smooth(q,E,4,.5),E,24,.5,seat); zs=np.arange(-250,-80,10.)
         for _ in range(4):
             n=normals(q,F); inner=np.clip(-n[:,0]*np.sign(q[:,0]),0,1)*lg; wide=[np.abs(q[(inner>.6)&(np.abs(q[:,2]-v)<14),0]).min(initial=60) for v in zs]
-            left=np.interp(q[:,2],zs,np.convolve(np.pad(wide,2,'edge'),np.ones(5)/5,'valid'))-2.5; q[:,0]-=np.sign(q[:,0])*inner*np.maximum(left,0)*ease(-75,-110,q[:,2]); q=smooth(q,E,3,.5,lg*np.exp(-(q[:,0]/40)**2))
+            left=np.interp(q[:,2],zs,np.convolve(np.pad(wide,2,'edge'),np.ones(5)/5,'valid'))-2.5; q[:,0]-=np.sign(q[:,0])*inner*np.maximum(left,0)*ease(-62,-92,q[:,2]); q=smooth(q,E,3,.5,lg*np.exp(-(q[:,0]/40)**2))
         return even(q)
     short=[even(level(p,(tl-SHORTS)*.245*H,(along(p,J,'hi','dth',.245*H)-SHORTS)*.245*H,way(J,'dth'),lg)) for p,J in zip([fuller(p) for p in short],Js)]
     piece('shorts',soft,[np.where(ar,-big,HEM+22-z),np.where(lg,(SHORTS-tl)*100,big)],short)
