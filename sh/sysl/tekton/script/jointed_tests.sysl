@@ -1,0 +1,84 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.Setting
+import sysl.text.from_utf8
+
+// Machines in a script: solids that hang on joints, which are set, sent to points, blended and shown.
+
+private val ARM = from_utf8(embed("robot_arm.sl")).unwrap()
+
+private val CRANE = "val m = jointed(box(100, 100, 20)).hinge(\"post\", box(10, 10, 100), { at: [0, 0, 20] })" +
+                    ".hinge(\"boom\", box(10, 10, 80), { at: [0, 0, 100], axis: \"y\", from: -90, to: 120 })" +
+                    ".slider(\"hook\", box(4, 4, 10), { on: \"boom\", at: [0, 0, 80], from: 0, to: 40 })\n"
+
+private printed(source: string) -> string = run_script(source + "\nshow(box(1, 1, 1))", "test.sl").unwrap().printed
+
+private at(name: string) -> string = s"val p = m.where(\"${name}\")\nprint(round(p.x), round(p.y), round(p.z))"
+
+private refused(source: string, wanted: string)
+    val why = failure(CRANE + "\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(3), s"the line of ${source}")
+
+@test
+every_part_goes_with_the_joints_under_it()
+    assert_eq(printed(CRANE + at("hook")), "0 0 200\n", "as it is made")
+    assert_eq(printed(CRANE.trim() + "\nval n = m\n" + at("boom")), "0 0 120\n")
+    assert_eq(printed("val m0 = 0\n" + CRANE.trim() + ".set({ boom: 90 })\n" + at("hook")), "80 0 120\n", "laid over along x")
+    assert_eq(printed(CRANE.trim() + ".set({ boom: 90, post: 90, hook: 15 })\n" + at("hook")), "0 95 120\n", "turned to y and let out")
+
+    val shown = box_from(CRANE + "show(m.set({ boom: 90 }))")
+
+    assert_near(shown.max.x, 90.0, 0.01, "the solids are where the joints are")
+    assert_near(shown.max.z, 125.0, 0.01, "and as high")
+end every_part_goes_with_the_joints_under_it
+
+@test
+a_machine_reaches_and_says_how_short_it_falls()
+    assert_eq(printed(CRANE.trim() + ".reach(\"hook\", [60, 60, 180])\n" + at("hook")), "60 60 180\n")
+    assert(printed(CRANE.trim() + ".reach(\"hook\", [900, 0, 0])\n" + at("post")).contains("cannot reach there: it stops "), "too far")
+    assert_eq(printed(CRANE.trim() + ".reach(\"hook\", [0, 80, 170], { point: [0, 0, 10] })\nval p = m.where(\"hook\", { point: [0, 0, 10] })\n" +
+                      "print(round(p.x), round(p.y), round(p.z))"), "0 80 170\n", "by a point of the part")
+end a_machine_reaches_and_says_how_short_it_falls
+
+@test
+a_blend_turns_and_slides()
+    assert_eq(printed(CRANE + "val b = m.set({ boom: 90, hook: 30 })\nval h = blend(m, b, 0.5).where(\"hook\")\n" +
+                      "print(round(h.x), round(h.z), round(sqrt(h.x * h.x + (h.z - 120) * (h.z - 120))))"), "67 187 95\n", "along the arc, not across it")
+
+@test
+a_ball_leans_and_a_fixed_part_goes_along()
+    assert_eq(printed("val m = jointed().ball(\"neck\", null, { cone: 30, twist: 10 }).fixed(\"head\", box(5, 5, 5), { at: [0, 0, 100] })" +
+                      ".set({ neck: { bend: 0 } })\n" + at("head")), "0 0 100\n")
+    assert_eq(failure("jointed().ball(\"neck\", null, { cone: 30 }).set({ neck: { bend: 40 } })").sentence, "`neck` leans at most 30 degrees, and this is 40")
+
+@test
+a_wrong_use_of_a_machine_is_refused_at_its_line()
+    refused("m.set({ boom: 121 })", "`boom` goes from -90 to 120 degrees, and this is 121")
+    refused("m.set({ hook: -1 })", "`hook` goes from 0 to 40 mm, and this is -1")
+    refused("m.set({ jib: 1 })", "this machine has no joint `jib`: it has `post`, `boom` and `hook`")
+    refused("m.hinge(\"post\", null)", "there is already a joint called `post`")
+    refused("m.hinge(\"jib\", 4)", "`.hinge` takes a solid, or null for none, and this is 4")
+    refused("m.hinge(\"jib\", null, { on: \"mast\" })", "this machine has no joint `mast`: it has `post`, `boom` and `hook`")
+    refused("m.hinge(\"jib\", null, { from: 10, to: 5 })", "`.hinge` goes from the smaller to the larger, and `from` is 10 and `to` 5")
+    refused("m.hinge(\"jib\", null, { from: 0, to: 5, start: 9 })", "`start` of `.hinge` must be within its range, from 0 to 5 degrees, and this is 9")
+    refused("m.hinge(\"jib\", null, { axis: [0, 0, 0] })", "`axis` of `.hinge` must point somewhere, and this is [0, 0, 0]")
+    refused("m.posed(\"squat\")", "`.posed` is for a figure, and this is a machine")
+    refused("m.reach(\"hook\", [0, 0, 0], { elbow: \"out\" })", "`elbow` is for a figure's hand or foot, and this is a machine")
+    refused("blend(m, figure(), 0.5)", "`blend` goes between two figures or two settings of one machine, and these are one of each")
+    refused("m.scaled(2)", "`.scaled` is for a solid: a figure or a machine gives its solids as a list with `.parts()`")
+end a_wrong_use_of_a_machine_is_refused_at_its_line
+
+@test
+the_robot_arm_goes_to_its_target_wherever_the_sliders_put_it()
+    for (x, y, z) in [(220.0, -120.0, 90.0), (-200.0, 150.0, 60.0), (150.0, 250.0, 200.0)]
+        val run = run_script(ARM, "robot_arm.sl", [("x", Setting.Number(x)), ("y", Setting.Number(y)), ("z", Setting.Number(z))]).unwrap()
+
+        assert_eq(run.printed, "", s"it gets to (${x}, ${y}, ${z})")
+        assert_eq(script_document(run).unwrap().items().len, 9, "the arm's eight solids and the ball")
+
+    assert(run_script(ARM, "robot_arm.sl", [("x", Setting.Number(400.0)), ("y", Setting.Number(400.0)), ("z", Setting.Number(450.0))]).unwrap().printed
+               .contains("cannot reach there"), "and says where it does not")
+end the_robot_arm_goes_to_its_target_wherever_the_sliders_put_it

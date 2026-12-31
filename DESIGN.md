@@ -549,7 +549,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. The tests run both.
+made of an outline, with its holes in a row. Four more have joints (§ Figures and machines). The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -591,7 +591,9 @@ measure.
 | `.lofted(top, h)` | from this outline on the ground to another at that height |
 | `model(name)`, `model(name, { unit: "inch" })` | the solid in a model file beside the script |
 | `param(name, default, options)` | a parameter's value |
-| `show(solid)` | hand over a part; a script calls it at least once |
+| `figure(options)` | a person who can be posed (§ Figures and machines) |
+| `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
+| `show(solid)` | hand over a part; a script calls it at least once. A figure or a machine is as many parts as it has solids |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
 of its wall in millimetres, as one resized by hand does; inside a combination they are scaled with it. A stretch across a
@@ -688,6 +690,98 @@ File → Add Script… adds a script to the document as an item, and one that fa
 the status line. A `.sl` file named on the command line with no batch option, or chosen in File → Open, opens as a new
 document that holds it, selected. That document has no file, so saving asks where and never writes over the script.
 Dragging the item never rewrites source, and the window has no editor for it.
+
+## Figures and machines
+
+A script can make a thing with joints and put it in a position: a person for a diagram of an exercise, a robot arm, a lamp. Two
+modules hold what is known of them, and neither knows of slate or of a document.
+
+**`joints` is the general half.** A tree of named joints, each standing in a place of the part it is on: fixed, a hinge with a
+range or without end, a slider, and a ball, whose range is a cone and a twist or three angles. A **pose** is what every
+joint is set to, a plain value that is compared, copied and blended. From a pose come the places of all the parts. `reach`
+sets the joints between the ground and a part so that a point of it comes to a target, and the part is turned as asked
+if that was asked. It goes step by step (damped least squares) from up to ten beginnings that are always the same, keeps
+every joint in its range, always ends, and says how far off it stopped.
+
+**`figure` is a person on it**: 21 joints, with the lengths of the bones as parts of the height (Drillis and Contini, as Winter
+gives them) and ordinary adult ranges of motion (AAOS, as Norkin and White tabulate them; the wider ones are named in
+`skeleton.sysl`). Its arms and legs are solved exactly, since two bones and a distance make one triangle; what is left to choose is
+which way the elbow or the knee points. A knee points over its toes, and an elbow a little out and never inside the hand,
+unless a script says otherwise.
+
+**One rule for ranges.** A number a script writes is refused at its line when it is past a joint's range. What Tekton works
+out, by reaching, by moving the hips or by blending, is held at the range, and a hand or a foot that falls short is
+said in what the script prints: "the left hand cannot get there: it stops 12.7 mm away".
+
+**What stays.** A foot stays where it stands, and a hand where `.reach` put it, while the hips and the spine move, until a joint of
+that limb is set. A blend carries what stays in both positions straight from one place to the other, so planted feet
+stay flat. All else turns, so no bone changes its length.
+
+```slate
+// Half way down a squat, holding a dumbbell at the chest.
+val me = figure({ height: 1700, build: "woman", shirt: "#c8553d" })
+val down = me.posed("squat")
+val up = down.pelvis([0, 7, 880], { lean: 0 })
+val half = blend(up, down, 0.5)
+val chest = half.where("upper_spine")
+val held = half.reach("hands", [35, chest.y - 260, chest.z + 60], { palm: "in", grip: 0.6 })
+
+show(held)
+show(held.hold("hands", (cylinder(28, 200) + cylinder(116, 58) + cylinder(116, 58).at(0, 0, 142)).at(0, 0, -100)))
+```
+
+A figure is six solids of a colour each: skin, hair, shirt, shorts, shoes and soles. It stands on the ground in the middle of x and y,
+faces the front (-y), and its left is towards x.
+
+| word | what it does |
+|---|---|
+| `figure({ height, build, skin, hair, shirt, shorts, shoes, soles })` | a person standing, 1750 mm high; `build` is `"man"` or `"woman"`, the rest are colours |
+| `.posed(name)` | `"standing"`, `"squat"`, `"plank"`, `"hinge"`, `"lunge"`, `"overhead"`, `"sitting"` on a seat 0.235 of the height high, `"lying"` on the back, or `"hanging"` from a bar |
+| `.set({ knees: 40, left_elbow: 90, neck: { turn: 30 } })` | joints in degrees. `shoulders`, `hips`, `wrists`, `ankles` and the spine have `bend`, `out` and `turn`; elbows, `forearms`, knees and `toes` have one number. `grip` is from 0, open, to 1, closed |
+| `.pelvis([x, y, z], { lean, side, turn })` | the hips put there and the trunk leaned; the feet stay |
+| `.reach("hands", [x, y, z], { thumb, palm, fingers, elbow, grip })` | a hand put at a point. For `"hands"` the point is the left one's, and the right one has its mirror image. A direction is `"in"`, `"out"`, `"up"`, `"down"`, `"front"`, `"back"` or a list |
+| `.reach("left_foot", [x, y, z], { toes, heel, knee })` | a foot, its toes so far out and its heel so far raised |
+| `.mirrored()` | left and right changed over |
+| `blend(a, b, t)` | the part `t` of the way from one position to the other; `t` may be a slider |
+| `.where(name)` | `{ x, y, z, turn }` of a joint, `"pelvis"`, `"left_hand"` or `"hands"` |
+| `.hold(name, solid)` | the solid put in a hand, or in both. **It is made about the origin with its handle along x** |
+| `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
+
+A machine has `.set`, `.where`, `.hold`, `.at`, `.turned`, `.parts()` and `blend` too, and these of its own:
+
+| word | what it does |
+|---|---|
+| `jointed(solid)` | what stands still, or nothing |
+| `.hinge(name, solid, { on, at, turned, axis, from, to, start })` | a part that turns about `axis`. The solid is made about its hinge; `at` is where that is on the part `on`, which is the one added last if none is named. Without `from` and `to` it goes round for ever |
+| `.slider(name, solid, options)` | the same for one that slides along its axis, in millimetres |
+| `.ball(name, solid, { on, at, turned, axis, cone, twist })` | one that leans up to `cone` degrees and twists up to `twist` either way |
+| `.fixed(name, solid, { on, at, turned })` | one that does not move by itself |
+| `.reach(name, [x, y, z], { point, turn })` | a point of that part brought to a target, and the part turned like that |
+
+The examples are `script/biceps_curl.sl`, `script/thruster.sl`, `script/squat.sl` with its depth on a slider, and `script/robot_arm.sl` with
+its target on three. A bench or a bar is a `box` or a `cylinder` beside the figure.
+
+**The body is one blended surface for each colour, found on a grid** (`figure/lumps.sysl`, the kernel's `level_set`). A limb is a line
+with an oval at six places along it, and where two meet they blend, so there is no ball at a joint and no gap: widely where a joint
+is folded, and hardly at all where it is straight, since two round ends that meet in a line would swell. The trunk is one
+oval carried up the bending spine. Hulls and lofts were the alternative; a hull cannot be hollow behind a knee, and lofts
+joined at a shoulder show their seam in every position but one. **Edges are the kernel's**: a hem, a neckline and a sole are cut, as a
+grid rounds what is sharp. Most of the grid is far from the skin, and a coarse table that says so is what makes it quick.
+
+A body is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
+meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
+
+**What a tree of joints cannot do**, and where it would go:
+
+- **A loop**: a four-bar linkage, a crank and its piston, a ring of atoms. It would be a list of pairs of points that must
+  meet beside the tree, which `reach` would solve for all at once as it now does for one.
+- **Joints that drive each other**, as gears do. It would be a rule by which one joint's value follows another's, applied where a
+  figure's collar bones are set from its arms (`settled`).
+- **Forces**, weight and balance. Nothing knows how heavy a part is. A script that puts the hips in the wrong place has a figure
+  that would fall over.
+
+Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
+document holds no figure of its own, only the script that makes it.
 
 ## Modelling with an AI
 

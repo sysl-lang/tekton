@@ -67,7 +67,8 @@ sysl build . && ./tekton
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
   script has are in [DESIGN.md](DESIGN.md#scripting): shapes, model files beside the script, outlines
-  pulled up, spun or lofted, rows and rings.
+  pulled up, spun or lofted, rows and rings, and [people and machines with joints](DESIGN.md#figures-and-machines) to pose:
+  `./tekton --picture curl.png sh/sysl/tekton/script/biceps_curl.sl` draws an exercise.
 - `./tekton --picture part.png --report part.stl` does the same with a model another program wrote, an `.stl`, `.obj` or
   `.3mf`. `--save part.tekton` writes a document that holds it, and `--import lid.stl` brings one more into whatever
   document is named, as often as wanted: `./tekton --import lid.stl --save both.tekton jar.tekton`. What was mended or
@@ -90,6 +91,8 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 |---|---|---|
 | `space` | vectors, rays, boxes, a matrix | nothing |
 | `document` | the tree of operations, its commands and undo, and the kernel's meshes cached per node, each in its node's own space. Nodes are replaced, not edited, so old roots are the history | Manifold |
+| `joints` | things with joints: hinges, sliders and balls, their ranges, positions and blends of them, and reaching for a point | quaternion |
+| `figure` | a person on such joints: proportions, ranges, hands and feet put in place, positions with a name, and the body's surface | Manifold, quaternion |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
 | `picking` | which shape a ray meets first | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does | quaternion |

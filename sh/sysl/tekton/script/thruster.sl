@@ -1,6 +1,6 @@
 // A thruster with two dumbbells, in three positions from left to right: at the shoulders, at the bottom of the squat, and overhead.
 val build = param("build", "man", { choices: ["man", "woman"], label: "Build" })
-val height = param("height", 1650, { min: 1400, max: 1680, step: 10, label: "Height" })
+val height = param("height", 1750, { min: 1400, max: 1950, step: 10, label: "Height" })
 val turn = param("turn", 40, { min: -180, max: 180, label: "Turned" })
 val apart = param("apart", 900, { min: 600, max: 1100, step: 10, label: "Between figures" })
 
@@ -29,4 +29,4 @@ val up = down.pelvis([0, 7, height * 0.519], { lean: 0 }).set({ neck: { bend: 0 
 
 show_with_weights(racked(up), -apart)
 show_with_weights(racked(down), 0)
-show_with_weights(up.reach("hands", [height * 0.125, 0, height * 1.165], { thumb: "back", elbow: [1, -0.4, 0] }), apart)
+show_with_weights(up.reach("hands", [height * 0.112, height * 0.014, height * 1.185], { thumb: "back", elbow: "out" }), apart)
