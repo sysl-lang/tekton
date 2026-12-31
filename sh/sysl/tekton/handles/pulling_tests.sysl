@@ -1,0 +1,267 @@
+module sh.sysl.tekton.handles
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
+import sh.sysl.tekton.document.{Document, Node, Primitive, Transform, new_document}
+import sh.sysl.tekton.skin.{Picked, Skin, picked_corners, picked_edges, picked_faces, skin_edge}
+import sh.sysl.tekton.space.Vec3
+
+// The arrows on what is picked of an editable mesh, and how far a drag of it goes, in a view 900 points by 600.
+
+private const W: real = 900.0
+private const H: real = 600.0
+private val SNAP: DragKeys = DragKeys(1.0, false, false)
+private val FREE: DragKeys = DragKeys(1.0, true, false)
+
+private struct Bench
+    node: &Node
+    skin: &Skin
+    camera: &Camera
+
+    face(self, way: Vec3) -> int
+        for f in 0..<self.skin.face_count() do if self.skin.outward(int(f)).dot(way) > 0.999999 then return int(f)
+
+        panic("no such face")
+
+    corner(self, p: Vec3) -> int
+        for i in 0..<self.skin.corner_count() do if (self.skin.corner(int(i)) - p).length() < 1.0e-6 then return int(i)
+
+        panic("no such corner")
+
+    place(self, picked: Picked) -> Vec3 = picked_place(self.node, self.skin, picked).unwrap()
+
+    arrows(self, picked: Picked, extruding: bool = false) -> &Layout =
+        pull_layout(self.node, self.skin, picked, self.place(picked), extruding, self.camera, W, H)
+
+    // How far a drag of an arrow comes, the pointer going from it to where a move by `by` would have it.
+    by_arrow(self, picked: Picked, grip: Grip, by: Vec3, k: DragKeys, extruding: bool = false) -> Pulled
+        val (x, y) = self.arrows(picked, extruding).spot(grip).unwrap()
+        val pull = pull_grip(self.node, self.skin, picked, self.place(picked), grip, extruding, self.camera, W, H, x, y).unwrap()
+        val (ax, ay) = self.camera.project(self.place(picked), W, H).unwrap()
+        val (bx, by_) = self.camera.project(self.place(picked) + by, W, H).unwrap()
+
+        pull.pulled_at(self.camera, W, H, x + bx - ax, y + by_ - ay, k)
+    end by_arrow
+end Bench
+
+private bench(t: Transform = Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0))) -> Bench
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.make_editable(id).unwrap()
+    doc.set_transform(id, t)
+
+    val camera = new_camera()
+
+    camera.distance = 200.0
+    Bench(doc.find(id).unwrap(), doc.editable_skin(id).unwrap(), camera)
+end bench
+
+private val UP: Vec3 = Vec3(0.0, 0.0, 1.0)
+
+private has(l: &Layout, g: Grip) -> bool = l.spot(g).is_some()
+
+private near(a: Vec3, b: Vec3, slack: real = 1.0e-9) -> bool = (a - b).length() <= slack
+
+@test
+a_face_has_its_own_arrow_in_the_place_of_the_axis_it_looks_along()
+    val b = bench()
+
+    for (way, axis) in [(UP, 2), (Vec3(0.0, -1.0, 0.0), 1), (Vec3(1.0, 0.0, 0.0), 0)]
+        val l = b.arrows(picked_faces([b.face(way)]))
+
+        assert(has(l, Grip.Outward), "its own")
+
+        for a in 0..<3 do assert(has(l, Grip.Along(a)) == (a != axis), s"axis ${a} on the face along ${axis}")
+
+    // Where its own arrow points on the screen is where it looks.
+    val top = b.arrows(picked_faces([b.face(UP)]))
+    val (_, y) = top.spot(Grip.Outward).unwrap()
+    val (_, base) = b.camera.project(Vec3(0.0, 0.0, 20.0), W, H).unwrap()
+
+    assert(y < base - 14.0, "up, clear of the face")
+end a_face_has_its_own_arrow_in_the_place_of_the_axis_it_looks_along
+
+@test
+an_edge_a_corner_and_a_mixture_have_the_three_axes_alone()
+    val b = bench()
+    val edge = skin_edge(b.corner(Vec3(-10.0, -10.0, 20.0)), b.corner(Vec3(10.0, -10.0, 20.0)))
+    var mixed = picked_faces([b.face(UP)])
+
+    mixed.corners.push(b.corner(Vec3(10.0, -10.0, 0.0)))
+
+    for p in [picked_edges([edge]), picked_corners([b.corner(Vec3(10.0, -10.0, 20.0))]), mixed]
+        val l = b.arrows(p)
+
+        assert(!has(l, Grip.Outward), "no way of its own")
+
+        for a in 0..<3 do assert(has(l, Grip.Along(a)))
+
+    assert(near(b.place(picked_edges([edge])), Vec3(0.0, -10.0, 20.0)), "they stand at its middle")
+end an_edge_a_corner_and_a_mixture_have_the_three_axes_alone
+
+@test
+faces_that_look_opposite_ways_have_no_arrow_of_their_own_but_to_extrude()
+    val b = bench()
+    val p = picked_faces([b.face(UP), b.face(Vec3(1.0, 0.0, 0.0)), b.face(Vec3(-1.0, 0.0, 0.0))])
+    val two = picked_faces([b.face(Vec3(1.0, 0.0, 0.0)), b.face(Vec3(-1.0, 0.0, 0.0))])
+
+    assert(near(outward_way(b.node, b.skin, p, false).unwrap(), UP), "the sides cancel")
+    assert(outward_way(b.node, b.skin, two, false).is_none())
+    assert(near(outward_way(b.node, b.skin, two, true).unwrap(), Vec3(-1.0, 0.0, 0.0)), "the last one picked")
+
+    val l = b.arrows(two, extruding = true)
+
+    assert(has(l, Grip.Outward) && !has(l, Grip.Along(0)) && !has(l, Grip.Along(1)) && !has(l, Grip.Along(2)), "only its own to extrude")
+end faces_that_look_opposite_ways_have_no_arrow_of_their_own_but_to_extrude
+
+@test
+an_arrow_that_points_at_the_eye_is_left_off()
+    val b = bench()
+
+    b.camera.go_to(NamedView.Top)
+    b.camera.advance(1.0)
+
+    val l = b.arrows(picked_faces([b.face(UP)]))
+
+    assert(!has(l, Grip.Outward) && has(l, Grip.Along(0)) && has(l, Grip.Along(1)))
+    assert(!has(pull_layout(b.node, b.skin, picked_faces([b.face(UP)]), UP, false, b.camera, 0.0, 0.0), Grip.Along(0)), "nor is there one in no view")
+end an_arrow_that_points_at_the_eye_is_left_off
+
+@test
+an_arrow_takes_the_pick_along_its_line_to_the_grid()
+    val b = bench()
+    val top = picked_faces([b.face(UP)])
+    val corner = picked_corners([b.corner(Vec3(10.0, -10.0, 20.0))])
+
+    assert(near(b.by_arrow(top, Grip.Outward, UP * 5.2, SNAP).by, UP * 5.0), "to the grid")
+    assert(near(b.by_arrow(top, Grip.Outward, UP * 5.2, FREE).by, UP * 5.2, 0.2), "and with Shift where it is")
+
+    for a in 0..<3
+        val way = Vec3(0.0, 0.0, 0.0).with_axis(a, 1.0)
+
+        assert(near(b.by_arrow(corner, Grip.Along(a), way * -6.1, SNAP).by, way * -6.0), s"axis ${a}, backwards")
+
+    // Its distance counts the way the face looks.
+    val front = picked_faces([b.face(Vec3(0.0, -1.0, 0.0))])
+    val out = b.by_arrow(front, Grip.Outward, Vec3(0.0, -4.0, 0.0), SNAP)
+
+    assert(near(out.by, Vec3(0.0, -4.0, 0.0)) && out.distance == 4.0, s"${out.by}, ${out.distance}")
+end an_arrow_takes_the_pick_along_its_line_to_the_grid
+
+@test
+its_place_goes_to_the_grid_along_an_axis_and_its_distance_in_an_extrusion()
+    val b = bench(Transform(Vec3(0.3, 0.0, 0.4), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+    val top = picked_faces([b.face(UP)])
+    val side = picked_faces([b.face(Vec3(-1.0, 0.0, 0.0))])
+
+    assert(near(b.by_arrow(top, Grip.Outward, UP * 3.0, SNAP).by, UP * 2.6), "from 20.4 to 23")
+    assert(near(b.by_arrow(side, Grip.Outward, Vec3(-3.0, 0.0, 0.0), SNAP).by, Vec3(-3.3, 0.0, 0.0)), "from -9.7 to -13")
+    assert(near(b.by_arrow(top, Grip.Outward, UP * 3.1, SNAP, extruding = true).by, UP * 3.0), "a block of whole millimetres")
+end its_place_goes_to_the_grid_along_an_axis_and_its_distance_in_an_extrusion
+
+@test
+on_a_turned_object_the_face_goes_where_it_looks_and_the_axes_are_the_boards()
+    val turn = Quaternion.from_axis_angle([0.0, 1.0, 0.0], 0.5)
+    val b = bench(Transform(Vec3(0.0, 0.0, 10.0), turn, Vec3(1.0, 1.0, 1.0)))
+    val top = picked_faces([b.face(UP)])
+    val way = Vec3(0.5.sin(), 0.0, 0.5.cos())
+
+    assert(near(outward_way(b.node, b.skin, top, false).unwrap(), way))
+
+    val l = b.arrows(top)
+
+    for a in 0..<3 do assert(has(l, Grip.Along(a)), "it looks along none of them")
+
+    val out = b.by_arrow(top, Grip.Outward, way * 4.1, SNAP)
+
+    assert(near(out.by, way * 4.0) && out.distance == 4.0, "a whole distance")
+    assert(near(b.by_arrow(top, Grip.Along(2), UP * 3.0, FREE).by, UP * 3.0, 0.1), "straight up")
+end on_a_turned_object_the_face_goes_where_it_looks_and_the_axes_are_the_boards
+
+@test
+a_squashed_slope_looks_where_it_is_seen_to_look()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Wedge)
+
+    doc.make_editable(id).unwrap()
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 0.5)))
+
+    val node = doc.find(id).unwrap()
+    val skin = doc.editable_skin(id).unwrap()
+
+    for f in 0..<skin.face_count()
+        val way = outward_way(node, skin, picked_faces([int(f)]), false).unwrap()
+
+        for e in skin.edges_of(int(f)).view()
+            val along = node.transform.apply(skin.corner(e.a)) - node.transform.apply(skin.corner(e.b))
+
+            assert(way.dot(along).abs() < 1.0e-9, "square to every edge round it")
+end a_squashed_slope_looks_where_it_is_seen_to_look
+
+// ---- taken hold of itself
+
+private pull_at(b: Bench, picked: Picked, face: Option[int], at: Vec3, to: Vec3, k: DragKeys, extruding: bool = false) -> Pulled
+    val (x, y) = b.camera.project(at, W, H).unwrap()
+    val (tx, ty) = b.camera.project(to, W, H).unwrap()
+
+    pull_part(b.node, b.skin, picked, face, at, extruding, b.camera, W, H, x, y).unwrap().pulled_at(b.camera, W, H, tx, ty, k)
+
+@test
+a_face_goes_the_way_it_looks_and_an_edge_or_a_corner_over_the_board()
+    val b = bench()
+    val front = b.face(Vec3(0.0, -1.0, 0.0))
+    val at = Vec3(2.0, -10.0, 9.0)
+
+    assert(near(pull_at(b, picked_faces([front]), Some(front), at, at + Vec3(0.0, -7.0, 0.0), SNAP).by, Vec3(0.0, -7.0, 0.0)))
+
+    val p = Vec3(10.0, -10.0, 20.0)
+    val corner = picked_corners([b.corner(p)])
+
+    assert(near(pull_at(b, corner, None, p, p + Vec3(3.2, -2.1, 0.0), SNAP).by, Vec3(3.0, -2.0, 0.0)), "to the grid both ways")
+    assert(near(pull_at(b, corner, None, p, p + Vec3(3.2, -2.1, 0.0), FREE).by, Vec3(3.2, -2.1, 0.0), 1.0e-6), "or freely")
+
+    val back = pull_at(b, corner, None, p, p, SNAP)
+
+    assert(back == Pulled(Vec3(0.0, 0.0, 0.0), 0.0), "and nowhere where it began")
+end a_face_goes_the_way_it_looks_and_an_edge_or_a_corner_over_the_board
+
+@test
+a_face_seen_straight_on_comes_out_as_far_as_the_pointer_goes_up()
+    val b = bench()
+
+    b.camera.go_to(NamedView.Top)
+    b.camera.advance(1.0)
+
+    val top = b.face(UP)
+    val at = Vec3(0.0, 0.0, 20.0)
+    val up = pull_at(b, picked_faces([top]), Some(top), at, at + Vec3(0.0, 6.0, 0.0), FREE)
+
+    assert(near(up.by, UP * 6.0, 0.01), s"${up.by}")
+end a_face_seen_straight_on_comes_out_as_far_as_the_pointer_goes_up
+
+@test
+faces_apart_are_pulled_by_the_one_the_hand_is_on()
+    val b = bench()
+    val left = b.face(Vec3(-1.0, 0.0, 0.0))
+    val right = b.face(Vec3(1.0, 0.0, 0.0))
+    val at = Vec3(10.0, 0.0, 10.0)
+    val both = picked_faces([right, left])
+
+    assert(near(pull_at(b, both, Some(right), at, at + Vec3(3.0, 0.0, 0.0), SNAP).by, Vec3(3.0, 0.0, 0.0)))
+
+    // With no face under the hand an extrusion is none.
+    val p = Vec3(10.0, -10.0, 20.0)
+    val drag = pull_part(b.node, b.skin, picked_corners([b.corner(p)]), None, p, true, b.camera, W, H, 0.0, 0.0).unwrap()
+
+    assert(!drag.extruding)
+end faces_apart_are_pulled_by_the_one_the_hand_is_on
+
+@test
+the_arrows_of_a_pick_are_none_of_a_shapes()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+
+    assert(drag_grip(doc, new_camera(), id, Grip.Outward, W, H, 0.0, 0.0).is_none())
+    assert(drag_grip(doc, new_camera(), id, Grip.Along(1), W, H, 0.0, 0.0).is_none())

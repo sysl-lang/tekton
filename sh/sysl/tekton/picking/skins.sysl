@@ -1,0 +1,240 @@
+module sh.sysl.tekton.picking
+
+import sh.sysl.tekton.camera.Camera
+import sh.sysl.tekton.document.Transform
+import sh.sysl.tekton.skin.{Face, Skin, SkinEdge, nothing_picked}
+import sh.sysl.tekton.skin.Picked as Held
+import sh.sysl.tekton.space.{Mat4, Ray, Vec2, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.math.{clamp, max, min}
+
+// Which face, edge or corner of an editable mesh is under the pointer.
+//
+// **A corner wins over an edge and an edge over a face**, each within a distance in points that a hand can keep to, and
+// only what can be seen is found: nothing is picked through the object. **Near a small face the distances shrink with it**,
+// so that the middle of every face is the face's however many of them there are, and what cannot be told apart is by
+// zooming in.
+
+// How far from a corner and from an edge a pointer may be, in points, and still mean it.
+const CORNER_REACH: real = 10.0
+const EDGE_REACH: real = 7.0
+
+// How much of the room on the face under the pointer they may take. The room is the face's area by its perimeter, half
+// the width of a long strip and a quarter of a square's.
+const CORNER_SHARE: real = 0.9
+const EDGE_SHARE: real = 0.6
+
+// How much nearer than a corner or an edge a surface must be to hide it, as a part of how far away the view stands: more
+// than rounding, since the faces that meet there are hit where it is.
+const IN_FRONT: real = 0.0001
+
+// A thing that can be picked of a skin, by its number in it.
+enum SkinPart derives Eq
+    Face(face: int)
+    Edge(edge: SkinEdge)
+    Corner(corner: int)
+
+// What the pointer is on, and where on the board that is.
+struct SkinHit
+    part: SkinPart
+    at: Vec3
+
+// ---- what is picked
+
+is_picked(picked: Held, part: SkinPart) -> bool =
+    part match
+        Face(f) -> picked.faces.view().any(g -> g == f)
+        Edge(e) -> picked.edges.view().any(g -> g == e)
+        Corner(c) -> picked.corners.view().any(g -> g == c)
+
+only_part(part: SkinPart) -> Held = toggled(nothing_picked(), part)
+
+// The same with one more, or without it where it was in. What is given stays as it is.
+toggled(picked: Held, part: SkinPart) -> Held
+    val was_in = is_picked(picked, part)
+    val out = nothing_picked()
+
+    for f in picked.faces.view() do if part != SkinPart.Face(f) then out.faces.push(f)
+    for e in picked.edges.view() do if part != SkinPart.Edge(e) then out.edges.push(e)
+    for c in picked.corners.view() do if part != SkinPart.Corner(c) then out.corners.push(c)
+
+    if !was_in
+        part match
+            Face(f) -> out.faces.push(f)
+            Edge(e) -> out.edges.push(e)
+            Corner(c) -> out.corners.push(c)
+
+    out
+end toggled
+
+// ---- what is under the pointer
+
+// What a click at this point of a viewport would pick of a skin that stands at `t`, if anything.
+pick_part(skin: &Skin, t: Transform, camera: &Camera, width: real, height: real, x: real, y: real) -> Option[SkinHit]
+    if width <= 0.0 || height <= 0.0 then return None
+
+    val sight = Sight(skin, t, camera, width, height)
+    val ray = camera.ray(x, y, width, height)
+    val hit = sight.surface(ray)
+    val seen = sight.corners()
+    val pointer = Vec2(x, y)
+    val room = hit.map(h -> room_on(skin.faces[usize(skin.face_at(h.triangle))], seen)).unwrap_or(real.infinity())
+
+    sight.corner_near(seen, pointer, CORNER_REACH.min(room * CORNER_SHARE))
+        .or_else(() -> sight.edge_near(seen, pointer, EDGE_REACH.min(room * EDGE_SHARE)))
+        .or_else(() -> hit.map(h -> SkinHit(SkinPart.Face(skin.face_at(h.triangle)), ray.at(h.along))))
+end pick_part
+
+// Where a corner lands on the screen, or nothing for one behind the eye.
+private type Landed = Option[Vec2]
+
+// Something near the pointer: how far away it is, which part, and where on the board.
+private struct Near
+    away: real
+    part: SkinPart
+    at: Vec3
+
+private struct SurfaceHit
+    along: real
+    triangle: usize
+
+// A skin where it stands, as it is looked at.
+private struct Sight
+    skin: &Skin
+    t: Transform
+    camera: &Camera
+    width: real
+    height: real
+
+    // The nearest triangle a ray of the board meets.
+    surface(self, ray: Ray) -> Option[SurfaceHit]
+        val own = Ray(self.t.unapply(ray.origin), self.t.unmapped(ray.direction))
+
+        if !self.skin.bounds.hit_by(own) then return None
+
+        val corners = self.skin.triangles.view()
+        var best: Option[SurfaceHit] = None
+        var nearest = real.infinity()
+
+        for i in 0..<corners.len / 3
+            val hit = ray_triangle(own, self.skin.corner(int(corners[3 * i])), self.skin.corner(int(corners[3 * i + 1])),
+                                   self.skin.corner(int(corners[3 * i + 2])))
+
+            if hit is Some(along) && along < nearest
+                nearest = along
+                best = Some(SurfaceHit(along, i))
+
+        best
+    end surface
+
+    // Where every corner lands, the camera asked once for all of them.
+    corners(self) -> Buf[Landed]
+        val matrix = self.camera.view_projection(self.width / self.height)
+        val out: Buf[Landed] = buf()
+
+        for i in 0..<self.skin.corner_count()
+            val (clip, w) = matrix.apply(self.t.apply(self.skin.corner(int(i))))
+
+            out.push(if w <= 0.0 then None
+                     else Some(Vec2((clip.x / w + 1.0) * 0.5 * self.width, (1.0 - clip.y / w) * 0.5 * self.height)))
+
+        out
+    end corners
+
+    corner_near(self, seen: Buf[Landed], pointer: Vec2, reach: real) -> Option[SkinHit]
+        val found: Buf[Near] = buf()
+
+        for i in 0..<seen.len()
+            if seen[i] is Some(p) && (p - pointer).length() <= reach
+                found.push(Near((p - pointer).length(), SkinPart.Corner(int(i)), self.t.apply(self.skin.corner(int(i)))))
+
+        self.first_seen(found)
+    end corner_near
+
+    edge_near(self, seen: Buf[Landed], pointer: Vec2, reach: real) -> Option[SkinHit]
+        val found: Buf[Near] = buf()
+
+        for f in self.skin.faces.view() do for l in f.loops.view() do for i in 0..<l.len()
+            val a = l[i]
+            val b = l[(i + 1) % l.len()]
+
+            // Each edge is in two loops, once each way.
+            if a > b then continue
+
+            if (seen[usize(a)], seen[usize(b)]) is (Some(p), Some(q))
+                val on = nearest_on(p, q, pointer)
+
+                if (on - pointer).length() <= reach
+                    val at = self.on_edge(self.t.apply(self.skin.corner(int(a))), self.t.apply(self.skin.corner(int(b))), on)
+
+                    found.push(Near((on - pointer).length(), SkinPart.Edge(SkinEdge(int(a), int(b))), at))
+
+        self.first_seen(found)
+    end edge_near
+
+    // The place on an edge that lands at a point of the screen: where the edge comes nearest to the ray through it.
+    private on_edge(self, a: Vec3, b: Vec3, on: Vec2) -> Vec3
+        val ray = self.camera.ray(on.x, on.y, self.width, self.height)
+        val d = b - a
+        val from = a - ray.origin
+        val slant = d.dot(ray.direction)
+        val across = d.dot(d) - slant * slant
+
+        // An edge that points at the eye is all at one point of the screen: its nearer end is what is seen.
+        if across <= d.dot(d) * 1.0e-12 then return if from.dot(ray.direction) <= (b - ray.origin).dot(ray.direction) then a else b
+
+        a + d * ((slant * from.dot(ray.direction) - d.dot(from)) / across).clamp(0.0, 1.0)
+    end on_edge
+
+    // The nearest to the pointer of what no surface stands in front of.
+    private first_seen(self, found: Buf[Near]) -> Option[SkinHit]
+        val tried: []bool = [false; found.len()]
+
+        for turn in 0..<found.len()
+            var best: Option[usize] = None
+
+            for i in 0..<found.len()
+                if !tried[i] && best.map(b -> found[i].away < found[b].away).unwrap_or(true) then best = Some(i)
+
+            val i = best?
+
+            if self.shows(found[i].at) then return Some(SkinHit(found[i].part, found[i].at))
+
+            tried[i] = true
+
+        None
+    end first_seen
+
+    // Whether the eye sees a place on the surface.
+    private shows(self, at: Vec3) -> bool
+        val (x, y) = self.camera.project(at, self.width, self.height) match
+            Some(p) -> p
+            None -> return false
+        val ray = self.camera.ray(x, y, self.width, self.height)
+        val along = (at - ray.origin).dot(ray.direction)
+
+        self.surface(ray).map(h -> h.along >= along - self.camera.distance * IN_FRONT).unwrap_or(true)
+    end shows
+end Sight
+
+// The point of a line on the screen nearest to another.
+private nearest_on(a: Vec2, b: Vec2, p: Vec2) -> Vec2
+    val d = b - a
+    val n = d.dot(d)
+
+    if n > 0.0 then a + d * ((p - a).dot(d) / n).clamp(0.0, 1.0) else a
+
+// The room there is on a face as it lands on the screen: its area by its perimeter. A face partly behind the eye is near.
+private room_on(face: &Face, seen: Buf[Landed]) -> real
+    var area = 0.0
+    var round = 0.0
+
+    for l in face.loops.view()
+        for i in 0..<l.len()
+            if (seen[usize(l[i])], seen[usize(l[(i + 1) % l.len()])]) is (Some(p), Some(q))
+                area += p.cross(q) * 0.5
+                round += (q - p).length()
+            else return real.infinity()
+
+    if round > 0.0 then area.abs() / round else 0.0
+end room_on

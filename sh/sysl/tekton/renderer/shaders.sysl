@@ -7,7 +7,8 @@ module sh.sysl.tekton.renderer
 // the background, the shadow flattens each mesh onto the ground along the light, the surface shades
 // facets from the triangles' own slopes, and the outline pushes the selected mesh's back faces out by a
 // fixed number of pixels. The build volume's edges reuse the surface's vertex shader as a list of lines
-// in one flat colour. The last draws the handles' strokes over all of it, tested against no depth, so a
+// in one flat colour. An edited mesh's edges and corners are quads around lines, as wide on the screen near and far, a little
+// nearer the eye than the surface they lie on. The last draws the handles' strokes over all of it, tested against no depth, so a
 // handle shows through whatever stands in front of its shape.
 val SHADERS: string = raw"""
     #include <metal_stdlib>
@@ -108,6 +109,61 @@ val SHADERS: string = raw"""
 
     fragment float4 flat_fragment(constant Uniforms& u [[buffer(0)]]) {
         return u.color;
+    }
+
+    struct Line {
+        float4 position [[position]];
+        float2 pixel [[center_no_perspective]];
+        float2 a [[flat]];
+        float2 b [[flat]];
+    };
+
+    // One corner of a quad around a line whose ends come in the place of a position and a normal, `size.z` the line's radius
+    // in pixels. `size.w` is how far towards the eye it is taken for its depth. An end behind the eye is brought before it.
+    vertex Line line_vertex(uint id [[vertex_id]], Vertex in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
+        const float2 corners[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
+        const float least = 0.5;
+        float3 a = (u.model * float4(in.position, 1.0)).xyz;
+        float3 b = (u.model * float4(in.normal, 1.0)).xyz;
+        float wa = (u.view_projection * float4(a, 1.0)).w;
+        float wb = (u.view_projection * float4(b, 1.0)).w;
+        Line out;
+
+        if (wa < least && wb < least) {
+            out.position = float4(2.0, 2.0, 2.0, 1.0);
+            out.pixel = out.a = out.b = float2(0.0);
+            return out;
+        }
+
+        if (wa < least) a = mix(a, b, (least - wa) / (wb - wa));
+        else if (wb < least) b = mix(b, a, (least - wb) / (wa - wb));
+
+        float4 ca = u.view_projection * float4(a, 1.0);
+        float4 cb = u.view_projection * float4(b, 1.0);
+        float2 pa = float2(ca.x / ca.w + 1.0, 1.0 - ca.y / ca.w) * 0.5 * u.size.xy;
+        float2 pb = float2(cb.x / cb.w + 1.0, 1.0 - cb.y / cb.w) * 0.5 * u.size.xy;
+        float n = length(pb - pa);
+        float2 along = n > 0.0 ? (pb - pa) / n : float2(1.0, 0.0);
+        float2 across = float2(-along.y, along.x);
+        float reach = u.size.z + 1.0;
+        float2 c = corners[id % 6];
+        float2 p = (c.x < 0.0 ? pa : pb) + along * c.x * reach + across * c.y * reach;
+        float4 lifted = u.view_projection * float4(mix(c.x < 0.0 ? a : b, u.eye.xyz, u.size.w), 1.0);
+
+        out.position = float4(p.x / u.size.x * 2.0 - 1.0, 1.0 - p.y / u.size.y * 2.0, max(lifted.z / lifted.w, 0.0), 1.0);
+        out.pixel = p;
+        out.a = pa;
+        out.b = pb;
+        return out;
+    }
+
+    fragment float4 line_fragment(Line in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
+        float2 ab = in.b - in.a;
+        float2 ap = in.pixel - in.a;
+        float h = clamp(dot(ap, ab) / max(dot(ab, ab), 1.0e-6), 0.0, 1.0);
+        float d = length(ap - ab * h);
+
+        return float4(u.color.rgb, u.color.a * clamp(u.size.z - d + 0.5, 0.0, 1.0));
     }
 
     // The mesh along the light until it reaches the ground.

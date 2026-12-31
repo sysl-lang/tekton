@@ -26,9 +26,9 @@ A model is made from a few ideas:
 - **Group and ungroup.** A group stays editable, because it remembers its parts.
 
 The window is a menu bar across the top and, below it, one viewport, a short shape palette and a small
-panel for the selection. Undo reaches everything. There are no modes in the model: no modifier stack and no editing
-of a mesh's vertices. The one other view is the drawing board, where a sketched shape's outline is edited until Done or
-Cancel (§ Sketched shapes).
+panel for the selection. Undo reaches everything. There are no modes in the model and no modifier stack. Two things
+are edited apart from the rest, until Done: a sketched shape's outline on the drawing board (§ Sketched shapes), and the
+faces, edges and corners of one object, where it stands in the viewport (§ Editing a mesh in the window).
 
 The bar holds File, Edit and View. File has New, Open, Save, Save As, Add Script…, Import Model…, Export STL… and Quit, with Cmd+N, Cmd+O,
 Cmd+S and Cmd+Shift+S. Every other row is a command the palette, the panel or a key already reaches. Edit has Undo, Redo, Delete, Group, Ungroup, Intersect, Solid and Hole. View has Frame All, the named
@@ -178,6 +178,50 @@ together or did not move are not looked at against each other again. **So the wh
 no lesser one for while the button is down. An edit of a ball of 1,000 faces takes 0.6 to 1 ms, of 5,000 about 5 ms and of
 10,000 6 to 14 ms; making its skin takes 2, 12 and 25 ms. A disc of 1,000 sides, whose two round faces are of many narrow
 triangles, takes 12 to 25 ms an edit.
+
+### Editing a mesh in the window
+
+**Edit Mesh**, on the toolbar, in the panel and in the Edit menu, makes the one selected object an editable mesh as one
+undo step and edits it; one that is an editable mesh already is only edited. It is dimmed, and its tip says why, unless
+exactly one object is selected. A group is one object, and becomes one mesh. What cannot be a mesh says why in the
+status line and stays as it was. (`interface/reshaping.sysl`)
+
+**It is plain that one object is being edited**: its edges are drawn as lines, everything else is a ghost without a shadow
+that neither hides it nor takes a click, the panel is headed "Editing" and its name, the toolbar has only what is of use, and
+both have a **Done**. The library, the object list, Delete and every command on whole objects wait until Done. The view's
+commands, Undo, Redo, Save and Rigid go on working.
+
+- **Leaving with nothing changed leaves the object as it was**: Done takes the conversion back, with no step to undo or to do
+  again. A mesh that was saved while it was edited stays the mesh its file says it is. There is no Cancel; Undo goes back.
+- **Escape goes back a step at a time**: a drag, then an Extrude not yet used, then what is picked, then the editing. In a
+  number field it is the field's.
+- **Undo past the conversion ends the editing**, and Redo does not begin it again. What was picked is remembered for each skin of the
+  session, so Undo and Redo bring it back.
+- New, Open and Quit end it, after asking about unsaved changes as ever. A file another program changed is looked at after Done.
+
+**Picking** (`picking/skins.sysl`). What a click would pick is lit under the pointer. A corner is picked within 10 points of
+it and an edge within 7, a corner before an edge and an edge before a face; on a small face both reaches shrink, so its middle is
+always its own. Only what is seen can be picked. A click picks, Shift-click adds and takes away, in any mixture, and a click on
+nothing clears, but with Shift, where a miss would lose a careful pick. A drag on nothing turns the view.
+
+**Dragging** (`handles/pulling.sysl`). A drag of one step or many moves is worked out from the skin it began with, and is one undo step.
+
+- **A face taken hold of goes the way it looks**, out and in. When it faces the eye squarely, up the screen is out. Several
+  go the way they look together; where their ways cancel, as two opposite sides', the way of the one under the hand.
+- **An edge or a corner taken hold of slides level over the board**, as an object does.
+- **Arrows** stand at the middle of what is picked: one along each axis of the board, and a heavier one the way picked faces look,
+  in place of the axis it lies along.
+- **What snaps is the place, along an axis of the board**, as for objects: the least corner of what is picked goes to the grid. Along a slant, and
+  in an extrusion, it is the distance. Shift lets go of the grid. Option has nothing to do, as in any move.
+- **A step that is refused keeps the last good shape** and says why until the drag is good again, or after, if it is let go there.
+- The distance stands beside the pointer. Arrow keys move what is picked by the grid as they move an object.
+
+**Extrude** (E), for faces only, makes the next drag pull a new block with its own sides out of them, or push them in. It is for
+one drag: the next is a plain move. Let go at 0 it is no step, and is still to come.
+
+**The panel** says how many of what are picked, with X, Y and Z of their middle, and for faces two distances, to move them the way they look and
+to extrude them, which start again at 0 after each. One edge has its length, which is only shown. Turning and stretching what is picked have commands
+(`turn_picked`, `stretch_picked`) and no handles.
 
 ## Files
 
@@ -988,7 +1032,9 @@ Everything runs without a window, so a test or an agent can use the application 
     `tool` (`select`, `pen`, `rectangle` or `circle`), the `selection` (`part` as `corner`, `edge` or `loop`, with its
     `loop` and `index`), whether it is `usable` as an outline now and if not the `problem`, and where the sheet is: its
     `scale` in points a millimetre, the `center` of the view in millimetres and the outline's `origin` in the window, so
-    (x, y) is at `origin` + (x, -y) times `scale`. A number JSON cannot spell is `null`.
+    (x, y) is at `origin` + (x, -y) times `scale`. `editing` is `null`, or the object whose mesh is being edited: its `id`,
+    what is `picked` (`faces`, `edges`, each as its two corners, and `corners`) by their numbers in its skin, the `place` in the middle of them on
+    the board and whether the next drag is `extruding`. A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
@@ -1152,7 +1198,8 @@ their own tests, so most changes never need the whole application linked or a wi
      angle, or Loft between two profiles on parallel planes. The result is a shape like any other that keeps
      its profiles, so it can be opened and edited again. **Edit outline** on a palette shape, which turns it
      into the sketch that makes it, is done (§ Sketched shapes).
-   - **Edit Mesh** (the commands for turning, moving and extruding are built: § Editable meshes): any item (a shape, a
+   - **Edit Mesh** (built, with moving and extruding by hand: § Editing a mesh in the window; turning and stretching a pick have commands and no
+     handles): any item (a shape, a
      group, an import) can be turned into an editable mesh, a kind of item
      like any other: grouped, cut by holes, arrayed, mirrored, saved. Opened for editing, its vertices, edges
      and faces are selected and moved with the same handles, snapping and typed values as items, and faces are

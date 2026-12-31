@@ -1,0 +1,219 @@
+module sh.sysl.tekton.renderer
+@tests
+
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET,
+                     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, GpuDevice, INIT_VIDEO, gpu_device, init}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.camera.{Camera, new_camera}
+import sh.sysl.tekton.document.{Document, Primitive, Transform, new_document}
+import sh.sysl.tekton.skin.{Picked, Skin, nothing_picked, picked_corners, picked_edges, picked_faces, skin_edge}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.process
+
+// A mesh as it is drawn while it is edited, read back from a real device with no window. Skipped outside the desktop
+// session, as the renderer's other tests are.
+
+private const SIDE: u32 = 256
+
+private can_draw(test: string) -> bool
+    val here = process.capture("/bin/launchctl", ["managername"]) match
+        Ok(out) -> out.text.starts_with("Aqua")
+        Err(e) -> false
+
+    if !here then println(s"skipped outside the desktop session: ${test}")
+    here
+end can_draw
+
+private device() -> &GpuDevice
+    assert(init(INIT_VIDEO), "SDL started")
+    gpu_device(GPU_SHADERFORMAT_MSL).unwrap()
+
+private struct Bench
+    dev: &GpuDevice
+    renderer: &Renderer
+    doc: &Document
+    id: int
+    camera: &Camera
+
+    skin(self) -> &Skin = self.doc.editable_skin(self.id).unwrap()
+
+    scene(self, picked: Picked, hover: Picked = nothing_picked()) -> Option[EditScene] = Some(EditScene(self.id, self.skin(), picked, hover))
+
+    // The colour where a place on the board lands.
+    pixel(self, scene: Option[EditScene], p: Vec3) -> [3]int
+        val color = self.dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, SIDE, SIDE).unwrap()
+        val depth = self.dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, SIDE, SIDE).unwrap()
+        val readback = self.dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, SIDE * SIDE * 4).unwrap()
+        val cmd = self.dev.command_buffer().unwrap()
+
+        self.renderer.draw(self.dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, self.doc, self.camera,
+                           real(SIDE), real(SIDE), 1.0, volume = false, editing = scene)
+
+        val out = cmd.copy_pass().unwrap()
+
+        out.download_texture(color, readback)
+        out.finish()
+        assert(cmd.submit_with_fence(self.dev).unwrap().wait(), "the GPU finished")
+
+        val bytes: *u8 = readback.map()
+        val (x, y) = self.camera.project(p, real(SIDE), real(SIDE)).unwrap()
+        val at = (usize(y) * usize(SIDE) + usize(x)) * 4
+        val found = [int(bytes[at]), int(bytes[at + 1]), int(bytes[at + 2])]
+
+        readback.unmap()
+        found
+    end pixel
+
+    face(self, way: Vec3) -> int
+        for f in 0..<self.skin().face_count() do if self.skin().outward(int(f)).dot(way) > 0.999 then return int(f)
+
+        panic("no such face")
+
+    corner(self, p: Vec3) -> int
+        for i in 0..<self.skin().corner_count() do if (self.skin().corner(int(i)) - p).length() < 1.0e-6 then return int(i)
+
+        panic("no such corner")
+end Bench
+
+private bench() -> Bench
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.make_editable(id).unwrap()
+
+    val camera = new_camera()
+
+    camera.distance = 80.0
+    Bench(device(), new_renderer(), doc, id, camera)
+end bench
+
+private val TOP: Vec3 = Vec3(0.0, 0.0, 20.0)
+private val FRONT: Vec3 = Vec3(0.0, -10.0, 10.0)
+
+private apart(a: [3]int, b: [3]int) -> int = (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
+
+@test
+a_picked_face_is_blue_and_the_one_under_the_pointer_a_little()
+    if !can_draw("a_picked_face_is_blue") then return
+
+    val b = bench()
+    val top = picked_faces([b.face(Vec3(0.0, 0.0, 1.0))])
+    val plain = b.pixel(b.scene(nothing_picked()), TOP)
+    val picked = b.pixel(b.scene(top), TOP)
+    val hovered = b.pixel(b.scene(nothing_picked(), top), TOP)
+
+    assert(plain[0] > plain[2], s"the box is no blue: ${plain}")
+    assert(picked[2] > picked[0] + 40, s"${picked}")
+    assert(hovered[2] > plain[2] && apart(plain, hovered) < apart(plain, picked), s"${hovered}")
+    assert(b.pixel(b.scene(top), FRONT) == b.pixel(b.scene(nothing_picked()), FRONT), "and the one beside it as it was")
+end a_picked_face_is_blue_and_the_one_under_the_pointer_a_little
+
+@test
+edges_are_lines_that_what_stands_before_them_hides()
+    if !can_draw("edges_are_lines") then return
+
+    val b = bench()
+    val none = b.scene(nothing_picked())
+    val edge = b.pixel(none, Vec3(3.0, -10.0, 20.0))
+    val beside = b.pixel(none, Vec3(3.0, -7.0, 20.0))
+
+    assert(edge[0] + edge[1] < beside[0] + beside[1] - 150, s"${edge} on it, ${beside} beside it")
+
+    // One at the back lands on the front face, and shows on it only while it is picked, faintly.
+    val back = Vec3(3.0, 10.0, 0.0)
+    val hidden = picked_edges([skin_edge(b.corner(Vec3(-10.0, 10.0, 0.0)), b.corner(Vec3(10.0, 10.0, 0.0)))])
+    val through = b.pixel(none, back)
+    val faint = b.pixel(b.scene(hidden), back)
+
+    assert(apart(through, b.pixel(none, FRONT)) < 60, s"${through} is the face in front")
+    assert(faint != through && apart(faint, [10, 122, 255]) > 150, s"${faint}")
+end edges_are_lines_that_what_stands_before_them_hides
+
+@test
+a_picked_edge_and_a_picked_corner_are_blue_and_so_is_one_under_the_pointer()
+    if !can_draw("a_picked_edge_and_a_picked_corner") then return
+
+    val b = bench()
+    val near = b.corner(Vec3(10.0, -10.0, 20.0))
+    val edge = picked_edges([skin_edge(b.corner(Vec3(-10.0, -10.0, 20.0)), near)])
+
+    for (picked, at) in [(edge, Vec3(3.0, -10.0, 20.0)), (picked_corners([near]), Vec3(10.0, -10.0, 20.0))]
+        assert(apart(b.pixel(b.scene(picked), at), [10, 122, 255]) < 60, s"${b.pixel(b.scene(picked), at)}")
+
+        val hovered = b.pixel(b.scene(nothing_picked(), picked), at)
+
+        assert(hovered[2] > 200 && hovered[2] > hovered[0] + 60, s"${hovered}")
+end a_picked_edge_and_a_picked_corner_are_blue_and_so_is_one_under_the_pointer
+
+@test
+everything_else_is_a_ghost_that_hides_nothing_of_it()
+    if !can_draw("everything_else_is_a_ghost") then return
+
+    val b = bench()
+    val before = b.pixel(b.scene(nothing_picked()), FRONT)
+    val other = b.doc.add_shape(Primitive.Sphere)
+
+    b.doc.set_transform(other, Transform(Vec3(0.0, -25.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+
+    val solid = b.pixel(None, FRONT)
+    val through = b.pixel(b.scene(nothing_picked()), FRONT)
+
+    assert(apart(through, before) < 80 && through != before, s"${before} behind it is ${through}")
+    assert(apart(solid, before) > apart(through, before), s"and hidden when nothing is edited: ${solid}")
+end everything_else_is_a_ghost_that_hides_nothing_of_it
+
+@test
+a_hole_is_solid_while_it_is_edited()
+    if !can_draw("a_hole_is_solid") then return
+
+    val b = bench()
+
+    b.doc.set_hole(true).unwrap()
+
+    val bare = b.pixel(None, FRONT)
+    val edited = b.pixel(b.scene(nothing_picked()), FRONT)
+
+    assert(edited != bare)
+    assert(b.pixel(b.scene(picked_faces([b.face(Vec3(0.0, -1.0, 0.0))])), FRONT)[2] > edited[2])
+
+@test
+the_lines_of_a_skin_go_to_the_gpu_once()
+    if !can_draw("the_lines_of_a_skin_go_to_the_gpu_once") then return
+
+    val b = bench()
+
+    b.pixel(b.scene(nothing_picked()), TOP)
+
+    val sent = b.renderer.skin.unwrap()
+
+    b.pixel(b.scene(picked_corners([0])), TOP)
+    assert(b.renderer.skin.unwrap().edges.unwrap().buffer === sent.edges.unwrap().buffer, "another pick needs no other edges")
+    b.doc.move_picked(b.id, b.skin(), picked_corners([0]), Vec3(-1.0, 0.0, 0.0)).unwrap()
+    b.pixel(b.scene(nothing_picked()), TOP)
+    assert(b.renderer.skin.unwrap().edges.unwrap().buffer !== sent.edges.unwrap().buffer, "another skin does")
+    b.pixel(None, TOP)
+    assert(b.renderer.skin.is_none(), "and nothing is kept after")
+end the_lines_of_a_skin_go_to_the_gpu_once
+
+@test
+faces_are_drawn_in_runs_of_triangles()
+    val doc = new_document()
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.make_editable(id).unwrap()
+
+    val skin = doc.editable_skin(id).unwrap()
+
+    assert_eq(face_runs(skin, []).len(), 0)
+    assert_eq(face_runs(skin, [0, 1, 2, 3, 4, 5]).view(), [(0usize, 12usize)])
+    assert_eq(face_runs(skin, [5, 1, 2]).view(), [(2usize, 4usize), (10usize, 2usize)])
+    assert_eq(face_runs(skin, [9, -1]).len(), 0, "one that is not there draws nothing")
+end faces_are_drawn_in_runs_of_triangles
+
+@test
+the_edges_are_dark_on_a_light_shape_and_light_on_a_dark_one()
+    for c in SHAPE_COLORS do assert(edge_ink(c)[0] < 0.2, "the palette's are light")
+
+    assert(edge_ink([0.05, 0.05, 0.1])[0] > 0.8)
+    assert(edge_ink([1.0, 1.0, 1.0])[0] < 0.2)

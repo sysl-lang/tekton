@@ -1,0 +1,450 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.Node
+import sh.sysl.tekton.glyphs.*
+import sh.sysl.tekton.handles.{DragKeys, Grip, Layout, Pull, Pulled, Way, outward_way, picked_place, pull_grip, pull_layout, pull_part}
+import sh.sysl.tekton.picking.{SkinHit, SkinPart, is_picked, only_part, pick_part, toggled}
+import sh.sysl.tekton.renderer.EditScene
+import sh.sysl.tekton.skin.{Picked, Skin, nothing_picked}
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.ui.*
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.{clamp, max, min}
+
+// Editing the faces, edges and corners of one object in the 3D view.
+//
+// **While one is being edited the rest of the document is left alone**: every command that would change another thing or the
+// selection is off, as while an outline is drawn. The view turns and zooms as ever, and Undo and Redo go through the steps
+// of the document. An undo to where the object is no editable mesh ends the editing.
+//
+// **Every edit is in the document as soon as it is made**, so there is nothing to give up at the end and one way out, Done.
+// Where nothing was changed since Edit Mesh turned the object into a mesh, Done turns it back.
+
+// What the status line says: with nothing picked, with something, and while a face is to be extruded.
+val RESHAPING_HINTS = ["Click a face, an edge or a corner", "Shift-click to pick several", "Drag a face to pull it out or push it in",
+                       "Drag empty space to orbit", "Escape or Done: finish"]
+val PICKED_HINTS = ["Drag it or one of its arrows", "Shift: no snapping", "Shift-click to pick several", "Escape: pick nothing"]
+const EXTRUDE_HINT: string = "E: extrude"
+val EXTRUDING_HINTS = ["Drag the face or its arrow to pull out a new block, or push it in", "Shift: no snapping", "Escape: don't extrude"]
+
+const ONE_AT_A_TIME: string = "Edit Mesh works on one object at a time: select one, or group them first"
+const NOT_DELETED: string = "Faces, edges and corners cannot be deleted. Press Done first to delete the whole object"
+const FACES_TO_EXTRUDE: string = "Pick one or more faces to extrude, and nothing else"
+
+// The keyboard id of the first field of what is picked, and where in `number_fields` they start: the three of its place,
+// how far to move faces, and how far to extrude them.
+const FIRST_PICK_ID: int = 140
+const PICK_FIELDS: usize = 26
+
+// How far from the pointer the label of a drag stands, in points, and the room it is kept inside the view by.
+const PULL_LABEL_X: int = 34
+const PULL_LABEL_Y: int = 24
+const PULL_LABEL_ROOM: int = 40
+
+// What a look under the pointer was about, so that it is made again only for another.
+private struct Glance derives Eq
+    x: int
+    y: int
+    digest: u64
+    view: [16]f32
+
+// The object being edited.
+struct Reshaping
+    id: int
+    skin: &Skin
+    picked: Picked
+
+    // Where on the board what is picked is, which its numbers and arrows are about.
+    place: Option[Vec3]
+
+    // What a click would pick, and what was asked to find it.
+    hover: Option[SkinPart]
+    private glance: Option[Glance]
+
+    // Whether the next pull of the picked faces makes a new block.
+    extruding: bool
+
+    // How far the drag in progress asks to go, and whether that was refused.
+    pulled: Option[Pulled]
+    refused: bool
+
+    // The document as Edit Mesh left it, and how many steps it could undo then, where the object was no mesh before.
+    made: Option[(&Node, usize)]
+
+    // What was last picked in each skin there has been, so that an undo has it again.
+    known: Map[u64, Picked]
+end Reshaping
+
+// ---- in and out
+
+// Turn the selected object into an editable mesh, unless it is one, and edit that.
+start_reshaping(w: &Workspace)
+    if w.is_busy() then return
+
+    w.finish_typing()
+
+    val id = w.doc.selected match
+        Some(id) -> id
+        None -> return w.answer(Err(if w.doc.selection.is_empty() then "Select an object to edit first" else ONE_AT_A_TIME))
+    val was = w.doc.root
+
+    w.doc.make_editable(id) match
+        Ok(_) -> ()
+        Err(why) -> return w.answer(Err(why))
+
+    w.doc.editable_skin(id) match
+        Ok(skin) ->
+            val made = if w.doc.root === was then None else Some((w.doc.root, w.doc.undos.len()))
+
+            w.reshaping = Some(Reshaping(id, skin, nothing_picked(), None, None, None, false, None, false, made, map()))
+            w.settle_board()
+            w.problem.set("")
+        Err(why) -> w.answer(Err(why))
+end start_reshaping
+
+// Done: an ordinary object again. A number that was being typed is sent first, and one that is refused is answered before
+// anything else.
+finish_reshaping(w: &Workspace)
+    val e = w.reshaping match
+        Some(on) if !w.is_editing() -> on
+        _ -> return
+
+    w.problem.set("")
+    w.finish_typing()
+
+    if w.problem.read() != "" then return w.changed()
+
+    // One that was saved as a mesh is a mesh in its file, and stays one.
+    if e.made is Some((root, steps)) && w.doc.root === root && w.doc.undos.len() == steps && w.doc.is_dirty() then w.doc.take_back()
+
+    close_reshaping(w)
+end finish_reshaping
+
+// Out of it, whatever was picked.
+close_reshaping(w: &Workspace)
+    if w.is_reshaping()
+        w.reshaping = None
+        w.settle_board()
+
+// After an undo or a redo: what was picked in the skin there is now, or out where there is none.
+follow_history(w: &Workspace)
+    if w.reshaping is Some(e)
+        w.doc.editable_skin(e.id) match
+            Ok(skin) ->
+                w.doc.select(Some(e.id))
+                take_pick(w, e, e.known.get(skin.digest).unwrap_or(nothing_picked()))
+            Err(_) -> close_reshaping(w)
+
+// ---- what is picked
+
+// These are picked now, in the skin as the document has it.
+private take_pick(w: &Workspace, e: &Reshaping, picked: Picked)
+    e.skin = w.doc.editable_skin(e.id).unwrap()
+    e.picked = picked
+    e.place = picked_place(w.doc.find(e.id).unwrap(), e.skin, picked)
+    e.hover = None
+    e.glance = None
+
+    if !only_faces(picked) then e.extruding = false
+
+    e.known.put(e.skin.digest, picked)
+end take_pick
+
+private only_faces(p: Picked) -> bool = !p.faces.is_empty() && p.edges.is_empty() && p.corners.is_empty()
+
+// Whether what is picked can be extruded.
+can_extrude(e: &Reshaping) -> bool = only_faces(e.picked)
+
+private node_of(w: &Workspace, e: &Reshaping) -> &Node = w.doc.find(e.id).unwrap()
+
+// The arrows on what is picked.
+reshaping_layout(w: &Workspace, e: &Reshaping, width: real, height: real, hot: Option[Grip]) -> &Layout =
+    e.place match
+        Some(place) -> pull_layout(node_of(w, e), e.skin, e.picked, place, e.extruding, w.camera, width, height, hot)
+        None -> Layout(buf(), buf())
+
+private part_at(w: &Workspace, e: &Reshaping, r: Rect, x: real, y: real) -> Option[SkinHit] =
+    pick_part(e.skin, node_of(w, e).transform, w.camera, real(r.w), real(r.h), x, y)
+
+// A click beside the arrows and the view cube: it picks what is there alone, or with `adding` also, or no longer. On
+// nothing it picks nothing, unless it was adding.
+click_part(w: &Workspace, e: &Reshaping, x: real, y: real, r: Rect, adding: bool)
+    w.finish_typing()
+
+    part_at(w, e, r, x, y) match
+        Some(hit) -> take_pick(w, e, if adding then toggled(e.picked, hit.part) else only_part(hit.part))
+        None -> if !adding then take_pick(w, e, nothing_picked())
+
+    w.problem.set("")
+    w.changed()
+end click_part
+
+// What to show as under the pointer: nothing while something is dragged, or on an arrow.
+look_under(w: &Workspace, e: &Reshaping, c: *Canvas, r: Rect, free: bool)
+    val (x, y) = c.pointer()
+
+    if !free || !r.holds(x, y)
+        e.hover = None
+        e.glance = None
+        return
+
+    val now = Glance(x - r.x, y - r.y, e.skin.digest, w.camera.view_projection(real(r.w) / real(r.h)).floats())
+
+    if e.glance == Some(now) then return
+
+    e.glance = Some(now)
+    e.hover = part_at(w, e, r, real(x - r.x), real(y - r.y)).map(hit -> hit.part)
+end look_under
+
+// The mesh as the 3D view draws it.
+reshaping_scene(e: &Reshaping) -> EditScene =
+    EditScene(e.id, e.skin, e.picked, e.hover.map(part -> only_part(part)).unwrap_or(nothing_picked()))
+
+// Escape, a step at a time: an extrusion that was asked for, then what is picked, then the editing.
+back_out(w: &Workspace, e: &Reshaping)
+    if e.extruding
+        e.extruding = false
+    elif !e.picked.is_empty()
+        take_pick(w, e, nothing_picked())
+    else return finish_reshaping(w)
+
+    w.problem.set("")
+    w.changed()
+end back_out
+
+// ---- pulling
+
+// A drag has begun here, beside the view cube: of an arrow, or of what is under the pointer, which it picks unless it is
+// picked already. Nothing where there is neither, and the drag is the view's.
+begin_pull(w: &Workspace, e: &Reshaping, x: real, y: real, r: Rect, adding: bool) -> Option[Pull]
+    val width = real(r.w)
+    val height = real(r.h)
+
+    w.finish_typing()
+
+    if reshaping_layout(w, e, width, height, None).grip_at(x, y) is Some(grip)
+        return pull_grip(node_of(w, e), e.skin, e.picked, e.place?, grip, e.extruding, w.camera, width, height, x, y)
+
+    val hit = part_at(w, e, r, x, y)?
+
+    if !is_picked(e.picked, hit.part) then take_pick(w, e, if adding then toggled(e.picked, hit.part) else only_part(hit.part))
+
+    val face = hit.part match
+        Face(f) -> Some(f)
+        _ -> None
+
+    pull_part(node_of(w, e), e.skin, e.picked, face, hit.at, e.extruding, w.camera, width, height, x, y)
+end begin_pull
+
+// Bring what is picked to where the pointer has it now. **A step that is refused leaves the last one that was not**, and
+// the status line says why until one is taken again. Nothing is asked of the document while the pointer asks the same.
+follow_pull(w: &Workspace, p: Pull, c: *Canvas, r: Rect)
+    val e = w.reshaping match
+        Some(on) -> on
+        None -> return
+    val (x, y) = c.pointer()
+    val pulled = p.pulled_at(w.camera, real(r.w), real(r.h), real(x - r.x), real(y - r.y), DragKeys(w.grid, c.modifiers().shift, false))
+
+    if e.pulled == Some(pulled) then return
+
+    e.pulled = Some(pulled)
+    pull_to(w, e, p, pulled)
+end follow_pull
+
+private pull_to(w: &Workspace, e: &Reshaping, p: Pull, pulled: Pulled)
+    val done = if p.extruding then w.doc.extrude_picked(p.id, p.from, p.picked, pulled.distance, new_block = true)
+               else w.doc.move_picked(p.id, p.from, p.picked, pulled.by)
+
+    e.refused = done.is_err()
+
+    if done is Ok(picked) then take_pick(w, e, picked)
+
+    w.answer(done.map(picked -> ()))
+end pull_to
+
+// The drag is let go. An extrusion that made something is over; one that came to nothing is still to be made.
+end_pull(w: &Workspace, p: Pull)
+    if w.reshaping is Some(e)
+        if p.extruding && !e.skin.same_as(p.from) then e.extruding = false
+
+        e.pulled = None
+        e.refused = false
+
+// Give up the drag: everything is where it was when it began.
+drop_pull(w: &Workspace, p: Pull)
+    if w.reshaping is Some(e)
+        pull_to(w, e, p, Pulled(Vec3(0.0, 0.0, 0.0), 0.0))
+        e.pulled = None
+        e.refused = false
+
+// ---- commands
+
+// Whether the next pull makes a new block, or no longer.
+toggle_extruding(w: &Workspace)
+    if w.reshaping is Some(e) && !w.is_editing()
+        if !e.extruding && !can_extrude(e) then return w.answer(Err(FACES_TO_EXTRUDE))
+
+        e.extruding = !e.extruding
+        w.answer(Ok(()))
+
+// Move what is picked by an offset, as one step.
+nudge_picked(w: &Workspace, by: Vec3)
+    if w.reshaping is Some(e) && !w.is_editing() && !e.picked.is_empty() then w.answer(edited(w, e, w.doc.move_picked(e.id, e.skin, e.picked, by)))
+
+private edited(w: &Workspace, e: &Reshaping, done: Result[Picked, string]) -> Result[unit, string]
+    take_pick(w, e, done?)
+    Ok(())
+
+// What a field of what is picked shows: its place, and how far the drag in progress takes it, or nothing yet.
+picked_number(w: &Workspace, q: Quantity, axis: int) -> Option[real]
+    val e = w.reshaping?
+
+    if q == Quantity.PickedPlace then return e.place.map(p -> p.axis(axis))
+
+    Some(w.gesture match
+        Pulling(p) if p.way is Line(_) && p.extruding == (q == Quantity.ExtrudedBy) && !e.refused ->
+            if p.grip is Some(Along(_)) then 0.0 else e.pulled.map(so_far -> so_far.distance).unwrap_or(0.0)
+        _ -> 0.0)
+end picked_number
+
+// The command behind a number typed about what is picked.
+put_picked(w: &Workspace, q: Quantity, axis: int, value: real) -> Result[unit, string]
+    val e = w.reshaping.ok_or("Nothing is being edited")?
+    val place = e.place.ok_or("Pick a face, an edge or a corner first")?
+
+    if !value.is_finite() then return Err("This must be a number of millimetres")
+
+    val done = q match
+        PickedPlace -> w.doc.move_picked(e.id, e.skin, e.picked, Vec3(0.0, 0.0, 0.0).with_axis(axis, value - place.axis(axis)))
+        PulledBy ->
+            val way = outward_way(node_of(w, e), e.skin, e.picked, false)
+                .ok_or("The picked faces look opposite ways, so there is no one way to move them: pick fewer")?
+
+            w.doc.move_picked(e.id, e.skin, e.picked, way * value)
+        _ -> w.doc.extrude_picked(e.id, e.skin, e.picked, value, new_block = true)
+
+    edited(w, e, done)?
+
+    // What was asked for by the button is done.
+    if q == Quantity.ExtrudedBy then e.extruding = false
+
+    w.changed()
+    Ok(())
+end put_picked
+
+// ---- what the window shows
+
+// What the object is called while it is edited.
+private title_of(w: &Workspace, e: &Reshaping) -> string
+    val node = node_of(w, e)
+
+    s"Editing ${heading_of(w, node).unwrap_or(kind_name(node))}"
+
+reshaping_hints(e: &Reshaping) -> string =
+    if e.extruding then joined(EXTRUDING_HINTS)
+    elif e.picked.is_empty() then joined(RESHAPING_HINTS)
+    else joined(PICKED_HINTS) + (if can_extrude(e) then s" · ${EXTRUDE_HINT}" else "")
+
+private counted(n: usize, one: string, many: string) -> string = if n == 1 then s"1 ${one}" else s"${n} ${many}"
+
+// How many of what: "2 faces and 1 corner".
+picked_words(p: Picked) -> string
+    var words: Buf[string] = buf()
+
+    if !p.faces.is_empty() then words.push(counted(p.faces.len(), "face", "faces"))
+    if !p.edges.is_empty() then words.push(counted(p.edges.len(), "edge", "edges"))
+    if !p.corners.is_empty() then words.push(counted(p.corners.len(), "corner", "corners"))
+
+    var out = ""
+
+    for i in 0..<words.len()
+        out += (if i == 0 then "" elif i + 1 == words.len() then " and " else ", ") + words[i]
+
+    out
+end picked_words
+
+// Why Edit Mesh has nothing to do, or what it does.
+edit_mesh_tip(w: &Workspace) -> string =
+    if w.doc.selection.is_empty() then "Edit Mesh: select an object to reshape by its faces, edges and corners"
+    elif w.doc.selected.is_none() then ONE_AT_A_TIME
+    else "Edit Mesh: reshape it by its faces, edges and corners"
+
+// The toolbar while a mesh is edited: undo and redo, what is done to what is picked, how a drag goes, and the way out.
+reshaping_toolbar(w: &Workspace, e: &Reshaping) -> &View
+    val face = row([icon(extrude_glyph().view(), TOOL_GLYPH, GLYPH_VIEW), text("Extrude")], 6)
+    val live = can_extrude(e)
+
+    row([w.tool(undo_glyph(), "", "Undo (Cmd+Z)", () -> w.undo(), w.doc.can_undo, "undo"),
+         w.tool(redo_glyph(), "", "Redo (Cmd+Shift+Z)", () -> w.redo(), w.doc.can_redo, "redo"),
+         rule(),
+         button_with(face, () -> toggle_extruding(w), Role.Primary, if e.extruding then Variant.Filled else Variant.Soft, enabled = live)
+             .tooltip(if live then "Pull a new block out of the picked faces, or push them in (E)" else FACES_TO_EXTRUDE).named("toolbar.extrude"),
+         rule(),
+         w.rigid_tool(),
+         w.snap_tool(),
+         spacer().flex(),
+         button("Done", () -> finish_reshaping(w), Role.Primary, Variant.Filled).tooltip("Finish editing the mesh (Escape)")
+             .named("toolbar.done")], 4).pad(top = 4, right = 8, bottom = 4, left = 8).panel(0)
+end reshaping_toolbar
+
+// The panel while a mesh is edited: what is picked and its numbers, or what to do, and the way out.
+reshaping_panel(w: &Workspace, e: &Reshaping) -> &View
+    val fields = w.number_fields()
+    val skin = e.skin
+    val place = fields[PICK_FIELDS..<PICK_FIELDS + 3]
+    var parts: Buf[&View] = buf()
+
+    parts.push(paragraph(title_of(w, e), max_lines = 2).font_size(16.0).named("panel.name"))
+
+    if e.picked.is_empty()
+        parts.push(paragraph("Click a face, an edge or a corner to pick it. Shift-click picks several.").text_style(TextStyle.Caption))
+        parts.push(text(s"${counted(skin.face_count(), "face", "faces")}, ${counted(skin.edge_count(), "edge", "edges")}, ${counted(skin.corner_count(), "corner", "corners")}")
+            .text_style(TextStyle.Caption))
+    else
+        parts.push(paragraph(s"${picked_words(e.picked)} picked").font_size(12.0).named("panel.picked"))
+        parts.push(text("Position, mm").font_size(11.0))
+        parts.push(row([place[0].view().named("panel.picked_x"), place[1].view().named("panel.picked_y"), place[2].view().named("panel.picked_z")], 3))
+
+        if e.picked.edges.len() == 1 && e.picked.faces.is_empty() && e.picked.corners.is_empty()
+            val t = node_of(w, e).transform
+            val edge = e.picked.edges[0]
+            val length = (t.apply(skin.corner(edge.a)) - t.apply(skin.corner(edge.b))).length()
+
+            parts.push(text(s"Length ${format_number(length)} mm").text_style(TextStyle.Caption).named("panel.picked_length"))
+
+        if can_extrude(e)
+            if outward_way(node_of(w, e), skin, e.picked, false).is_some()
+                parts.push(text("Move out or in by, mm").font_size(11.0))
+                parts.push(row([fields[PICK_FIELDS + 3].view().named("panel.pulled_by")], 3))
+
+            parts.push(text("Extrude by, mm").font_size(11.0))
+            parts.push(row([fields[PICK_FIELDS + 4].view().named("panel.extruded_by")], 3))
+            parts.push(paragraph("Extrude makes a new block with sides of its own. Below 0 goes in.").text_style(TextStyle.Caption))
+
+    parts.push(button("Done", () -> finish_reshaping(w), Role.Primary, Variant.Filled).named("panel.done").pad(top = 10))
+    parts.push(paragraph("Done makes it an ordinary object again.").text_style(TextStyle.Caption))
+    column(parts.view(), 4)
+end reshaping_panel
+
+// How far the drag in progress asks to go: over the board along x and y, and otherwise along its line.
+pull_words(p: Pull, pulled: Pulled) -> string =
+    p.way match
+        Level -> s"X ${format_number(pulled.by.x)}  Y ${format_number(pulled.by.y)} mm"
+        Line(_) -> s"${format_number(pulled.distance)} mm"
+
+// The label of the drag in progress beside the pointer, in the colour of a mistake where it goes too far.
+paint_pull(w: &Workspace, p: Pull, c: *Canvas, r: Rect)
+    val e = w.reshaping match
+        Some(on) -> on
+        None -> return
+    val pulled = e.pulled match
+        Some(so_far) -> so_far
+        None -> return
+    val (x, y) = c.pointer()
+    val look = w.look()
+
+    paint_label(c, if e.refused then look with { mark_ink = look.wrong } else look,
+                (x + PULL_LABEL_X).clamp(r.x + PULL_LABEL_ROOM, r.right() - PULL_LABEL_ROOM),
+                (y - PULL_LABEL_Y).clamp(r.y + PULL_LABEL_Y, r.bottom() - PULL_LABEL_Y), pull_words(p, pulled), STEPS_FONT)
+end paint_pull

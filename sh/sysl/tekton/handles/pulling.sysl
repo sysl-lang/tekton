@@ -1,0 +1,213 @@
+module sh.sysl.tekton.handles
+
+import sh.sysl.tekton.camera.Camera
+import sh.sysl.tekton.document.{Node, Transform}
+import sh.sysl.tekton.skin.{Picked, Skin, way_of}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.{clamp, max, min}
+
+// The arrows on what is picked of an editable mesh, and what a drag of it comes to.
+//
+// **Three arrows along the board's axes, in the axes' colours, and a heavier dark one the way the picked faces look.** An
+// axis the faces look along, or against, has only the heavier one. One that points at the eye is left off, as a shape's are.
+// While a face is being extruded there is only its own.
+//
+// **Taken hold of itself, a face goes the way it looks, and an edge or a corner over the board at the height it has**, as a
+// shape is slid. As with a shape, a drag is worked out from where it began and where the pointer is now.
+
+// How long the arrows are and how far from the middle of what is picked they begin, in points. One that is seen at a slant
+// is shorter, by at most this much.
+const PULL_GAP: real = 14.0
+const AXIS_LENGTH: real = 44.0
+const OUTWARD_LENGTH: real = 60.0
+const LEAST_SLANT: real = 0.5
+const OUTWARD_RADIUS: real = 2.75
+
+// How nearly along an axis a direction is taken for the axis itself, as a cosine.
+const ON_AXIS: real = 0.999999999
+
+// Which way a drag takes what is picked.
+enum Way
+    // Over the board, at the height it has.
+    Level
+
+    // Along a line, by its direction at length one.
+    Line(along: Vec3)
+end Way
+
+// How far a drag has come: the offset on the board, and how far that is along the line it follows.
+struct Pulled derives Eq
+    by: Vec3
+    distance: real
+
+// A drag of what is picked. The skin and the pick are those it began with.
+struct Pull
+    id: int
+    from: &Skin
+    picked: Picked
+    grip: Option[Grip]
+    way: Way
+    extruding: bool
+
+    // What goes to the grid: the least place of the corners taken hold of, along each axis of the board.
+    corner: Vec3
+
+    // Where the pointer went down, on the screen and on the board.
+    press_x: real
+    press_y: real
+    grab: Vec3
+
+    // Whether the line points at the eye, so that a drag up the screen is along it.
+    end_on: bool
+
+    // How far what is picked has come with the pointer here. Along an axis of the board its place goes to the grid, as a
+    // shape's does; along any other line, and in an extrusion, the distance does.
+    pulled_at(self, camera: &Camera, width: real, height: real, x: real, y: real, k: DragKeys) -> Pulled
+        self.way match
+            Level ->
+                val p = seen_plane_point(camera, camera.ray(x, y, width, height), self.grab, Vec3(0.0, 0.0, 1.0))
+                val by = Vec3(self.stepped(0, p.x - self.grab.x, k), self.stepped(1, p.y - self.grab.y, k), 0.0)
+
+                Pulled(by, by.length())
+            Line(along) ->
+                val travel =
+                    if self.end_on then (self.press_y - y) * camera.world_per_point(self.grab, height)
+                    else line_travel(camera, self.grab, along, width, height, x - self.press_x, y - self.press_y)
+                val distance = axis_of(along) match
+                    Some(axis) if !self.extruding ->
+                        val sign = along.axis(axis)
+
+                        self.stepped(axis, travel * sign, k) * sign
+                    _ -> to_grid(travel, k)
+
+                Pulled(along * distance, distance)
+    end pulled_at
+
+    // An offset along an axis, by which the corner comes to the grid.
+    private stepped(self, axis: int, by: real, k: DragKeys) -> real =
+        if k.free then by else to_grid(self.corner.axis(axis) + by, k) - self.corner.axis(axis)
+end Pull
+
+// The axis of the board a direction runs along, either way.
+private axis_of(along: Vec3) -> Option[int]
+    for axis in 0..<3 do if along.axis(axis).abs() >= ON_AXIS then return Some(axis)
+
+    None
+
+// The way the picked faces look on the board, at length one, or nothing where anything but faces is picked. Where they look
+// opposite ways there is none; extruded, faces apart each go their own way, and the last one picked is followed.
+outward_way(node: &Node, skin: &Skin, picked: Picked, extruding: bool) -> Option[Vec3]
+    if picked.faces.is_empty() || !picked.edges.is_empty() || !picked.corners.is_empty() then return None
+
+    val faces = picked.faces.view()
+    val scale = node.transform.scale
+    val way = way_of(skin, faces, scale)
+        .or_else(() -> if extruding then way_of(skin, faces[faces.len - 1..<faces.len], scale) else None)?
+
+    Some(straight(node.transform.turned(way).unit()))
+end outward_way
+
+// A direction that is an axis but for rounding as that axis.
+private straight(v: Vec3) -> Vec3 =
+    axis_of(v) match
+        Some(axis) -> Vec3(0.0, 0.0, 0.0).with_axis(axis, if v.axis(axis) > 0.0 then 1.0 else -1.0)
+        None -> v
+
+// Where what is picked is on the board, which its numbers and its arrows are about: the middle of one face, and otherwise
+// of the box round all of it. Nothing where nothing is picked.
+picked_place(node: &Node, skin: &Skin, picked: Picked) -> Option[Vec3]
+    if picked.faces.len() == 1 && picked.edges.is_empty() && picked.corners.is_empty()
+        return Some(node.transform.apply(skin.middle(picked.faces[0])))
+
+    skin.middle_of(picked).ok().map(p -> node.transform.apply(p))
+end picked_place
+
+// The arrows on what is picked, which stands at `place`.
+pull_layout(node: &Node, skin: &Skin, picked: Picked, place: Vec3, extruding: bool, camera: &Camera, width: real, height: real,
+            hot: Option[Grip] = None) -> &Layout
+    val out: &Layout = Layout(buf(), buf())
+
+    if width <= 0.0 || height <= 0.0 then return out
+
+    val outward = outward_way(node, skin, picked, extruding)
+    val taken = outward.and_then(way -> axis_of(way))
+
+    if !extruding
+        for axis in 0..<3
+            if taken != Some(axis)
+                add_pull(out, Grip.Along(axis), place, world_axis(axis), AXIS_LENGTH, LINE_RADIUS + 0.5, AXIS_INK[axis], camera, width, height, hot)
+
+    if outward is Some(way) then add_pull(out, Grip.Outward, place, way, OUTWARD_LENGTH, OUTWARD_RADIUS, ARROW_INK, camera, width, height, hot)
+
+    out
+end pull_layout
+
+private add_pull(out: &Layout, grip: Grip, place: Vec3, along: Vec3, length: real, radius: real, ink: [4]f32, camera: &Camera,
+                 width: real, height: real, hot: Option[Grip])
+    if end_on(camera, place, along, width, height) then return
+
+    camera.project(place, width, height) match
+        Some((x, y)) ->
+            val rate = screen_rate(camera, place, along, width, height)
+            val n = (rate.0 * rate.0 + rate.1 * rate.1).sqrt()
+            val slant = (n * camera.world_per_point(place, height)).clamp(LEAST_SLANT, 1.0)
+            val way = Dot(rate.0 / n, rate.1 / n)
+            val from = Dot(x, y).plus(way, PULL_GAP)
+            val tip = from.plus(way, length * slant)
+            var pieces: Buf[Piece] = buf()
+
+            pieces.push(Piece(from, tip))
+            head(&pieces, tip, Dot(-way.x, -way.y))
+            out.glyph(grip, pieces.view(), sized(radius, grip, hot), ink)
+        None -> ()
+end add_pull
+
+// A drag of one of the arrows on what is picked, which went down at this point of the viewport.
+pull_grip(node: &Node, skin: &Skin, picked: Picked, place: Vec3, grip: Grip, extruding: bool, camera: &Camera, width: real,
+          height: real, x: real, y: real) -> Option[Pull]
+    val along = grip match
+        Along(axis) -> world_axis(axis)
+        Outward -> outward_way(node, skin, picked, extruding)?
+        _ -> return None
+
+    a_pull(node, skin, picked, Some(grip), Way.Line(along), extruding, place, camera, width, height, x, y)
+end pull_grip
+
+// A drag of what is picked by a place on it, `at`: on a face, the way that looks, and otherwise over the board.
+pull_part(node: &Node, skin: &Skin, picked: Picked, face: Option[int], at: Vec3, extruding: bool, camera: &Camera, width: real,
+          height: real, x: real, y: real) -> Option[Pull]
+    val way = face match
+        Some(f) -> Way.Line(outward_way(node, skin, picked, false).or_else(() -> own_way(node, skin, f))?)
+        None -> Way.Level
+
+    a_pull(node, skin, picked, None, way, extruding && face.is_some(), at, camera, width, height, x, y)
+end pull_part
+
+// The way one face looks on the board.
+private own_way(node: &Node, skin: &Skin, face: int) -> Option[Vec3] =
+    way_of(skin, [face], node.transform.scale).map(way -> straight(node.transform.turned(way).unit()))
+
+private a_pull(node: &Node, skin: &Skin, picked: Picked, grip: Option[Grip], way: Way, extruding: bool, grab: Vec3,
+               camera: &Camera, width: real, height: real, x: real, y: real) -> Option[Pull]
+    val corner = least_corner(node.transform, skin, picked)?
+    val facing = way match
+        Level -> false
+        Line(along) -> end_on(camera, grab, along, width, height)
+
+    Some(Pull(node.id, skin, picked, grip, way, extruding, corner, x, y, grab, facing))
+end a_pull
+
+// The least place along each axis of the board of the corners a pick takes hold of.
+private least_corner(t: Transform, skin: &Skin, picked: Picked) -> Option[Vec3]
+    val held = skin.held(picked).ok()?
+    var least: Option[Vec3] = None
+
+    for i in 0..<held.len
+        if held[i]
+            val p = t.apply(skin.corner(int(i)))
+
+            least = Some(least.map(l -> Vec3(l.x.min(p.x), l.y.min(p.y), l.z.min(p.z))).unwrap_or(p))
+
+    least
+end least_corner
