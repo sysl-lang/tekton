@@ -26,32 +26,69 @@ end Soft
 
 soft() -> &Soft = Soft(buf())
 
-// How far a point is from a skin, less than nothing inside it, and the way straight out of the skin there.
+// How far a point is from a skin, less than nothing inside it, and the way the skin faces there, by which two are told to cross.
 private struct Near
     d: real
     out: Vec3
 
-// The value at `u`, from 0 to 1, of the curve between a knot and the next.
-private knot(v: *const [6]real, i: int, u: real) -> real
+// A measure of a limb at a point of its line, and how fast it grows along the line there. `ends` is the same as `grows`, but on a round end it is how
+// fast the limb was growing where that end began.
+private struct Measure
+    is: real
+    grows: real
+    ends: real
+
+// The value at `u`, from 0 to 1, of the curve between a knot and the next, of which there are `per` in a millimetre.
+private knot(v: *const [6]real, i: int, u: real, per: real) -> Measure
     val (p1, p2) = ((*v)[i], (*v)[i + 1])
     val p0 = if i == 0 then 2.0 * p1 - p2 else (*v)[i - 1]
     val p3 = if i + 2 == KNOTS then 2.0 * p2 - p1 else (*v)[i + 2]
+    val (a, b, c) = (p2 - p0, 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3, 3.0 * (p1 - p2) + p3 - p0)
 
-    curved(p0, p1, p2, p3, u)
+    val grows = 0.5 * (a + u * (2.0 * b + 3.0 * u * c)) * per
+
+    Measure(p1 + 0.5 * u * (a + u * (b + u * c)), grows, grows)
 end knot
 
-// About how far a point is from a section of this size, where it is `x` to the left of its middle, `y` to the front, and
-// `past` the end of the limb, whose round end reaches `end`. It is exactly nothing on the skin.
-private from_section(x: real, y: real, past: real, w: real, d: real, end: real, l: Vec3, f: Vec3, z: Vec3) -> Near
-    val (a, b, c) = (x / w, y / d, past / end)
+// The same measure `past` the end of the line, whose round end is `c` of the way over. **A round end goes on as the limb was going**, wider or
+// thinner, and comes back to its own measure at its tip, so that no ring shows where it begins.
+private beyond(m: Measure, past: real, c: real) -> Measure
+    val left = (1.0 - c).max(0.0)
+
+    Measure(m.is + m.grows * past * left * left, m.grows * left * (1.0 - 3.0 * c).max(-2.0), m.grows)
+end beyond
+
+// The way a limb's section lies: to its left, to its front, and along its line.
+private struct Axes
+    x: Vec3
+    y: Vec3
+    z: Vec3
+
+// About how far a point is from a section this wide and this deep, where it is `x` to the left of its middle and `y` to the front, and `past` the
+// end of the limb, whose round end reaches `end`. `slides` is how fast that middle moves to the left and to the front. It is exactly nothing on the skin.
+//
+// **The way out of a skin leans as the limb tapers.** Without that, two limbs that taper towards each other would seem to run the same
+// way where they meet, and a crease would be left there. **Of its round end only the tip is counted as facing along the line**: where one limb goes
+// on from the end of another, that end curves away inside it, and there is no crease to fill. All of that end leans as the limb did, so that a crease it crosses is filled evenly on both sides. An egg is no end of anything, and is `whole`.
+private from_section(x: real, y: real, past: real, w: Measure, d: Measure, slides: (real, real), end: real, axes: Axes, whole: bool = false) -> Near
+    val (a, b, c) = (x / w.is, y / d.is, past / end)
     val k = (a * a + b * b + c * c).sqrt()
 
-    if k < 1.0e-6 then return Near(-w.min(d), f)
+    if k < 1.0e-6 then return Near(-w.is.min(d.is), axes.y)
 
-    val (gx, gy, gz) = (a / w, b / d, c / end)
+    val (gx, gy) = (a / w.is, b / d.is)
+    val leans = 0.0 - a * gx * w.grows - b * gy * d.grows - gx * slides.0 - gy * slides.1
+    val gz = c / end + leans
     val slope = 1.0 / (gx * gx + gy * gy + gz * gz).sqrt()
+    val far = k * (k - 1.0) * slope
 
-    Near(k * (k - 1.0) * slope, l * (gx * slope) + f * (gy * slope) + z * (gz * slope))
+    if c == 0.0 || whole then return Near(far, axes.x * (gx * slope) + axes.y * (gy * slope) + axes.z * (gz * slope))
+
+    val tip = c * c / (k * k)
+    val faces = c / end * tip * tip - a * gx * w.ends - b * gy * d.ends - gx * slides.0 - gy * slides.1
+    val size = 1.0 / (gx * gx + gy * gy + faces * faces).sqrt()
+
+    Near(far, axes.x * (gx * size) + axes.y * (gy * size) + axes.z * (faces * size))
 end from_section
 
 private from_lump(l: *const Lump, ribs: *const Rib, count: int, p: Vec3) -> Near
@@ -61,45 +98,53 @@ private from_lump(l: *const Lump, ribs: *const Rib, count: int, p: Vec3) -> Near
     val along = q.dot((*l).z)
     var i = 0
     var u = 0.0
+    var per = 0.0
 
     if (*l).long > 0.0
-        val t = (along / (*l).long).max(0.0).min(1.0) * real(KNOTS - 1)
+        per = real(KNOTS - 1) / (*l).long
+
+        val t = (along * per).max(0.0).min(real(KNOTS - 1))
 
         i = int(t)
         if i > KNOTS - 2 then i = KNOTS - 2
         u = t - real(i)
 
     val g = &(*l).girth
-    val x = q.dot((*l).x) - knot(&(*g).aside, i, u)
-    val y = q.dot((*l).y) - knot(&(*g).ahead, i, u)
-    val w = if x >= 0.0 then knot(&(*g).left, i, u) else knot(&(*g).right, i, u)
-    val d = if y >= 0.0 then knot(&(*g).front, i, u) else knot(&(*g).back, i, u)
     val past = if along < 0.0 then along elif along > (*l).long then along - (*l).long else 0.0
+    val end = if along < 0.0 then (*l).first else (*l).last
+    var (aside, ahead) = (knot(&(*g).aside, i, u, per), knot(&(*g).ahead, i, u, per))
 
-    from_section(x, y, past, w, d, if along < 0.0 then (*l).first else (*l).last, (*l).x, (*l).y, (*l).z)
+    if past != 0.0
+        aside = beyond(aside, past, past.abs() / end)
+        ahead = beyond(ahead, past, past.abs() / end)
+
+    val x = q.dot((*l).x) - aside.is
+    val y = q.dot((*l).y) - ahead.is
+    var w = if x >= 0.0 then knot(&(*g).left, i, u, per) else knot(&(*g).right, i, u, per)
+    var d = if y >= 0.0 then knot(&(*g).front, i, u, per) else knot(&(*g).back, i, u, per)
+
+    if past != 0.0
+        w = beyond(w, past, past.abs() / end)
+        d = beyond(d, past, past.abs() / end)
+
+    from_section(x, y, past, w, d, (aside.grows, ahead.grows), end, Axes((*l).x, (*l).y, (*l).z), (*l).long == 0.0)
 end from_lump
 
 // How far a point is from a limb that bends. **Between two slices a point's height is how it divides the way from the plane of the one to
 // that of the next**, so the skin runs smoothly through every slice. A point may be between the planes of more than one pair, where the limb
 // comes round to itself, and it is as far from the limb as from the nearest of those parts.
 private from_ribs(ribs: *const Rib, n: int, first: real, last: real, p: Vec3) -> Near
-    val low = p - (*ribs).at
-    val top = p - ribs[n - 1].at
-    var below = low.dot((*ribs).z)
+    var below = (p - (*ribs).at).dot((*ribs).z)
     var best = Near(1.0e9, (*ribs).z)
 
-    if below < 0.0
-        val a = &ribs[0]
-        val (x, y) = (low.dot((*a).x), low.dot((*a).y))
-
-        best = from_section(x, y, below, if x >= 0.0 then (*a).left else (*a).right, if y >= 0.0 then (*a).front else (*a).back, first, (*a).x, (*a).y, (*a).z)
+    if below < 0.0 then best = past_rib(&ribs[0], &ribs[1], below, first, p)
 
     for i in 1..<n
         val r = &ribs[i]
         val here = (p - (*r).at).dot((*r).z)
 
         if below >= 0.0 && here <= 0.0 && below - here > 0.0
-            val near = between(&ribs[i - 1], r, below / (below - here), p)
+            val near = between(&ribs[i - 1], r, below / (below - here), below - here, p)
 
             if near.d < best.d then best = near
 
@@ -107,26 +152,45 @@ private from_ribs(ribs: *const Rib, n: int, first: real, last: real, p: Vec3) ->
     end for
 
     if below > 0.0
-        val a = &ribs[n - 1]
-        val (x, y) = (top.dot((*a).x), top.dot((*a).y))
-        val near = from_section(x, y, below, if x >= 0.0 then (*a).left else (*a).right, if y >= 0.0 then (*a).front else (*a).back, last, (*a).x, (*a).y, (*a).z)
+        val near = past_rib(&ribs[n - 1], &ribs[n - 2], below, last, p)
 
         if near.d < best.d then best = near
 
     best
 end from_ribs
 
-// How far a point is from the slice `u` of the way from one to the next.
-private between(a: *const Rib, b: *const Rib, u: real, p: Vec3) -> Near
-    val q = p - ((*a).at + ((*b).at - (*a).at) * u)
-    val l = (*a).x + ((*b).x - (*a).x) * u
-    val f = (*a).y + ((*b).y - (*a).y) * u
-    val (x, y) = (q.dot(l), q.dot(f))
-    val w = if x >= 0.0 then (*a).left + ((*b).left - (*a).left) * u else (*a).right + ((*b).right - (*a).right) * u
-    val d = if y >= 0.0 then (*a).front + ((*b).front - (*a).front) * u else (*a).back + ((*b).back - (*a).back) * u
+// How far a point is from the round end of a bending limb at its slice `a`, next to which is `b`.
+private past_rib(a: *const Rib, b: *const Rib, past: real, end: real, p: Vec3) -> Near
+    val q = p - (*a).at
+    val (x, y) = (q.dot((*a).x), q.dot((*a).y))
+    val gap = ((*b).at - (*a).at).dot((*a).z)
+    val c = past.abs() / end
+    val w = if x >= 0.0 then grown((*a).left, (*b).left, 0.0, gap) else grown((*a).right, (*b).right, 0.0, gap)
+    val d = if y >= 0.0 then grown((*a).front, (*b).front, 0.0, gap) else grown((*a).back, (*b).back, 0.0, gap)
 
-    from_section(x, y, 0.0, w, d, 1.0, l, f, (*a).z)
+    from_section(x, y, past, beyond(w, past, c), beyond(d, past, c), (0.0, 0.0), end, Axes((*a).x, (*a).y, (*a).z))
+end past_rib
+
+// How far a point is from the slice `u` of the way from one to the next, which are `gap` apart there.
+private between(a: *const Rib, b: *const Rib, u: real, gap: real, p: Vec3) -> Near
+    val way = (*b).at - (*a).at
+    val q = p - ((*a).at + way * u)
+
+    // Where the planes of two slices come together, off to the inner side of a bend, a limb does not grow without end.
+    val apart = gap.max(0.5 * way.dot((*a).z))
+    val axes = Axes((*a).x + ((*b).x - (*a).x) * u, (*a).y + ((*b).y - (*a).y) * u, (*a).z)
+    val (x, y) = (q.dot(axes.x), q.dot(axes.y))
+    val w = if x >= 0.0 then grown((*a).left, (*b).left, u, apart) else grown((*a).right, (*b).right, u, apart)
+    val d = if y >= 0.0 then grown((*a).front, (*b).front, u, apart) else grown((*a).back, (*b).back, u, apart)
+
+    from_section(x, y, 0.0, w, d, (0.0, 0.0), 1.0, axes)
 end between
+
+private grown(a: real, b: real, u: real, gap: real) -> Measure
+    val grows = (b - a) / gap
+
+    Measure(a + (b - a) * u, grows, grows)
+end grown
 
 // What a point's distance is found from, as the kernel's threads read it.
 private struct Field
