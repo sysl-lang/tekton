@@ -1,0 +1,146 @@
+module sh.sysl.tekton.renderer
+
+import sh.sysl.sdl3.{GPU_BUFFERUSAGE_VERTEX, GpuBuffer, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPipeline, GpuRenderPass}
+import sh.sysl.tekton.skin.{Picked, Skin}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// An editable mesh while its faces, edges and corners are being changed: its edges as lines, a dot on each corner where there
+// are few enough to tell apart, and what is picked and what the pointer is on in the selection's blue.
+//
+// **A line is hidden by what stands in front of it**, as a handle is not, so what is seen is what can be picked. What is
+// picked shows faintly through the object as well, as a hole does, since it may be on the far side once the view has turned.
+
+// An editable mesh as it is drawn while it is being changed.
+struct EditScene
+    id: int
+    skin: &Skin
+    picked: Picked
+    hover: Picked
+end EditScene
+
+// The most corners that each have a dot. More would cover the shape.
+const MAX_DOTS: usize = 100
+
+// Half the width of the lines and dots, in points. Past `MANY_EDGES` the edges are drawn finer, since they would be most of
+// what is seen.
+const EDGE_RADIUS: real = 0.65
+const FINE_EDGE_RADIUS: real = 0.4
+const MANY_EDGES: usize = 1500
+const DOT_RADIUS: real = 2.5
+const MARK_RADIUS: real = 1.75
+const MARK_DOT_RADIUS: real = 4.0
+const MARK_HALO: real = 1.5
+
+// How much of the picked faces is blue, of the one under the pointer, and of what is picked seen through the object.
+const PICKED_TINT: f32 = 0.62
+const HOVER_TINT: f32 = 0.30
+const BURIED_TINT: f32 = 0.30
+
+// How much of the other things is left while one is being changed.
+const GHOST_ALPHA: f32 = 0.20
+
+// How much nearer the eye a line is taken to be than the surface it lies on, as a part of how far away it is.
+const LINE_LIFT: real = 0.002
+
+val DARK_LINE: [3]f32 = [0.09, 0.12, 0.20]
+val LIGHT_LINE: [3]f32 = [0.93, 0.95, 0.98]
+val HOVER_BLUE: [3]f32 = [0.35, 0.66, 1.0]
+
+// Lines on the GPU, a dot being one with both ends in one place.
+struct GpuLines
+    buffer: &GpuBuffer
+    vertices: u32
+
+// What an edited mesh needs on the GPU beside its triangles. The edges and corners stay there as long as the skin does.
+struct GpuSkin
+    digest: u64
+    edges: Option[GpuLines]
+    dots: Option[GpuLines]
+
+private[renderer] struct SceneLines
+    skin: GpuSkin
+    picked: Option[GpuLines]
+    picked_dots: Option[GpuLines]
+    hovered: Option[GpuLines]
+    hovered_dots: Option[GpuLines]
+end SceneLines
+
+// A quad's six corners for a line, each with both ends, which the shader takes one corner of.
+line_vertices(ends: []const (Vec3, Vec3)) -> Buf[f32]
+    var out: Buf[f32] = buf()
+
+    for (a, b) in ends do for k in 0..<6
+        out.extend([f32(a.x), f32(a.y), f32(a.z), f32(b.x), f32(b.y), f32(b.z)])
+
+    out
+end line_vertices
+
+private lines_on(device: &GpuDevice, pass: GpuCopyPass, ends: Buf[(Vec3, Vec3)]) -> Option[GpuLines] =
+    if ends.is_empty() then None
+    else Some(GpuLines(upload_slice(device, pass, GPU_BUFFERUSAGE_VERTEX, line_vertices(ends.view()).view()), u32(ends.len() * 6)))
+
+private edges_of_pick(skin: &Skin, picked: Picked) -> Buf[(Vec3, Vec3)]
+    val out: Buf[(Vec3, Vec3)] = buf()
+
+    for f in picked.faces.view() do for e in skin.edges_of(f).view() do out.push((skin.corner(e.a), skin.corner(e.b)))
+    for e in picked.edges.view() do out.push((skin.corner(e.a), skin.corner(e.b)))
+
+    out
+
+private dots_of_pick(skin: &Skin, picked: Picked) -> Buf[(Vec3, Vec3)]
+    val out: Buf[(Vec3, Vec3)] = buf()
+
+    for c in picked.corners.view() do out.push((skin.corner(c), skin.corner(c)))
+
+    out
+
+// Send what an edited mesh's lines need, those of its edges only where the skin is another than `have`.
+private[renderer] scene_lines(device: &GpuDevice, cmd: GpuCommandBuffer, scene: EditScene, have: Option[GpuSkin]) -> SceneLines
+    val pass = cmd.copy_pass().expect("a copy pass")
+    val skin = scene.skin
+    val kept = have match
+        Some(h) if h.digest == skin.digest -> h
+        _ ->
+            val edges: Buf[(Vec3, Vec3)] = buf()
+            val dots: Buf[(Vec3, Vec3)] = buf()
+
+            for e in skin.edges().view() do edges.push((skin.corner(e.a), skin.corner(e.b)))
+
+            if skin.corner_count() <= MAX_DOTS
+                for i in 0..<skin.corner_count() do dots.push((skin.corner(int(i)), skin.corner(int(i))))
+
+            GpuSkin(skin.digest, lines_on(device, pass, edges), lines_on(device, pass, dots))
+    val out = SceneLines(kept, lines_on(device, pass, edges_of_pick(skin, scene.picked)), lines_on(device, pass, dots_of_pick(skin, scene.picked)),
+                         lines_on(device, pass, edges_of_pick(skin, scene.hover)), lines_on(device, pass, dots_of_pick(skin, scene.hover)))
+
+    pass.finish()
+    out
+end scene_lines
+
+// The ink of the edges on a shape of this colour: dark, but light on a dark one.
+private[renderer] edge_ink(c: [3]f32) -> [4]f32
+    val bright = c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
+    val ink = if bright > 0.33 then DARK_LINE else LIGHT_LINE
+
+    [ink[0], ink[1], ink[2], 0.85]
+end edge_ink
+
+// The runs of triangles that fill some faces, as the first and how many, in the order the skin has them.
+face_runs(skin: &Skin, faces: []const int) -> Buf[(usize, usize)]
+    val chosen: []bool = [false; skin.face_count()]
+    val out: Buf[(usize, usize)] = buf()
+    var first = 0usize
+
+    for f in faces do if f >= 0 && usize(f) < chosen.len then chosen[usize(f)] = true
+
+    for t in 0..skin.triangle_count()
+        val picked = t < skin.triangle_count() && chosen[usize(skin.face_at(t))]
+
+        if picked then continue
+        if t > first then out.push((first, t - first))
+
+        first = t + 1
+
+    out
+end face_runs

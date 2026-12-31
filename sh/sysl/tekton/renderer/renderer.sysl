@@ -2,7 +2,7 @@ module sh.sysl.tekton.renderer
 
 import sh.sysl.sdl3.{GpuBuffer, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPipeline, GpuRenderPass, GpuTexture, color_target_clear,
                      depth_target_clear, vertex_attribute, vertex_buffer, GPU_BUFFERUSAGE_INDEX,
-                     GPU_BUFFERUSAGE_VERTEX, GPU_COMPAREOP_LESS, GPU_CULLMODE_BACK, GPU_CULLMODE_FRONT,
+                     GPU_BUFFERUSAGE_VERTEX, GPU_COMPAREOP_LESS, GPU_COMPAREOP_LESS_OR_EQUAL, GPU_CULLMODE_BACK, GPU_CULLMODE_FRONT,
                      GPU_INDEXELEMENTSIZE_32BIT, GPU_PRIMITIVETYPE_LINELIST, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT,
                      GPU_SHADERSTAGE_VERTEX, GPU_TRANSFERBUFFERUSAGE_UPLOAD, GPU_VERTEXELEMENTFORMAT_FLOAT3}
 import sh.sysl.tekton.camera.Camera
@@ -90,6 +90,12 @@ struct Pipelines
     volume: &GpuPipeline
     stroke: &GpuPipeline
 
+    // The faces of an edited mesh that are picked, its lines, and those seen through it.
+    tint: &GpuPipeline
+    line: &GpuPipeline
+    line_buried: &GpuPipeline
+end Pipelines
+
 struct Renderer
     pipelines: Option[Pipelines]
     meshes: Buf[&GpuMesh]
@@ -100,13 +106,19 @@ struct Renderer
     // The build volume's edges on the GPU, and the printer they were made for.
     volume: Option[(Printer, &GpuBuffer)]
 
+    // The lines of the mesh being edited, as of the last frame that had one.
+    skin: Option[GpuSkin]
+
     // Everything in the document, as this camera sees it, on this printer's bed and inside the outline of its
     // build volume where `volume` asks for it, then these strokes over it, whose points are `scale` pixels
     // each, all in the scene colours of `palette`. Records into `cmd` and leaves it open.
+    //
+    // **While `editing` names an editable mesh it alone is solid**, its lines on it, and everything else is a faint ghost
+    // with no shadow and no outline, which hides none of it.
     draw(&self, device: &GpuDevice, cmd: GpuCommandBuffer, color: &GpuTexture, depth: &GpuTexture, depth_format: i32,
          color_format: i32, doc: &Document, camera: &Camera, width: real, height: real, scale: real,
          strokes: []const Stroke = [], printer: Printer = CORE_ONE, volume: bool = true,
-         palette: Palette = LIGHT_PALETTE)
+         palette: Palette = LIGHT_PALETTE, editing: Option[EditScene] = None)
         val p = self.pipelines match
             Some(have) -> have
             None ->
@@ -119,6 +131,12 @@ struct Renderer
 
         val edges = if volume then Some(self.volume_buffer(device, cmd, printer)) else None
 
+        val lines = editing.map(scene -> scene_lines(device, cmd, scene, self.skin))
+
+        self.skin = lines.map(l -> l.skin)
+
+        val edited = editing.map(scene -> scene.id)
+        val solid = (id: int) -> if edited.is_some() then edited == Some(id) else !is_hole(doc, id)
         val back = palette.background
         val pass = cmd.render_pass_depth([color_target_clear(color, back[0], back[1], back[2], 1.0)],
                                          depth_target_clear(depth, 1.0)).expect("a render pass")
@@ -145,7 +163,7 @@ struct Renderer
         pass.bind_pipeline(p.shadow)
 
         for m in self.meshes.view()
-            if !is_hole(doc, m.id)
+            if solid(m.id) && !is_hole(doc, m.id)
                 place(&u, doc, m.id)
                 push(cmd, &u)
                 draw_mesh(pass, m)
@@ -153,15 +171,23 @@ struct Renderer
         pass.bind_pipeline(p.surface)
 
         for m in self.meshes.view()
-            if !is_hole(doc, m.id)
-                val base = shape_color(doc, m.id)
-                val lift: f32 = if doc.is_selected(m.id) then 0.14 else 0.0
+            if solid(m.id)
+                val base = if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id)
+                val lift: f32 = if edited.is_none() && doc.is_selected(m.id) then 0.14 else 0.0
 
                 u.color = [base[0] + (1.0 - base[0]) * lift, base[1] + (1.0 - base[1]) * lift,
                            base[2] + (1.0 - base[2]) * lift, 1.0]
                 place(&u, doc, m.id)
                 push(cmd, &u)
                 draw_mesh(pass, m)
+
+        if (editing, lines) is (Some(scene), Some(of))
+            for m in self.meshes.view() do if m.id == scene.id
+                place(&u, doc, m.id)
+                draw_edited(pass, cmd, p, &u, m, scene, of, if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id), scale,
+                            if camera.orthographic then LINE_LIFT * camera.distance / (eye - camera.target).length() else LINE_LIFT)
+
+            u.size = [f32(width), f32(height), OUTLINE_POINTS * f32(scale), 0.0]
 
         // After the solids, so their depth hides the edges behind them, and before the holes, which would.
         edges match
@@ -179,6 +205,8 @@ struct Renderer
         // test, so the part buried in a solid can be seen through it, then more strongly where nothing stands
         // in front, writing depth so an outline stays an outline and does not show through its whole back.
         for (pipeline, alpha) in [(p.hole_buried, HOLE_BURIED_ALPHA), (p.hole, HOLE_ALPHA)]
+            if edited.is_some() then break
+
             pass.bind_pipeline(pipeline)
 
             for m in self.meshes.view()
@@ -188,10 +216,21 @@ struct Renderer
                     push(cmd, &u)
                     draw_mesh(pass, m)
 
+        if edited.is_some() then pass.bind_pipeline(p.hole)
+
+        for m in self.meshes.view()
+            if edited.is_some() && !solid(m.id)
+                val c = if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id)
+
+                u.color = [c[0], c[1], c[2], GHOST_ALPHA]
+                place(&u, doc, m.id)
+                push(cmd, &u)
+                draw_mesh(pass, m)
+
         pass.bind_pipeline(p.outline)
 
         for m in self.meshes.view()
-            if doc.is_selected(m.id)
+            if edited.is_none() && doc.is_selected(m.id)
                 u.color = [SELECTED_R, SELECTED_G, SELECTED_B, 1.0]
                 place(&u, doc, m.id)
                 push(cmd, &u)
@@ -261,7 +300,7 @@ struct Renderer
     end volume_buffer
 end Renderer
 
-new_renderer() -> &Renderer = Renderer(None, buf(), 0, None)
+new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, None)
 
 // How many vertices the build volume's outline is drawn with: two for each of its twelve edges.
 const VOLUME_VERTICES: usize = 24
@@ -311,6 +350,48 @@ private draw_mesh(pass: GpuRenderPass, m: &GpuMesh)
     pass.bind_index_buffer(m.indices, GPU_INDEXELEMENTSIZE_32BIT)
     pass.draw_indexed(m.index_count)
 
+// The faces of an edited mesh that are picked or under the pointer, its edges and corners, and over them those that are
+// picked, with a white line round each so that they read on any colour.
+private draw_edited(pass: GpuRenderPass, cmd: GpuCommandBuffer, p: Pipelines, u: *Uniforms, m: &GpuMesh, scene: EditScene, of: SceneLines,
+                    base: [3]f32, scale: real, lift: real)
+    val blue = [SELECTED_R, SELECTED_G, SELECTED_B]
+
+    pass.bind_pipeline(p.tint)
+
+    for (picked, alpha) in [(scene.picked, PICKED_TINT), (scene.hover, HOVER_TINT)]
+        u.color = [blue[0], blue[1], blue[2], alpha]
+        push(cmd, u)
+        pass.bind_vertex_buffer(0, m.vertices)
+        pass.bind_index_buffer(m.indices, GPU_INDEXELEMENTSIZE_32BIT)
+
+        for (first, count) in face_runs(scene.skin, picked.faces.view()).view()
+            pass.draw_indexed(u32(count * 3), first_index = u32(first * 3))
+
+    val draw = (lines: Option[GpuLines], radius: real, color: [4]f32) ->
+        if lines is Some(l)
+            u.color = color
+            u.size = [u.size[0], u.size[1], f32(radius * scale), f32(lift)]
+            push(cmd, u)
+            pass.bind_vertex_buffer(0, l.buffer)
+            pass.draw(l.vertices)
+
+    pass.bind_pipeline(p.line_buried)
+    draw(of.picked, MARK_RADIUS, [blue[0], blue[1], blue[2], BURIED_TINT])
+    draw(of.picked_dots, MARK_DOT_RADIUS, [blue[0], blue[1], blue[2], BURIED_TINT])
+
+    val ink = edge_ink(base)
+    val many = of.skin.edges.map(l -> usize(l.vertices) > MANY_EDGES * 6).unwrap_or(false)
+
+    pass.bind_pipeline(p.line)
+    draw(of.skin.edges, if many then FINE_EDGE_RADIUS else EDGE_RADIUS, ink)
+    draw(of.skin.dots, DOT_RADIUS, ink)
+
+    for (edges, dots, color) in [(of.hovered, of.hovered_dots, HOVER_BLUE), (of.picked, of.picked_dots, blue)]
+        for (more, tone) in [(MARK_HALO, [1.0f32, 1.0f32, 1.0f32]), (0.0, color)]
+            draw(edges, MARK_RADIUS + more, opaque(tone))
+            draw(dots, MARK_DOT_RADIUS + more, opaque(tone))
+end draw_edited
+
 private push(cmd: GpuCommandBuffer, u: *Uniforms)
     cmd.push_vertex_uniforms(0, ptr_cast(u), u32(sizeof(Uniforms)))
     cmd.push_fragment_uniforms(0, ptr_cast(u), u32(sizeof(Uniforms)))
@@ -321,7 +402,7 @@ private upload_mesh(device: &GpuDevice, pass: GpuCopyPass, id: int, mesh: &Mesh)
 
     GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()))
 
-private upload_slice[T](device: &GpuDevice, pass: GpuCopyPass, usage: u32, data: []const T) -> &GpuBuffer
+private[renderer] upload_slice[T](device: &GpuDevice, pass: GpuCopyPass, usage: u32, data: []const T) -> &GpuBuffer
     val size = u32(data.len * sizeof(T))
     val buffer = device.buffer(usage, size).expect("a mesh's buffer")
     val staging = device.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_UPLOAD, size).expect("a staging buffer")
@@ -345,6 +426,8 @@ private make_pipelines(dev: &GpuDevice, color_format: i32, depth_format: i32) ->
     val shade = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, "shadow_fragment", uniform_buffers = 1).expect("the shadow's fragment shader")
     val outline = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "outline_vertex", uniform_buffers = 1).expect("the outline's vertex shader")
     val rim = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, "outline_fragment", uniform_buffers = 1).expect("the outline's fragment shader")
+    val rod = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "line_vertex", uniform_buffers = 1).expect("the lines' vertex shader")
+    val thread = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, "line_fragment", uniform_buffers = 1).expect("the lines' fragment shader")
     val shadow = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "shadow_vertex", uniform_buffers = 1).expect("the shadow's vertex shader")
     val ground = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "ground_vertex", uniform_buffers = 1).expect("the ground's vertex shader")
     val plane = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, "ground_fragment", uniform_buffers = 1).expect("the ground's fragment shader")
@@ -370,5 +453,11 @@ private make_pipelines(dev: &GpuDevice, color_format: i32, depth_format: i32) ->
                               blend = true).expect("the build volume's pipeline"),
         stroke = dev.pipeline(mark, ink, [], [], color_format, depth_format = depth_format, depth_test = false,
                               depth_write = false, blend = true).expect("the strokes' pipeline"),
+        tint = dev.pipeline(shape, flat, buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,
+                            depth_write = false, depth_compare = GPU_COMPAREOP_LESS_OR_EQUAL, blend = true).expect("the picked faces' pipeline"),
+        line = dev.pipeline(rod, thread, buffers, attributes, color_format, depth_format = depth_format,
+                            depth_write = false, blend = true).expect("the lines' pipeline"),
+        line_buried = dev.pipeline(rod, thread, buffers, attributes, color_format, depth_format = depth_format, depth_test = false,
+                                   depth_write = false, blend = true).expect("the buried lines' pipeline"),
     )
 end make_pipelines

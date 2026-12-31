@@ -16,6 +16,7 @@ import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.script.script_json
 import sh.sysl.tekton.sheet.sheet_png
 import sh.sysl.tekton.space.{Vec2, Vec3}
+import sysl.buf.{Buf, buf}
 import sysl.encoding.json.quoted
 
 // A number as JSON. JSON has no spelling for infinity or NaN, so they are `null`.
@@ -116,9 +117,10 @@ outside_volume(doc: &Document, printer: Printer) -> bool =
 // The whole report, on one line: the tree, the selected ids in the order they were chosen, the camera (with its
 // projection and the named view it is at or going to, or `custom`), the file
 // (or `null` before there is one), whether anything is unsaved, whether Rigid is on, and whether a part sticks out
-// of the printer's build volume, and the outline on the drawing board as `drawing_json` has it.
+// of the printer's build volume, the outline on the drawing board as `drawing_json` has it, and the mesh being edited as
+// `editing_json` does.
 state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: Printer = CORE_ONE,
-           drawing: string = "null") -> string
+           drawing: string = "null", editing: string = "null") -> string
     var out = "{\"items\":["
 
     val items = doc.items()
@@ -140,7 +142,7 @@ state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: 
     out = out + s"\"projection\":\"${if camera.orthographic then "orthographic" else "perspective"}\","
     out = out + s"\"view\":\"${camera.named_view().map(view_name).unwrap_or("custom")}\"},"
     out = out + s"\"file\":${if file == "" then "null" else quoted(file)},\"dirty\":${dirty},\"rigid\":${doc.rigid},"
-    out = out + s"\"outside_volume\":${outside_volume(doc, printer)},\"measure\":${measure_json(doc)},\"drawing\":${drawing}}"
+    out = out + s"\"outside_volume\":${outside_volume(doc, printer)},\"measure\":${measure_json(doc)},\"drawing\":${drawing},\"editing\":${editing}}"
     out
 end state_json
 
@@ -176,6 +178,30 @@ drawing_json(w: &Workspace) -> string
     out + s"\"origin\":[${number(real(w.board_at.x) + o.x)},${number(real(w.board_at.y) + o.y)}]}"
 end drawing_json
 
+// The mesh whose faces, edges and corners are being edited, or `null`: its `id`, what is `picked` of it, faces and corners by
+// their numbers and edges by their two ends, the `place` of that on the board, and whether the next pull extrudes.
+editing_json(w: &Workspace) -> string
+    val e = w.reshaping match
+        Some(on) -> on
+        None -> return "null"
+    val listed = (words: Buf[string]) ->
+        var out = ""
+
+        for i in 0..<words.len() do out += (if i > 0 then "," else "") + words[i]
+
+        s"[${out}]"
+    val faces: Buf[string] = buf()
+    val edges: Buf[string] = buf()
+    val corners: Buf[string] = buf()
+
+    for f in e.picked.faces.view() do faces.push(s"${f}")
+    for g in e.picked.edges.view() do edges.push(s"[${g.a},${g.b}]")
+    for k in e.picked.corners.view() do corners.push(s"${k}")
+
+    s"{\"id\":${e.id},\"picked\":{\"faces\":${listed(faces)},\"edges\":${listed(edges)},\"corners\":${listed(corners)}}," +
+        s"\"place\":${e.place.map(p -> vector(p)).unwrap_or("null")},\"extruding\":${e.extruding}}"
+end editing_json
+
 // What the selection measures: the size of the box around it in millimetres, and with exactly two things
 // selected the gap between their boxes along x, y and z, `null` along an axis where they overlap. `null` with
 // nothing selected, and `gaps` is `null` unless two are.
@@ -207,7 +233,7 @@ routes(w: &Workspace, req: Request) -> Routed
     if req.path == "/tekton/state"
         if req.method != "GET" then return Respond(error_response(405, "/tekton/state takes GET"))
 
-        return Respond(json(200, state_json(w.doc, w.camera, w.file, w.doc.is_dirty(), w.printer, drawing_json(w)) + "\n"))
+        return Respond(json(200, state_json(w.doc, w.camera, w.file, w.doc.is_dirty(), w.printer, drawing_json(w), editing_json(w)) + "\n"))
 
     if req.path == "/tekton/report"
         if req.method != "GET" then return Respond(error_response(405, "/tekton/report takes GET"))
