@@ -159,7 +159,8 @@ split only as far as it must be**, and by a rule in which the order of picking h
 3. Faces that *come* into one plane by the edit become one, and a corner left on a straight edge goes. Two that lay in one
    plane before stay two.
 
-The pieces are the same ones, in the same order, however far a drag has gone. Turning and stretching what is picked are the same edit with other places for the corners.
+The pieces are the same ones, in the same order, however far a drag has gone. Turning and stretching what is picked are the same edit with other places for the corners,
+about the middle of the box round it or about a point that is given, along the axes of the board however the item is turned.
 
 **Extruding.** Picked faces that share an edge go together, along the average of the ways they look, each weighed by its area on
 the board; faces apart go each their own way. Faces that look opposite ways, or all round, have no way to go and are refused.
@@ -222,6 +223,44 @@ one drag: the next is a plain move. Let go at 0 it is no step, and is still to c
 **The panel** says how many of what are picked, with X, Y and Z of their middle, and for faces two distances, to move them the way they look and
 to extrude them, which start again at 0 after each. One edge has its length, which is only shown. Turning and stretching what is picked have commands
 (`turn_picked`, `stretch_picked`) and no handles.
+
+### Finding parts of a mesh by asking
+
+**A part is named by a question, and not by its number**, since every edit may number them otherwise. The questions are one
+language, in `skin/asking.sysl`, which a script and the control socket both use word for word: what one of them finds, the other
+does. It is asked of a `Standing` (`skin/standing.sysl`), a skin where it stands, so every place, length and direction is on the board.
+
+A question begins with `faces`, `edges`, `corners` or `picked`, and each filter after it keeps some of what is left, **in the
+order they are written**: `faces up largest` is the largest of those that look up, `faces largest up` those of the largest that
+look up.
+
+| filter | what it keeps |
+|---|---|
+| `up`, `down`, `front`, `back`, `left`, `right` | faces that look that way, to 1 degree, or `within` as many as is said: `faces up within 30`. Front is -y and right is +x |
+| `looking 1,0,1` | faces that look along a direction, with `within` too |
+| `along z` | edges that run along an axis or a direction, either way, with `within` too |
+| `highest`, `lowest`, `furthest back` | those whose middle is farthest that way: a way, an axis or three numbers |
+| `largest`, `smallest` | faces by their area, edges by their length |
+| `nearest 0,0,10` | those whose nearest point is nearest to a place |
+| `at 0,0,10` | those whose middle is there, to 0.01 mm |
+| `in 0,0,0 to 10,10,10` | those wholly inside a box |
+| `of faces up` | the edges or the corners that others have |
+| `touching faces up` | faces that share an edge with others, or have a corner that was asked for; edges that end at a corner of others and are not theirs |
+| `between faces up and faces front` | the edges with one of each beside them, and the corners in both |
+| `not faces up` | all but those |
+
+- **A filter that takes another question takes all that follows it**, up to an `and` or the end. Brackets end it sooner:
+  `edges of (faces up) along x`. `and` between two whole questions asks for both: `faces up and faces down`.
+- **All that tie are answered.** `faces largest` of a box may be two; a further filter chooses between them.
+- `picked` is what is picked now, and what an edit took hold of is picked after it.
+- **An answer is never empty.** Where a filter leaves nothing, the sentence says which one and names the three parts that came
+  nearest, each with its middle, so that `at` finds it: ``Nothing answers "faces up at 0,0,5": none of the 1 faces left is "at 0
+  0 5". The nearest to it: the face at 0,0,10 looking 0,0,1``. A question that cannot be read says what should be where it went wrong.
+
+**The facts of a part** are the `middle` of all three kinds; of a face also the direction it `looks`, its `area`, the `size` of
+the box round it and how many `edges` and `openings` it has; of an edge its `ends`, `length` and the `angle` between its faces;
+of a corner how many `edges` meet there. The angle is measured inside the solid: 90 along the edges of a box, 270 along the inner
+edge of an L, 180 where two faces lie in one plane. Numbers are told to 0.0001.
 
 ## Files
 
@@ -693,7 +732,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. Four more have joints (§ Figures and machines). The tests run them all.
+made of an outline, with its holes in a row. Four more have joints (§ Figures and machines), and two are soft (§ Soft shapes). The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -725,6 +764,12 @@ measure.
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
+| `.find(question)` | a list of the faces, edges or corners that answer, each a record of its facts |
+| `.moved(question, out)`, `.moved(question, x, y, z)` | those faces moved out the way they look together, or any parts by an offset |
+| `.turned(question, x, y, z)` | those parts turned, about the middle of the box round them |
+| `.stretched(question, f)`, `.stretched(question, x, y, z)` | those parts made as many times as large, about the same middle |
+| `.extruded(question, out)` | a new block pulled out of those faces, or a pocket below 0 |
+| `{ about: [x, y, z] }` last | for `.turned` and `.stretched` with a question: the point that stays where it is |
 | `a + b`, `a - b`, `a * b` | joined, cut, and what both share |
 | `joined(list)`, `shared(list)` | the same for a list, so a loop can make the parts |
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
@@ -737,6 +782,7 @@ measure.
 | `param(name, default, options)` | a parameter's value |
 | `figure(options)` | a person who can be posed (§ Figures and machines) |
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
+| `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
 | `show(solid)` | hand over a part; a script calls it at least once. A figure or a machine is as many parts as it has solids |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
@@ -746,6 +792,30 @@ turned solid shears it, by way of a group.
 **The middle a solid turns about in place** is half way up the axis of a shape, so a triangular prism turns as a knob does,
 and the middle of the box, along its own axes, of anything else. A cut is part of that: what is left of a half cut plate
 turns about the middle of what is left. Another turn in place is about the same point.
+
+**The faces, edges and corners of any solid** are found and changed by a question (§ Finding parts of a mesh by asking):
+
+```slate
+val plate = box(60, 40, 5)
+val bent = plate.extruded("faces back", 5).extruded("faces up furthest back", 30)
+val narrowed = bent.stretched("picked", 0.5, 1, 1)
+val corner = bent.find("edges between faces up lowest and faces front highest")[0]
+
+print(corner.middle, corner.length, corner.angle)
+show(narrowed)
+```
+
+- **The answer is a solid like any other**, an editable mesh from then on: `.rounded` and `.chamfered` are no longer for it, since those
+  are for a box or a cylinder as it was, and every other word is. A script's axes are the board's.
+- **`picked` is what the change before took hold of**, and goes along where the solid is moved, turned, scaled or coloured. It is
+  forgotten where the solid is combined, reflected or hollowed.
+- **`.moved` keeps the faces there are, and `.extruded` makes new ones round what it pulls out**, even where they go on from one
+  beside it, so that the next question can tell the new block from the old.
+- A number goes into a question by `s"faces nearest ${x},0,5"`.
+- What the kernel refuses is the script's error at that line, as "That would leave an edge or a face with no size".
+- The meshes a run asks about and changes may come to a million triangles altogether, the least counting for 250.
+
+`script/shelf_bracket.sl` is a bracket made of one box this way.
 
 **A row and a ring** are at least one and at most 2000, the first being the solid itself, and one is that solid and no
 combination. A row whose spacing is nothing is refused, unless it is of one. A row of a row is a grid. Each copy keeps its
@@ -905,24 +975,22 @@ A machine has `.set`, `.where`, `.hold`, `.at`, `.turned`, `.parts()` and `blend
 The examples are `script/biceps_curl.sl`, `script/thruster.sl`, `script/squat.sl` with its depth on a slider, and `script/robot_arm.sl` with
 its target on three. A bench or a bar is a `box` or a `cylinder` beside the figure.
 
-**The body is one blended surface for each colour, found on a grid** (`figure/lumps.sysl`, the kernel's `level_set`). A limb is a line
-with an oval at six places along it, and where two meet they blend, so there is no ball at a joint and no gap: widely where a joint
-is folded, and hardly at all where it is straight, since two round ends that meet in a line would swell. The trunk is one
-oval carried up the bending spine. Hulls and lofts were the alternative; a hull cannot be hollow behind a knee, and lofts
-joined at a shoulder show their seam in every position but one. **Edges are the kernel's**: a hem, a neckline and a sole are cut, as a
-grid rounds what is sharp. Most of the grid is far from the skin, and a coarse table that says so is what makes it quick. A position takes about a
-quarter of a second to rebuild on an M5 Pro.
+**The body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
+joint and no ring round a straight one. The trunk is one limb carried up the bending spine. Hulls and lofts were the alternative; a hull
+cannot be hollow behind a knee, and lofts joined at a shoulder show their seam in every position but one. **Edges are the
+kernel's**: a hem, a neckline and a sole are cut, as a grid rounds what is sharp. A position takes about three tenths of a second to
+rebuild on an M5 Pro.
 
 **What makes the shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
 
-- **A limb's muscle** is two lists of six half-widths, across and front to back, at even steps from its upper joint to its lower
-  one, and a third list that sets the middle of each step forward or back. The calf is the second and third of the shin's six, the
-  thigh the first four of its own, the forearm's swell its second and third.
-- **A knee or an elbow** is where two such lines end: the last half-width of one, the first of the next, the kneecap's or the
-  elbow's own egg, and how widely they blend, which grows with `fold`, how far the joint is bent.
-- **The trunk** is `MAN` and `WOMAN`, tables of the half-width, the depth and the middle of the oval at each height, with an egg on
-  each side for the chest and for the seat.
-- **A shoulder** is the round top of the upper arm, a lump from the neck to it, and how far the two blend (`shirt`).
+- **A limb** is a `Form`: how far its skin is from the bone on the outer side, the inner side, the front and the back, at six places evenly from
+  its upper joint to its lower one. The calf is the second and third of the shin's back, and the deltoid the second of the upper arm's outer
+  side.
+- **A muscle that runs from the trunk to a limb** is a limb of its own, from where it begins on the one to where it ends on the other: the
+  chest, the back, the slope of the neck, and the seat. So it follows an arm that is raised or a thigh that is bent, and no joint has a cap.
+- **A kneecap and the point of an elbow** are eggs that stand half way between the two bones and hardly show.
+- **The trunk** is `MAN` and `WOMAN`, tables of the half-width, the depth and the middle of the oval at each height.
+- **The hem of the shirt** is level round a straight body and rises in front as the thighs do (`waist`), as a shirt is pushed up in a lap.
 
 A body is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
 meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
@@ -938,6 +1006,50 @@ meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
 
 Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
 document holds no figure of its own, only the script that makes it.
+
+## Soft shapes
+
+A handle, an animal or a person is made of **lumps that melt into one another**. The module is `soft`; it knows of no figure, document or
+script, and the figure and the script's words are made with it.
+
+```slate
+val body = limb([[0, -30, 40, 28], [0, 30, 40, 24]])
+val leg = limb([[9, -26, 36, 13], [9, -26, 0, 9]])
+val eye = egg(6).at(6, -42, 48).scooped()
+
+show(soft([body, leg, leg.mirrored("x"), eye, eye.mirrored("x")], { blend: 6 }).colored("#b98a5e"))
+```
+
+| word | what it does |
+|---|---|
+| `egg(d)`, `egg(w, d, h)` | a lump about the origin, so many millimetres across |
+| `limb(points)` | a lump along a smooth curve through 2 to 32 points, round at both ends. A point is `[x, y, z, width]`, `[x, y, z, width, depth]`, or `{ at: [x, y, z], width, front, back }`, where `front` and `back` are how far the skin is from the line on those sides |
+| `{ front: [x, y, z] }` of `limb` | which way its front is; `-y` where it is not said, and up for a limb that goes from the front to the back |
+| `{ blend: mm }` of either | how widely it melts into what is before it: half its thickness where it is not said, and 0 for a crease |
+| `{ full: true }` of either | it melts as widely where it runs along another lump, and the two swell there |
+| `.at(x, y, z)`, `.turned(x, y, z)`, `.mirrored("x")` | as of a solid |
+| `.scooped()` | taken away from the lumps before it in the list, with a soft rim |
+| `soft(lumps, { blend, fine })` | the solid they melt into, of at most 64. `blend` is for those that do not say their own, and `fine` how large a triangle is |
+
+A lump is no solid until `soft` has made one of it, and then it is one like any other: cut, joined, coloured, sized and exported. It does
+not stand on the ground by itself, as a shape does. The examples are `script/soft_handle.sl` and `script/soft_dog.sl`.
+
+**The surface is where the distance to the lumps is nothing**, blended where two are near (Quilez's smooth minimum) and found on a grid by the
+kernel's `level_set`. Four rules keep it clean, for whatever is made with it:
+
+- **Two skins melt as far as they cross**, by the angle between them: fully at a right angle, and not at all where they run the same way. So two
+  limbs in one line have no ring where they meet, and folded, the same two fill the crease.
+- **A skin's direction leans as its limb tapers**, so two limbs that are thinnest where they meet do not count as running the same way, and no
+  crease is left there.
+- **A round end goes on as the limb was going**, wider or thinner, and closes from there. An end that began at once drew a ring.
+- **A section is four quarters of ovals**, so its front may be fuller than its back, and one side than the other.
+
+**What it cannot do.** A limb may not bend more sharply than it is thick, which `limb` refuses with the point; two limbs that meet do that. Nothing in it is
+sharp, so an edge is cut by the kernel afterwards. A detail much smaller than `fine` is lost. Two lumps that lie close by each other melt though
+they should not touch, as a finger and a thigh would, unless their blend is small.
+
+Most of the grid is far from the skin, and a coarse table that says so is what makes it quick. One shape may take 12 million points of the grid and a script's
+shapes 60 million together, which bounds what a script can make the window wait for.
 
 ## Modelling with an AI
 
@@ -960,6 +1072,22 @@ judge a model, for a file on the command line and for a running application over
   between slanted ones; an edge or a tip where faces meet is not a wall. Past 200 pieces `nearest` is `null`.
 
 A document with nothing solid is refused by both, with the export's reason.
+
+**The faces, edges and corners of an object are found by asking and changed by a command** (§ Finding parts of a mesh by asking),
+in a script by its words (§ Scripting) and in a running application over its socket. A plate bent up into a bracket from outside:
+
+```
+t() { curl -s --unix-socket tekton.sock "$@"; }
+t -X POST 'http://tekton/click?ref=palette.box'
+t http://tekton/tekton/mesh -G -d id=1 --data-urlencode 'find=faces up'
+t http://tekton/tekton/mesh/edit -d id=1
+t http://tekton/tekton/mesh/stretch -d find=faces -d by=3,2,0.25 -d about=0,0,0
+t http://tekton/tekton/mesh/extrude -d 'find=faces back' -d by=5
+t http://tekton/tekton/mesh/extrude -d 'find=faces up furthest back' -d by=30
+t http://tekton/tekton/mesh/stretch -d by=0.5,1,1
+t -X POST http://tekton/tekton/mesh/done
+t http://tekton/tekton/views -o views.png
+```
 
 **A script is run by naming it**, a file ending in `.sl` in any case, where a document would be named:
 
@@ -1037,6 +1165,24 @@ Everything runs without a window, so a test or an agent can use the application 
     the board and whether the next drag is `extruding`. A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
+  - **`GET /tekton/mesh`** answers which parts of an object answer the question `find`, `faces` where there is none, and changes
+    nothing: the object need not be an editable mesh. `id` is the object, or else the one being edited or the only one selected.
+    `POST /tekton/mesh/edit` begins to edit it as Edit Mesh does; `/pick` picks what `find` asks for; `/move` (`by` one number, out, or
+    x,y,z), `/turn` (`by` degrees about x,y,z), `/stretch` (`by` one factor or three) and `/extrude` (`by` a distance) change what
+    `find` asks for, or what is picked where there is none; and `/done` ends it. `/turn` and `/stretch` take a point `about` which to do it.
+    Parameters go in the query or, as `curl -d` sends them, in the body.
+
+    **Each is what a person would have done**: on the screen at once, one undo step, and what it changed is picked. All but `/done` answer
+    one line: the object's `id`, how many `faces`, `edges` and `corners` it has, the box round it as `min` and `max`, after a
+    change whether anything was `changed` and what the counts `was`, and then `found`, how many parts answered or are picked now, with the facts
+    of at most `limit` (20, up to 1000) of them in `parts`, `from` the one that is asked for; `next` is where the rest begin, or `null`.
+
+    A refusal is `{"error":"why"}` and leaves the shape and what is picked as they were: 400 for a request that cannot be read, 404 for no
+    such object, and 409 for a question nothing answers, an edit the kernel refuses, an object that is not the one being edited,
+    **and anything that comes while a person is dragging**, drawing an outline or being asked about a file. It is to be sent again, and
+    never waits.
+  - `POST /tekton/undo` and `/tekton/redo` go one step back and forward, and answer whether there is another and, in `editing`, the
+    mesh being edited as above. With nothing to undo it is a 409.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
     can be ended; the answer is sent, and the program exits on the next frame. A `GET` of it is refused.
     The window's own close still asks.

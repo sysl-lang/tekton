@@ -72,8 +72,13 @@ sysl build . && ./tekton
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
   script has are in [DESIGN.md](DESIGN.md#scripting): shapes, model files beside the script, outlines
-  pulled up, spun or lofted, rows and rings, and [people and machines with joints](DESIGN.md#figures-and-machines) to pose:
+  pulled up, spun or lofted, rows and rings, [soft shapes](DESIGN.md#soft-shapes) that melt into each other, and [people and machines with joints](DESIGN.md#figures-and-machines) to pose:
   `./tekton --picture curl.png sh/sysl/tekton/script/biceps_curl.sl` draws an exercise.
+- A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
+  `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
+  window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.
+  The questions are in [DESIGN.md](DESIGN.md#finding-parts-of-a-mesh-by-asking), and both ways from beginning to end in
+  [Modelling with an AI](DESIGN.md#modelling-with-an-ai).
 - `./tekton --picture part.png --report part.stl` does the same with a model another program wrote, an `.stl`, `.obj` or
   `.3mf`. `--save part.tekton` writes a document that holds it, and `--import lid.stl` brings one more into whatever
   document is named, as often as wanted: `./tekton --import lid.stl --save both.tekton jar.tekton`. What was mended or
@@ -97,7 +102,9 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `space` | vectors, rays, boxes, a matrix | nothing |
 | `document` | the tree of operations, its commands and undo, and the kernel's meshes cached per node, each in its node's own space. Nodes are replaced, not edited, so old roots are the history | Manifold |
 | `joints` | things with joints: hinges, sliders and balls, their ranges, positions and blends of them, and reaching for a point | quaternion |
+| `soft` | soft shapes: eggs and limbs that melt into one another, or are scooped out, as one smooth solid | Manifold, quaternion |
 | `figure` | a person on such joints: proportions, ranges, hands and feet put in place, positions with a name, and the body's surface | Manifold, quaternion |
+| `skin` | a solid as a skin of flat faces: finding its faces, edges and corners by a question, and moving, turning, stretching and extruding them | Manifold, quaternion |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
 | `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does; the same for what is picked of an editable mesh | quaternion |
