@@ -1,0 +1,1029 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.sdl3.{KEY_RIGHT, KEY_UP, KMOD_GUI, KMOD_SHIFT}
+import sh.sysl.tekton.camera.NamedView
+import sh.sysl.tekton.document.{EDITABLE_NAME, Primitive, Transform}
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.handles.Grip
+import sh.sysl.tekton.picking.SkinPart
+import sh.sysl.tekton.skin.{Picked, Skin}
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.ui.*
+import sysl.fs.{make_temp_dir, read_text, write_text}
+import sysl.path.join
+
+// Editing the faces, edges and corners of an object with the pointer, the keys and the panel, as a person does.
+
+private val AT: Rect = Rect(0, 0, 900, 600)
+private val SCREEN: Rect = Rect(0, 0, 1280, 800)
+private val SMALL: Rect = Rect(0, 0, 1024, 700)
+private const KEY_E: u32 = 101
+private const KEY_Z: u32 = 122
+
+private paint_frame(w: &Workspace, c: *Recorder) = render(w.viewport(), c, AT)
+
+private look(w: &Workspace, c: *Recorder, at: Rect = SCREEN) -> Snapshot
+    render(w.tree(), c, at)
+    snapshot(w.tree(), c, at)
+
+private shows(w: &Workspace, c: *Recorder, name: string) -> bool = look(w, c).find(name).is_ok()
+
+private live(w: &Workspace, c: *Recorder, name: string) -> bool = look(w, c).find(name).unwrap().marks.index_of("disabled").is_none()
+
+private tap(w: &Workspace, c: *Recorder, name: string)
+    c.taps.reset()
+
+    val (x, y) = look(w, c).click_point(name).unwrap()
+
+    c.point(x, y, true)
+    render(w.tree(), c, SCREEN)
+    c.release(x, y)
+    render(w.tree(), c, SCREEN)
+end tap
+
+// Whether a row of a menu is live, and what it does.
+private struct Row
+    enabled: bool
+    run: &Fn() -> unit
+
+private row_of(w: &Workspace, title: string, label: string) -> Row
+    for m in w.menus().view()
+        if m.title == title
+            for i in m.items.view()
+                if i is Action(name, run, _, enabled, _) && name == label then return Row(enabled, run)
+
+    panic(s"no ${title} > ${label}")
+end row_of
+
+// A window with one box in it, 20 mm a side on the middle of the bed, whose mesh is being edited.
+private editing(p: Primitive = Primitive.Box) -> (&Workspace, int)
+    val w = new_workspace()
+    val id = w.doc.add_shape(p)
+
+    start_reshaping(w)
+    assert(w.is_reshaping(), w.problem.read())
+    (w, id)
+end editing
+
+private state_of(w: &Workspace) -> &Reshaping = w.reshaping.unwrap()
+
+private skin_of(w: &Workspace, id: int) -> &Skin = w.doc.find(id).unwrap().skin.unwrap()
+
+// Where a place on the board lands in the view.
+private spot(w: &Workspace, p: Vec3) -> (int, int)
+    val (x, y) = w.camera.project(p, 900.0, 600.0).unwrap()
+
+    (int(x.round()), int(y.round()))
+
+private point_at(w: &Workspace, c: *Recorder, p: Vec3)
+    val (x, y) = spot(w, p)
+
+    c.point(x, y, false)
+    paint_frame(w, c)
+
+private click_on(w: &Workspace, c: *Recorder, p: Vec3, shift: bool = false)
+    val (x, y) = spot(w, p)
+
+    if shift then c.chord.keys = Modifiers(true, false, false, false)
+
+    paint_frame(w, c)
+    c.point(x, y, true)
+    paint_frame(w, c)
+    c.release(x, y)
+    paint_frame(w, c)
+    c.chord.keys = no_modifiers()
+end click_on
+
+private press_at(w: &Workspace, c: *Recorder, p: (int, int))
+    paint_frame(w, c)
+    c.point(p.0, p.1, true)
+    paint_frame(w, c)
+
+private move_to(w: &Workspace, c: *Recorder, p: (int, int))
+    c.point(p.0, p.1, true)
+    paint_frame(w, c)
+
+private let_go(w: &Workspace, c: *Recorder, p: (int, int))
+    c.release(p.0, p.1)
+    paint_frame(w, c)
+
+private drag(w: &Workspace, c: *Recorder, from: (int, int), to: (int, int))
+    press_at(w, c, from)
+    move_to(w, c, to)
+    let_go(w, c, to)
+
+private strike(w: &Workspace, c: *Recorder, k: Key)
+    c.key(press(k))
+    paint_frame(w, c)
+
+private arrow(w: &Workspace, g: Grip) -> (int, int)
+    val (x, y) = w.overlay.spot(g).unwrap()
+
+    (int(x.round()), int(y.round()))
+
+// Where the pointer has to go from there to take what is under it by this much.
+private beyond(w: &Workspace, from: (int, int), at: Vec3, by: Vec3) -> (int, int)
+    val a = spot(w, at)
+    val b = spot(w, at + by)
+
+    (from.0 + b.0 - a.0, from.1 + b.1 - a.1)
+
+private val TOP: Vec3 = Vec3(0.0, 0.0, 20.0)
+private val FRONT: Vec3 = Vec3(0.0, -10.0, 10.0)
+private val UP: Vec3 = Vec3(0.0, 0.0, 1.0)
+private val NEAR_CORNER: Vec3 = Vec3(10.0, -10.0, 20.0)
+private val FRONT_EDGE: Vec3 = Vec3(0.0, -10.0, 20.0)
+
+private words(w: &Workspace) -> string = picked_words(state_of(w).picked)
+
+private near(a: Vec3, b: Vec3) -> bool = (a - b).length() < 1.0e-6
+
+private place(w: &Workspace) -> Vec3 = state_of(w).place.unwrap()
+
+private size(w: &Workspace, id: int) -> Vec3 = w.doc.size_of(w.doc.find(id).unwrap())
+
+private pick_field(w: &Workspace, i: usize) -> &NumberField = w.number_fields()[PICK_FIELDS + i]
+
+private paint_field(f: &NumberField, c: *Recorder) = render(f.view(), c, Rect(0, 0, 60, 30))
+
+private write_into(f: &NumberField, c: *Recorder, s: string)
+    paint_field(f, c)
+    c.take_focus(f.id)
+    paint_field(f, c)
+    f.text.set(s)
+    paint_field(f, c)
+end write_into
+
+private type_into(f: &NumberField, c: *Recorder, s: string)
+    write_into(f, c, s)
+    c.key(press(Key.Enter))
+    paint_field(f, c)
+    c.take_focus(NOBODY)
+    paint_field(f, c)
+end type_into
+
+// ## In and out
+
+@test
+edit_mesh_on_the_toolbar_the_panel_and_the_menu_turns_a_shape_into_a_mesh_as_one_step()
+    var c = recorder()
+
+    for name in ["toolbar.edit_mesh", "panel.edit_mesh", "the menu"]
+        val w = new_workspace()
+        val id = w.doc.add_shape(Primitive.Box)
+
+        w.problem.set("something earlier")
+
+        if name == "the menu" then (row_of(w, "Edit", "Edit Mesh").run)() else tap(w, &c, name)
+
+        assert(w.is_reshaping() && state_of(w).id == id, name)
+        assert_eq(skin_of(w, id).face_count(), 6)
+        assert_eq(w.doc.undos.len(), 2, "one step after the box")
+        assert_eq(w.problem.read(), "")
+        assert(shows(w, &c, "toolbar.done") && shows(w, &c, "panel.done"), "two ways out")
+        assert(!shows(w, &c, "toolbar.group") && !shows(w, &c, "toolbar.edit_mesh"), "and another toolbar")
+        assert_eq(look(w, &c).find("panel.name").unwrap().label, "Editing Box")
+end edit_mesh_on_the_toolbar_the_panel_and_the_menu_turns_a_shape_into_a_mesh_as_one_step
+
+@test
+edit_mesh_is_dimmed_and_says_why_unless_one_object_is_selected()
+    var c = recorder()
+    val w = new_workspace()
+
+    assert(!live(w, &c, "toolbar.edit_mesh") && !row_of(w, "Edit", "Edit Mesh").enabled, "nothing there")
+    assert(edit_mesh_tip(w).contains("select an object"))
+    start_reshaping(w)
+    assert(!w.is_reshaping())
+    assert_eq(w.status(), "Select an object to edit first")
+
+    w.doc.add_shape(Primitive.Box)
+    w.doc.add_shape(Primitive.Sphere)
+    assert(live(w, &c, "toolbar.edit_mesh") && row_of(w, "Edit", "Edit Mesh").enabled, "one")
+    w.select_all()
+    assert(!live(w, &c, "toolbar.edit_mesh") && !row_of(w, "Edit", "Edit Mesh").enabled, "two")
+    assert_eq(edit_mesh_tip(w), ONE_AT_A_TIME)
+
+    val before = w.doc.describe()
+
+    start_reshaping(w)
+    assert(!w.is_reshaping() && w.doc.describe() == before)
+    assert_eq(w.status(), ONE_AT_A_TIME)
+end edit_mesh_is_dimmed_and_says_why_unless_one_object_is_selected
+
+@test
+a_group_a_hole_and_a_hollow_object_are_edited_as_what_they_come_to()
+    val w = new_workspace()
+
+    w.doc.add_shape(Primitive.Box)
+    w.doc.add_shape(Primitive.Box)
+    w.select_all()
+    w.group()
+
+    val group = w.doc.selected.unwrap()
+
+    start_reshaping(w)
+    assert_eq(skin_of(w, group).face_count(), 12, "both boxes of the group")
+    finish_reshaping(w)
+    assert(w.doc.find(group).unwrap().is_group, "a group again, nothing having been changed")
+
+    val (hollow, id) = editing()
+
+    finish_reshaping(hollow)
+    hollow.doc.set_wall(id, 2.0).unwrap()
+    start_reshaping(hollow)
+    assert_eq(skin_of(hollow, id).face_count(), 12, "its inside is faces too")
+    assert(!hollow.doc.find(id).unwrap().is_hollow)
+
+    val hole = new_workspace()
+    val cut = hole.doc.add_shape(Primitive.Box)
+
+    hole.set_hole(true)
+    start_reshaping(hole)
+    assert(hole.is_reshaping() && hole.doc.find(cut).unwrap().hole, "a hole stays one")
+end a_group_a_hole_and_a_hollow_object_are_edited_as_what_they_come_to
+
+@test
+what_cannot_be_a_mesh_says_why_and_stays_as_it_was()
+    val w = new_workspace()
+    val id = w.doc.add_shape(Primitive.Sphere)
+
+    w.doc.set_segments(id, 256).unwrap()
+
+    val before = w.doc.describe()
+
+    start_reshaping(w)
+    assert(!w.is_reshaping())
+    assert(w.status().contains("flat faces, and the most"), w.status())
+    assert(w.doc.describe() == before && w.doc.undos.len() == 2)
+end what_cannot_be_a_mesh_says_why_and_stays_as_it_was
+
+@test
+done_with_nothing_changed_leaves_the_object_as_it_was()
+    var c = recorder()
+
+    for way in ["toolbar.done", "panel.done", "Escape"]
+        val w = new_workspace()
+        val id = w.doc.add_shape(Primitive.Cylinder)
+        val before = w.doc.describe()
+
+        start_reshaping(w)
+        click_on(w, &c, Vec3(0.0, 0.0, 20.0))
+        assert(!state_of(w).picked.is_empty(), "picking is no change")
+
+        if way == "Escape"
+            strike(w, &c, Key.Escape)
+            strike(w, &c, Key.Escape)
+        else tap(w, &c, way)
+
+        assert(!w.is_reshaping(), way)
+        assert_eq(w.doc.describe(), before)
+        assert_eq(w.doc.undos.len(), 1, "no step")
+        assert(!w.doc.can_redo, "and nothing to do again")
+        assert(w.doc.selected == Some(id) && w.doc.find(id).unwrap().segments.is_some(), "a cylinder with its settings")
+end done_with_nothing_changed_leaves_the_object_as_it_was
+
+@test
+done_after_a_change_that_was_undone_leaves_it_as_it_was_too()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+    type_into(pick_field(w, 2), &c, "25")
+    w.undo()
+    assert(w.is_reshaping(), "still being edited")
+    finish_reshaping(w)
+    assert(w.doc.find(id).unwrap().skin.is_none())
+end done_after_a_change_that_was_undone_leaves_it_as_it_was_too
+
+@test
+done_after_a_change_keeps_the_mesh_as_an_ordinary_object_and_undo_brings_its_settings_back()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+    type_into(pick_field(w, 2), &c, "25")
+    finish_reshaping(w)
+    assert(!w.is_reshaping() && w.doc.selected == Some(id))
+    assert_eq(w.doc.undos.len(), 3)
+    assert(near(size(w, id), Vec3(20.0, 20.0, 25.0)))
+    assert(shows(w, &c, "toolbar.group") && shows(w, &c, "panel.solid") && shows(w, &c, "palette.box"), "the ordinary window")
+
+    // It is entered again without another step.
+    start_reshaping(w)
+    assert(w.is_reshaping() && w.doc.undos.len() == 3)
+    finish_reshaping(w)
+    assert(w.doc.undos.len() == 3 && w.doc.find(id).unwrap().skin.is_some(), "and left as the mesh it was")
+
+    w.undo()
+    w.undo()
+    assert(w.doc.find(id).unwrap().edges.is_some(), "a box again")
+end done_after_a_change_keeps_the_mesh_as_an_ordinary_object_and_undo_brings_its_settings_back
+
+@test
+a_mesh_that_was_saved_while_it_was_edited_stays_what_its_file_says()
+    val dir = make_temp_dir("tekton-reshaping").unwrap()
+    val (w, id) = editing()
+
+    w.file = join(dir, "part.tekton")
+    w.save()
+    assert(!w.doc.is_dirty() && w.is_reshaping(), "saving goes on editing")
+    finish_reshaping(w)
+    assert(w.doc.find(id).unwrap().skin.is_some() && !w.doc.is_dirty())
+end a_mesh_that_was_saved_while_it_was_edited_stays_what_its_file_says
+
+@test
+escape_goes_back_a_step_at_a_time()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+    assert(w.shortcut(KEY_E, 0u16, false) && state_of(w).extruding)
+    strike(w, &c, Key.Escape)
+    assert(!state_of(w).extruding && words(w) == "1 face", "the extrusion")
+    strike(w, &c, Key.Escape)
+    assert(state_of(w).picked.is_empty(), "the pick")
+    strike(w, &c, Key.Escape)
+    assert(!w.is_reshaping(), "the editing")
+    strike(w, &c, Key.Escape)
+    assert(w.doc.selected == Some(id), "and no more")
+end escape_goes_back_a_step_at_a_time
+
+@test
+escape_in_a_field_is_the_fields()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+
+    val f = pick_field(w, 0)
+
+    write_into(f, &c, "7")
+    c.key(press(Key.Escape))
+    render(w.tree(), &c, SCREEN)
+    assert(w.is_reshaping() && words(w) == "1 face" && near(place(w), TOP), "the pick stays, and is not moved")
+end escape_in_a_field_is_the_fields
+
+// ## Undo, files and the other commands
+
+@test
+undo_past_the_conversion_leaves_the_editing_and_redo_does_not_go_back_in()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+    type_into(pick_field(w, 2), &c, "25")
+    w.shortcut(KEY_Z, KMOD_GUI, false)
+    assert(w.is_reshaping() && words(w) == "1 face" && near(place(w), TOP), "back to the mesh, with what was picked")
+    w.redo()
+    assert(words(w) == "1 face" && near(place(w), Vec3(0.0, 0.0, 25.0)), "and forward")
+    w.undo()
+    w.undo()
+    assert(!w.is_reshaping() && w.doc.find(id).unwrap().skin.is_none(), "out")
+    assert(shows(w, &c, "toolbar.group"))
+    w.redo()
+    assert(!w.is_reshaping() && w.doc.find(id).unwrap().skin.is_some(), "a mesh that is not being edited")
+end undo_past_the_conversion_leaves_the_editing_and_redo_does_not_go_back_in
+
+@test
+an_undo_of_something_else_goes_on_editing_the_same_object()
+    val w = new_workspace()
+    val a = w.doc.add_shape(Primitive.Box)
+
+    w.doc.make_editable(a).unwrap()
+
+    val b = w.doc.add_shape(Primitive.Sphere)
+
+    w.doc.move_to(b, Vec3(60.0, 0.0, 0.0)).unwrap()
+    w.doc.select(Some(a))
+    start_reshaping(w)
+    w.undo()
+    assert(w.is_reshaping() && w.doc.selected == Some(a), "the sphere went back, and the box is still the one")
+end an_undo_of_something_else_goes_on_editing_the_same_object
+
+@test
+nothing_else_in_the_document_can_be_changed_or_selected_meanwhile()
+    var c = recorder()
+    val w = new_workspace()
+    val other = w.doc.add_shape(Primitive.Sphere)
+    val id = w.doc.add_shape(Primitive.Box)
+
+    w.copy()
+    start_reshaping(w)
+
+    val before = w.doc.describe()
+
+    val commands: [19]&Fn() -> unit = [() -> w.add(Primitive.Box), () -> w.group(), () -> w.ungroup(), () -> w.set_hole(true), () -> w.duplicate(), () -> w.copy(),
+                () -> w.cut(), () -> w.paste(), () -> w.select_all(), () -> w.mirror(0), () -> w.split(0), () -> w.drop_to_bed(),
+                () -> w.open_hollow(), () -> w.open_array(), () -> w.draw_outline(), () -> w.edit_outline(), () -> w.pick_object(other),
+                () -> w.nudge(UP), () -> w.delete()]
+
+    for run in commands
+        run()
+        assert(w.doc.describe() == before && w.is_reshaping() && !w.is_drawing())
+
+    assert(!w.array_open.read() && !w.hollow_open.read())
+    assert_eq(w.status(), NOT_DELETED)
+    strike(w, &c, Key.Delete)
+    assert_eq(w.doc.describe(), before)
+    assert(!live(w, &c, "palette.box") && !live(w, &c, "palette.extrude") && !live(w, &c, "palette.draw"), "the library is dimmed")
+
+    for (title, label) in [("Edit", "Delete"), ("Edit", "Group"), ("Edit", "Paste"), ("Edit", "Edit Mesh"), ("Arrange", "Mirror X"),
+                           ("File", "Import Model…"), ("File", "Add Script…")]
+        assert(!row_of(w, title, label).enabled, label)
+
+    for (title, label) in [("Edit", "Undo"), ("View", "Top"), ("View", "Orthographic"), ("View", "Frame All"), ("Arrange", "Rigid"), ("File", "Save")]
+        assert(row_of(w, title, label).enabled, label)
+
+    // A tap on another in the list is no selection.
+    tap(w, &c, s"objects.${other}")
+    assert(w.doc.selected == Some(id))
+end nothing_else_in_the_document_can_be_changed_or_selected_meanwhile
+
+@test
+the_view_and_rigid_are_still_there()
+    val (w, _) = editing()
+
+    w.look_from(NamedView.Top)
+    w.camera.advance(1.0)
+    assert(w.camera.named_view() == Some(NamedView.Top))
+
+    val was = w.camera.orthographic
+
+    w.toggle_orthographic()
+    assert(w.camera.orthographic != was)
+
+    val rigid = w.doc.rigid
+
+    w.toggle_rigid()
+    assert(w.doc.rigid != rigid && w.is_reshaping())
+end the_view_and_rigid_are_still_there
+
+@test
+another_document_ends_the_editing()
+    val (w, _) = editing()
+
+    w.ask_changes = (title, parent) -> Ok(Some(DISCARD_ANSWER))
+    w.new_file()
+    assert(!w.is_reshaping() && w.doc.items().len == 0)
+
+@test
+a_file_changed_by_another_program_waits_until_the_editing_is_done()
+    val dir = make_temp_dir("tekton-reshaping").unwrap()
+    val (w, id) = editing()
+
+    w.file = join(dir, "part.tekton")
+    w.save()
+
+    val other = new_workspace()
+
+    other.doc.add_shape(Primitive.Sphere)
+    other.doc.add_shape(Primitive.Sphere)
+    write_text(w.file, document_text(other.doc)).unwrap()
+    w.look_at_file()
+    assert(w.is_reshaping() && w.doc.items().len == 1, "not under the hand")
+    finish_reshaping(w)
+    w.look_at_file()
+    assert_eq(w.doc.items().len, 2, "and then taken")
+end a_file_changed_by_another_program_waits_until_the_editing_is_done
+
+// ## Picking
+
+@test
+a_click_picks_a_face_an_edge_or_a_corner_and_one_on_nothing_lets_go()
+    var c = recorder()
+    val (w, _) = editing()
+
+    for (at, what) in [(TOP, "1 face"), (FRONT_EDGE, "1 edge"), (NEAR_CORNER, "1 corner")]
+        click_on(w, &c, at)
+        assert_eq(words(w), what)
+        assert(near(place(w), at), s"${place(w)}")
+
+    press_at(w, &c, (20, 580))
+    let_go(w, &c, (20, 580))
+    assert(state_of(w).picked.is_empty() && w.is_reshaping())
+end a_click_picks_a_face_an_edge_or_a_corner_and_one_on_nothing_lets_go
+
+@test
+a_shift_click_adds_and_takes_away_and_loses_nothing_on_empty_space()
+    var c = recorder()
+    val (w, _) = editing()
+
+    click_on(w, &c, Vec3(-5.0, 5.0, 20.0))
+    click_on(w, &c, FRONT, shift = true)
+    assert_eq(words(w), "2 faces")
+    click_on(w, &c, Vec3(-10.0, -10.0, 0.0), shift = true)
+    assert_eq(words(w), "2 faces and 1 corner")
+    c.chord.keys = Modifiers(true, false, false, false)
+    press_at(w, &c, (20, 580))
+    let_go(w, &c, (20, 580))
+    c.chord.keys = no_modifiers()
+    assert_eq(words(w), "2 faces and 1 corner")
+    click_on(w, &c, Vec3(-10.0, -10.0, 0.0), shift = true)
+    assert_eq(words(w), "2 faces")
+    click_on(w, &c, Vec3(-5.0, 5.0, 20.0))
+    assert_eq(words(w), "1 face", "a plain click is back to one")
+end a_shift_click_adds_and_takes_away_and_loses_nothing_on_empty_space
+
+@test
+what_is_under_the_pointer_is_shown_before_it_is_clicked()
+    var c = recorder()
+    val (w, _) = editing()
+    val s = state_of(w).skin
+
+    point_at(w, &c, TOP)
+    assert(state_of(w).hover is Some(Face(_)))
+    point_at(w, &c, NEAR_CORNER)
+    assert(state_of(w).hover is Some(Corner(_)))
+
+    val scene = reshaping_scene(state_of(w))
+
+    assert(scene.hover.corners.len() == 1 && scene.picked.is_empty() && scene.skin === s, "and drawn")
+
+    // The view turned under a still pointer is another look.
+    w.camera.go_to(NamedView.Back)
+    w.camera.advance(1.0)
+    paint_frame(w, &c)
+    assert(!(state_of(w).hover is Some(Corner(_))))
+    c.point(20, 580, false)
+    paint_frame(w, &c)
+    assert(state_of(w).hover.is_none(), "nothing there")
+end what_is_under_the_pointer_is_shown_before_it_is_clicked
+
+@test
+nothing_lights_up_under_an_arrow_or_the_view_cube()
+    var c = recorder()
+    val (w, _) = editing()
+
+    click_on(w, &c, FRONT)
+
+    val (x, y) = arrow(w, Grip.Along(0))
+
+    c.point(x, y, false)
+    paint_frame(w, &c)
+    assert(state_of(w).hover.is_none(), "the arrow stands before the face")
+    click_at_spot(w, &c, (x, y))
+    assert_eq(words(w), "1 face", "and a click on it picks nothing else")
+
+    // The object brought under the cube, in the view's corner.
+    w.camera.distance = 12.0
+    c.point(850, 50, false)
+    paint_frame(w, &c)
+    assert(state_of(w).hover.is_none(), "nor through the cube")
+end nothing_lights_up_under_an_arrow_or_the_view_cube
+
+private click_at_spot(w: &Workspace, c: *Recorder, p: (int, int))
+    press_at(w, c, p)
+    let_go(w, c, p)
+
+@test
+a_drag_on_empty_space_turns_the_view_and_the_wheel_zooms()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+
+    val turn = w.camera.turn
+    val before = w.doc.describe()
+
+    drag(w, &c, (60, 500), (160, 500))
+    assert(w.camera.turn != turn, "turned")
+    assert(w.doc.describe() == before && words(w) == "1 face", "and nothing else")
+end a_drag_on_empty_space_turns_the_view_and_the_wheel_zooms
+
+// ## Dragging
+
+@test
+a_face_dragged_goes_the_way_it_looks_as_one_step()
+    var c = recorder()
+    val (w, id) = editing()
+    val from = spot(w, FRONT)
+
+    press_at(w, &c, from)
+
+    for d in 1..6 do move_to(w, &c, beyond(w, from, FRONT, Vec3(0.0, -real(d), 0.0)))
+
+    assert(w.is_editing() && near(place(w), Vec3(0.0, -16.0, 10.0)), s"${place(w)}")
+    assert_eq(pick_field(w, 3).shown(), "6", "the panel counts along")
+    let_go(w, &c, beyond(w, from, FRONT, Vec3(0.0, -6.0, 0.0)))
+    assert(!w.is_editing() && words(w) == "1 face", "it was picked by taking hold of it")
+    assert(near(size(w, id), Vec3(20.0, 26.0, 20.0)))
+    assert_eq(skin_of(w, id).face_count(), 6, "a longer box")
+    assert_eq(w.doc.undos.len(), 3)
+    assert_eq(pick_field(w, 3).shown(), "0")
+    w.undo()
+    assert(near(size(w, id), Vec3(20.0, 20.0, 20.0)) && w.is_reshaping())
+end a_face_dragged_goes_the_way_it_looks_as_one_step
+
+@test
+an_edge_and_a_corner_dragged_go_over_the_board_and_by_an_arrow_along_its_axis()
+    var c = recorder()
+
+    for (at, what) in [(FRONT_EDGE, "1 edge"), (NEAR_CORNER, "1 corner")]
+        val (w, _) = editing()
+        val from = spot(w, at)
+
+        // Out and to the side: the edge along itself and away from the box.
+        drag(w, &c, from, beyond(w, from, at, Vec3(3.0, -4.0, 0.0)))
+        assert_eq(words(w), what)
+        assert(near(place(w), at + Vec3(3.0, -4.0, 0.0)), s"${place(w)}")
+
+        val raise = arrow(w, Grip.Along(2))
+
+        drag(w, &c, raise, beyond(w, raise, place(w), Vec3(0.0, 0.0, 5.0)))
+        assert(near(place(w), at + Vec3(3.0, -4.0, 5.0)), s"raised to ${place(w)}")
+        assert_eq(w.doc.undos.len(), 4, "two steps")
+end an_edge_and_a_corner_dragged_go_over_the_board_and_by_an_arrow_along_its_axis
+
+@test
+shift_lets_go_of_the_grid_and_option_does_nothing()
+    var c = recorder()
+    val (w, _) = editing()
+
+    click_on(w, &c, TOP)
+
+    val from = arrow(w, Grip.Outward)
+    val to = (from.0, from.1 - 21)
+
+    press_at(w, &c, from)
+    c.chord.keys = Modifiers(false, false, true, false)
+    move_to(w, &c, to)
+
+    val stepped = place(w).z
+
+    assert(stepped == stepped.round() && stepped > 20.0, s"${stepped}")
+    c.chord.keys = Modifiers(true, false, false, false)
+    paint_frame(w, &c)
+
+    val free = place(w).z
+
+    assert(free != free.round() && (free - stepped).abs() < 0.51, s"${free}")
+    let_go(w, &c, to)
+    c.chord.keys = no_modifiers()
+end shift_lets_go_of_the_grid_and_option_does_nothing
+
+@test
+a_drag_too_far_keeps_the_last_good_shape_and_says_why_until_it_is_good_again()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+
+    val from = arrow(w, Grip.Outward)
+
+    press_at(w, &c, from)
+    move_to(w, &c, beyond(w, from, TOP, UP * -12.0))
+    assert(near(place(w), Vec3(0.0, 0.0, 8.0)) && w.problem.read() == "")
+    move_to(w, &c, beyond(w, from, TOP, UP * -30.0))
+    assert(near(place(w), Vec3(0.0, 0.0, 8.0)), "as it was")
+    assert(w.problem.read() != "" && state_of(w).refused && w.status() == w.problem.read(), "and why")
+    move_to(w, &c, beyond(w, from, TOP, UP * -5.0))
+    assert(near(place(w), Vec3(0.0, 0.0, 15.0)) && w.problem.read() == "" && !state_of(w).refused, "good again")
+    move_to(w, &c, beyond(w, from, TOP, UP * -30.0))
+    let_go(w, &c, beyond(w, from, TOP, UP * -30.0))
+    assert(near(size(w, id), Vec3(20.0, 20.0, 15.0)) && w.doc.undos.len() == 3, "let go there, it is the last good one")
+    assert(w.problem.read() != "", "with the reason still to read")
+end a_drag_too_far_keeps_the_last_good_shape_and_says_why_until_it_is_good_again
+
+@test
+a_drag_back_to_where_it_began_is_no_step()
+    var c = recorder()
+    val (w, id) = editing()
+    val from = spot(w, FRONT)
+
+    press_at(w, &c, from)
+    move_to(w, &c, beyond(w, from, FRONT, Vec3(0.0, -6.0, 0.0)))
+    move_to(w, &c, from)
+    let_go(w, &c, from)
+    assert(w.doc.undos.len() == 2 && near(size(w, id), Vec3(20.0, 20.0, 20.0)))
+end a_drag_back_to_where_it_began_is_no_step
+
+@test
+escape_gives_up_a_drag_and_the_rest_of_the_press_does_nothing()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+
+    val from = arrow(w, Grip.Outward)
+    val turn = w.camera.turn
+
+    press_at(w, &c, from)
+    move_to(w, &c, beyond(w, from, TOP, UP * 6.0))
+    c.key(press(Key.Escape))
+    paint_frame(w, &c)
+    assert(!w.is_editing() && near(place(w), TOP) && words(w) == "1 face", "back")
+    move_to(w, &c, (60, 500))
+    move_to(w, &c, (160, 500))
+    let_go(w, &c, (160, 500))
+    assert(near(place(w), TOP) && w.camera.turn == turn && w.doc.undos.len() == 2 && words(w) == "1 face")
+
+    // And the next press is one again.
+    val again = arrow(w, Grip.Outward)
+
+    drag(w, &c, again, beyond(w, again, TOP, UP * 6.0))
+    assert(near(place(w), Vec3(0.0, 0.0, 26.0)))
+end escape_gives_up_a_drag_and_the_rest_of_the_press_does_nothing
+
+@test
+undo_in_the_middle_of_a_drag_waits_for_it()
+    var c = recorder()
+    val (w, _) = editing()
+    val from = spot(w, FRONT)
+
+    press_at(w, &c, from)
+    move_to(w, &c, beyond(w, from, FRONT, Vec3(0.0, -6.0, 0.0)))
+    w.undo()
+    finish_reshaping(w)
+    toggle_extruding(w)
+    w.save()
+    assert(w.is_reshaping() && w.is_editing() && near(place(w), Vec3(0.0, -16.0, 10.0)))
+end undo_in_the_middle_of_a_drag_waits_for_it
+
+@test
+a_drag_with_shift_from_something_else_takes_both()
+    var c = recorder()
+    val (w, id) = editing()
+    val from = spot(w, FRONT)
+
+    click_on(w, &c, Vec3(-5.0, 5.0, 20.0))
+    c.chord.keys = Modifiers(true, false, false, false)
+    press_at(w, &c, from)
+    move_to(w, &c, (from.0 - 10, from.1 + 10))
+    c.chord.keys = no_modifiers()
+    let_go(w, &c, (from.0 - 10, from.1 + 10))
+    assert_eq(words(w), "2 faces")
+end a_drag_with_shift_from_something_else_takes_both
+
+@test
+rigid_stops_a_face_at_another_solid_and_says_so()
+    var c = recorder()
+    val w = new_workspace()
+    val wall = w.doc.add_shape(Primitive.Box)
+
+    w.doc.move_to(wall, Vec3(0.0, -30.0, 0.0)).unwrap()
+
+    val id = w.doc.add_shape(Primitive.Box)
+
+    w.doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+    w.doc.select(Some(id))
+    start_reshaping(w)
+    // The front, which the other box hides in this view and does not keep from the hand.
+    click_on(w, &c, FRONT)
+    assert(near(place(w), FRONT), "picked through the ghost")
+    type_into(pick_field(w, 3), &c, "15")
+    assert(w.problem.read().contains("press into"), w.problem.read())
+    assert(near(place(w), FRONT))
+    w.toggle_rigid()
+    type_into(pick_field(w, 3), &c, "15")
+    assert(near(place(w), Vec3(0.0, -25.0, 10.0)), "and with Rigid off it goes")
+end rigid_stops_a_face_at_another_solid_and_says_so
+
+// ## Extruding
+
+@test
+extrude_pulls_a_block_with_its_own_sides_out_of_the_face_once()
+    var c = recorder()
+
+    for name in ["toolbar.extrude", "the key", "the menu"]
+        val (w, id) = editing()
+
+        click_on(w, &c, TOP)
+
+        if name == "the key" then w.shortcut(KEY_E, 0u16, false)
+        elif name == "the menu" then (row_of(w, "Edit", "Extrude").run)()
+        else tap(w, &c, name)
+
+        assert(state_of(w).extruding, name)
+        assert(w.status().contains("pull out a new block"), w.status())
+        paint_frame(w, &c)
+        assert(w.overlay.spot(Grip.Along(0)).is_none(), "one way to go")
+
+        val from = arrow(w, Grip.Outward)
+
+        press_at(w, &c, from)
+        move_to(w, &c, beyond(w, from, TOP, UP * 5.0))
+        assert_eq(pick_field(w, 4).shown(), "5", "counted in its field")
+        let_go(w, &c, beyond(w, from, TOP, UP * 5.0))
+        assert_eq(skin_of(w, id).face_count(), 10, "four new sides")
+        assert(near(place(w), Vec3(0.0, 0.0, 25.0)) && words(w) == "1 face")
+        assert(!state_of(w).extruding && w.doc.undos.len() == 3, "done, as one step")
+
+        // The next drag is a plain move.
+        val next = arrow(w, Grip.Outward)
+
+        drag(w, &c, next, beyond(w, next, place(w), UP * 3.0))
+        assert_eq(skin_of(w, id).face_count(), 10)
+        assert(near(place(w), Vec3(0.0, 0.0, 28.0)))
+end extrude_pulls_a_block_with_its_own_sides_out_of_the_face_once
+
+@test
+the_face_itself_is_dragged_to_extrude_it_too()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, FRONT)
+    toggle_extruding(w)
+
+    val from = spot(w, Vec3(-6.0, -10.0, 6.0))
+
+    drag(w, &c, from, beyond(w, from, FRONT, Vec3(0.0, -5.0, 0.0)))
+    assert_eq(skin_of(w, id).face_count(), 10)
+end the_face_itself_is_dragged_to_extrude_it_too
+
+@test
+an_extrusion_let_go_at_nothing_is_no_step_and_is_still_to_come()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+    toggle_extruding(w)
+    paint_frame(w, &c)
+
+    val from = arrow(w, Grip.Outward)
+
+    press_at(w, &c, from)
+    move_to(w, &c, beyond(w, from, TOP, UP * 5.0))
+    move_to(w, &c, from)
+    let_go(w, &c, from)
+    assert(w.doc.undos.len() == 2 && skin_of(w, id).face_count() == 6 && state_of(w).extruding)
+    toggle_extruding(w)
+    assert(!state_of(w).extruding, "the button again is off")
+end an_extrusion_let_go_at_nothing_is_no_step_and_is_still_to_come
+
+@test
+only_faces_are_extruded()
+    var c = recorder()
+    val (w, _) = editing()
+
+    assert(!live(w, &c, "toolbar.extrude") && !row_of(w, "Edit", "Extrude").enabled, "nothing picked")
+    click_on(w, &c, NEAR_CORNER)
+    assert(!live(w, &c, "toolbar.extrude"), "a corner")
+    assert(w.shortcut(KEY_E, 0u16, false) && !state_of(w).extruding)
+    assert_eq(w.status(), FACES_TO_EXTRUDE)
+    click_on(w, &c, TOP)
+    assert(live(w, &c, "toolbar.extrude") && row_of(w, "Edit", "Extrude").enabled && w.status().contains(EXTRUDE_HINT))
+    toggle_extruding(w)
+    click_on(w, &c, FRONT_EDGE)
+    assert(!state_of(w).extruding && !w.status().contains(EXTRUDE_HINT), "picking an edge instead ends it")
+
+    val plain = new_workspace()
+
+    plain.doc.add_shape(Primitive.Box)
+    assert(!plain.shortcut(KEY_E, 0u16, false), "the key is nothing outside")
+end only_faces_are_extruded
+
+// ## Numbers
+
+@test
+typed_numbers_place_move_and_extrude_what_is_picked_a_step_each()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, NEAR_CORNER)
+    assert_eq((pick_field(w, 0).shown(), pick_field(w, 1).shown(), pick_field(w, 2).shown()), ("10", "-10", "20"))
+    type_into(pick_field(w, 0), &c, "14")
+    assert(near(place(w), Vec3(14.0, -10.0, 20.0)) && w.doc.undos.len() == 3)
+    assert(!shows(w, &c, "panel.pulled_by") && !shows(w, &c, "panel.extruded_by"), "a corner has no way of its own")
+    w.undo()
+    click_on(w, &c, TOP)
+    assert(shows(w, &c, "panel.pulled_by") && shows(w, &c, "panel.extruded_by"))
+    type_into(pick_field(w, 3), &c, "-4")
+    assert(near(size(w, id), Vec3(20.0, 20.0, 16.0)) && skin_of(w, id).face_count() == 6, "moved in")
+    type_into(pick_field(w, 4), &c, "2.5")
+    assert(near(size(w, id), Vec3(20.0, 20.0, 18.5)) && skin_of(w, id).face_count() == 10, "a block on it")
+    assert_eq(pick_field(w, 4).text.read(), "0", "ready for the next")
+    assert_eq(w.doc.undos.len(), 4)
+end typed_numbers_place_move_and_extrude_what_is_picked_a_step_each
+
+@test
+a_number_that_cannot_be_is_refused_and_done_waits_for_it()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+
+    val before = w.doc.describe()
+
+    for typed in ["-40", "x", "inf"]
+        write_into(pick_field(w, 3), &c, typed)
+        c.key(press(Key.Enter))
+        paint_field(pick_field(w, 3), &c)
+        assert(pick_field(w, 3).wrong && w.problem.read() != "", typed)
+        assert_eq(w.doc.describe(), before)
+
+    write_into(pick_field(w, 3), &c, "-40")
+    finish_reshaping(w)
+    assert(w.is_reshaping() && w.problem.read() != "", "it says why before it goes")
+    finish_reshaping(w)
+    assert(!w.is_reshaping())
+end a_number_that_cannot_be_is_refused_and_done_waits_for_it
+
+@test
+a_number_half_typed_is_sent_by_done()
+    var c = recorder()
+    val (w, id) = editing()
+
+    click_on(w, &c, TOP)
+    write_into(pick_field(w, 2), &c, "27")
+    finish_reshaping(w)
+    assert(!w.is_reshaping() && near(size(w, id), Vec3(20.0, 20.0, 27.0)))
+end a_number_half_typed_is_sent_by_done
+
+@test
+the_panel_says_how_many_of_what_and_how_long_an_edge_is()
+    var c = recorder()
+    val (w, id) = editing()
+
+    w.doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(2.0, 1.0, 1.0)))
+    follow_history(w)
+    click_on(w, &c, FRONT_EDGE)
+    assert_eq(look(w, &c).find("panel.picked").unwrap().label, "1 edge picked")
+    assert_eq(look(w, &c).find("panel.picked_length").unwrap().label, "Length 40 mm", "as it is on the board")
+    click_on(w, &c, TOP, shift = true)
+    assert(!shows(w, &c, "panel.picked_length"))
+    assert_eq(look(w, &c).find("panel.picked").unwrap().label, "1 face and 1 edge picked")
+end the_panel_says_how_many_of_what_and_how_long_an_edge_is
+
+@test
+arrow_keys_move_what_is_picked()
+    var c = recorder()
+    val (w, _) = editing()
+
+    assert(w.shortcut(KEY_RIGHT, 0u16, false) && w.doc.undos.len() == 2, "nothing picked, nothing moved")
+    click_on(w, &c, NEAR_CORNER)
+    w.grid = 5.0
+    w.shortcut(KEY_RIGHT, 0u16, false)
+    w.shortcut(KEY_UP, KMOD_GUI, false)
+    w.shortcut(KEY_UP, KMOD_GUI | KMOD_SHIFT, false)
+    assert(near(place(w), Vec3(15.0, -10.0, 26.0)), s"${place(w)}")
+end arrow_keys_move_what_is_picked
+
+// ## How it looks
+
+@test
+the_buttons_and_numbers_are_whole_in_the_smallest_window()
+    var c = recorder()
+    val (w, _) = editing()
+
+    click_on(w, &c, TOP)
+
+    val s = look(w, &c, SMALL)
+
+    for name in ["undo", "redo", "toolbar.extrude", "toolbar.rigid", "toolbar.snap", "toolbar.done", "panel.picked_x", "panel.picked_z",
+                 "panel.pulled_by", "panel.extruded_by", "panel.done"]
+        val e = s.find(name).unwrap()
+
+        assert(e.shown == e.rect && e.rect.x + e.rect.w <= SMALL.w, s"${name}: ${e.shown} of ${e.rect}")
+
+    // The ordinary toolbar, with one more button on it than it had.
+    val plain = new_workspace()
+
+    plain.doc.add_shape(Primitive.Box)
+
+    val t = look(plain, &c, SMALL)
+
+    for name in ["toolbar.hollow", "toolbar.edit_mesh", "toolbar.rigid", "toolbar.snap"]
+        val e = t.find(name).unwrap()
+
+        assert(e.shown == e.rect && e.rect.x + e.rect.w <= SMALL.w, s"${name}: ${e.shown} of ${e.rect}")
+
+    assert_eq(look(plain, &c).find("toolbar.edit_mesh").unwrap().label, "Edit Mesh")
+    assert_eq(t.find("toolbar.edit_mesh").unwrap().label, "Edit Mesh")
+end the_buttons_and_numbers_are_whole_in_the_smallest_window
+
+@test
+a_drag_has_its_distance_beside_the_pointer()
+    var c = recorder()
+    val (w, _) = editing()
+
+    click_on(w, &c, TOP)
+    assert(w.measured.marks.len() == 0, "the object's own sizes are put away")
+
+    val from = arrow(w, Grip.Outward)
+
+    press_at(w, &c, from)
+    move_to(w, &c, beyond(w, from, TOP, UP * 5.0))
+
+    val p = w.gesture match
+        Pulling(p) -> p
+        _ -> panic("no drag")
+
+    assert_eq(pull_words(p, state_of(w).pulled.unwrap()), "5 mm")
+    c.ops.clear()
+    render(w.dimensioned(), &c, AT)
+    assert(c.ops.view().any(op -> op.contains("5 mm")), "it is painted")
+    let_go(w, &c, beyond(w, from, TOP, UP * 5.0))
+    assert(state_of(w).pulled.is_none())
+end a_drag_has_its_distance_beside_the_pointer
+
+@test
+the_status_line_tells_what_can_be_done()
+    var c = recorder()
+    val (w, _) = editing()
+
+    assert(w.status().contains("Click a face") && w.status().contains("Done"))
+    click_on(w, &c, NEAR_CORNER)
+    assert(w.status().contains("arrows"))
+end the_status_line_tells_what_can_be_done

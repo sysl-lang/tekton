@@ -1,0 +1,209 @@
+module sh.sysl.tekton.picking
+@tests
+
+import sh.sysl.manifold.{Manifold, cube, cylinder, sphere}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
+import sh.sysl.tekton.document.{Transform, identity_transform}
+import sh.sysl.tekton.skin.{Skin, SkinEdge, skin_edge, skin_of_solid}
+import sh.sysl.tekton.space.Vec3
+
+// What a click on an editable mesh would pick, in a view 900 points by 600.
+
+private const W: real = 900.0
+private const H: real = 600.0
+
+private box_skin() -> &Skin = skin_of_solid(cube(20.0, 20.0, 20.0, true).translate(0.0, 0.0, 10.0)).unwrap()
+
+private corner_at(s: &Skin, p: Vec3) -> int
+    for i in 0..<s.corner_count() do if (s.corner(int(i)) - p).length() < 1.0e-6 then return int(i)
+
+    panic(s"no corner at ${p}")
+
+private facing(s: &Skin, way: Vec3) -> int
+    for f in 0..<s.face_count() do if s.outward(int(f)).dot(way) > 0.999999 then return int(f)
+
+    panic(s"no face looks ${way}")
+
+private struct Seen
+    skin: &Skin
+    t: Transform
+    camera: &Camera
+
+    spot(self, own: Vec3) -> (real, real) = self.camera.project(self.t.apply(own), W, H).unwrap()
+
+    // What is picked this many points beside where a place of the skin lands.
+    beside(self, own: Vec3, dx: real, dy: real) -> Option[SkinPart]
+        val (x, y) = self.spot(own)
+
+        pick_part(self.skin, self.t, self.camera, W, H, x + dx, y + dy).map(h -> h.part)
+
+    at(self, own: Vec3) -> Option[SkinPart] = self.beside(own, 0.0, 0.0)
+end Seen
+
+private box_seen() -> Seen = Seen(box_skin(), identity_transform(), new_camera())
+
+@test
+the_middle_of_a_face_is_the_face_and_the_place_is_on_it()
+    val b = box_seen()
+
+    assert(b.at(Vec3(0.0, 0.0, 20.0)) == Some(SkinPart.Face(facing(b.skin, Vec3(0.0, 0.0, 1.0)))), "the top")
+    assert(b.at(Vec3(0.0, -10.0, 10.0)) == Some(SkinPart.Face(facing(b.skin, Vec3(0.0, -1.0, 0.0)))), "the front")
+
+    val (x, y) = b.spot(Vec3(3.0, 4.0, 20.0))
+    val hit = pick_part(b.skin, b.t, b.camera, W, H, x, y).unwrap()
+
+    assert((hit.at - Vec3(3.0, 4.0, 20.0)).length() < 1.0e-6, s"where the pointer is: ${hit.at}")
+end the_middle_of_a_face_is_the_face_and_the_place_is_on_it
+
+@test
+a_corner_wins_over_an_edge_and_an_edge_over_a_face_within_reach()
+    val b = box_seen()
+    val near = Vec3(10.0, -10.0, 20.0)
+    val corner = corner_at(b.skin, near)
+
+    // Up and to the left of it is the top face, and down and to the left the front.
+    assert(b.at(near) == Some(SkinPart.Corner(corner)))
+    assert(b.beside(near, -6.0, 6.0) == Some(SkinPart.Corner(corner)), "eight and a half points away")
+
+    val front = SkinPart.Edge(skin_edge(corner_at(b.skin, Vec3(-10.0, -10.0, 20.0)), corner))
+
+    assert(b.at(Vec3(0.0, -10.0, 20.0)) == Some(front), "half way along it")
+    assert(b.beside(Vec3(0.0, -10.0, 20.0), 0.0, 6.0) == Some(front), "six points under it")
+    assert(b.beside(Vec3(0.0, -10.0, 20.0), 0.0, 12.0) == Some(SkinPart.Face(facing(b.skin, Vec3(0.0, -1.0, 0.0)))), "twelve")
+
+    val (x, y) = b.spot(Vec3(2.0, -10.0, 20.0))
+    val hit = pick_part(b.skin, b.t, b.camera, W, H, x, y).unwrap()
+
+    assert((hit.at - Vec3(2.0, -10.0, 20.0)).length() < 1.0e-6, s"on the edge under the pointer: ${hit.at}")
+end a_corner_wins_over_an_edge_and_an_edge_over_a_face_within_reach
+
+@test
+beside_the_object_its_outline_is_still_in_reach_and_further_off_there_is_nothing()
+    val b = box_seen()
+    val foot = Vec3(-10.0, -10.0, 0.0)
+
+    assert(b.beside(foot, -5.0, 6.0) == Some(SkinPart.Corner(corner_at(b.skin, foot))), "a hand's width off")
+    assert(b.beside(foot, -9.0, 9.0).is_none(), "too far")
+    assert(pick_part(b.skin, b.t, b.camera, W, H, 3.0, 3.0).is_none(), "empty space")
+    assert(pick_part(b.skin, b.t, b.camera, 0.0, 0.0, 3.0, 3.0).is_none(), "no view")
+end beside_the_object_its_outline_is_still_in_reach_and_further_off_there_is_nothing
+
+@test
+nothing_is_picked_through_the_object()
+    for orthographic in [false, true]
+        val b = box_seen()
+
+        b.camera.orthographic = orthographic
+
+        val hidden = Vec3(-10.0, 10.0, 0.0)
+
+        b.at(hidden) match
+            Some(Face(_)) -> ()
+            other -> panic("the corner behind was picked")
+
+        // Half way along an edge at the back.
+        b.at(Vec3(0.0, 10.0, 0.0)) match
+            Some(Face(_)) -> ()
+            other -> panic("the edge behind was picked")
+
+        assert(b.at(Vec3(-10.0, -10.0, 20.0)) == Some(SkinPart.Corner(corner_at(b.skin, Vec3(-10.0, -10.0, 20.0)))), "one in front is")
+end nothing_is_picked_through_the_object
+
+// Where a corner in front and one behind land on one place, the nearer to the pointer may be the hidden one.
+@test
+a_hidden_corner_does_not_stand_in_the_way_of_one_that_is_seen()
+    val b = box_seen()
+
+    b.camera.go_to(NamedView.Top)
+    b.camera.advance(1.0)
+
+    val top = Vec3(10.0, 10.0, 20.0)
+
+    // From above the foot's corner lands inside the top's.
+    for (dx, dy) in [(0.0, 0.0), (-3.0, 3.0), (-5.0, 5.0)]
+        assert(b.beside(top, dx, dy) == Some(SkinPart.Corner(corner_at(b.skin, top))), s"${dx}")
+end a_hidden_corner_does_not_stand_in_the_way_of_one_that_is_seen
+
+@test
+a_mesh_is_picked_where_it_stands_however_it_is_turned_and_sized()
+    val t = Transform(Vec3(12.0, -7.0, 5.0), Quaternion.from_axis_angle([0.6, 0.0, 0.8], 0.7), Vec3(1.5, 0.8, 2.0))
+    val b = Seen(box_skin(), t, new_camera())
+    val top = facing(b.skin, Vec3(0.0, 0.0, 1.0))
+
+    b.camera.distance = 200.0
+    assert(b.at(Vec3(0.0, 0.0, 20.0)) == Some(SkinPart.Face(top)))
+
+    val corner = Vec3(10.0, -10.0, 20.0)
+    val (x, y) = b.spot(corner)
+    val hit = pick_part(b.skin, t, b.camera, W, H, x, y).unwrap()
+
+    assert(hit.part == SkinPart.Corner(corner_at(b.skin, corner)))
+    assert((hit.at - t.apply(corner)).length() < 1.0e-6, "its place is the board's")
+end a_mesh_is_picked_where_it_stands_however_it_is_turned_and_sized
+
+@test
+the_middle_of_a_small_face_is_still_its_own()
+    val b = Seen(skin_of_solid(sphere(20.0, 48)).unwrap(), identity_transform(), new_camera())
+    var tried = 0
+
+    for f in 0..<b.skin.face_count()
+        val middle = b.skin.middle(int(f))
+
+        // Those that look well towards the eye.
+        if b.skin.outward(int(f)).dot((b.camera.eye() - middle).unit()) > 0.7
+            tried += 1
+            assert(b.at(middle) == Some(SkinPart.Face(int(f))), s"face ${f}")
+
+    assert(tried > 100, s"${tried} faces")
+
+    // And its corners and edges are found at themselves.
+    val e = b.skin.edges_of(facing_eye(b))[0]
+
+    assert(b.at((b.skin.corner(e.a) + b.skin.corner(e.b)) * 0.5) == Some(SkinPart.Edge(e)))
+    assert(b.at(b.skin.corner(e.a)) == Some(SkinPart.Corner(e.a)))
+end the_middle_of_a_small_face_is_still_its_own
+
+private facing_eye(b: Seen) -> int
+    var best = 0
+
+    for f in 0..<b.skin.face_count()
+        if b.skin.outward(int(f)).dot(b.camera.forward()) < b.skin.outward(best).dot(b.camera.forward()) then best = int(f)
+
+    best
+
+@test
+an_opening_in_a_face_is_none_of_it()
+    val plate = cube(40.0, 40.0, 10.0, true).translate(0.0, 0.0, 5.0).difference(cylinder(30.0, 10.0, 10.0, 32).translate(0.0, 0.0, -10.0))
+    val b = Seen(skin_of_solid(plate).unwrap(), identity_transform(), new_camera())
+    val top = facing(b.skin, Vec3(0.0, 0.0, 1.0))
+
+    assert(b.at(Vec3(15.0, 0.0, 10.0)) == Some(SkinPart.Face(top)), "beside it")
+    assert(b.at(Vec3(0.0, 4.0, 10.0)) != Some(SkinPart.Face(top)), "in it")
+
+    b.camera.go_to(NamedView.Top)
+    b.camera.advance(1.0)
+    assert(b.at(Vec3(0.0, 0.0, 10.0)).is_none(), "and straight through it there is nothing")
+end an_opening_in_a_face_is_none_of_it
+
+// ---- what is picked
+
+@test
+a_part_is_added_and_taken_away_without_changing_the_pick_it_was_added_to()
+    val face = SkinPart.Face(2)
+    val edge = SkinPart.Edge(SkinEdge(1, 5))
+    val corner = SkinPart.Corner(2)
+    val one = only_part(face)
+    val three = toggled(toggled(one, edge), corner)
+
+    assert(is_picked(one, face) && !is_picked(one, edge) && !is_picked(one, corner), "one of one kind")
+    assert(three.faces.len() == 1 && three.edges.len() == 1 && three.corners.len() == 1, "and three of three")
+
+    for (part, left) in [(face, (0usize, 1usize, 1usize)), (edge, (1usize, 0usize, 1usize)), (corner, (1usize, 1usize, 0usize))]
+        val without = toggled(three, part)
+
+        assert(is_picked(three, part) && !is_picked(without, part))
+        assert_eq((without.faces.len(), without.edges.len(), without.corners.len()), left)
+
+    assert(!is_picked(three, SkinPart.Face(1)) && !is_picked(three, SkinPart.Edge(SkinEdge(1, 4))) && !is_picked(three, SkinPart.Corner(3)))
+end a_part_is_added_and_taken_away_without_changing_the_pick_it_was_added_to

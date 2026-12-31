@@ -4,7 +4,7 @@ A 3D modeller with an uncomplicated interface, written in [sysl](https://github.
 *Tekton* is Greek for builder. Site: [tekton3d.org](https://tekton3d.org).
 
 So far: put shapes on a ground plane, orbit around them, select them, move, turn and resize them with handles or
-typed numbers, make them solids or holes, group them to join the solids and cut the holes, and undo any of it.
+typed numbers, make them solids or holes, group them to join the solids and cut the holes, reshape any of them by its faces, edges and corners, and undo any of it.
 [DESIGN.md](DESIGN.md) says what it will be.
 
 ## Running it
@@ -34,6 +34,11 @@ sysl build . && ./tekton
   out. **Ungroup** (Cmd+Shift+G) gives the parts back, each where it stands now, and groups nest. A group with no
   solid in it, or holes that would leave nothing, is refused, and the panel says why. A part that a stretched group
   sheared stays in a group of its own, since a shape's transform cannot say a shear.
+- **Edit Mesh**, on the toolbar, makes the selected object a skin of flat faces to reshape. Its own settings no longer
+  apply, and Undo brings them back. **Click** a face, an edge or a corner to pick it, and **Shift-click** to pick several.
+  **Drag** a face to move it the way it looks, an edge or a corner to slide it level, or any of the arrows; or type numbers in the panel.
+  **Extrude** (E) pulls a new block out of the picked faces, or pushes them in. An edit that would tear the surface or push it through itself is refused, and
+  the status line says why. **Done**, or Escape, and it is an ordinary object again.
 - **Delete** or Backspace removes the selection. **Undo** (Cmd+Z) and **Redo** (Cmd+Shift+Z) reach every edit, with
   one drag or one typed number a step, and put the selection back with it. History holds 200 steps, or fewer once
   the meshes only it holds pass 256 MB. While a field has the keyboard, these keys belong to the field.
@@ -91,8 +96,8 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `space` | vectors, rays, boxes, a matrix | nothing |
 | `document` | the tree of operations, its commands and undo, and the kernel's meshes cached per node, each in its node's own space. Nodes are replaced, not edited, so old roots are the history | Manifold |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
-| `picking` | which shape a ray meets first | |
-| `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does | quaternion |
+| `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
+| `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does; the same for what is picked of an editable mesh | quaternion |
 | `draft` | the rules of drawing and editing an outline: what a drag of a corner, a handle or an arc does, snapping, measures and undo | |
 | `loft` | the solid from one outline at the bottom to another at the top: which corner goes to which, which opening to which, and whether the sides would cross | Manifold |
 | `board` | the sheet an outline is drawn and edited on: its tools, millimetres to the screen and back, what a press takes hold of, and the picture as paths | Manifold, for what crossing loops enclose |
