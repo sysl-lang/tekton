@@ -85,9 +85,9 @@ private struct Solved
     // How the lower bone is turned.
     lower: Quaternion[real]
 
-// The limb with its joint a given way round the line from `from` to `to`: `side` is square to that line. `last` is turned as
-// `turn` says, where it says.
-private solved(b: Bones, last: Joint, carrier: Quaternion[real], from: Vec3, to: Vec3, side: Vec3, turn: Option[Quaternion[real]]) -> Solved
+// The limb with its joint a given way round the line from `from` to `to`: `side` is square to that line. `turn`
+// says how the hand or the foot is turned on a lower bone that is turned so.
+private solved(b: Bones, last: Joint, carrier: Quaternion[real], from: Vec3, to: Vec3, side: Vec3, turn: &Fn(Quaternion[real]) -> Quaternion[real]) -> Solved
     val joint = b.tree.joints[usize(b.ball)]
     val fold = b.tree.joints[usize(b.hinge)]
     val line = to - from
@@ -107,9 +107,7 @@ private solved(b: Bones, last: Joint, carrier: Quaternion[real], from: Vec3, to:
     val turned = turn_to(y.cross(z), y, z)
     val ball = angles_of(joint, carrier.conjugate() * turned)
     val lower = turned * about(fold.axes[0], bend / DEGREE)
-    val end = turn match
-        Some(q) -> angles_of(last, lower.conjugate() * q)
-        None -> [0.0, 0.0, 0.0]
+    val end = angles_of(last, lower.conjugate() * turn(lower))
 
     Solved(ball, bend / DEGREE, end, 3.0 * beyond(joint, ball) + beyond(last, end), lower)
 end solved
@@ -118,7 +116,7 @@ end solved
 private const SEARCH: int = 3
 
 // The limb with its joint as near to pointing `points` as its ranges allow.
-private best(b: Bones, last: Joint, carrier: Quaternion[real], from: Vec3, to: Vec3, points: Vec3, turn: Option[Quaternion[real]]) -> Solved
+private best(b: Bones, last: Joint, carrier: Quaternion[real], from: Vec3, to: Vec3, points: Vec3, turn: &Fn(Quaternion[real]) -> Quaternion[real]) -> Solved
     val n = if (to - from).length() < 1.0e-9 then Vec3(0.0, 0.0, -1.0) else (to - from).unit()
     val flat = square_to(points, n)
     val side = if flat.length() < 1.0e-6 then any_square_to(n) else flat.unit()
@@ -163,23 +161,22 @@ private best(b: Bones, last: Joint, carrier: Quaternion[real], from: Vec3, to: V
 end best
 
 // The figure with this limb's joints set so.
-private with_limb(f: Figure, limb: Limb, s: Solved, turned: bool) -> Figure
+private with_limb(f: Figure, limb: Limb, s: Solved) -> Figure
     val base = side_base(limb.side)
     val b = bones(f, limb)
     val joints = f.tree.joints
     var pose = f.now.pose.with(b.ball, held(joints[usize(b.ball)], s.ball)).with(b.hinge, held(joints[usize(b.hinge)], [s.hinge, 0.0, 0.0]))
 
-    if turned
-        val end = held(last_joint(f, limb), s.last)
+    val end = held(last_joint(f, limb), s.last)
 
-        if limb.leg then pose = pose.with(base + ANKLE, end)
-        else pose = pose.with(base + FOREARM, [end[0], 0.0, 0.0]).with(base + WRIST, [end[1], end[2], 0.0])
+    if limb.leg then pose = pose.with(base + ANKLE, end)
+    else pose = pose.with(base + FOREARM, [end[0], 0.0, 0.0]).with(base + WRIST, [end[1], end[2], 0.0])
 
     f.doing(f.now.with_pose(settled(f.tree, pose)))
 end with_limb
 
 // The limb with its wrist or its ankle at `to`, turned as `turn` says.
-private placed_at(f: Figure, limb: Limb, to: Vec3, points: Vec3, turn: Option[Quaternion[real]]) -> (Figure, Solved)
+private placed_at(f: Figure, limb: Limb, to: Vec3, points: Vec3, turn: &Fn(Quaternion[real]) -> Quaternion[real]) -> (Figure, Solved)
     val b = bones(f, limb)
     val last = last_joint(f, limb)
     var out = f
@@ -191,7 +188,7 @@ private placed_at(f: Figure, limb: Limb, to: Vec3, points: Vec3, turn: Option[Qu
         val under = if limb.leg then out.now.pelvis else places[usize(joint.parent)]
         val s = best(b, last, under.turn, under.carrying(joint.rest).at, to, points, turn)
 
-        out = with_limb(out, limb, s, turn.is_some())
+        out = with_limb(out, limb, s)
 
         val gone = out.places()[usize(joint.parent.max(0))].at - places[usize(joint.parent.max(0))].at
 
@@ -260,14 +257,17 @@ put_hand(f: Figure, side: Side, wish: Wish) -> Put
     var turn = hand_turn(side, wish.hand, wish.target - shoulder, f.places()[usize(base + WRIST)].turn)
     var out = f
 
-    // Where the wrist is depends on how the hand is turned, which depends on where the forearm comes from. Each time round leaves a
-    // fraction of what was wrong.
+    // The hand is turned by where each forearm that is tried comes from, so one that goes with it is no reason to swing the elbow.
+    val on_forearm = (lower: Quaternion[real]) -> hand_turn(side, wish.hand, rotated(lower, UP * -1.0), lower * set)
+
+    // Where the wrist is depends on how the hand is turned. Each time round leaves a fraction of what was wrong.
     for _ in 0..<24
         val wrist = wish.target - rotated(turn, at)
         val down = trunk.undone().direction(wrist - shoulder)
         val points = wish.points.unwrap_or(trunk.direction(elbow_points(down, m.upper_arm + m.forearm, side_sign(side))))
-        val (next, s) = placed_at(f, limb, wrist, points, Some(turn))
-        val again = hand_turn(side, wish.hand, rotated(s.lower, UP * -1.0), s.lower * set)
+
+        val (next, s) = placed_at(f, limb, wrist, points, on_forearm)
+        val again = on_forearm(s.lower)
         val moved = turning(again * turn.conjugate()).length()
 
         out = next
@@ -299,7 +299,7 @@ put_foot(f: Figure, side: Side, target: Vec3, footing: Footing, points: Option[V
     val turn = round * about(Vec3(1.0, 0.0, 0.0), footing.heel)
     val ball = Vec3(0.0, -m.ball, m.toe_height - m.ankle)
     val ankle = target + rotated(round, ball + UP * m.ankle) - rotated(turn, ball)
-    val (out, _) = placed_at(f, limb, ankle, points.unwrap_or(rotated(turn, FRONT)), Some(turn))
+    val (out, _) = placed_at(f, limb, ankle, points.unwrap_or(rotated(turn, FRONT)), _ -> turn)
     val toes = f.tree.joints[usize(base) + usize(TOES)]
     val flat = out.doing(out.now.with_pose(out.now.pose.with(base + TOES, held(toes, [footing.heel, 0.0, 0.0]))).keeping(limb, true, points))
     val foot = flat.places()[usize(base + ANKLE)]
@@ -329,7 +329,7 @@ private put_back(f: Figure, limb: Limb, end: Place, points: Option[Vec3]) -> Fig
 
                     trunk.direction(elbow_points(trunk.undone().direction(end.at - shoulder), m.upper_arm + m.forearm, side_sign(limb.side)))
 
-    placed_at(f, limb, end.at, points.unwrap_or(usual), Some(end.turn)).0
+    placed_at(f, limb, end.at, points.unwrap_or(usual), _ -> end.turn).0
 end put_back
 
 // The figure `to` with every limb that stays put back where `f` has it, and the farthest one of them is from there.
