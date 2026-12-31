@@ -5,7 +5,7 @@ import sh.sysl.manifold.{Manifold, circle, cube, cylinder, sphere, batch, batch_
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.models.{Model, Shape as ModelShape}
 import sh.sysl.tekton.profile.Profile
-import sh.sysl.tekton.skin.{Edited, Picked, Skin, extruded, moved, stretched, turned}
+import sh.sysl.tekton.skin.{Edited, Picked, Skin}
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.container.{Set, set}
@@ -1177,20 +1177,30 @@ struct Document
     // hollowed.
     make_editable(&self, id: int) -> Result[unit, string]
         val node = self.on_ground(id)?
+        val made = self.as_editable(node)?
 
-        if node.skin.is_some() && !node.is_hollow then return Ok(())
-
-        node.first_fault() match
-            Some((_, why)) -> return Err(why)
-            None -> ()
-
-        val made = skinned_node(node, skin_as_it_stands(self.local_of(node), node.transform, self.cut_transform(node))?)
+        if made === node then return Ok(())
 
         self.checked_item(made)?
         self.record()
         self.put_node(made)
         Ok(())
     end make_editable
+
+    // What `make_editable` would put in the place of this node, which need not be one of the document's, or the node itself where it
+    // is an editable mesh. Nothing here is changed.
+    as_editable(&self, node: &Node) -> Result[&Node, string]
+        if node.skin.is_some() && !node.is_hollow then return Ok(node)
+
+        node.first_fault() match
+            Some((_, why)) -> return Err(why)
+            None -> ()
+
+        Ok(skinned_node(node, skin_as_it_stands(self.local_of(node), node.transform, self.cut_transform(node))?))
+    end as_editable
+
+    // What `make_editable` would make of a thing on the ground, to look at. The document stays as it is.
+    seen_as_mesh(&self, id: int) -> Result[&Node, string] = self.as_editable(self.on_ground(id)?)
 
     // The editable mesh whose faces, edges and corners may be picked and changed, or why this is none.
     editable_skin(&self, id: int) -> Result[&Skin, string]
@@ -1217,35 +1227,25 @@ struct Document
     // ends. With Rigid on, a solid that would press further into another is refused too.
 
     // Move what is picked by an offset.
-    move_picked(&self, id: int, from: &Skin, picked: Picked, by: Vec3) -> Result[Picked, string]
-        if !by.is_finite() then return Err("A distance must be a number of millimetres")
+    move_picked(&self, id: int, from: &Skin, picked: Picked, by: Vec3) -> Result[Picked, string] =
+        self.put_edited(id, node -> moved_on_board(node, from, picked, by))
 
-        self.put_edited(id, node -> moved(from, picked, if by == Vec3(0.0, 0.0, 0.0) then by else node.transform.unmapped(by)))
-    end move_picked
+    // Move picked faces the way they look together, by a distance.
+    move_picked_out(&self, id: int, from: &Skin, picked: Picked, distance: real) -> Result[Picked, string] =
+        self.put_edited(id, node -> moved_out_on_board(node, from, picked, distance))
 
-    // Turn what is picked about the middle of the box round it.
-    turn_picked(&self, id: int, from: &Skin, picked: Picked, by: Quaternion[real]) -> Result[Picked, string]
-        val n = by.norm()
+    // Turn what is picked about a point on the board, or else about the middle of the box round it.
+    turn_picked(&self, id: int, from: &Skin, picked: Picked, by: Quaternion[real], about: Option[Vec3] = None) -> Result[Picked, string] =
+        self.put_edited(id, node -> turned_on_board(node, from, picked, by, about))
 
-        if !n.is_finite() || n == 0.0 then return Err("Rotation must be a number of degrees")
-
-        self.put_edited(id, node ->
-            val own = node.transform.rotation.conjugate() * by.normalize() * node.transform.rotation
-
-            turned(from, picked, own, from.middle_of(picked)?, node.transform.scale))
-    end turn_picked
-
-    // Make what is picked larger or smaller along the item's own axes, about the middle of the box round it.
-    stretch_picked(&self, id: int, from: &Skin, picked: Picked, by: Vec3) -> Result[Picked, string]
-        if !by.is_finite() then return Err("A size must be a number")
-
-        self.put_edited(id, _ -> stretched(from, picked, by, from.middle_of(picked)?))
-    end stretch_picked
+    // Make what is picked larger or smaller along x, y and z, about a point on the board, or else about the middle of the box round it.
+    stretch_picked(&self, id: int, from: &Skin, picked: Picked, by: Vec3, about: Option[Vec3] = None) -> Result[Picked, string] =
+        self.put_edited(id, node -> stretched_on_board(node, from, picked, by, about))
 
     // Pull the picked faces out by a distance along where they look, or push them in by one below zero. With `new_block`
     // what is pulled out has faces of its own all round, even where they go on from one beside it.
     extrude_picked(&self, id: int, from: &Skin, picked: Picked, distance: real, new_block: bool = false) -> Result[Picked, string] =
-        self.put_edited(id, node -> extruded(from, picked, distance, node.transform.scale, new_block))
+        self.put_edited(id, node -> extruded_on_board(node, from, picked, distance, new_block))
 
     // Put what an edit makes in the place of an editable mesh, as one step, unless it is what is there.
     private put_edited(&self, id: int, edit: &Fn(&Node) -> Result[Edited, string]) -> Result[Picked, string]
@@ -1255,7 +1255,7 @@ struct Document
 
         if edited.skin.same_as(was) then return Ok(edited.picked)
 
-        val made = node.with_operation(Operation.Skinned(edited.skin, node.mesh_name.unwrap()))
+        val made = with_skin(node, edited.skin)
 
         self.checked_item(made)?
 
@@ -2758,6 +2758,9 @@ restored_mesh(id: int, shape: &ModelShape, name: string, t: Transform, tint: int
 // An editable mesh as a file says it.
 restored_skin(id: int, skin: &Skin, name: string, t: Transform, tint: int, hole: bool, shell: Shell = NO_SHELL) -> &Node =
     Node(id, Operation.Skinned(skin, name), t, NO_MIRROR, tint, hole, 0.0, shell, None, buf().freeze(), underived(), None, None)
+
+// An editable mesh with another skin in the place of its own.
+with_skin(node: &Node, skin: &Skin) -> &Node = node.with_operation(Operation.Skinned(skin, node.mesh_name.unwrap()))
 
 // This node standing, coloured, cut out or hollowed otherwise, with all that was derived from it that still holds.
 altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node

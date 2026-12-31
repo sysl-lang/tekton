@@ -1,0 +1,97 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.standing_on_board
+import sh.sysl.tekton.skin.{Picked, Skin, Standing}
+
+// Editing a mesh from outside the window, over the control socket, by the same steps as a person's: what is made, picked and
+// changed is on the screen at once, and each change is one step of undo. Every command here answers why it was not taken.
+
+// Why nothing may be changed from outside just now: somebody has hold of it, or has been asked something.
+why_not_now(w: &Workspace) -> Option[string] =
+    if w.is_editing() then Some("Something is being dragged in the window: ask again once it is let go")
+    elif w.in_dialog.read() then Some("The window has asked a question about a file: it has to be answered there first")
+    elif w.is_drawing() then Some("An outline is on the drawing board: press Done or Cancel there first")
+    else None
+
+private free(w: &Workspace) -> Result[unit, string] = why_not_now(w).map(why -> Err(why)).unwrap_or(Ok(()))
+
+// Edit Mesh on the object of this id. One that is being edited already goes on being edited.
+edit_mesh_of(w: &Workspace, id: int) -> Result[unit, string]
+    free(w)?
+
+    if w.reshaping is Some(e)
+        return if e.id == id then Ok(()) else Err(s"Shape ${e.id} is being edited: finish that first")
+
+    w.finish_typing()
+    w.doc.seen_as_mesh(id)?
+
+    val before = w.doc.selection
+
+    w.doc.select(Some(id))
+    start_reshaping(w)
+
+    if w.is_reshaping() then return Ok(())
+
+    w.doc.selection = before
+    Err(w.problem.read())
+end edit_mesh_of
+
+// Done. A number somebody typed that is refused keeps the editing open.
+finish_mesh(w: &Workspace) -> Result[unit, string]
+    free(w)?
+    being_edited(w)?
+    finish_reshaping(w)
+
+    if w.is_reshaping() then Err(w.problem.read()) else Ok(())
+end finish_mesh
+
+being_edited(w: &Workspace) -> Result[&Reshaping, string] = w.reshaping.ok_or("No object is being edited: turn one into an editable mesh first")
+
+// The mesh being edited, where it stands on the board.
+standing_mesh(w: &Workspace, e: &Reshaping) -> &Standing = standing_on_board(node_of(w, e), e.skin)
+
+// Pick these and nothing else.
+pick_parts(w: &Workspace, picked: Picked) -> Result[unit, string]
+    free(w)?
+
+    val e = being_edited(w)?
+
+    w.finish_typing()
+    take_pick(w, e, picked)
+    w.answer(Ok(()))
+    Ok(())
+end pick_parts
+
+// Change these parts by a command of the document, which is told the object, its skin and what of it. They are picked afterwards.
+// **One that is refused leaves the shape and what was picked as they were**, and the status line says why, as after a drag.
+change_parts(w: &Workspace, picked: Picked, change: &Fn(int, &Skin, Picked) -> Result[Picked, string]) -> Result[unit, string]
+    free(w)?
+
+    val e = being_edited(w)?
+
+    w.finish_typing()
+
+    val done = edited(w, e, change(e.id, e.skin, picked))
+
+    w.answer(done)
+    done
+end change_parts
+
+// Undo or redo one step, in the document alone.
+step_back(w: &Workspace) -> Result[unit, string]
+    free(w)?
+
+    if !w.can_undo() then return Err("There is nothing to undo")
+
+    w.undo()
+    Ok(())
+end step_back
+
+step_forward(w: &Workspace) -> Result[unit, string]
+    free(w)?
+
+    if !w.can_redo() then return Err("There is nothing to redo")
+
+    w.redo()
+    Ok(())
+end step_forward

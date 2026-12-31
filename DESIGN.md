@@ -159,7 +159,8 @@ split only as far as it must be**, and by a rule in which the order of picking h
 3. Faces that *come* into one plane by the edit become one, and a corner left on a straight edge goes. Two that lay in one
    plane before stay two.
 
-The pieces are the same ones, in the same order, however far a drag has gone. Turning and stretching what is picked are the same edit with other places for the corners.
+The pieces are the same ones, in the same order, however far a drag has gone. Turning and stretching what is picked are the same edit with other places for the corners,
+about the middle of the box round it or about a point that is given, along the axes of the board however the item is turned.
 
 **Extruding.** Picked faces that share an edge go together, along the average of the ways they look, each weighed by its area on
 the board; faces apart go each their own way. Faces that look opposite ways, or all round, have no way to go and are refused.
@@ -222,6 +223,44 @@ one drag: the next is a plain move. Let go at 0 it is no step, and is still to c
 **The panel** says how many of what are picked, with X, Y and Z of their middle, and for faces two distances, to move them the way they look and
 to extrude them, which start again at 0 after each. One edge has its length, which is only shown. Turning and stretching what is picked have commands
 (`turn_picked`, `stretch_picked`) and no handles.
+
+### Finding parts of a mesh by asking
+
+**A part is named by a question, and not by its number**, since every edit may number them otherwise. The questions are one
+language, in `skin/asking.sysl`, which a script and the control socket both use word for word: what one of them finds, the other
+does. It is asked of a `Standing` (`skin/standing.sysl`), a skin where it stands, so every place, length and direction is on the board.
+
+A question begins with `faces`, `edges`, `corners` or `picked`, and each filter after it keeps some of what is left, **in the
+order they are written**: `faces up largest` is the largest of those that look up, `faces largest up` those of the largest that
+look up.
+
+| filter | what it keeps |
+|---|---|
+| `up`, `down`, `front`, `back`, `left`, `right` | faces that look that way, to 1 degree, or `within` as many as is said: `faces up within 30`. Front is -y and right is +x |
+| `looking 1,0,1` | faces that look along a direction, with `within` too |
+| `along z` | edges that run along an axis or a direction, either way, with `within` too |
+| `highest`, `lowest`, `furthest back` | those whose middle is farthest that way: a way, an axis or three numbers |
+| `largest`, `smallest` | faces by their area, edges by their length |
+| `nearest 0,0,10` | those whose nearest point is nearest to a place |
+| `at 0,0,10` | those whose middle is there, to 0.01 mm |
+| `in 0,0,0 to 10,10,10` | those wholly inside a box |
+| `of faces up` | the edges or the corners that others have |
+| `touching faces up` | faces that share an edge with others, or have a corner that was asked for; edges that end at a corner of others and are not theirs |
+| `between faces up and faces front` | the edges with one of each beside them, and the corners in both |
+| `not faces up` | all but those |
+
+- **A filter that takes another question takes all that follows it**, up to an `and` or the end. Brackets end it sooner:
+  `edges of (faces up) along x`. `and` between two whole questions asks for both: `faces up and faces down`.
+- **All that tie are answered.** `faces largest` of a box may be two; a further filter chooses between them.
+- `picked` is what is picked now, and what an edit took hold of is picked after it.
+- **An answer is never empty.** Where a filter leaves nothing, the sentence says which one and names the three parts that came
+  nearest, each with its middle, so that `at` finds it: `Nothing answers "faces up at 0,0,5": the only one of the
+  faces left is not "at 0 0 5". It is the face at 0,0,10 looking 0,0,1`. A question that cannot be read says what should be where it went wrong.
+
+**The facts of a part** are the `middle` of all three kinds; of a face also the direction it `looks`, its `area`, the `size` of
+the box round it and how many `edges` and `openings` it has; of an edge its `ends`, `length` and the `angle` between its faces;
+of a corner how many `edges` meet there. The angle is measured inside the solid: 90 along the edges of a box, 270 along the inner
+edge of an L, 180 where two faces lie in one plane. Numbers are told to 0.0001.
 
 ## Files
 
@@ -725,6 +764,12 @@ measure.
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
+| `.find(question)` | a list of the faces, edges or corners that answer, each a record of its facts |
+| `.moved(question, out)`, `.moved(question, x, y, z)` | those faces moved out the way they look together, or any parts by an offset |
+| `.turned(question, x, y, z)` | those parts turned, about the middle of the box round them |
+| `.stretched(question, f)`, `.stretched(question, x, y, z)` | those parts made as many times as large, about the same middle |
+| `.extruded(question, out)` | a new block pulled out of those faces, or a pocket below 0 |
+| `{ about: [x, y, z] }` last | for `.turned` and `.stretched` with a question: the point that stays where it is |
 | `a + b`, `a - b`, `a * b` | joined, cut, and what both share |
 | `joined(list)`, `shared(list)` | the same for a list, so a loop can make the parts |
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
@@ -747,6 +792,30 @@ turned solid shears it, by way of a group.
 **The middle a solid turns about in place** is half way up the axis of a shape, so a triangular prism turns as a knob does,
 and the middle of the box, along its own axes, of anything else. A cut is part of that: what is left of a half cut plate
 turns about the middle of what is left. Another turn in place is about the same point.
+
+**The faces, edges and corners of any solid** are found and changed by a question (§ Finding parts of a mesh by asking):
+
+```slate
+val plate = box(60, 40, 5)
+val bent = plate.extruded("faces back", 5).extruded("faces up furthest back", 30)
+val narrowed = bent.stretched("picked", 0.5, 1, 1)
+val corner = bent.find("edges between faces up lowest and faces front highest")[0]
+
+print(corner.middle, corner.length, corner.angle)
+show(narrowed)
+```
+
+- **The answer is a solid like any other**, an editable mesh from then on: `.rounded` and `.chamfered` are no longer for it, since those
+  are for a box or a cylinder as it was, and every other word is. A script's axes are the board's.
+- **`picked` is what the change before took hold of**, and goes along where the solid is moved, turned, scaled or coloured. It is
+  forgotten where the solid is combined, reflected or hollowed.
+- **`.moved` keeps the faces there are, and `.extruded` makes new ones round what it pulls out**, even where they go on from one
+  beside it, so that the next question can tell the new block from the old.
+- A number goes into a question by `s"faces nearest ${x},0,5"`.
+- What the kernel refuses is the script's error at that line, as "That would leave an edge or a face with no size".
+- The meshes a run asks about and changes may come to a million triangles altogether, the least counting for 250.
+
+`script/shelf_bracket.sl` is a bracket made of one box this way.
 
 **A row and a ring** are at least one and at most 2000, the first being the solid itself, and one is that solid and no
 combination. A row whose spacing is nothing is refused, unless it is of one. A row of a row is a grid. Each copy keeps its
@@ -1047,6 +1116,22 @@ judge a model, for a file on the command line and for a running application over
 
 A document with nothing solid is refused by both, with the export's reason.
 
+**The faces, edges and corners of an object are found by asking and changed by a command** (§ Finding parts of a mesh by asking),
+in a script by its words (§ Scripting) and in a running application over its socket. A plate bent up into a bracket from outside:
+
+```
+t() { curl -s --unix-socket tekton.sock "$@"; }
+t -X POST 'http://tekton/click?ref=palette.box'
+t http://tekton/tekton/mesh -G -d id=1 --data-urlencode 'find=faces up'
+t http://tekton/tekton/mesh/edit -d id=1
+t http://tekton/tekton/mesh/stretch -d find=faces -d by=3,2,0.25 -d about=0,0,0
+t http://tekton/tekton/mesh/extrude -d 'find=faces back' -d by=5
+t http://tekton/tekton/mesh/extrude -d 'find=faces up furthest back' -d by=30
+t http://tekton/tekton/mesh/stretch -d by=0.5,1,1
+t -X POST http://tekton/tekton/mesh/done
+t http://tekton/tekton/views -o views.png
+```
+
 **A script is run by naming it**, a file ending in `.sl` in any case, where a document would be named:
 
 ```
@@ -1123,6 +1208,24 @@ Everything runs without a window, so a test or an agent can use the application 
     the board and whether the next drag is `extruding`. A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
+  - **`GET /tekton/mesh`** answers which parts of an object answer the question `find`, `faces` where there is none, and changes
+    nothing: the object need not be an editable mesh. `id` is the object, or else the one being edited or the only one selected.
+    `POST /tekton/mesh/edit` begins to edit it as Edit Mesh does; `/pick` picks what `find` asks for; `/move` (`by` one number, out, or
+    x,y,z), `/turn` (`by` degrees about x,y,z), `/stretch` (`by` one factor or three) and `/extrude` (`by` a distance) change what
+    `find` asks for, or what is picked where there is none; and `/done` ends it. `/turn` and `/stretch` take a point `about` which to do it.
+    Parameters go in the query or, as `curl -d` sends them, in the body.
+
+    **Each is what a person would have done**: on the screen at once, one undo step, and what it changed is picked. All but `/done` answer
+    one line: the object's `id`, how many `faces`, `edges` and `corners` it has, the box round it as `min` and `max`, after a
+    change whether anything was `changed` and what the counts `was`, and then `found`, how many parts answered or are picked now, with the facts
+    of at most `limit` (20, up to 1000) of them in `parts`, `from` the one that is asked for; `next` is where the rest begin, or `null`.
+
+    A refusal is `{"error":"why"}` and leaves the shape and what is picked as they were: 400 for a request that cannot be read, 404 for no
+    such object, and 409 for a question nothing answers, an edit the kernel refuses, an object that is not the one being edited,
+    **and anything that comes while a person is dragging**, drawing an outline or being asked about a file. It is to be sent again, and
+    never waits.
+  - `POST /tekton/undo` and `/tekton/redo` go one step back and forward, and answer whether there is another and, in `editing`, the
+    mesh being edited as above. With nothing to undo it is a 409.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
     can be ended; the answer is sent, and the program exits on the next frame. A `GET` of it is refused.
     The window's own close still asks.

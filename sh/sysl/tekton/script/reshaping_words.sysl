@@ -1,0 +1,149 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, Field, HostValue, Slate}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Node, extruded_on_board, moved_on_board, moved_out_on_board, standing_on_board, stretched_on_board, turned_on_board, with_skin}
+import sh.sysl.tekton.skin.{Edited, Fact, Picked, Skin, Standing, facts_of_part, found, nothing_picked}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// The words that find the faces, edges and corners of a solid and change them. Each takes a question first (`skin.found`), and
+// what it answers is asked of the solid where it stands.
+//
+// **A solid that is changed so is an editable mesh from then on**, whatever it was made of, and answers to every word a solid
+// does. `picked` in the next question is what the change before it took hold of, where that is now.
+
+private[script] define_reshaping(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "solid_find", args ->
+        val c = call(session, "`.find`", args, 1, 1, 1, "a question, such as \"faces up\"", [])?
+        val asked = asked_of(c)?
+        val items: Buf[HostValue] = buf()
+
+        session.charge(0, long(asked.picked.faces.len() + asked.picked.edges.len() + asked.picked.corners.len()) * RECORD_COST)?
+
+        for p in asked.at.parts(asked.picked).view() do items.push(record_of(facts_of_part(asked.at, p)))
+
+        Ok(List(items)))?
+
+    define(s, session, "solid_moved", args ->
+        val c = call(session, "`.moved`", args, 1, 2, 4, "a question, and how far out or along x, y and z", [])?
+
+        if c.count == 3 then return Err("`.moved` takes a question, and either how far out or how far along x, y and z, and this gives it 2 numbers")
+
+        if c.count == 2
+            val out = c.number(1, "distance")?
+
+            changed(c, (node, skin, picked) -> moved_out_on_board(node, skin, picked, out))
+        else
+            val by = three(c)?
+
+            changed(c, (node, skin, picked) -> moved_on_board(node, skin, picked, by)))?
+
+    define(s, session, "solid_stretched", args ->
+        val c = call(session, "`.stretched`", args, 1, 2, 4, "a question, and one factor or one each for x, y and z", ["about"])?
+
+        if c.count == 3 then return Err("`.stretched` takes a question, and one factor or one each for x, y and z, and this gives it 2 factors")
+
+        val by = if c.count == 4 then Vec3(c.length(1, "x")?, c.length(2, "y")?, c.length(3, "z")?)
+                 else
+                     val f = c.length(1, "factor")?
+
+                     Vec3(f, f, f)
+
+        val about = about_of(c)?
+
+        changed(c, (node, skin, picked) -> stretched_on_board(node, skin, picked, by, about)))?
+
+    define(s, session, "solid_extruded", args ->
+        val c = call(session, "`.extruded`", args, 1, 2, 2, "a question about faces, and how far to pull them out", [])?
+        val distance = c.number(1, "distance")?
+
+        changed(c, (node, skin, picked) -> extruded_on_board(node, skin, picked, distance, true)))?
+
+    Ok(())
+end define_reshaping
+
+// What a record of a part counts for among all a script makes, about what it takes of slate's memory.
+private const RECORD_COST: long = 32
+
+// `.turned` with a question before its angles.
+private[script] turned_parts(session: &Session, args: Args) -> Result[HostValue, string]
+    val c = call(session, "`.turned`", args, 1, 4, 4, "a question, and the degrees to turn about x, y and z", ["about"])?
+    val radians = pi / 180.0
+    val angles = three(c)?
+    val by = Quaternion.from_euler(angles.z * radians, angles.y * radians, angles.x * radians)
+
+    val about = about_of(c)?
+
+    changed(c, (node, skin, picked) -> turned_on_board(node, skin, picked, by, about))
+end turned_parts
+
+// The option `about`: the point that stays where it is.
+private about_of(c: Call) -> Result[Option[Vec3], string]
+    val given = c.option("about") match
+        Some(v) -> v
+        None -> return Ok(None)
+    val what = s"`about` of ${c.spoken}"
+    val items = given.as_list().filter(l -> l.len() == 3).ok_or(s"${what} takes a point as [x, y, z], and this is ${said(c.session, given)}")?
+
+    Ok(Some(Vec3(number_in(c.session, items[0], what)?, number_in(c.session, items[1], what)?, number_in(c.session, items[2], what)?)))
+end about_of
+
+// The three numbers after a question.
+private three(c: Call) -> Result[Vec3, string] = Ok(Vec3(c.number(1, "x")?, c.number(2, "y")?, c.number(3, "z")?))
+
+// A question that was answered: the solid as an editable mesh, where its parts stand, and which were asked for.
+private struct Asked
+    solid: &Solid
+    node: &Node
+    at: &Standing
+    picked: Picked
+
+private asked_of(c: Call) -> Result[Asked, string]
+    val solid = c.subject()?
+    val question = c.at(0) match
+        Text(q) -> q
+        _ -> return Err(s"${c.spoken} takes a question first, such as \"faces up\", and this is ${c.given(0)}")
+    val node = c.session.editable(solid)?
+    val at = standing_on_board(node, node.skin.unwrap())
+    val picked = found(at, question, solid.picked.unwrap_or(nothing_picked())).map_err(e -> e.why())?
+
+    Ok(Asked(solid, node, at, picked))
+end asked_of
+
+private changed(c: Call, edit: &Fn(&Node, &Skin, Picked) -> Result[Edited, string]) -> Result[HostValue, string]
+    val asked = asked_of(c)?
+    val edited = edit(asked.node, asked.node.skin.unwrap(), asked.picked)?
+
+    c.session.count_skin(edited.skin)?
+    c.session.charge(1, 0)?
+    c.session.kept(Solid(with_skin(asked.node, edited.skin), 1, 1, edited.skin.triangle_count(), Some(edited.picked)))
+end changed
+
+private record_of(facts: Buf[(string, Fact)]) -> HostValue
+    val fields: Buf[Field] = buf()
+
+    for (name, fact) in facts.view()
+        fields.push(Field(name, fact match
+            Text(words) -> HostValue.Text(words)
+            Number(x) -> HostValue.Real(x)
+            Count(n) -> HostValue.Int(long(n))
+            Place(p) -> place_value(p)
+            Ends(a, b) ->
+                val both: Buf[HostValue] = buf()
+
+                both.push(place_value(a))
+                both.push(place_value(b))
+                HostValue.List(both)))
+
+    HostValue.Record(fields)
+end record_of
+
+private place_value(p: Vec3) -> HostValue
+    val out: Buf[HostValue] = buf()
+
+    for i in 0..<3 do out.push(HostValue.Real(p.axis(i)))
+
+    HostValue.List(out)
+end place_value

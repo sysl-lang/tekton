@@ -1,0 +1,223 @@
+module sh.sysl.tekton.live
+@tests
+
+import sh.sysl.sdl3.control.{Request, Respond}
+import sh.sysl.tekton.document.Primitive
+import sh.sysl.tekton.interface.{Workspace, new_workspace}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
+
+// The routes that find the parts of a mesh and change them.
+
+private ask(w: &Workspace, method: string, path: string, query: string = "") -> (int, string)
+    val body: Buf[u8] = buf()
+
+    // What changes something is sent as curl's `-d` sends it.
+    if method == "POST" then body.extend(query.bytes)
+
+    routes(w, Request(method, path, if method == "GET" then query else "", buf(), body)) match
+        Respond(r) -> (r.status, from_utf8_lossy(r.body.view()))
+        _ -> panic(s"${path} is no route")
+end ask
+
+private done(w: &Workspace, action: string, query: string = "") -> string
+    val (status, body) = ask(w, "POST", s"/tekton/mesh/${action}", query)
+
+    assert_eq(status, 200, body)
+    body
+end done
+
+private refusal(w: &Workspace, action: string, query: string, wanted: string, words: string)
+    val (status, body) = ask(w, "POST", s"/tekton/mesh/${action}", query)
+
+    assert(s"${status} ${body}".starts_with(s"${wanted} {\"error\":") && body.contains(words), s"${action} ${query}: ${status} ${body}")
+end refusal
+
+// A box of 20 mm, id 1.
+private with_box() -> &Workspace
+    val w = new_workspace()
+
+    w.doc.add_shape(Primitive.Box)
+    w
+end with_box
+
+private height(w: &Workspace) -> real = w.doc.solid_bounds().unwrap().max.z
+
+@test
+an_object_is_looked_at_without_being_changed()
+    val w = with_box()
+    val steps = w.doc.undos.len()
+    val (status, body) = ask(w, "GET", "/tekton/mesh", "id=1&find=faces+up")
+
+    assert_eq((status, body), (200, "{\"id\":1,\"faces\":6,\"edges\":12,\"corners\":8,\"min\":[-10,-10,0],\"max\":[10,10,20],\"found\":1,\"from\":0,\"next\":null,\"parts\":[{\"kind\":\"face\",\"middle\":[0,0,20],\"looks\":[0,0,1],\"area\":400,\"size\":[20,20,0],\"edges\":4,\"openings\":0}]}\n"))
+    assert_eq((w.doc.undos.len(), w.is_reshaping(), w.doc.find(1).unwrap().skin.is_none()), (steps, false, true))
+
+    // The one selected is meant where none is named, and all its faces.
+    assert(ask(w, "GET", "/tekton/mesh").1.contains("\"found\":6"))
+end an_object_is_looked_at_without_being_changed
+
+@test
+a_long_answer_comes_in_parts()
+    val w = with_box()
+
+    assert(ask(w, "GET", "/tekton/mesh", "find=edges&limit=5").1.contains("\"found\":12,\"from\":0,\"next\":5,"))
+    assert(ask(w, "GET", "/tekton/mesh", "find=edges&limit=5&from=10").1.contains("\"found\":12,\"from\":10,\"next\":null,"))
+    assert(ask(w, "GET", "/tekton/mesh", "find=edges&from=99").1.ends_with("\"next\":null,\"parts\":[]}\n"))
+    assert(ask(w, "GET", "/tekton/mesh", "find=edges&limit=0").1.ends_with("\"next\":0,\"parts\":[]}\n"))
+
+    for wrong in ["limit=-1", "limit=x", "limit=1001", "from=-1"] do assert_eq(ask(w, "GET", "/tekton/mesh", wrong).0, 400, wrong)
+end a_long_answer_comes_in_parts
+
+@test
+an_object_is_edited_from_beginning_to_end()
+    val w = with_box()
+
+    assert(done(w, "edit", "id=1").contains("\"found\":0"))
+    assert(w.is_reshaping())
+
+    val steps = w.doc.undos.len()
+
+    assert(done(w, "pick", "find=faces up").contains("\"found\":1"))
+    assert_eq((w.reshaping.unwrap().picked.faces.len(), w.doc.undos.len()), (1usize, steps), "a pick is no step")
+
+    val answer = done(w, "extrude", "by=12")
+
+    assert(answer.contains("\"faces\":10,\"edges\":20,\"corners\":12,\"min\":[-10,-10,0],\"max\":[10,10,32],\"changed\":true,\"was\":{\"faces\":6,\"edges\":12,\"corners\":8},\"found\":1,"), answer)
+    assert(answer.contains("\"middle\":[0,0,32]"), answer)
+    assert_eq(w.doc.undos.len(), steps + 1)
+    done(w, "stretch", "by=0.5")
+    done(w, "move", "by=0,0,-2")
+    done(w, "move", "by=3")
+    done(w, "turn", "by=0,0,45")
+    assert_eq((height(w), w.doc.undos.len()), (33.0, steps + 5))
+
+    assert_eq(ask(w, "POST", "/tekton/undo").0, 200)
+    assert_eq(ask(w, "POST", "/tekton/undo").0, 200)
+    assert_eq(height(w), 30.0)
+    assert(ask(w, "POST", "/tekton/redo").1.starts_with("{\"ok\":true,\"can_undo\":true,\"can_redo\":true,\"editing\":{\"id\":1,\"faces\":10,"))
+    assert_eq(done(w, "done"), "{\"ok\":true,\"id\":1,\"editable_mesh\":true}\n")
+    assert(!w.is_reshaping())
+end an_object_is_edited_from_beginning_to_end
+
+@test
+a_point_that_stays_where_it_is()
+    val w = with_box()
+
+    done(w, "edit")
+    assert(done(w, "stretch", "find=faces&by=3,2,0.25&about=0,0,0").contains("\"min\":[-30,-20,0],\"max\":[30,20,5]"))
+    assert(done(w, "turn", "find=corners&by=0,0,90&about=30 20 0&limit=0").contains("\"min\":[30,-40,0],\"max\":[70,20,5]"))
+end a_point_that_stays_where_it_is
+
+@test
+a_change_picks_what_it_is_asked_to()
+    val w = with_box()
+
+    done(w, "edit")
+    done(w, "pick", "find=faces down")
+    assert(done(w, "move", "find=faces up&by=5").contains("\"middle\":[0,0,25]"))
+    assert(done(w, "move", "by=0").contains("\"changed\":false,"), "a move by nothing")
+    assert(ask(w, "GET", "/tekton/mesh", "find=picked").1.contains("\"middle\":[0,0,25]"), "what was changed is picked")
+end a_change_picks_what_it_is_asked_to
+
+@test
+a_change_that_is_refused_changes_nothing()
+    val w = with_box()
+
+    done(w, "edit")
+    done(w, "pick", "find=faces front")
+
+    val before = w.reshaping.unwrap()
+    val (skin, picked, steps) = (before.skin, before.picked, w.doc.undos.len())
+
+    refusal(w, "move", "find=faces up&by=0,0,-20", "409", "That would leave an edge or a face with no size")
+    refusal(w, "move", "find=edges&by=5", "409", "Only faces have a way out")
+    refusal(w, "extrude", "find=faces up at 0,0,0&by=5", "409", "It is the face at 0,0,20")
+    refusal(w, "extrude", "find=faces upp&by=5", "400", "no part of a question")
+    refusal(w, "stretch", "by=0", "409", "A size must be above zero")
+    refusal(w, "extrude", "", "400", "\\\"by\\\" is missing: `by` is how far to pull")
+    refusal(w, "extrude", "by=1,2,3", "400", "`by` is one number")
+    refusal(w, "move", "by=1,2", "400", "is 2 numbers")
+    refusal(w, "move", "by=1,2,x", "400", "is no number")
+    refusal(w, "turn", "by=5", "400", "degrees to turn about x, y and z")
+    refusal(w, "stretch", "by=2&about=1", "400", "`about` is the point that stays")
+    refusal(w, "bevel", "by=5", "404", "edit, pick, move, turn, stretch, extrude, done")
+    refusal(w, "pick", "", "400", "Say what to pick with `find`")
+
+    // Found to be wrong before anything is done, and not after.
+    refusal(w, "extrude", "find=faces up&by=5&limit=x", "400", "`limit` is a whole number")
+
+    val now = w.reshaping.unwrap()
+
+    assert(now.skin === skin && now.picked == picked && w.doc.undos.len() == steps)
+end a_change_that_is_refused_changes_nothing
+
+@test
+each_thing_has_its_turn()
+    val w = with_box()
+
+    w.doc.add_shape(Primitive.Box)
+
+    val two = w.doc.selected.unwrap()
+
+    refusal(w, "move", "id=1&by=5", "409", "POST /tekton/mesh/edit?id=1 first")
+    refusal(w, "edit", "id=99", "404", "There is no object 99")
+    refusal(w, "edit", "id=x", "400", "`id` is the number of an object")
+    done(w, "edit", "id=1")
+    done(w, "edit", "id=1")
+    refusal(w, "edit", s"id=${two}", "409", "Shape 1 is being edited")
+    refusal(w, "move", s"id=${two}&find=faces up&by=5", "409", "Object 1 is being edited")
+
+    // With nothing changed it is the box it was.
+    assert_eq(done(w, "done"), "{\"ok\":true,\"id\":1,\"editable_mesh\":false}\n")
+    refusal(w, "done", "id=1", "409", "No object is being edited")
+end each_thing_has_its_turn
+
+@test
+what_cannot_be_a_mesh_leaves_the_selection_alone()
+    val w = with_box()
+
+    w.doc.add_shape(Primitive.Box)
+    w.doc.select_all()
+
+    val group = w.doc.group_selected().unwrap()
+
+    refusal(w, "edit", "id=1", "409", "This is part of a group: ungroup it first")
+    assert_eq((w.doc.selected, w.is_reshaping()), (Some(group), false))
+    w.doc.select(None)
+    refusal(w, "edit", "", "400", "Say which object with `id`")
+end what_cannot_be_a_mesh_leaves_the_selection_alone
+
+@test
+nothing_is_changed_under_a_drag_or_a_drawing()
+    val w = with_box()
+
+    w.draw_outline()
+    refusal(w, "edit", "id=1", "409", "An outline is on the drawing board")
+    assert_eq(ask(w, "POST", "/tekton/undo").0, 409)
+    w.cancel_drawing()
+    w.in_dialog.set(true)
+    refusal(w, "edit", "id=1", "409", "a question about a file")
+    w.in_dialog.set(false)
+    done(w, "edit", "id=1")
+end nothing_is_changed_under_a_drag_or_a_drawing
+
+@test
+undo_past_the_beginning_ends_the_editing()
+    val w = new_workspace()
+
+    assert_eq(ask(w, "POST", "/tekton/undo"), (409, "{\"error\":\"There is nothing to undo\"}\n"))
+    assert_eq(ask(w, "POST", "/tekton/redo"), (409, "{\"error\":\"There is nothing to redo\"}\n"))
+    w.doc.add_shape(Primitive.Box)
+    done(w, "edit")
+    assert(ask(w, "POST", "/tekton/undo").1.contains("\"editing\":null"))
+end undo_past_the_beginning_ends_the_editing
+
+@test
+each_route_takes_one_method()
+    val w = with_box()
+
+    for action in ["edit", "pick", "move", "turn", "stretch", "extrude", "done"]
+        assert_eq(ask(w, "GET", s"/tekton/mesh/${action}").0, 405, action)
+
+    assert_eq((ask(w, "POST", "/tekton/mesh").0, ask(w, "GET", "/tekton/undo").0, ask(w, "GET", "/tekton/redo").0), (405, 405, 405))
+end each_route_takes_one_method
