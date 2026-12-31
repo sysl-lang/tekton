@@ -1,0 +1,617 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+import sysl.math.pi
+import sysl.text.parse_real
+
+// Finding faces, edges and corners of a skin by saying which, as `faces up highest` or `edges between faces up and faces front`.
+//
+// **A question and not a number is how a part is named**, since every edit may number them otherwise. The same question about
+// the same skin always has the same answer.
+//
+// A question begins with `faces`, `edges`, `corners` or `picked`, and each filter after it keeps some of what is left, in the
+// order they are written. A filter that takes another question takes everything after it, up to an `and` or the end, unless
+// the other stands in brackets. `and` between two whole questions asks for both answers together.
+//
+// **An answer is never empty**: where a filter leaves nothing, the answer is a sentence that says which one it was and what
+// came nearest to it.
+
+// How near two places, and two sizes as a share of the larger, are taken as the same, so that rounding leaves nothing out.
+private const SAME_PLACE: real = 0.001
+private const SAME_SIZE: real = 0.00001
+
+// How near to a part's middle `at` has to be. It is wider than what a printed place is rounded to.
+private const AT: real = 0.01
+
+// How many degrees off a way may be where a question does not say.
+private const USUAL_ANGLE: real = 1.0
+
+// So that `within 45` keeps what is 45 degrees off but for rounding.
+private const ANGLE_ROOM: real = 0.0001
+
+// The longest question, in bytes, and the most brackets one inside another.
+const MAX_QUESTION: usize = 2000
+private const MAX_DEPTH: int = 20
+
+// How many of the nearest a sentence names.
+private const CANDIDATES: usize = 3
+
+private val WAYS: [9](string, Vec3) = [("up", Vec3(0.0, 0.0, 1.0)), ("down", Vec3(0.0, 0.0, -1.0)), ("front", Vec3(0.0, -1.0, 0.0)),
+                                       ("back", Vec3(0.0, 1.0, 0.0)), ("left", Vec3(-1.0, 0.0, 0.0)), ("right", Vec3(1.0, 0.0, 0.0)),
+                                       ("x", Vec3(1.0, 0.0, 0.0)), ("y", Vec3(0.0, 1.0, 0.0)), ("z", Vec3(0.0, 0.0, 1.0))]
+
+// How many of `WAYS` are ways a face looks, which are filters by themselves.
+private const LOOKS: usize = 6
+
+private const FILTERS: string = "up, down, front, back, left, right, looking, along, highest, lowest, furthest, largest, smallest, nearest, at, in, of, touching, between or not"
+private const A_WAY: string = "up, down, front, back, left, right, x, y, z or three numbers"
+
+private enum Kind derives Eq
+    Faces
+    Edges
+    Corners
+    Now
+
+private enum Filter
+    Looking(way: Vec3, within: real)
+    Along(way: Vec3, within: real)
+    Furthest(way: Vec3)
+    Largest
+    Smallest
+    Nearest(place: Vec3)
+    At(place: Vec3)
+    In(box: Aabb)
+    Of(other: &Question)
+    Touching(other: &Question)
+    Between(one: &Question, other: &Question)
+    Not(other: &Question)
+end Filter
+
+// A filter, and how the question said it.
+private struct Said
+    filter: Filter
+    words: string
+
+private struct Branch
+    kind: Kind
+    filters: Buf[Said]
+
+// A question that can be understood, to be asked of any skin.
+struct Question
+    private branches: Buf[Branch]
+
+// Why a question has no answer: it cannot be understood, or it can and nothing of this skin answers it.
+enum Unanswered derives Eq
+    Unclear(why: string)
+    Nothing(why: string)
+
+    why(self) -> string =
+        self match
+            Unclear(why) | Nothing(why) -> why
+end Unanswered
+
+// What a question asks for, of a skin of which `now` is picked at present.
+found(at: &Standing, question: string, now: Picked) -> Result[Picked, Unanswered] =
+    question_of(question) match
+        Ok(q) -> answered(at, q, now).map_err(why -> Unanswered.Nothing(s"Nothing answers \"${question.trim()}\": ${why}"))
+        Err(why) -> Err(Unanswered.Unclear(why))
+
+// ---- reading one
+
+private struct Reader
+    words: Buf[string]
+    at: usize
+
+    peek(&self) -> string = if self.at < self.words.len() then self.words[self.at] else ""
+
+    take(&self) -> string
+        val out = self.peek()
+
+        self.at += 1
+        out
+    end take
+
+    // Go past this word if it is next.
+    takes(&self, word: string) -> bool
+        val here = self.peek() == word
+
+        if here then self.at += 1
+
+        here
+    end takes
+
+    // The next word, for a sentence.
+    here(&self) -> string = if self.at < self.words.len() then s"\"${self.words[self.at]}\"" else "the end"
+
+    // The words from one place to where this is now.
+    since(&self, from: usize) -> string
+        var out = ""
+
+        for i in from..<self.at do out += (if i > from then " " else "") + self.words[i]
+
+        out
+    end since
+
+    number(&self, what: string) -> Result[real, string] =
+        parse_real(self.peek()) match
+            Ok(x) if x.is_finite() ->
+                self.at += 1
+                Ok(x)
+            _ -> Err(s"${what} is missing a number: there is ${self.here()} where one should be")
+
+    place(&self, what: string) -> Result[Vec3, string] = Ok(Vec3(self.number(what)?, self.number(what)?, self.number(what)?))
+
+    // One of the ways that have a name, or three numbers.
+    way(&self, what: string) -> Result[Vec3, string]
+        for (name, v) in WAYS do if self.takes(name) then return Ok(v)
+
+        if parse_real(self.peek()).is_err() then return Err(s"${what} takes ${A_WAY}, and here is ${self.here()}")
+
+        val v = self.place(what)?
+
+        if v.length() == 0.0 then Err(s"${what} takes a direction, and 0, 0, 0 is none") else Ok(v.unit())
+    end way
+
+    // `within` and a number of degrees, where it is there.
+    within(&self) -> Result[real, string]
+        if !self.takes("within") then return Ok(USUAL_ANGLE)
+
+        val degrees = self.number("`within`")?
+
+        if degrees < 0.0 || degrees > 180.0 then Err(s"`within` takes from 0 to 180 degrees, and this is ${degrees}") else Ok(degrees)
+    end within
+
+    // Questions joined by `and`.
+    question(&self, depth: int) -> Result[&Question, string]
+        val out: Buf[Branch] = buf()
+
+        loop
+            out.push(self.branch(depth)?)
+
+            if !self.takes("and") then return Ok(Question(out))
+    end question
+
+    // The question a filter takes: one in brackets, or one with all that follows it.
+    operand(&self, what: string, depth: int) -> Result[&Question, string]
+        if depth == MAX_DEPTH then return Err(s"This question has more than ${MAX_DEPTH} questions one inside another")
+
+        if self.takes("(")
+            val q = self.question(depth + 1)?
+
+            if !self.takes(")") then return Err(s"A bracket after ${what} is not closed: there is ${self.here()} where \")\" should be")
+
+            return Ok(q)
+
+        val one: Buf[Branch] = buf()
+
+        one.push(self.branch(depth + 1)?)
+        Ok(Question(one))
+    end operand
+
+    branch(&self, depth: int) -> Result[Branch, string]
+        val kind = if self.takes("faces") then Kind.Faces
+                   elif self.takes("edges") then Kind.Edges
+                   elif self.takes("corners") then Kind.Corners
+                   elif self.takes("picked") then Kind.Now
+                   else return Err(s"A question begins with faces, edges, corners or picked, and here is ${self.here()}")
+        val filters: Buf[Said] = buf()
+
+        while !["", "and", ")"].contains(self.peek())
+            val from = self.at
+            val filter = self.filter(kind, depth)?
+
+            filters.push(Said(filter, self.since(from)))
+
+        Ok(Branch(kind, filters))
+    end branch
+
+    private filter(&self, kind: Kind, depth: int) -> Result[Filter, string]
+        val word = self.peek()
+
+        for i in 0..<LOOKS
+            val (name, way) = WAYS[i]
+
+            if word == name
+                only(kind, Kind.Faces, name, "is a way faces look: for edges say `along`, `highest` or `of faces ...`, and for corners `highest` or `furthest`")?
+                self.take()
+
+                return Ok(Filter.Looking(way, self.within()?))
+
+        self.take()
+
+        Ok(word match
+            "looking" ->
+                only(kind, Kind.Faces, word, "is for faces: for edges say `along` and a direction")?
+                Filter.Looking(self.way("`looking`")?, self.within()?)
+            "along" ->
+                only(kind, Kind.Edges, word, "is for edges: for faces say which way they look")?
+                Filter.Along(self.way("`along`")?, self.within()?)
+            "highest" -> Filter.Furthest(Vec3(0.0, 0.0, 1.0))
+            "lowest" -> Filter.Furthest(Vec3(0.0, 0.0, -1.0))
+            "furthest" -> Filter.Furthest(self.way("`furthest`")?)
+            "largest" | "smallest" ->
+                if kind == Kind.Corners then return Err(s"`${word}` is for faces and edges: a corner has no size")
+
+                if word == "largest" then Filter.Largest else Filter.Smallest
+            "nearest" -> Filter.Nearest(self.place("`nearest`")?)
+            "at" -> Filter.At(self.place("`at`")?)
+            "in" ->
+                val a = self.place("`in`")?
+
+                if !self.takes("to") then return Err(s"`in` takes two opposite corners of a box, as `in 0,0,0 to 10,10,10`, and here is ${self.here()} where `to` should be")
+
+                val b = self.place("`in`")?
+
+                Filter.In(Aabb(a, a).joined(Aabb(b, b)))
+            "of" ->
+                if kind == Kind.Faces then return Err("`of` is for edges and corners, which faces have: for the faces beside something say `touching`")
+
+                Filter.Of(self.operand("`of`", depth)?)
+            "touching" ->
+                if kind == Kind.Corners then return Err("`touching` is for faces and edges: for the corners of something say `of`")
+
+                Filter.Touching(self.operand("`touching`", depth)?)
+            "between" ->
+                if kind == Kind.Faces then return Err("`between` is for edges and corners: for the faces beside two others say `touching` twice")
+
+                val one = self.operand("`between`", depth)?
+
+                if !self.takes("and") then return Err(s"`between` takes two questions with `and` between them, and here is ${self.here()}")
+
+                Filter.Between(one, self.operand("`between`", depth)?)
+            "not" -> Filter.Not(self.operand("`not`", depth)?)
+            _ -> return Err(s"\"${word}\" is no part of a question. What may follow ${kind_word(kind)} is ${FILTERS}"))
+    end filter
+end Reader
+
+// Whether a filter goes with what was asked for. What is picked may be anything, and what a filter is not for falls out.
+private only(kind: Kind, wanted: Kind, word: string, why: string) -> Result[unit, string] =
+    if kind == wanted || kind == Kind.Now then Ok(()) else Err(s"`${word}` ${why}")
+
+private kind_word(kind: Kind) -> string =
+    kind match
+        Faces -> "faces"
+        Edges -> "edges"
+        Corners -> "corners"
+        Now -> "picked"
+
+// A question that was written down, or what is wrong with it.
+question_of(text: string) -> Result[&Question, string]
+    if text.len > MAX_QUESTION then return Err(s"A question may be at most ${MAX_QUESTION} bytes long")
+
+    val r: &Reader = Reader(words_of(text), 0)
+    val q = r.question(0)?
+
+    if r.peek() != "" then Err(s"The question ends before ${r.here()}, which closes nothing") else Ok(q)
+end question_of
+
+// The words of a question. Commas count as spaces, and a bracket is a word by itself.
+private words_of(text: string) -> Buf[string]
+    val out: Buf[string] = buf()
+    var from = 0usize
+
+    for i in 0..=text.len
+        val b = if i < text.len then text.bytes[i] else u8(' ')
+        val bracket = b == u8('(') || b == u8(')')
+
+        if bracket || b == u8(',') || b <= u8(' ')
+            if i > from then out.push(text[from..<i])
+            if bracket then out.push(text[i..<i + 1])
+
+            from = i + 1
+    end for
+
+    out
+end words_of
+
+// ---- answering one
+
+private answered(at: &Standing, q: &Question, now: Picked) -> Result[Picked, string]
+    var out = nothing_picked()
+
+    for b in q.branches.view() do out = both(at, out, branch_answer(at, b, now)?)
+
+    Ok(out)
+end answered
+
+private branch_answer(at: &Standing, b: Branch, now: Picked) -> Result[Picked, string]
+    var left: Buf[Part] = buf()
+
+    b.kind match
+        Faces -> for f in 0..<int(at.skin.face_count()) do left.push(Part.Face(f))
+        Edges -> for e in at.edges.view() do left.push(Part.Edge(e))
+        Corners -> for c in 0..<int(at.skin.corner_count()) do left.push(Part.Corner(c))
+        Now ->
+            if now.is_empty() then return Err("nothing is picked")
+
+            left = at.parts(now)
+
+    for s in b.filters.view() do left = kept(at, b.kind, s, left, now)?
+
+    Ok(picked_of(left))
+end branch_answer
+
+private picked_of(parts: Buf[Part]) -> Picked
+    val out = nothing_picked()
+
+    for p in parts.view()
+        p match
+            Face(f) -> out.faces.push(f)
+            Edge(e) -> out.edges.push(e)
+            Corner(c) -> out.corners.push(c)
+
+    out
+end picked_of
+
+// What is in either of two answers, once each and in the skin's own order.
+private both(at: &Standing, a: Picked, b: Picked) -> Picked
+    if a.is_empty() then return b
+
+    val one = members(at, a)
+    val other = members(at, b)
+    val out = nothing_picked()
+
+    for f in 0..<int(at.skin.face_count()) do if one.faces[usize(f)] || other.faces[usize(f)] then out.faces.push(f)
+    for e in at.edges.view() do if one.edges.has(e) || other.edges.has(e) then out.edges.push(e)
+    for c in 0..<int(at.skin.corner_count()) do if one.corners[usize(c)] || other.corners[usize(c)] then out.corners.push(c)
+
+    out
+end both
+
+// What an answer has, to look things up in: what it picks, and what those are made of, a face its edges and corners and an edge
+// its corners.
+private struct Members
+    faces: []bool
+    edges: Set[SkinEdge]
+    corners: []bool
+
+    // The edges round its faces with those it picks, and the corners of all of it.
+    all_edges: Set[SkinEdge]
+    all_corners: []bool
+
+    has(self, p: Part) -> bool =
+        p match
+            Face(f) -> self.faces[usize(f)]
+            Edge(e) -> self.edges.has(e)
+            Corner(c) -> self.corners[usize(c)]
+end Members
+
+private members(at: &Standing, p: Picked) -> Members
+    val faces: []bool = [false; at.skin.face_count()]
+    val corners: []bool = [false; at.skin.corner_count()]
+    val all_corners: []bool = [false; at.skin.corner_count()]
+    val edges: Set[SkinEdge] = set()
+    val all_edges: Set[SkinEdge] = set()
+
+    for f in p.faces.view()
+        faces[usize(f)] = true
+
+        for e in at.skin.edges_of(f).view() do all_edges.add(e)
+
+    for e in p.edges.view()
+        edges.add(e)
+        all_edges.add(e)
+
+    for c in p.corners.view()
+        corners[usize(c)] = true
+        all_corners[usize(c)] = true
+
+    for e in at.edges.view()
+        if all_edges.has(e)
+            all_corners[usize(e.a)] = true
+            all_corners[usize(e.b)] = true
+
+    Members(faces, edges, corners, all_edges, all_corners)
+end members
+
+// The middle of an answer, by which what is near it is named.
+private middle_of_all(at: &Standing, p: Picked) -> Vec3
+    var box: Option[Aabb] = None
+
+    for part in at.parts(p).view() do box = Some(box.map(b -> b.joined(at.box(part))).unwrap_or(at.box(part)))
+
+    box.unwrap().center()
+end middle_of_all
+
+// What one filter keeps, or a sentence about what came nearest where it keeps nothing.
+private kept(at: &Standing, kind: Kind, s: Said, left: Buf[Part], now: Picked) -> Result[Buf[Part], string]
+    s.filter match
+        Looking(way, within) ->
+            val faces = only_those(left, p -> p is Face(_))
+
+            sifted(at, kind, s, faces, p -> off_way(at, p, way) <= within + ANGLE_ROOM, p -> off_way(at, p, way), true)
+        Along(way, within) ->
+            val edges = only_those(left, p -> p is Edge(_))
+
+            sifted(at, kind, s, edges, p -> off_way(at, p, way) <= within + ANGLE_ROOM, p -> off_way(at, p, way), true)
+        Furthest(way) -> Ok(least(left, p -> -at.middle(p).dot(way), SAME_PLACE))
+        Largest | Smallest ->
+            val sized = only_those(left, p -> !(p is Corner(_)))
+
+            if sized.is_empty() then return Err(s"a corner has no size, and only corners were left for \"${s.words}\"")
+
+            var most = 0.0
+
+            for p in sized.view() do most = most.max(at.size(p))
+
+            Ok(least(sized, p -> if s.filter is Largest then -at.size(p) else at.size(p), most * SAME_SIZE))
+        Nearest(place) -> Ok(least(left, p -> at.distance(p, place), SAME_PLACE))
+        At(place) -> sifted(at, kind, s, left, p -> (at.middle(p) - place).length() <= AT, p -> (at.middle(p) - place).length(), false)
+        In(box) -> sifted(at, kind, s, left, p -> is_in(at.box(p), box), p -> (at.middle(p) - box.center()).length(), false)
+        Of(other) ->
+            val whole = answered(at, other, now)?
+            val held = members(at, whole)
+
+            near(at, kind, s, left, whole, p ->
+                p match
+                    Face(f) -> held.faces[usize(f)]
+                    Edge(e) -> held.all_edges.has(e)
+                    Corner(c) -> held.all_corners[usize(c)])
+        Touching(other) ->
+            val beside = answered(at, other, now)?
+            val held = members(at, beside)
+
+            near(at, kind, s, left, beside, p ->
+                p match
+                    Face(f) -> !held.faces[usize(f)] && touches(at, f, held)
+                    Edge(e) -> !held.all_edges.has(e) && (held.all_corners[usize(e.a)] || held.all_corners[usize(e.b)])
+                    Corner(_) -> false)
+        Between(one, other) ->
+            val (a, b) = (answered(at, one, now)?, answered(at, other, now)?)
+            val (in_a, in_b) = (members(at, a), members(at, b))
+
+            near(at, kind, s, left, both(at, a, b), p ->
+                p match
+                    Edge(e) ->
+                        val (f, g) = at.faces_at(e)
+
+                        in_a.faces[usize(f)] && in_b.faces[usize(g)] || in_a.faces[usize(g)] && in_b.faces[usize(f)]
+                    Corner(c) -> in_a.all_corners[usize(c)] && in_b.all_corners[usize(c)]
+                    Face(_) -> false)
+        Not(other) ->
+            val out = members(at, answered(at, other, now)?)
+            val rest = only_those(left, p -> !out.has(p))
+
+            if rest.is_empty() then Err(s"\"${s.words}\" leaves out all ${left.len()} that were left") else Ok(rest)
+end kept
+
+// Whether a face has an edge of an answer round it, or a corner that was picked by itself.
+private touches(at: &Standing, face: int, held: Members) -> bool
+    for e in at.skin.edges_of(face).view()
+        if held.all_edges.has(e) || held.corners[usize(e.a)] || held.corners[usize(e.b)] then return true
+
+    false
+end touches
+
+private only_those(left: Buf[Part], keep: &Fn(Part) -> bool) -> Buf[Part]
+    val out: Buf[Part] = buf()
+
+    for p in left.view() do if keep(p) then out.push(p)
+
+    out
+end only_those
+
+// Those with the least of a number, and those that have it but for rounding.
+private least(left: Buf[Part], of: &Fn(Part) -> real, room: real) -> Buf[Part]
+    var best = real.infinity()
+
+    for p in left.view() do best = best.min(of(p))
+
+    only_those(left, p -> of(p) <= best + room)
+end least
+
+// How many degrees a face looks, or an edge runs, away from a direction. An edge runs both ways.
+private off_way(at: &Standing, p: Part, way: Vec3) -> real =
+    p match
+        Face(f) -> degrees_between(at.ways[usize(f)], way)
+        Edge(e) ->
+            val off = degrees_between(at.corner(e.b) - at.corner(e.a), way)
+
+            off.min(180.0 - off)
+        Corner(_) -> 180.0
+
+private degrees_between(a: Vec3, b: Vec3) -> real = a.cross(b).length().atan2(a.dot(b)) * 180.0 / pi
+
+private is_in(b: Aabb, room: Aabb) -> bool
+    for i in 0..<3
+        if b.min.axis(i) < room.min.axis(i) - SAME_PLACE || b.max.axis(i) > room.max.axis(i) + SAME_PLACE then return false
+
+    true
+end is_in
+
+// Those near an answer that a filter keeps, the nearest to its middle being named where it keeps none.
+private near(at: &Standing, kind: Kind, s: Said, left: Buf[Part], other: Picked, keep: &Fn(Part) -> bool) -> Result[Buf[Part], string]
+    val middle = middle_of_all(at, other)
+
+    sifted(at, kind, s, left, keep, p -> at.distance(p, middle), false)
+end near
+
+// What a filter keeps. Where that is nothing, those with the least of `off` are named, which with `by_angle` is in degrees.
+private sifted(at: &Standing, kind: Kind, s: Said, left: Buf[Part], keep: &Fn(Part) -> bool, off: &Fn(Part) -> real,
+               by_angle: bool) -> Result[Buf[Part], string]
+    val out = only_those(left, keep)
+
+    if !out.is_empty() then return Ok(out)
+
+    if left.is_empty() then return Err(s"\"${s.words}\" had nothing left to choose from")
+
+    var words = s"none of the ${left.len()} ${if kind == Kind.Now then "parts" else kind_word(kind)} left ${if left.len() == 1 then "is" else "are"} \"${s.words}\". The nearest to it:"
+    var rest = left
+
+    for i in 0..<CANDIDATES
+        if rest.is_empty() then break
+
+        val next = least(rest, off, 0.0)[0]
+        val far_ = if by_angle then s", ${shortly(off(next))} degrees off" else ""
+
+        words += (if i > 0 then "; " else " ") + part_words(at, next) + far_
+        rest = only_those(rest, p -> p != next)
+    end for
+
+    Err(words)
+end sifted
+
+// A part as a sentence names it. Its middle asked for with `at` finds it.
+private part_words(at: &Standing, p: Part) -> string =
+    p match
+        Face(f) -> s"the face at ${place_words(at.middle(p))} looking ${place_words(at.ways[usize(f)])}"
+        Edge(e) -> s"the edge at ${place_words(at.middle(p))} from ${place_words(at.corner(e.a))} to ${place_words(at.corner(e.b))}"
+        Corner(_) -> s"the corner at ${place_words(at.middle(p))}"
+
+private place_words(p: Vec3) -> string = s"${shortly(p.x)},${shortly(p.y)},${shortly(p.z)}"
+
+private shortly(x: real) -> string
+    val r = rounded(x)
+
+    if r == r.round() then s"${long(r)}" else s"${r}"
+end shortly
+
+// A number as it is told, to a ten-thousandth, so that what rounding left in it is not read as meant.
+private rounded(x: real) -> real = (x * 10000.0).round() / 10000.0 + 0.0
+
+// ---- telling
+
+// A fact of a part, which whoever tells it says in a way of their own.
+enum Fact derives Eq
+    Text(words: string)
+    Number(x: real)
+    Count(n: int)
+    Place(at: Vec3)
+    Ends(a: Vec3, b: Vec3)
+
+// What there is to know of a part, by name:
+//
+// - a face's `middle`, the direction it `looks`, its `area`, the `size` of the box round it, and how many `edges` and `openings`
+//   it has;
+// - an edge's `middle`, `ends` and `length`, and the `angle` between its faces (`Standing.angle`);
+// - a corner's `middle`, which is its place, and how many `edges` meet there.
+facts_of_part(at: &Standing, p: Part) -> Buf[(string, Fact)]
+    val out: Buf[(string, Fact)] = buf()
+    val place = (v: Vec3) -> Vec3(rounded(v.x), rounded(v.y), rounded(v.z))
+
+    p match
+        Face(f) ->
+            val face = at.skin.faces[usize(f)]
+
+            out.push(("kind", Fact.Text("face")))
+            out.push(("middle", Fact.Place(place(at.middle(p)))))
+            out.push(("looks", Fact.Place(place(at.ways[usize(f)]))))
+            out.push(("area", Fact.Number(rounded(at.size(p)))))
+            out.push(("size", Fact.Place(place(at.box(p).size()))))
+            out.push(("edges", Fact.Count(int(face.size()))))
+            out.push(("openings", Fact.Count(int(face.loops.len()) - 1)))
+        Edge(e) ->
+            out.push(("kind", Fact.Text("edge")))
+            out.push(("middle", Fact.Place(place(at.middle(p)))))
+            out.push(("ends", Fact.Ends(place(at.corner(e.a)), place(at.corner(e.b)))))
+            out.push(("length", Fact.Number(rounded(at.size(p)))))
+            out.push(("angle", Fact.Number(rounded(at.angle(e)))))
+        Corner(c) ->
+            out.push(("kind", Fact.Text("corner")))
+            out.push(("middle", Fact.Place(place(at.middle(p)))))
+            out.push(("edges", Fact.Count(at.meeting[usize(c)])))
+
+    out
+end facts_of_part

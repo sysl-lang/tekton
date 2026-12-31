@@ -1,0 +1,221 @@
+module sh.sysl.tekton.live
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.sdl3.control.{Request, Response, error_response, json}
+import sh.sysl.tekton.document.standing_on_board
+import sh.sysl.tekton.interface.{Workspace, being_edited, change_parts, edit_mesh_of, finish_mesh, pick_parts, standing_mesh, step_back, step_forward}
+import sh.sysl.tekton.skin.{Fact, Part, Picked, Standing, Unanswered, facts_of_part, found, nothing_picked}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.math.{min, pi}
+import sysl.text.{parse_int, parse_real}
+
+// The routes that find the faces, edges and corners of an object and change them, without a pointer. Which parts are meant is
+// asked as `skin.found` reads it, in `find`. All that is given and answered is in millimetres on the board.
+//
+// Every answer about a mesh is one line of JSON of one shape (`mesh_json`), and every refusal is `{"error":"why"}`: 400 where
+// the request cannot be read, 404 where there is no such object, and 409 where it is not to be done, or nothing answers.
+
+// How many parts an answer has where the request does not say, and the most it may ask for.
+private const USUAL_PARTS: int = 20
+private const MOST_PARTS: int = 1000
+
+private struct Refused
+    status: int
+    why: string
+
+private refused[T](status: int, why: string) -> Result[T, Refused] = Err(Refused(status, why))
+
+// The kernel's or the window's own reason.
+private stopped(why: string) -> Refused = Refused(409, why)
+
+private unanswered(e: Unanswered) -> Refused =
+    e match
+        Unclear(why) -> Refused(400, why)
+        Nothing(why) -> Refused(409, why)
+
+private val ACTIONS = ["edit", "pick", "move", "turn", "stretch", "extrude", "done"]
+private const MESH: string = "/tekton/mesh"
+
+// The answer to a request about a mesh or about undoing, or nothing where it is about neither.
+private[live] mesh_route(w: &Workspace, req: Request) -> Option[Response]
+    if req.path == MESH then return Some(answer_to(req, "GET", () -> look(w, req)))
+
+    if req.path == "/tekton/undo" then return Some(answer_to(req, "POST", () -> stepped(w, step_back(w))))
+    if req.path == "/tekton/redo" then return Some(answer_to(req, "POST", () -> stepped(w, step_forward(w))))
+
+    for action in ACTIONS do if req.path == s"${MESH}/${action}" then return Some(answer_to(req, "POST", () -> act(w, req, action)))
+
+    None
+end mesh_route
+
+private answer_to(req: Request, method: string, answer: &Fn() -> Result[string, Refused]) -> Response =
+    if req.method != method then error_response(405, s"${req.path} takes ${method}")
+    else answer() match
+        Ok(body) -> json(200, body + "\n")
+        Err(no) -> error_response(no.status, no.why)
+
+private stepped(w: &Workspace, done: Result[unit, string]) -> Result[string, Refused]
+    done.map_err(stopped)?
+    Ok(s"{\"ok\":true,\"can_undo\":${w.can_undo()},\"can_redo\":${w.can_redo()},\"editing\":${editing_json(w)}}")
+
+// ---- looking
+
+private look(w: &Workspace, req: Request) -> Result[string, Refused]
+    val id = object_of(w, req)?
+    val at = w.reshaping match
+        Some(e) if e.id == id -> standing_mesh(w, e)
+        _ ->
+            val node = w.doc.seen_as_mesh(id).map_err(stopped)?
+
+            standing_on_board(node, node.skin.unwrap())
+    val now = w.reshaping.filter(e -> e.id == id).map(e -> e.picked).unwrap_or(nothing_picked())
+    val parts = found(at, req.param("find").unwrap_or("faces"), now).map_err(unanswered)?
+
+    mesh_json(id, at, parts, req, "")
+end look
+
+// The object a request is about: the one it names, or else the one being edited or the only one selected.
+private object_of(w: &Workspace, req: Request) -> Result[int, Refused]
+    val id = req.param("id") match
+        Some(text) -> parse_int(text).ok().ok_or(Refused(400, s"`id` is the number of an object, and this is \"${text}\""))?
+        None -> w.reshaping.map(e -> e.id).or_else(() -> w.doc.selected)
+            .ok_or(Refused(400, "Say which object with `id`: /tekton/state has the ids"))?
+
+    if id == w.doc.root.id || w.doc.find(id).is_none() then refused(404, s"There is no object ${id}: /tekton/state has the ids") else Ok(id)
+end object_of
+
+// ---- changing
+
+private act(w: &Workspace, req: Request, action: string) -> Result[string, Refused]
+    val id = object_of(w, req)?
+
+    if action == "edit"
+        edit_mesh_of(w, id).map_err(stopped)?
+
+        val e = being_edited(w).map_err(stopped)?
+
+        return mesh_json(id, standing_mesh(w, e), e.picked, req, "")
+
+    val e = being_edited(w).map_err(why -> stopped(s"No object is being edited: POST ${MESH}/edit?id=${id} first"))?
+
+    if e.id != id then return refused(409, s"Object ${e.id} is being edited, and not ${id}: POST ${MESH}/done first")
+
+    if action == "done"
+        finish_mesh(w).map_err(stopped)?
+
+        val is_mesh = w.doc.find(id).unwrap().skin.is_some()
+
+        return Ok(s"{\"ok\":true,\"id\":${id},\"editable_mesh\":${is_mesh}}")
+
+    val before = e.skin
+    val picked = req.param("find") match
+        Some(question) -> found(standing_mesh(w, e), question, e.picked).map_err(unanswered)?
+        None ->
+            if action == "pick" then return refused(400, "Say what to pick with `find`, such as find=faces up")
+            if e.picked.is_empty() then return refused(409, "Nothing is picked: say what to change with `find`, such as find=faces up")
+
+            e.picked
+
+    val done = action match
+        "pick" -> pick_parts(w, picked)
+        "move" ->
+            val by = numbers(req, "`by` is how far to move: one number to move faces out the way they look, or x,y,z")?
+
+            if by.len() == 1 then change_parts(w, picked, (n, skin, parts) -> w.doc.move_picked_out(n, skin, parts, by[0]))
+            else change_parts(w, picked, (n, skin, parts) -> w.doc.move_picked(n, skin, parts, Vec3(by[0], by[1], by[2])))
+        "turn" ->
+            val by = numbers(req, "`by` is the degrees to turn about x, y and z, as 0,0,45")?
+
+            if by.len() != 3 then return refused(400, "`by` is the degrees to turn about x, y and z, as 0,0,45")
+
+            val radians = pi / 180.0
+            val turn = Quaternion.from_euler(by[2] * radians, by[1] * radians, by[0] * radians)
+
+            change_parts(w, picked, (n, skin, parts) -> w.doc.turn_picked(n, skin, parts, turn))
+        "stretch" ->
+            val by = numbers(req, "`by` is how many times as large: one factor, or one each for x,y,z")?
+            val times = if by.len() == 1 then Vec3(by[0], by[0], by[0]) else Vec3(by[0], by[1], by[2])
+
+            change_parts(w, picked, (n, skin, parts) -> w.doc.stretch_picked(n, skin, parts, times))
+        _ ->
+            val by = numbers(req, "`by` is how far to pull the faces out, or below zero to push them in")?
+
+            if by.len() != 1 then return refused(400, "`by` is one number: how far to pull the faces out, or below zero to push them in")
+
+            change_parts(w, picked, (n, skin, parts) -> w.doc.extrude_picked(n, skin, parts, by[0], new_block = true))
+
+    done.map_err(stopped)?
+
+    val was = s",\"changed\":${!e.skin.same_as(before)},\"was\":{\"faces\":${before.face_count()},\"edges\":${before.edge_count()},\"corners\":${before.corner_count()}}"
+
+    mesh_json(id, standing_mesh(w, e), e.picked, req, if action == "pick" then "" else was)
+end act
+
+// The parameter `by`: one number or three with commas or spaces between them. `what` says what it is.
+private numbers(req: Request, what: string) -> Result[Buf[real], Refused]
+    val text = req.param("by").ok_or(Refused(400, s"\"by\" is missing: ${what}"))?
+    val out: Buf[real] = buf()
+    var from = 0usize
+
+    for i in 0..=text.len
+        if i == text.len || text.bytes[i] == u8(',') || text.bytes[i] == u8(' ')
+            if i > from
+                parse_real(text[from..<i]) match
+                    Ok(x) if x.is_finite() -> out.push(x)
+                    _ -> return refused(400, s"\"${text[from..<i]}\" is no number: ${what}")
+
+            from = i + 1
+
+    if out.len() == 1 || out.len() == 3 then Ok(out) else refused(400, s"\"${text}\" is ${out.len()} numbers: ${what}")
+end numbers
+
+private count_of(req: Request, name: string, usual: int, least: int, most: int) -> Result[int, Refused]
+    val text = req.param(name) match
+        Some(t) -> t
+        None -> return Ok(usual)
+
+    parse_int(text) match
+        Ok(n) if n >= least && n <= most -> Ok(n)
+        _ -> refused(400, s"`${name}` is a whole number from ${least} to ${most}, and this is \"${text}\"")
+end count_of
+
+// ---- telling
+
+// A mesh as an answer: how many faces, edges and corners it has and the box round it, then how many parts answer (`found`) and
+// the facts of `limit` of them starting with number `from`, `next` being where the rest start, or null. `more` goes between.
+private mesh_json(id: int, at: &Standing, picked: Picked, req: Request, more: string) -> Result[string, Refused]
+    val from = count_of(req, "from", 0, 0, int.MAX)?
+    val limit = count_of(req, "limit", USUAL_PARTS, 0, MOST_PARTS)?
+    val parts = at.parts(picked)
+    val count = int(parts.len())
+    val end_ = if from >= count then count else from + min(limit, count - from)
+    val box = at.bounds()
+    var out = s"{\"id\":${id},\"faces\":${at.skin.face_count()},\"edges\":${at.edges.len()},\"corners\":${at.skin.corner_count()}"
+
+    out += s",\"min\":${vector(box.min)},\"max\":${vector(box.max)}${more},\"found\":${count},\"from\":${from},\"next\":${if end_ < count then s"${end_}" else "null"},\"parts\":["
+
+    for i in from..<end_
+        if i > from then out += ","
+
+        out += part_json(at, parts[usize(i)])
+
+    Ok(out + "]}")
+end mesh_json
+
+private part_json(at: &Standing, p: Part) -> string
+    var out = "{"
+
+    for (name, fact) in facts_of_part(at, p).view()
+        val told = fact match
+            Text(words) -> quoted(words)
+            Number(x) -> number(x)
+            Count(n) -> s"${n}"
+            Place(v) -> vector(v)
+            Ends(a, b) -> s"[${vector(a)},${vector(b)}]"
+
+        out += (if out == "{" then "" else ",") + s"\"${name}\":${told}"
+
+    out + "}"
+end part_json

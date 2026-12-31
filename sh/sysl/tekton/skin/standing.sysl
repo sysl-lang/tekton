@@ -1,0 +1,186 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.pi
+
+// A skin where it stands, and the facts of each of its parts there: what a question about it is answered from (`asking.sysl`).
+//
+// **Every place, direction, length and area is of where it stands**, so that somebody who asks in millimetres on the board is
+// answered in them, however the skin itself is turned and sized.
+
+// One face, edge or corner.
+enum Part derives Eq
+    Face(face: int)
+    Edge(edge: SkinEdge)
+    Corner(corner: int)
+
+struct Standing
+    skin: &Skin
+    corners: Buf[Vec3]
+
+    // For each face where the middle of its area is, which way it looks at length one, and how large it is.
+    middles: Buf[Vec3]
+    ways: Buf[Vec3]
+    areas: Buf[real]
+    edges: Buf[SkinEdge]
+
+    // How many edges meet at each corner.
+    meeting: Buf[int]
+
+    // The two faces beside each edge: the one whose loop runs from its lower end to its higher, and the other.
+    private beside: Map[SkinEdge, (int, int)]
+
+    faces_at(&self, e: SkinEdge) -> (int, int) = self.beside.get(e).unwrap()
+
+    // The parts of a pick, faces first and then edges and corners, each as they are numbered.
+    parts(&self, picked: Picked) -> Buf[Part]
+        val out: Buf[Part] = buf()
+
+        for f in picked.faces.view() do out.push(Part.Face(f))
+        for e in picked.edges.view() do out.push(Part.Edge(e))
+        for c in picked.corners.view() do out.push(Part.Corner(c))
+
+        out
+    end parts
+
+    // The middle of a face's area, half way along an edge, or a corner's own place.
+    middle(&self, part: Part) -> Vec3 =
+        part match
+            Face(f) -> self.middles[usize(f)]
+            Edge(e) -> (self.corner(e.a) + self.corner(e.b)) * 0.5
+            Corner(c) -> self.corner(c)
+
+    corner(&self, i: int) -> Vec3 = self.corners[usize(i)]
+
+    // How large a face is and how long an edge. A corner has no size.
+    size(&self, part: Part) -> real =
+        part match
+            Face(f) -> self.areas[usize(f)]
+            Edge(e) -> (self.corner(e.b) - self.corner(e.a)).length()
+            Corner(_) -> 0.0
+
+    // The least box round a part.
+    box(&self, part: Part) -> Aabb =
+        part match
+            Face(f) ->
+                var out: Option[Aabb] = None
+
+                for l in self.skin.faces[usize(f)].loops.view() do for c in l.view()
+                    val p = self.corner(int(c))
+
+                    out = Some(out.map(b -> b.joined(Aabb(p, p))).unwrap_or(Aabb(p, p)))
+
+                out.unwrap()
+            Edge(e) -> Aabb(self.corner(e.a), self.corner(e.a)).joined(Aabb(self.corner(e.b), self.corner(e.b)))
+            Corner(c) -> Aabb(self.corner(c), self.corner(c))
+
+    // The least box round all of it.
+    bounds(&self) -> Aabb
+        var out = Aabb(self.corners[0], self.corners[0])
+
+        for p in self.corners.view() do out = out.joined(Aabb(p, p))
+
+        out
+    end bounds
+
+    // The angle between the two faces beside an edge, in degrees, measured inside the solid: 90 along the edges of a box, 270
+    // along the inner edge of an L, and 180 where they go on in one plane.
+    angle(&self, e: SkinEdge) -> real
+        val (f, g) = self.faces_at(e)
+        val a = self.ways[usize(f)]
+        val b = self.ways[usize(g)]
+        val along = (self.corner(e.b) - self.corner(e.a)).unit()
+
+        180.0 - a.cross(b).dot(along).atan2(a.dot(b)) * 180.0 / pi
+    end angle
+
+    // How far a point is from the nearest point of a part.
+    distance(&self, part: Part, p: Vec3) -> real =
+        part match
+            Face(f) ->
+                val fill = self.skin.faces[usize(f)].fill.view()
+                var least = real.infinity()
+
+                for t in 0..<fill.len / 3
+                    val on = nearest_on(self.corner(int(fill[3 * t])), self.corner(int(fill[3 * t + 1])), self.corner(int(fill[3 * t + 2])), p)
+
+                    least = least.min((on - p).length())
+
+                least
+            Edge(e) -> (on_segment(self.corner(e.a), self.corner(e.b), p) - p).length()
+            Corner(c) -> (self.corner(c) - p).length()
+end Standing
+
+// A skin with each place of its own space where `place` puts it. That may move, turn and stretch, and not reflect.
+standing(skin: &Skin, place: &Fn(Vec3) -> Vec3) -> &Standing
+    val corners: Buf[Vec3] = buf()
+    val flat: Buf[real] = buf()
+    val middles: Buf[Vec3] = buf()
+    val ways: Buf[Vec3] = buf()
+    val areas: Buf[real] = buf()
+    val half: Map[SkinEdge, int] = map()
+    val beside: Map[SkinEdge, (int, int)] = map()
+
+    for i in 0..<int(skin.corner_count())
+        val p = place(skin.corner(i))
+
+        corners.push(p)
+        flat.extend([p.x, p.y, p.z])
+
+    for f in 0..<int(skin.face_count())
+        val loops = skin.faces[usize(f)].loops
+        val plane = plane_of(flat.view(), loops.view())
+
+        // A stretch takes the middle of a flat area to the middle of the stretched one.
+        middles.push(place(skin.middle(f)))
+        ways.push(plane.normal)
+        areas.push(plane.area)
+
+        for l in loops.view() do for i in 0..<l.len()
+            val a = int(l[i])
+            val b = int(l[(i + 1) % l.len()])
+            val e = skin_edge(a, b)
+
+            half.get(e) match
+                Some(other) -> beside.put(e, if a < b then (f, other) else (other, f))
+                None -> half.put(e, f)
+    end for
+
+    val edges = skin.edges()
+    val meeting: Buf[int] = buf()
+
+    for _ in 0..<corners.len() do meeting.push(0)
+
+    for e in edges.view()
+        meeting[usize(e.a)] += 1
+        meeting[usize(e.b)] += 1
+
+    Standing(skin, corners, middles, ways, areas, edges, meeting, beside)
+end standing
+
+private on_segment(a: Vec3, b: Vec3, p: Vec3) -> Vec3
+    val along = b - a
+    val square = along.dot(along)
+
+    if square == 0.0 then a else a + along * ((p - a).dot(along) / square).clamp(0.0, 1.0)
+end on_segment
+
+// The point of a triangle nearest to another.
+private nearest_on(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> Vec3
+    val n = (b - a).cross(c - a)
+    val square = n.dot(n)
+
+    if square > 0.0
+        val on = p - n * ((p - a).dot(n) / square)
+        val inside = (from: Vec3, to: Vec3) -> (to - from).cross(on - from).dot(n) >= 0.0
+
+        if inside(a, b) && inside(b, c) && inside(c, a) then return on
+
+    var best = on_segment(a, b, p)
+
+    for q in [on_segment(b, c, p), on_segment(c, a, p)] do if (q - p).length() < (best - p).length() then best = q
+
+    best
+end nearest_on
