@@ -1,0 +1,387 @@
+module sh.sysl.tekton.soft
+
+import sh.sysl.manifold.{Manifold, Vec3 as Point, box, level_set}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+
+// Soft shapes: lumps that melt into one another.
+//
+// **A shape is the surface where the distance to its lumps is nothing**, and where two of them meet, the distances are blended
+// (Quilez's smooth minimum), so that one runs into the other with no seam however they stand. The lumps are taken in the order they
+// were added, each blending with all before it, and one that is scooped is taken away from those.
+//
+// **Two skins blend as far as they cross**: fully where they meet at a right angle or more sharply, and not at all where they run the
+// same way. So two limbs in one straight line make a straight limb, with no ring where the one ends and the other begins, and the same
+// two folded fill the crease between them.
+
+// The most lumps a shape has: a bit each.
+const MOST_LUMPS: usize = 64
+
+struct Soft
+    lumps: Buf[Lump]
+
+    add(&self, l: Lump) = self.lumps.push(l)
+end Soft
+
+soft() -> &Soft = Soft(buf())
+
+// How far a point is from a skin, less than nothing inside it, and the way the skin faces there, by which two are told to cross.
+private struct Near
+    d: real
+    out: Vec3
+
+// A measure of a limb at a point of its line, and how fast it grows along the line there. `ends` is the same as `grows`, but on a round end it is how
+// fast the limb was growing where that end began.
+private struct Measure
+    is: real
+    grows: real
+    ends: real
+
+// The value at `u`, from 0 to 1, of the curve between a knot and the next, of which there are `per` in a millimetre.
+private knot(v: *const [6]real, i: int, u: real, per: real) -> Measure
+    val (p1, p2) = ((*v)[i], (*v)[i + 1])
+    val p0 = if i == 0 then 2.0 * p1 - p2 else (*v)[i - 1]
+    val p3 = if i + 2 == KNOTS then 2.0 * p2 - p1 else (*v)[i + 2]
+    val (a, b, c) = (p2 - p0, 2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3, 3.0 * (p1 - p2) + p3 - p0)
+
+    val grows = 0.5 * (a + u * (2.0 * b + 3.0 * u * c)) * per
+
+    Measure(p1 + 0.5 * u * (a + u * (b + u * c)), grows, grows)
+end knot
+
+// The same measure `past` the end of the line, whose round end is `c` of the way over. **A round end goes on as the limb was going**, wider or
+// thinner, and comes back to its own measure at its tip, so that no ring shows where it begins.
+private beyond(m: Measure, past: real, c: real) -> Measure
+    val left = (1.0 - c).max(0.0)
+
+    Measure(m.is + m.grows * past * left * left, m.grows * left * (1.0 - 3.0 * c).max(-2.0), m.grows)
+end beyond
+
+// The way a limb's section lies: to its left, to its front, and along its line.
+private struct Axes
+    x: Vec3
+    y: Vec3
+    z: Vec3
+
+// About how far a point is from a section this wide and this deep, where it is `x` to the left of its middle and `y` to the front, and `past` the
+// end of the limb, whose round end reaches `end`. `slides` is how fast that middle moves to the left and to the front. It is exactly nothing on the skin.
+//
+// **The way out of a skin leans as the limb tapers.** Without that, two limbs that taper towards each other would seem to run the same
+// way where they meet, and a crease would be left there. **Of its round end only the tip is counted as facing along the line**: where one limb goes
+// on from the end of another, that end curves away inside it, and there is no crease to fill. All of that end leans as the limb did, so that a crease it crosses is filled evenly on both sides. An egg is no end of anything, and is `whole`.
+private from_section(x: real, y: real, past: real, w: Measure, d: Measure, slides: (real, real), end: real, axes: Axes, whole: bool = false) -> Near
+    val (a, b, c) = (x / w.is, y / d.is, past / end)
+    val k = (a * a + b * b + c * c).sqrt()
+
+    if k < 1.0e-6 then return Near(-w.is.min(d.is), axes.y)
+
+    val (gx, gy) = (a / w.is, b / d.is)
+    val leans = 0.0 - a * gx * w.grows - b * gy * d.grows - gx * slides.0 - gy * slides.1
+    val gz = c / end + leans
+    val slope = 1.0 / (gx * gx + gy * gy + gz * gz).sqrt()
+    val far = k * (k - 1.0) * slope
+
+    if c == 0.0 || whole then return Near(far, axes.x * (gx * slope) + axes.y * (gy * slope) + axes.z * (gz * slope))
+
+    val tip = c * c / (k * k)
+    val faces = c / end * tip * tip - a * gx * w.ends - b * gy * d.ends - gx * slides.0 - gy * slides.1
+    val size = 1.0 / (gx * gx + gy * gy + faces * faces).sqrt()
+
+    Near(far, axes.x * (gx * size) + axes.y * (gy * size) + axes.z * (faces * size))
+end from_section
+
+private from_lump(l: *const Lump, ribs: *const Rib, count: int, p: Vec3) -> Near
+    if count > 0 then return from_ribs(ribs, count, (*l).first, (*l).last, p)
+
+    val q = p - (*l).from
+    val along = q.dot((*l).z)
+    var i = 0
+    var u = 0.0
+    var per = 0.0
+
+    if (*l).long > 0.0
+        per = real(KNOTS - 1) / (*l).long
+
+        val t = (along * per).max(0.0).min(real(KNOTS - 1))
+
+        i = int(t)
+        if i > KNOTS - 2 then i = KNOTS - 2
+        u = t - real(i)
+
+    val g = &(*l).girth
+    val past = if along < 0.0 then along elif along > (*l).long then along - (*l).long else 0.0
+    val end = if along < 0.0 then (*l).first else (*l).last
+    var (aside, ahead) = (Measure(0.0, 0.0, 0.0), Measure(0.0, 0.0, 0.0))
+
+    if !(*l).centred
+        aside = knot(&(*g).aside, i, u, per)
+        ahead = knot(&(*g).ahead, i, u, per)
+
+        if past != 0.0
+            aside = beyond(aside, past, past.abs() / end)
+            ahead = beyond(ahead, past, past.abs() / end)
+
+    val x = q.dot((*l).x) - aside.is
+    val y = q.dot((*l).y) - ahead.is
+    var w = if x >= 0.0 then knot(&(*g).left, i, u, per) else knot(&(*g).right, i, u, per)
+    var d = if y >= 0.0 then knot(&(*g).front, i, u, per) else knot(&(*g).back, i, u, per)
+
+    if past != 0.0
+        w = beyond(w, past, past.abs() / end)
+        d = beyond(d, past, past.abs() / end)
+
+    from_section(x, y, past, w, d, (aside.grows, ahead.grows), end, Axes((*l).x, (*l).y, (*l).z), (*l).long == 0.0)
+end from_lump
+
+// How far a point is from a limb that bends. **Between two slices a point's height is how it divides the way from the plane of the one to
+// that of the next**, so the skin runs smoothly through every slice. A point may be between the planes of more than one pair, where the limb
+// comes round to itself, and it is as far from the limb as from the nearest of those parts.
+private from_ribs(ribs: *const Rib, n: int, first: real, last: real, p: Vec3) -> Near
+    var below = (p - (*ribs).at).dot((*ribs).z)
+    var best = Near(1.0e9, (*ribs).z)
+
+    if below < 0.0 then best = past_rib(&ribs[0], &ribs[1], below, first, p)
+
+    for i in 1..<n
+        val r = &ribs[i]
+        val here = (p - (*r).at).dot((*r).z)
+
+        if below >= 0.0 && here <= 0.0 && below - here > 0.0
+            val near = between(&ribs[i - 1], r, below / (below - here), below - here, p)
+
+            if near.d < best.d then best = near
+
+        below = here
+    end for
+
+    if below > 0.0
+        val near = past_rib(&ribs[n - 1], &ribs[n - 2], below, last, p)
+
+        if near.d < best.d then best = near
+
+    best
+end from_ribs
+
+// How far a point is from the round end of a bending limb at its slice `a`, next to which is `b`.
+private past_rib(a: *const Rib, b: *const Rib, past: real, end: real, p: Vec3) -> Near
+    val q = p - (*a).at
+    val (x, y) = (q.dot((*a).x), q.dot((*a).y))
+    val gap = ((*b).at - (*a).at).dot((*a).z)
+    val c = past.abs() / end
+    val w = if x >= 0.0 then grown((*a).left, (*b).left, 0.0, gap) else grown((*a).right, (*b).right, 0.0, gap)
+    val d = if y >= 0.0 then grown((*a).front, (*b).front, 0.0, gap) else grown((*a).back, (*b).back, 0.0, gap)
+
+    from_section(x, y, past, beyond(w, past, c), beyond(d, past, c), (0.0, 0.0), end, Axes((*a).x, (*a).y, (*a).z))
+end past_rib
+
+// How far a point is from the slice `u` of the way from one to the next, which are `gap` apart there.
+private between(a: *const Rib, b: *const Rib, u: real, gap: real, p: Vec3) -> Near
+    val way = (*b).at - (*a).at
+    val q = p - ((*a).at + way * u)
+
+    // Where the planes of two slices come together, off to the inner side of a bend, a limb does not grow without end.
+    val apart = gap.max(0.5 * way.dot((*a).z))
+    val axes = Axes((*a).x + ((*b).x - (*a).x) * u, (*a).y + ((*b).y - (*a).y) * u, (*a).z)
+    val (x, y) = (q.dot(axes.x), q.dot(axes.y))
+    val w = if x >= 0.0 then grown((*a).left, (*b).left, u, apart) else grown((*a).right, (*b).right, u, apart)
+    val d = if y >= 0.0 then grown((*a).front, (*b).front, u, apart) else grown((*a).back, (*b).back, u, apart)
+
+    from_section(x, y, 0.0, w, d, (0.0, 0.0), 1.0, axes)
+end between
+
+private grown(a: real, b: real, u: real, gap: real) -> Measure
+    val grows = (b - a) / gap
+
+    Measure(a + (b - a) * u, grows, grows)
+end grown
+
+// What a point's distance is found from, as the kernel's threads read it.
+private struct Field
+    lumps: *const Lump
+
+    // The slices of every limb that bends, one limb after another: where each lump's begin, and how many it has.
+    ribs: *const Rib
+    begins: *const int
+    counts: *const int
+
+    // The box is divided into cells `step` across, `nx` by `ny` by `nz`. Each says how far off the skin is, where it does not
+    // come near the cell, and otherwise which of the lumps do, a bit for each.
+    low: Vec3
+    step: real
+    nx: int
+    ny: int
+    nz: int
+    far: *const real
+    which: *const u64
+end Field
+
+// About how far a point is from a shape. Only the lumps in `which` are asked.
+private from_shape(f: *const Field, p: Vec3, which: u64) -> real
+    var out = Near(1.0e9, Vec3(0.0, 0.0, 1.0))
+    var left = which
+    var i = 0
+
+    while left != 0
+        if (left & 1) != 0
+            val l = &(*f).lumps[i]
+            val here = from_lump(l, &(*f).ribs[(*f).begins[i]], (*f).counts[i], p)
+
+            out = if (*l).scoop then scooped(out, here, blend_at(l, p), (*l).full) else melted(out, here, blend_at(l, p), (*l).full)
+
+        left = left >> 1
+        i += 1
+
+    out.d
+end from_shape
+
+// The nearer of two skins, blended where they are less than `k` apart and cross, or wherever they are if it is `full`.
+private melted(a: Near, b: Near, k: real, full: bool) -> Near
+    val nearer = if a.d <= b.d then a else b
+    val gap = k - (a.d - b.d).abs()
+
+    if gap <= 0.0 then return nearer
+
+    val reach = if full then k else k * crossing(a.out, b.out)
+    val h = reach - (a.d - b.d).abs()
+
+    if h <= 0.0 then return nearer
+
+    val part = h / (2.0 * reach)
+    val farther = if a.d <= b.d then b else a
+
+    Near(nearer.d - h * part / 2.0, nearer.out * (1.0 - part) + farther.out * part)
+end melted
+
+// What is left of `a` outside `b`: the farther of the skin of the one and the inside of the other, blended likewise.
+private scooped(a: Near, b: Near, k: real, full: bool) -> Near
+    val out = melted(Near(0.0 - a.d, a.out * -1.0), b, k, full)
+
+    Near(0.0 - out.d, out.out * -1.0)
+
+// How much two skins cross, from 0 where they face the same way to 1 where they are square to each other or face more apart. It rises
+// quickly at first, so that a low swelling melts into what it is on.
+private crossing(a: Vec3, b: Vec3) -> real
+    val apart = (1.0 - a.dot(b)).max(0.0)
+
+    (1.15 * apart / (apart + 0.15)).min(1.0)
+end crossing
+
+// How widely a lump blends with what is before it, at a point.
+private blend_at(l: *const Lump, p: Vec3) -> real
+    if (*l).fades == 0.0 then return (*l).blend
+
+    val t = ((p - (*l).joint).length() / (*l).fades).min(1.0)
+    val s = 1.0 - t * t
+
+    (*l).blend * (0.5 + 0.5 * s * s)
+end blend_at
+
+private cell_of(x: real, n: int) -> int = if x <= 0.0 then 0 elif x >= real(n) then n - 1 else int(x)
+
+private field_at(f: *const Field, p: Vec3) -> real
+    val q = (p - (*f).low) * (1.0 / (*f).step)
+    val cell = (cell_of(q.z, (*f).nz) * (*f).ny + cell_of(q.y, (*f).ny)) * (*f).nx + cell_of(q.x, (*f).nx)
+    val far = (*f).far[cell]
+
+    if far != 0.0 then far else from_shape(f, p, (*f).which[cell])
+end field_at
+
+// How many of the kernel's steps a cell is across. Most of the points it asks about are in cells the skin does not come near.
+private const CELL: real = 5.0
+
+// The distance to an oval is only about right far from its skin, and may be this many times too large.
+private const SURE: real = 1.8
+
+// The box a shape is looked for in: round all its lumps but those that are scooped, with room for what blending adds.
+private box_of(shape: &Soft, fine: real) -> (Vec3, Vec3)
+    var low = Vec3(1.0e9, 1.0e9, 1.0e9)
+    var high = low * -1.0
+
+    for l in shape.lumps.view()
+        if l.scoop then continue
+
+        val room = l.blend / 4.0 + 2.0 * fine
+        val put = (p: Vec3, most: real) ->
+            low = Vec3(low.x.min(p.x - most), low.y.min(p.y - most), low.z.min(p.z - most))
+            high = Vec3(high.x.max(p.x + most), high.y.max(p.y + most), high.z.max(p.z + most))
+
+        if l.ribs.len() > 0
+            for r in l.ribs.view() do put(r.at, r.most.max(l.first).max(l.last) + room)
+        else
+            val most = (l.reach * l.reach - l.long * l.long / 4.0).max(0.0).sqrt().max(l.first).max(l.last) + room
+
+            for end in [l.from, l.from + l.z * l.long] do put(end, most)
+    end for
+
+    (low, high)
+end box_of
+
+// How many points of the kernel's grid the box of a shape has, which is what building it costs.
+points_in(shape: &Soft, fine: real) -> real
+    val (low, high) = box_of(shape, fine)
+    val size = (high - low) * (1.0 / fine)
+
+    size.x * size.y * size.z
+end points_in
+
+// A soft shape as a solid, of triangles about `fine` across.
+solid_of(shape: &Soft, fine: real) -> &Manifold
+    val (low, high) = box_of(shape, fine)
+    val step = CELL * fine
+    val size = high - low
+    val (nx, ny, nz) = (int(size.x / step) + 1, int(size.y / step) + 1, int(size.z / step) + 1)
+    val far: []real = [0.0; usize(nx * ny * nz)]
+    val which: []u64 = [0; usize(nx * ny * nz)]
+    val n = shape.lumps.len()
+
+    assert(n > 0 && n <= MOST_LUMPS, "a soft shape has a lump, and no more than it may")
+
+    val ribs: Buf[Rib] = buf()
+    val begins: Buf[int] = buf()
+    val counts: Buf[int] = buf()
+
+    for l in shape.lumps.view()
+        begins.push(int(ribs.len()))
+        counts.push(int(l.ribs.len()))
+        ribs.extend(l.ribs.view())
+
+    var field = Field(as_ptr(shape.lumps.view()), as_ptr(ribs.view()), as_ptr(begins.view()), as_ptr(counts.view()), low, step, nx, ny, nz,
+                      as_ptr(far), as_ptr(which))
+    val f = &field
+
+    // Half the way across a cell, and a little for the points of the kernel's grid that lie outside the box.
+    val half = step * 0.87 + fine
+
+    for cell in 0..<far.len
+        val (i, j, k) = (int(cell) % nx, int(cell) / nx % ny, int(cell) / (nx * ny))
+        val middle = low + Vec3(real(i) + 0.5, real(j) + 0.5, real(k) + 0.5) * step
+
+        // Most cells are outside the ball round every lump, and no lump need be asked there.
+        var close: u64 = 0
+
+        for b in 0..<n
+            val l = &field.lumps[b]
+
+            if (middle - (*l).middle).length() - (*l).reach < half + (*l).blend then close = close | (u64(1) << u64(b))
+
+        val d = if close == 0 then 2.0 * half * SURE else from_shape(f, middle, close)
+
+        if d.abs() > half * SURE
+            far[cell] = d
+        else
+            // A lump that cannot come within its blend of the skin here changes nothing.
+            var some: u64 = 0
+
+            for b in 0..<n
+                if (close & (u64(1) << u64(b))) != 0
+                    val l = &field.lumps[b]
+                    val near = from_lump(l, &field.ribs[field.begins[b]], field.counts[b], middle)
+
+                    if near.d < half * (1.0 + SURE) + (*l).blend then some = some | (u64(1) << u64(b))
+
+            which[cell] = some
+    end for
+
+    level_set(p -> 0.0 - field_at(f, Vec3(p.x, p.y, p.z)), box(Point(low.x, low.y, low.z), Point(high.x, high.y, high.z)), fine)
+end solid_of

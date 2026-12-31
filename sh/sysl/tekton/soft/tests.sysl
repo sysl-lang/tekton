@@ -1,0 +1,269 @@
+module sh.sysl.tekton.soft
+@tests
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.joints.{HERE, Place, about}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Soft shapes: that each lump has the form it was given, that two of them melt only where they cross, and that one is scooped out of others.
+
+private val ORIGIN: Vec3 = Vec3(0.0, 0.0, 0.0)
+
+private of(lumps: []const Lump, fine: real = 1.0) -> &Manifold
+    val s = soft()
+
+    for l in lumps do s.add(l)
+
+    solid_of(s, fine)
+end of
+
+private near(a: real, b: real, by: real, what: string) = assert((a - b).abs() <= by, s"${what}: ${a}, not ${b}")
+
+private is_box(m: &Manifold, low: Vec3, high: Vec3, by: real, what: string)
+    val b = m.bounding_box()
+
+    for (is_at, wanted, side) in [(b.min().x, low.x, "least x"), (b.min().y, low.y, "least y"), (b.min().z, low.z, "least z"),
+                                  (b.max().x, high.x, "most x"), (b.max().y, high.y, "most y"), (b.max().z, high.z, "most z")]
+        near(is_at, wanted, by, s"${what}, ${side}")
+end is_box
+
+// How much of a solid lies between two heights.
+private between_heights(m: &Manifold, low: real, high: real) -> real =
+    m.trim_by_plane(0.0, 0.0, 1.0, low).trim_by_plane(0.0, 0.0, -1.0, -high).volume()
+
+private rod(from: Vec3, to: Vec3, r: real, blend: real) -> Lump = limb(HERE, from, to, even(r, r), blend)
+
+@test
+an_egg_is_as_large_as_asked()
+    val m = of([egg(HERE, Vec3(5.0, 0.0, -3.0), Vec3(10.0, 15.0, 20.0), 0.0)])
+
+    is_box(m, Vec3(-5.0, -15.0, -23.0), Vec3(15.0, 15.0, 17.0), 0.15, "an egg")
+    near(m.volume(), 4.0 / 3.0 * pi * 3000.0, 130.0, "its volume")
+
+// The sides of a section keep their names whichever way the limb is drawn.
+@test
+each_side_of_a_limb_is_as_far_out_as_asked()
+    val g = Girth([8.0; 6], [14.0; 6], [20.0; 6], [10.0; 6], [0.0; 6], [0.0; 6])
+    val (a, b) = (ORIGIN, Vec3(0.0, 0.0, 60.0))
+
+    for (from, to, way) in [(a, b, "up"), (b, a, "down")]
+        is_box(of([limb(HERE, from, to, g, 0.0, 9.0)]), Vec3(-14.0, -20.0, -9.0), Vec3(8.0, 10.0, 69.0), 0.15, way)
+
+    // Along x its left is on top.
+    is_box(of([limb(HERE, a, Vec3(60.0, 0.0, 0.0), g, 0.0, 9.0)]), Vec3(-9.0, -20.0, -14.0), Vec3(69.0, 10.0, 8.0), 0.15, "to the left")
+
+    // Along y the front is on top.
+    is_box(of([limb(HERE, a, Vec3(0.0, 60.0, 0.0), g, 0.0, 9.0)]), Vec3(-14.0, -9.0, -10.0), Vec3(8.0, 69.0, 20.0), 0.15, "from the front to the back")
+end each_side_of_a_limb_is_as_far_out_as_asked
+
+@test
+the_middle_of_a_section_may_lie_beside_the_line()
+    val g = girth([6.0; 6], [6.0; 6], [6.0; 6], ahead = [5.0; 6], aside = [-3.0; 6])
+
+    is_box(of([limb(HERE, ORIGIN, Vec3(0.0, 0.0, -40.0), g, 0.0)]), Vec3(-9.0, -11.0, -46.0), Vec3(3.0, 1.0, 6.0), 0.15, "a limb aside and ahead")
+
+@test
+a_limb_tapers_through_its_six_places()
+    val r = [12.0, 10.0, 8.0, 7.0, 6.0, 5.0]
+    val m = of([limb(HERE, ORIGIN, Vec3(0.0, 0.0, 50.0), girth(r, r, r), 0.0)], 0.7)
+
+    for (z, wide) in [(10.0, 10.0), (20.0, 8.0), (40.0, 6.0)]
+        near(between_heights(m, z - 1.0, z + 1.0) / 2.0, pi * wide * wide, 0.03 * pi * wide * wide, s"the section at ${z}")
+
+// Two limbs in one line are one limb. If each blended where it runs along the other, a ring would stand out there.
+@test
+limbs_in_one_line_have_no_ring_between_them()
+    val (low, high) = (rod(ORIGIN, Vec3(0.0, 0.0, 40.0), 10.0, 0.0), rod(Vec3(0.0, 0.0, 40.0), Vec3(0.0, 0.0, 80.0), 10.0, 16.0))
+    val one = of([rod(ORIGIN, Vec3(0.0, 0.0, 80.0), 10.0, 0.0)])
+    val two = of([low, high])
+
+    is_box(two, Vec3(-10.0, -10.0, -10.0), Vec3(10.0, 10.0, 90.0), 0.15, "two in a line")
+    near(two.volume(), one.volume(), 0.003 * one.volume(), "as much as one")
+
+    // Bent ones are no different.
+    val bent_high = bent([round_at(Vec3(0.0, 0.0, 40.0), 10.0), round_at(Vec3(0.0, 0.0, 80.0), 10.0)], Vec3(0.0, -1.0, 0.0), 16.0)
+
+    is_box(of([low, bent_high]), Vec3(-10.0, -10.0, -10.0), Vec3(10.0, 10.0, 90.0), 0.15, "a bent one in the line")
+    assert(of([low, high.fully()]).bounding_box().max().x > 13.0, "and one that blends everywhere swells")
+end limbs_in_one_line_have_no_ring_between_them
+
+// How far out the skin of a round thing about the z axis is, at a height.
+private out_at(m: &Manifold, z: real) -> real = (between_heights(m, z - 0.5, z + 0.5) / pi).sqrt()
+
+// The steepest that the way of a round thing's side changes in a millimetre, between two heights.
+private sharpest(m: &Manifold, low: int, high: int) -> real
+    var most = 0.0
+
+    for z in low..high do most = most.max((out_at(m, real(z) - 3.0) - 2.0 * out_at(m, real(z)) + out_at(m, real(z) + 3.0)).abs())
+
+    most
+end sharpest
+
+// A limb that is still growing where it ends had a ring there, where its round end began.
+@test
+a_round_end_goes_on_as_the_limb_was_going()
+    val r = [10.0, 12.0, 14.0, 16.0, 18.0, 20.0]
+    val straight = limb(HERE, ORIGIN, Vec3(0.0, 0.0, 40.0), girth(r, r, r), 0.0)
+    val thick = [round_at(ORIGIN, 10.0), round_at(Vec3(0.0, 0.0, 20.0), 15.0), round_at(Vec3(0.0, 0.0, 40.0), 20.0)]
+
+    for (l, what) in [(straight, "a straight limb"), (bent(thick, Vec3(0.0, -1.0, 0.0), 0.0), "a bent one")]
+        val m = of([l], 0.7)
+
+        near(out_at(m, 42.0), 20.3, 0.2, s"${what}, still growing past its end")
+        near(m.bounding_box().max().z, 60.0, 0.2, s"${what}, as long as before")
+end a_round_end_goes_on_as_the_limb_was_going
+
+// Two limbs that are thinnest where they meet, as at the back of a knee. They cross there at a wide angle, and the crease is melted.
+@test
+limbs_that_taper_towards_each_other_leave_no_crease()
+    val (thin, wide) = ([20.0, 18.0, 16.0, 14.0, 12.0, 10.0], [10.0, 12.0, 14.0, 16.0, 18.0, 20.0])
+    val low = limb(HERE, ORIGIN, Vec3(0.0, 0.0, 50.0), girth(thin, thin, thin), 0.0)
+    val high = (blend: real) -> limb(HERE, Vec3(0.0, 0.0, 50.0), Vec3(0.0, 0.0, 100.0), girth(wide, wide, wide), blend)
+    val (creased, melted) = (of([low, high(0.0)], 0.7), of([low, high(20.0)], 0.7))
+
+    assert(sharpest(melted, 44, 56) < 0.75 * sharpest(creased, 44, 56), s"${sharpest(melted, 44, 56)} and ${sharpest(creased, 44, 56)}")
+    assert(out_at(melted, 50.0) < 13.0, s"and not much fuller: ${out_at(melted, 50.0)}")
+end limbs_that_taper_towards_each_other_leave_no_crease
+
+@test
+a_crease_is_filled_as_widely_as_asked()
+    val along = rod(Vec3(-40.0, 0.0, 0.0), Vec3(40.0, 0.0, 0.0), 8.0, 0.0)
+    val across = (blend: real) -> of([along, rod(ORIGIN, Vec3(0.0, 0.0, 40.0), 8.0, blend)])
+    val (sharp, some, wide) = (across(0.0).volume(), across(8.0).volume(), across(20.0).volume())
+
+    assert(some > sharp + 60.0 && wide > some + 300.0, s"${sharp}, ${some} and ${wide}")
+
+    // Far from the crease nothing is changed.
+    val b = across(20.0).bounding_box()
+
+    near(b.max().z, 48.0, 0.2, "the end of the one")
+    near(b.min().x, -48.0, 0.2, "and of the other")
+end a_crease_is_filled_as_widely_as_asked
+
+@test
+a_blend_fades_with_the_distance_from_its_joint()
+    val a = rod(ORIGIN, Vec3(0.0, 0.0, 100.0), 8.0, 0.0)
+    val b = rod(Vec3(15.0, 0.0, 0.0), Vec3(15.0, 0.0, 100.0), 8.0, 12.0)
+    val (full, faded) = (of([a, b]), of([a, b.near_joint(ORIGIN, 50.0)]))
+
+    near(between_heights(full, 0.0, 4.0), between_heights(faded, 0.0, 4.0), 20.0, "nearly the same at the joint")
+    assert(between_heights(full, 78.0, 82.0) > between_heights(faded, 78.0, 82.0) + 30.0, "and less far from it")
+
+@test
+a_scoop_takes_away_and_adds_nothing()
+    val ball = egg(HERE, ORIGIN, Vec3(20.0, 20.0, 20.0), 0.0)
+    val dent = egg(HERE, Vec3(20.0, 0.0, 0.0), Vec3(8.0, 8.0, 8.0), 0.0)
+    val whole = of([ball])
+    val dented = of([ball, dent.scooped()])
+
+    near(dented.volume(), whole.difference(of([dent])).volume(), 60.0, "as the kernel would cut it")
+    is_box(of([ball, egg(HERE, Vec3(60.0, 0.0, 0.0), Vec3(8.0, 8.0, 8.0), 4.0).scooped()]), Vec3(-20.0, -20.0, -20.0), Vec3(20.0, 20.0, 20.0), 0.15,
+           "scooped where nothing is")
+
+    // A soft scoop rounds its rim, so it takes away more.
+    var soft_dent = dent.scooped()
+
+    soft_dent.blend = 8.0
+    assert(of([ball, soft_dent]).volume() < dented.volume() - 30.0, "with a soft rim")
+
+    // What comes after a scoop is not scooped.
+    assert(of([ball, dent.scooped(), dent]).volume() > whole.volume(), "filled again")
+end a_scoop_takes_away_and_adds_nothing
+
+// On the inner side of a bend the planes of its slices come together in the air, and nothing may be made there.
+@test
+a_bend_makes_no_specks_beside_itself()
+    val hock = bent([Section(Vec3(8.0, 26.0, 44.0), 9.5, 9.5, 9.5, 9.5), round_at(Vec3(11.0, 25.0, 27.0), 6.0), round_at(Vec3(11.0, 35.0, 17.0), 3.75),
+                     round_at(Vec3(11.0, 31.0, 6.0), 4.0)], Vec3(0.0, -1.0, 0.0), 7.0)
+
+    assert_eq(of([egg(HERE, Vec3(0.0, 0.0, 47.0), Vec3(13.0, 45.0, 13.0), 0.0), hock], 0.6).decompose().len(), 1)
+
+private round_at(at: Vec3, r: real) -> Section = Section(at, r, r, r, r)
+
+@test
+a_lump_is_carried_and_mirrored_with_all_its_parts()
+    val g = Girth([8.0; 6], [14.0; 6], [20.0; 6], [10.0; 6], [0.0; 6], [0.0; 6])
+    val one = limb(HERE, Vec3(30.0, 0.0, 0.0), Vec3(30.0, 0.0, 60.0), g, 0.0, 9.0)
+
+    is_box(of([one.mirrored(0)]), Vec3(-38.0, -20.0, -9.0), Vec3(-16.0, 10.0, 69.0), 0.15, "a limb the other way about")
+
+    val turned = Place(Vec3(0.0, 0.0, 100.0), about(Vec3(0.0, 0.0, 1.0), 90.0))
+
+    // x goes to y, and y to -x.
+    is_box(of([one.carried(turned)]), Vec3(-10.0, 16.0, 91.0), Vec3(20.0, 38.0, 169.0), 0.15, "a limb turned and raised")
+
+    val hook = bent([round_at(Vec3(20.0, 0.0, 0.0), 5.0), round_at(Vec3(30.0, 0.0, 30.0), 5.0), round_at(Vec3(20.0, 0.0, 60.0), 5.0)],
+                    Vec3(0.0, -1.0, 0.0), 0.0)
+    val was = of([hook]).bounding_box().max().x
+
+    near(of([hook.mirrored(0)]).bounding_box().min().x, -was, 0.1, "a bent one mirrored")
+    near(of([hook.carried(turned)]).bounding_box().max().y, was, 0.1, "and turned")
+end a_lump_is_carried_and_mirrored_with_all_its_parts
+
+// Points on a round line, so that what the limb should be is known.
+private arc(r: real, thick: real, degrees: real) -> Lump
+    val at: Buf[Section] = buf()
+
+    for k in 0..8
+        val a = (degrees * real(k) / 8.0).to_radians()
+
+        at.push(round_at(Vec3(r * a.cos(), 0.0, r * a.sin()), thick))
+
+    bent(at.view(), Vec3(0.0, -1.0, 0.0), 0.0)
+end arc
+
+@test
+a_bent_limb_is_as_thick_all_along_however_far_it_comes_round()
+    for degrees in [90.0, 180.0, 300.0]
+        val m = of([arc(30.0, 6.0, degrees)])
+        val wanted = pi * 36.0 * 30.0 * degrees.to_radians() + 4.0 / 3.0 * pi * 216.0
+
+        near(m.volume(), wanted, 0.02 * wanted, s"an arc of ${degrees}")
+        assert_eq(m.decompose().len(), 1, "in one piece")
+end a_bent_limb_is_as_thick_all_along_however_far_it_comes_round
+
+@test
+a_bent_limb_keeps_its_front_and_goes_through_its_sections()
+    val at = (z: real, x: real) -> Section(Vec3(x, 0.0, z), 6.0, 6.0, 12.0, 4.0)
+
+    for (first, last) in [(0.0, 60.0), (60.0, 0.0)]
+        val b = of([bent([at(first, 0.0), at(30.0, 6.0), at(last, 0.0)], Vec3(0.0, -1.0, 0.0), 0.0)]).bounding_box()
+
+        near(b.min().y, -12.0, 0.2, "its front")
+        near(b.max().y, 4.0, 0.2, "its back")
+        near(b.max().x, 12.0, 0.3, "its side, half way")
+
+    // Two sections make a straight limb.
+    is_box(of([bent([at(0.0, 0.0), at(40.0, 0.0)], Vec3(0.0, -1.0, 0.0), 0.0)]), Vec3(-6.0, -12.0, -6.0), Vec3(6.0, 4.0, 46.0), 0.2, "a straight one")
+end a_bent_limb_keeps_its_front_and_goes_through_its_sections
+
+@test
+a_neck_stays_as_thin_as_asked()
+    val at = (z: real, r: real) -> round_at(Vec3(0.0, 0.0, z), r)
+    val m = of([bent([at(0.0, 20.0), at(30.0, 5.0), at(60.0, 5.0), at(90.0, 20.0)], Vec3(0.0, -1.0, 0.0), 0.0)])
+
+    near(between_heights(m, 44.0, 46.0) / 2.0, pi * 25.0, 3.0, "between two thin sections")
+
+@test
+a_bend_sharper_than_the_limb_is_thick_is_told()
+    assert_eq(sharp_bend(arc(30.0, 6.0, 180.0)), None)
+    assert(sharp_bend(arc(30.0, 32.0, 180.0)).is_some(), "thicker than the arc is round")
+
+    val corner = [round_at(ORIGIN, 9.0), round_at(Vec3(0.0, 0.0, 60.0), 9.0), round_at(Vec3(2.0, 0.0, 0.0), 9.0)]
+
+    assert_eq(sharp_bend(bent(corner, Vec3(0.0, -1.0, 0.0), 0.0)), Some(1), "at the point it turns back")
+end a_bend_sharper_than_the_limb_is_thick_is_told
+
+@test
+a_shape_of_as_many_lumps_as_there_may_be_is_whole()
+    val s = soft()
+
+    for i in 0..<int(MOST_LUMPS) do s.add(egg(HERE, Vec3(real(i) * 6.0, 0.0, 0.0), Vec3(5.0, 5.0, 5.0), 3.0))
+
+    val m = solid_of(s, 1.0)
+
+    assert_eq(m.decompose().len(), 1, "a string of beads")
+    near(m.bounding_box().max().x, 6.0 * real(MOST_LUMPS - 1) + 5.0, 0.15, "to the last")
+end a_shape_of_as_many_lumps_as_there_may_be_is_whole

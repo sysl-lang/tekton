@@ -693,7 +693,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. Four more have joints (§ Figures and machines). The tests run them all.
+made of an outline, with its holes in a row. Four more have joints (§ Figures and machines), and two are soft (§ Soft shapes). The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -737,6 +737,7 @@ measure.
 | `param(name, default, options)` | a parameter's value |
 | `figure(options)` | a person who can be posed (§ Figures and machines) |
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
+| `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
 | `show(solid)` | hand over a part; a script calls it at least once. A figure or a machine is as many parts as it has solids |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
@@ -905,24 +906,22 @@ A machine has `.set`, `.where`, `.hold`, `.at`, `.turned`, `.parts()` and `blend
 The examples are `script/biceps_curl.sl`, `script/thruster.sl`, `script/squat.sl` with its depth on a slider, and `script/robot_arm.sl` with
 its target on three. A bench or a bar is a `box` or a `cylinder` beside the figure.
 
-**The body is one blended surface for each colour, found on a grid** (`figure/lumps.sysl`, the kernel's `level_set`). A limb is a line
-with an oval at six places along it, and where two meet they blend, so there is no ball at a joint and no gap: widely where a joint
-is folded, and hardly at all where it is straight, since two round ends that meet in a line would swell. The trunk is one
-oval carried up the bending spine. Hulls and lofts were the alternative; a hull cannot be hollow behind a knee, and lofts
-joined at a shoulder show their seam in every position but one. **Edges are the kernel's**: a hem, a neckline and a sole are cut, as a
-grid rounds what is sharp. Most of the grid is far from the skin, and a coarse table that says so is what makes it quick. A position takes about a
-quarter of a second to rebuild on an M5 Pro.
+**The body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
+joint and no ring round a straight one. The trunk is one limb carried up the bending spine. Hulls and lofts were the alternative; a hull
+cannot be hollow behind a knee, and lofts joined at a shoulder show their seam in every position but one. **Edges are the
+kernel's**: a hem, a neckline and a sole are cut, as a grid rounds what is sharp. A position takes about three tenths of a second to
+rebuild on an M5 Pro.
 
 **What makes the shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
 
-- **A limb's muscle** is two lists of six half-widths, across and front to back, at even steps from its upper joint to its lower
-  one, and a third list that sets the middle of each step forward or back. The calf is the second and third of the shin's six, the
-  thigh the first four of its own, the forearm's swell its second and third.
-- **A knee or an elbow** is where two such lines end: the last half-width of one, the first of the next, the kneecap's or the
-  elbow's own egg, and how widely they blend, which grows with `fold`, how far the joint is bent.
-- **The trunk** is `MAN` and `WOMAN`, tables of the half-width, the depth and the middle of the oval at each height, with an egg on
-  each side for the chest and for the seat.
-- **A shoulder** is the round top of the upper arm, a lump from the neck to it, and how far the two blend (`shirt`).
+- **A limb** is a `Form`: how far its skin is from the bone on the outer side, the inner side, the front and the back, at six places evenly from
+  its upper joint to its lower one. The calf is the second and third of the shin's back, and the deltoid the second of the upper arm's outer
+  side.
+- **A muscle that runs from the trunk to a limb** is a limb of its own, from where it begins on the one to where it ends on the other: the
+  chest, the back, the slope of the neck, and the seat. So it follows an arm that is raised or a thigh that is bent, and no joint has a cap.
+- **A kneecap and the point of an elbow** are eggs that stand half way between the two bones and hardly show.
+- **The trunk** is `MAN` and `WOMAN`, tables of the half-width, the depth and the middle of the oval at each height.
+- **The hem of the shirt** is level round a straight body and rises in front as the thighs do (`waist`), as a shirt is pushed up in a lap.
 
 A body is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
 meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
@@ -938,6 +937,50 @@ meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
 
 Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
 document holds no figure of its own, only the script that makes it.
+
+## Soft shapes
+
+A handle, an animal or a person is made of **lumps that melt into one another**. The module is `soft`; it knows of no figure, document or
+script, and the figure and the script's words are made with it.
+
+```slate
+val body = limb([[0, -30, 40, 28], [0, 30, 40, 24]])
+val leg = limb([[9, -26, 36, 13], [9, -26, 0, 9]])
+val eye = egg(6).at(6, -42, 48).scooped()
+
+show(soft([body, leg, leg.mirrored("x"), eye, eye.mirrored("x")], { blend: 6 }).colored("#b98a5e"))
+```
+
+| word | what it does |
+|---|---|
+| `egg(d)`, `egg(w, d, h)` | a lump about the origin, so many millimetres across |
+| `limb(points)` | a lump along a smooth curve through 2 to 32 points, round at both ends. A point is `[x, y, z, width]`, `[x, y, z, width, depth]`, or `{ at: [x, y, z], width, front, back }`, where `front` and `back` are how far the skin is from the line on those sides |
+| `{ front: [x, y, z] }` of `limb` | which way its front is; `-y` where it is not said, and up for a limb that goes from the front to the back |
+| `{ blend: mm }` of either | how widely it melts into what is before it: half its thickness where it is not said, and 0 for a crease |
+| `{ full: true }` of either | it melts as widely where it runs along another lump, and the two swell there |
+| `.at(x, y, z)`, `.turned(x, y, z)`, `.mirrored("x")` | as of a solid |
+| `.scooped()` | taken away from the lumps before it in the list, with a soft rim |
+| `soft(lumps, { blend, fine })` | the solid they melt into, of at most 64. `blend` is for those that do not say their own, and `fine` how large a triangle is |
+
+A lump is no solid until `soft` has made one of it, and then it is one like any other: cut, joined, coloured, sized and exported. It does
+not stand on the ground by itself, as a shape does. The examples are `script/soft_handle.sl` and `script/soft_dog.sl`.
+
+**The surface is where the distance to the lumps is nothing**, blended where two are near (Quilez's smooth minimum) and found on a grid by the
+kernel's `level_set`. Four rules keep it clean, for whatever is made with it:
+
+- **Two skins melt as far as they cross**, by the angle between them: fully at a right angle, and not at all where they run the same way. So two
+  limbs in one line have no ring where they meet, and folded, the same two fill the crease.
+- **A skin's direction leans as its limb tapers**, so two limbs that are thinnest where they meet do not count as running the same way, and no
+  crease is left there.
+- **A round end goes on as the limb was going**, wider or thinner, and closes from there. An end that began at once drew a ring.
+- **A section is four quarters of ovals**, so its front may be fuller than its back, and one side than the other.
+
+**What it cannot do.** A limb may not bend more sharply than it is thick, which `limb` refuses with the point; two limbs that meet do that. Nothing in it is
+sharp, so an edge is cut by the kernel afterwards. A detail much smaller than `fine` is lost. Two lumps that lie close by each other melt though
+they should not touch, as a finger and a thigh would, unless their blend is small.
+
+Most of the grid is far from the skin, and a coarse table that says so is what makes it quick. One shape may take 12 million points of the grid and a script's
+shapes 60 million together, which bounds what a script can make the window wait for.
 
 ## Modelling with an AI
 
