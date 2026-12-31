@@ -1,0 +1,243 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+
+// A solid as a skin of flat faces that can be edited: corners that faces share, and faces that are polygons.
+//
+// **The faces are the truth and the triangles are made from them.** A face is one loop of corners around it and a loop
+// around each opening in it, so a flat area is one face however many triangles cover it, and nothing here ever shows a
+// triangle to a person. A box has 8 corners, 12 edges and 6 faces.
+//
+// **A `Skin` is always a real solid**: closed, every face looking outwards, no edge and no face without a size, and
+// touching itself nowhere (`checking.sysl`). An edit answers another `Skin` or one plain sentence saying why not, and
+// never changes the one it was asked about, so whoever holds one may go on using it.
+//
+// **Corners and faces are named by their numbers in one `Skin`**, from 0, and an edge by its two ends. An edit may leave
+// others with other numbers, so it answers what is picked in the new one (`Edited`).
+//
+// Everything is in the skin's own space, in whatever numbers it was made with; the document says where that stands.
+
+// How far a corner may lie out of the plane of its face, and a corner beside a straight edge, and count as in it: half a
+// thousandth of a millimetre, far below what prints and above what the rounding of a model file's numbers does.
+const FLAT: real = 0.0005
+
+// What is nearer than this touches, and what is shorter has no length.
+const TOUCH: real = 0.00001
+
+// The most faces a skin may have, and the most triangles a solid may have and be made into one.
+const MAX_FACES: usize = 10000
+const MAX_TRIANGLES_IN: usize = 200000
+
+// A flat face: a loop of corners round it, counter-clockwise seen from outside, and one round each opening, the other
+// way. A loop may pass one corner twice, where the face meets itself there. **Never changed once made.**
+struct Face
+    loops: Buf[Buf[u32]]
+
+    // Three corners a triangle, filling it.
+    fill: Buf[u32]
+
+    // How many corners its loops have altogether.
+    size(&self) -> usize
+        var n = 0usize
+
+        for l in self.loops.view() do n += l.len()
+
+        n
+    end size
+end Face
+
+// An edge by its two ends, the lower number first.
+struct SkinEdge derives Eq, Hash
+    a: int
+    b: int
+
+// The edge between two corners, whichever way round they are given.
+skin_edge(a: int, b: int) -> SkinEdge = if a < b then SkinEdge(a, b) else SkinEdge(b, a)
+
+// What is picked of a skin: any number of faces, edges and corners.
+struct Picked derives Eq
+    faces: Buf[int]
+    edges: Buf[SkinEdge]
+    corners: Buf[int]
+
+    is_empty(self) -> bool = self.faces.is_empty() && self.edges.is_empty() && self.corners.is_empty()
+end Picked
+
+picked_faces(faces: []const int) -> Picked
+    var out = nothing_picked()
+
+    out.faces.extend(faces)
+    out
+end picked_faces
+
+picked_edges(edges: []const SkinEdge) -> Picked
+    var out = nothing_picked()
+
+    out.edges.extend(edges)
+    out
+end picked_edges
+
+picked_corners(corners: []const int) -> Picked
+    var out = nothing_picked()
+
+    out.corners.extend(corners)
+    out
+end picked_corners
+
+nothing_picked() -> Picked = Picked(buf(), buf(), buf())
+
+struct Skin
+    // Three numbers a corner.
+    positions: Buf[real]
+    faces: Buf[&Face]
+
+    // The triangles that fill the faces, three corners each, those of a face together and the faces in order. What draws
+    // a skin draws these, in this order, so `face_of` says which face was hit.
+    triangles: Buf[u32]
+    face_of: Buf[u32]
+    bounds: Aabb
+    volume: real
+    solid: &Manifold
+
+    // A number made of every corner and face, the same for two skins only where they are equal but for a chance in 2^64.
+    digest: u64
+
+    face_count(&self) -> usize = self.faces.len()
+
+    corner_count(&self) -> usize = self.positions.len() / 3
+
+    triangle_count(&self) -> usize = self.triangles.len() / 3
+
+    corner(&self, i: int) -> Vec3 = place_of(self.positions.view(), usize(i))
+
+    // The face a triangle of the drawn mesh belongs to.
+    face_at(&self, triangle: usize) -> int = int(self.face_of[triangle])
+
+    // The corners round a face, the loop round it first and then one round each opening in it.
+    outline(&self, face: int) -> Buf[Buf[Vec3]]
+        var out: Buf[Buf[Vec3]] = buf()
+
+        for l in self.faces[usize(face)].loops.view()
+            var places: Buf[Vec3] = buf()
+
+            for c in l.view() do places.push(self.corner(int(c)))
+
+            out.push(places)
+
+        out
+    end outline
+
+    // The direction a face looks, away from the solid, at length one.
+    outward(&self, face: int) -> Vec3 = plane_of(self.positions.view(), self.faces[usize(face)].loops.view()).normal
+
+    // The middle of a face's area. That of a face that bends round something, or has an opening in it, may lie off it.
+    middle(&self, face: int) -> Vec3
+        val fill = self.faces[usize(face)].fill.view()
+        var sum = Vec3(0.0, 0.0, 0.0)
+        var area = 0.0
+
+        for t in 0..<fill.len / 3
+            val a = self.corner(int(fill[3 * t]))
+            val b = self.corner(int(fill[3 * t + 1]))
+            val c = self.corner(int(fill[3 * t + 2]))
+            val size = (b - a).cross(c - a).length()
+
+            sum = sum + (a + b + c) * (size / 3.0)
+            area += size
+
+        sum * (1.0 / area)
+    end middle
+
+    // Every edge, once each.
+    edges(&self) -> Buf[SkinEdge]
+        var out: Buf[SkinEdge] = buf()
+
+        // Each edge is in two loops, once each way.
+        for f in self.faces.view() do for l in f.loops.view() do for i in 0..<l.len()
+            val a = l[i]
+            val b = l[(i + 1) % l.len()]
+
+            if a < b then out.push(SkinEdge(int(a), int(b)))
+
+        out
+    end edges
+
+    // The edges round one face, its openings' too.
+    edges_of(&self, face: int) -> Buf[SkinEdge]
+        var out: Buf[SkinEdge] = buf()
+
+        for l in self.faces[usize(face)].loops.view()
+            for i in 0..<l.len() do out.push(skin_edge(int(l[i]), int(l[(i + 1) % l.len()])))
+
+        out
+    end edges_of
+
+    // Which corners a pick takes hold of, a face and an edge meaning all of theirs; or why it cannot be of this skin.
+    held(&self, picked: Picked) -> Result[[]bool, string]
+        val out: []bool = [false; self.corner_count()]
+
+        if picked.is_empty() then return Err(NOTHING_PICKED)
+
+        for f in picked.faces.view()
+            if f < 0 || usize(f) >= self.face_count() then return Err(NOT_THERE)
+
+            for l in self.faces[usize(f)].loops.view() do for c in l.view() do out[usize(c)] = true
+
+        if picked.edges.len() > 0
+            var known: Set[SkinEdge] = set()
+
+            for e in self.edges().view() do known.add(e)
+
+            for e in picked.edges.view()
+                if !known.has(e) then return Err(NOT_THERE)
+
+                out[usize(e.a)] = true
+                out[usize(e.b)] = true
+
+        for c in picked.corners.view()
+            if c < 0 || usize(c) >= out.len then return Err(NOT_THERE)
+
+            out[usize(c)] = true
+
+        Ok(out)
+    end held
+
+    // The middle of the box round the corners a pick takes hold of: what they are turned and stretched about.
+    middle_of(&self, picked: Picked) -> Result[Vec3, string]
+        val held = self.held(picked)?
+        var box: Option[Aabb] = None
+
+        for i in 0..<held.len
+            if held[i]
+                val p = self.corner(int(i))
+
+                box = Some(box.map(b -> b.joined(Aabb(p, p))).unwrap_or(Aabb(p, p)))
+
+        Ok(box.unwrap().center())
+    end middle_of
+
+    // Whether another skin has the same corners and faces in the same order.
+    same_as(&self, other: &Skin) -> bool
+        if self === other then return true
+        if self.digest != other.digest || self.positions != other.positions || self.face_count() != other.face_count() then return false
+
+        for i in 0..<self.face_count() do if self.faces[i].loops != other.faces[i].loops then return false
+
+        true
+    end same_as
+end Skin
+
+const NOTHING_PICKED: string = "Pick a face, an edge or a corner first"
+
+// What a pick of another skin is told.
+const NOT_THERE: string = "What was picked is not there any more: pick it again"
+
+// What an edit makes: the new skin, and what is picked in it.
+struct Edited
+    skin: &Skin
+    picked: Picked
+
+private[skin] place_of(ps: []const real, i: usize) -> Vec3 = Vec3(ps[3 * i], ps[3 * i + 1], ps[3 * i + 2])

@@ -1,0 +1,277 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.tekton.models.{NONE, after}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort
+
+// From triangles to flat faces: which triangles lie together in one plane, the loops round them, and which corners those
+// loops can do without.
+//
+// `twin` is each half-edge's partner, as `models.pair_edges` answers it, `NONE` along an open edge.
+
+// The region each triangle belongs to: neighbours that lie in one plane are one region. Answers how many there are too.
+//
+// **The largest triangle not yet taken begins the next region and its plane is the region's**, so a sliver, whose own
+// plane is anybody's guess, goes to the wide face beside it, and the order the triangles come in decides nothing but
+// between equals.
+private[skin] flat_regions(ps: []const real, triangles: []const u32, twin: []const u32) -> ([]u32, usize)
+    val count = triangles.len / 3
+    val region: []u32 = [NONE; count]
+    val normals: Buf[Vec3] = buf()
+    var order: Buf[Sized] = buf()
+
+    for t in 0..<count
+        val a = place_of(ps, usize(triangles[3 * t]))
+        val n = (place_of(ps, usize(triangles[3 * t + 1])) - a).cross(place_of(ps, usize(triangles[3 * t + 2])) - a)
+
+        normals.push(n)
+        order.push(Sized(n.length(), u32(t)))
+
+    sort(order.view_mut())
+
+    var regions = 0usize
+    val waiting: Buf[usize] = buf()
+
+    for first in order.view()
+        if region[usize(first.t)] != NONE then continue
+
+        val way = normals[usize(first.t)].unit()
+        val o = place_of(ps, usize(triangles[3 * usize(first.t)]))
+
+        region[usize(first.t)] = u32(regions)
+        waiting.push(usize(first.t))
+
+        loop
+            val t = waiting.pop() match
+                Some(t) -> t
+                None -> break
+
+            for h in 3 * t..<3 * t + 3
+                if twin[h] == NONE then continue
+
+                val s = usize(twin[h]) / 3
+
+                if region[s] == NONE && lies_in(ps, triangles, s, normals[s], way, o) then
+                    region[s] = u32(regions)
+                    waiting.push(s)
+
+        regions += 1
+    end for
+
+    (region, regions)
+end flat_regions
+
+// Triangles by twice their area, the largest first, and equal ones in the order they come.
+private struct Sized derives Eq
+    size: real
+    t: u32
+
+impl Ord for Sized
+    lt(self, o: Sized) -> bool = if self.size != o.size then self.size > o.size else self.t < o.t
+
+// Whether a triangle lies in the plane through `o` square to `way`, looking the same way. One too narrow for its own
+// normal to mean anything only has to lie there. The whole region is then within twice this of one plane.
+private lies_in(ps: []const real, triangles: []const u32, t: usize, normal: Vec3, way: Vec3, o: Vec3) -> bool
+    var longest = 0.0
+
+    for k in 0..<3
+        val p = place_of(ps, usize(triangles[3 * t + k]))
+        val q = place_of(ps, usize(triangles[3 * t + (k + 1) % 3]))
+
+        if (p - o).dot(way).abs() > FLAT * 0.5 then return false
+
+        longest = longest.max((q - p).length())
+
+    val size = normal.length()
+
+    size <= longest * NARROW || normal.dot(way) > SAME_WAY * size
+end lies_in
+
+private const NARROW: real = 4.0 * FLAT
+
+// The loops round each region, the one round all of it first and then one round each opening. A region's own triangles
+// say which side of a loop's edge comes next, so a region that meets itself at a corner has loops that pass it twice.
+private[skin] loops_of(ps: []const real, triangles: []const u32, twin: []const u32, region: []const u32,
+                       regions: usize) -> Buf[Buf[Buf[u32]]]
+    val out: Buf[Buf[Buf[u32]]] = buf()
+    val seen: []bool = [false; triangles.len]
+
+    for _ in 0..<regions do out.push(buf())
+
+    for start in 0..<triangles.len
+        val own = region[start / 3]
+
+        if seen[start] || !is_border(twin, region, start) then continue
+
+        val l: Buf[u32] = buf()
+        var h = start
+
+        loop
+            seen[h] = true
+            l.push(triangles[h])
+            h = after(h)
+
+            while !is_border(twin, region, h) do h = after(usize(twin[h]))
+
+            if h == start then break
+
+        out[usize(own)].push(l)
+    end for
+
+    for loops in out.view() do if loops.len() > 1 then outer_first(ps, loops)
+
+    out
+end loops_of
+
+// The flat faces some triangles make, as loops: each region of `flat_regions`, or its triangles one by one where their
+// small differences come to more than a flat face may have.
+private[skin] flat_faces(ps: []const real, triangles: []const u32, twin: []const u32) -> Buf[Buf[Buf[u32]]]
+    val (region, regions) = flat_regions(ps, triangles, twin)
+    val faces = loops_of(ps, triangles, twin, region, regions)
+    val bent: []bool = [false; regions]
+    var more = 0usize
+
+    for i in 0..<regions do bent[i] = !plane_of(ps, faces[i].view()).is_flat()
+
+    for t in 0..<region.len
+        if bent[usize(region[t])] then
+            region[t] = u32(regions + more)
+            more += 1
+
+    if more == 0 then return faces
+
+    val out: Buf[Buf[Buf[u32]]] = buf()
+
+    for loops in loops_of(ps, triangles, twin, region, regions + more).view() do if !loops.is_empty() then out.push(loops)
+
+    out
+end flat_faces
+
+private is_border(twin: []const u32, region: []const u32, h: usize) -> bool =
+    twin[h] == NONE || region[usize(twin[h]) / 3] != region[h / 3]
+
+// Bring the loop round the whole face to the front: the one that encloses the most.
+private outer_first(ps: []const real, loops: Buf[Buf[u32]])
+    var widest = 0usize
+    var most = 0.0
+
+    for i in 0..<loops.len()
+        val area = plane_of(ps, loops.view()[i..<i + 1]).area
+
+        if area > most then
+            most = area
+            widest = i
+
+    val outer = loops[widest]
+
+    loops[widest] = loops[0]
+    loops[0] = outer
+end outer_first
+
+// Take out of some faces the corners that only lie along a straight edge between the same two faces, of those that `may`
+// go. A corner that is one of three faces' stays, straight or not, and so does one a loop needs to have three.
+private[skin] straightened(ps: []const real, faces: Buf[Buf[Buf[u32]]], may: []const bool) -> Buf[Buf[Buf[u32]]]
+    val edges: []u32 = [0; may.len]
+
+    for loops in faces.view() do for l in loops.view() do for c in l.view() do edges[usize(c)] += 1
+
+    val gone: []bool = [false; may.len]
+    val looked: []bool = [false; may.len]
+
+    for loops in faces.view() do for l in loops.view()
+        var from = NONE
+
+        for i in 0..<l.len()
+            val c = usize(l[i])
+
+            if from == NONE && !(edges[c] == 2 && may[c]) then from = u32(i)
+
+        // With no corner that stays, there is nothing to measure from.
+        if from == NONE then continue
+
+        var run: Buf[u32] = buf()
+
+        for i in 0..l.len()
+            val c = l[(usize(from) + i) % l.len()]
+            val stays = !(edges[usize(c)] == 2 && may[usize(c)])
+
+            run.push(c)
+
+            if stays && run.len() > 1 then
+                if run.len() > 2 && !looked[usize(run[1])] then
+                    for k in 1..<run.len() - 1 do looked[usize(run[k])] = true
+
+                    let_go(ps, run.view(), gone)
+
+                run = buf()
+                run.push(c)
+
+    // A loop is a triangle at least.
+    loop
+        var short = false
+
+        for loops in faces.view() do for l in loops.view()
+            var left = 0
+
+            for c in l.view() do if !gone[usize(c)] then left += 1
+
+            if left < 3 then
+                for c in l.view()
+                    if gone[usize(c)] then
+                        gone[usize(c)] = false
+                        short = true
+
+        if !short then break
+
+    val out: Buf[Buf[Buf[u32]]] = buf()
+
+    for loops in faces.view()
+        val kept: Buf[Buf[u32]] = buf()
+
+        for l in loops.view()
+            val round: Buf[u32] = buf()
+
+            for c in l.view() do if !gone[usize(c)] then round.push(c)
+
+            kept.push(round)
+
+        out.push(kept)
+
+    out
+end straightened
+
+// Mark the corners between the ends of a run that lie along the line from one end to the other; where one does not, the
+// farthest out stays, and each side of it is looked at by itself.
+private let_go(ps: []const real, run: []const u32, gone: []bool)
+    if run.len < 3 then return
+
+    val a = place_of(ps, usize(run[0]))
+    val b = place_of(ps, usize(run[run.len - 1]))
+    val way = (b - a).unit()
+    var far_ = 0.0
+    var at = 0usize
+    var before_ = 0.0
+    var in_order = true
+
+    for i in 1..<run.len - 1
+        val d = place_of(ps, usize(run[i])) - a
+        val along = d.dot(way)
+        val out = (d - way * along).length()
+
+        if along <= before_ then in_order = false
+
+        before_ = along
+
+        if out > far_ || at == 0 then
+            far_ = out
+            at = i
+
+    if before_ >= (b - a).length() then in_order = false
+
+    if far_ <= FLAT * 0.5 && in_order then
+        for i in 1..<run.len - 1 do gone[usize(run[i])] = true
+    else
+        let_go(ps, run[0..at], gone)
+        let_go(ps, run[at..<run.len], gone)
+end let_go

@@ -1,0 +1,213 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.manifold.{triangulate, Vec2 as Point}
+import sh.sysl.tekton.models.across
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The plane of a face, and the triangles that fill it.
+
+private[skin] struct Plane
+    // At length one, or zero for a face that has no area.
+    normal: Vec3
+
+    // How far along the normal the plane lies, half way between the corners farthest to either side.
+    at: real
+
+    // How far out of it the farthest corners are.
+    off: real
+    area: real
+
+    is_flat(self) -> bool = self.area > 0.0 && self.off <= FLAT
+
+    // The same with room for the rounding of a face that was flat and has been moved since.
+    was_flat(self) -> bool = self.area > 0.0 && self.off <= FLAT * 1.01
+
+    // Whether two faces look the same way.
+    along(self, o: Plane) -> bool = self.normal.dot(o.normal) > SAME_WAY
+end Plane
+
+// The cosine of the angle under which two faces look the same way: a fifth of a degree. The sides of a round thing of
+// 1024 sides are 0.35 degrees apart.
+private[skin] const SAME_WAY: real = 0.999994
+
+// The plane some loops of one face lie in, or come nearest to.
+private[skin] plane_of(ps: []const real, loops: []const Buf[u32]) -> Plane
+    val o = place_of(ps, usize(loops[0][0]))
+    var sum = Vec3(0.0, 0.0, 0.0)
+
+    for l in loops
+        var a = place_of(ps, usize(l[l.len() - 1])) - o
+
+        for c in l.view()
+            val b = place_of(ps, usize(c)) - o
+
+            sum = sum + a.cross(b)
+            a = b
+
+    val normal = sum.unit()
+    val (low, high) = reach(ps, loops, normal, o)
+
+    Plane(normal, normal.dot(o) + (low + high) * 0.5, (high - low) * 0.5, sum.length() * 0.5)
+end plane_of
+
+// How far below and above `o` along a direction the corners of some loops lie.
+private reach(ps: []const real, loops: []const Buf[u32], way: Vec3, o: Vec3) -> (real, real)
+    var low = real.infinity()
+    var high = -real.infinity()
+
+    for l in loops
+        for c in l.view()
+            val d = (place_of(ps, usize(c)) - o).dot(way)
+
+            low = low.min(d)
+            high = high.max(d)
+
+    (low, high)
+end reach
+
+// Whether two flat faces lie in one plane and look the same way.
+private[skin] in_one_plane(ps: []const real, a: []const Buf[u32], b: []const Buf[u32]) -> bool
+    val p = plane_of(ps, a)
+    val q = plane_of(ps, b)
+
+    if p.area == 0.0 || q.area == 0.0 || !p.along(q) then return false
+
+    // The larger says where the plane is.
+    val way = if p.area >= q.area then p.normal else q.normal
+    val o = place_of(ps, usize(a[0][0]))
+    val (low, high) = reach(ps, a, way, o)
+    val (l, h) = reach(ps, b, way, o)
+
+    high.max(h) - low.min(l) <= 2.0 * FLAT
+end in_one_plane
+
+// A face on its own plane, as seen from outside.
+private[skin] struct Drawn
+    o: Vec3
+    x: Vec3
+    y: Vec3
+
+    at(self, p: Vec3) -> Point
+        val d = p - self.o
+
+        Point(d.dot(self.x), d.dot(self.y))
+end Drawn
+
+private[skin] drawn_on(normal: Vec3, o: Vec3) -> Drawn
+    val x = across(normal)
+
+    Drawn(o, x, normal.cross(x))
+
+// Twice the area of a triangle on a plane, above zero where it is counter-clockwise.
+private[skin] doubled(a: Point, b: Point, c: Point) -> real = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+
+private[skin] span(a: Point, b: Point) -> real = (b.x - a.x).hypot(b.y - a.y)
+
+// Whether a triangle has no width: its corners come nearer to one line than what touches.
+private has_no_width(a: Point, b: Point, c: Point) -> bool =
+    doubled(a, b, c) <= TOUCH * span(a, b).max(span(b, c)).max(span(c, a))
+
+// Triangles that fill a face whose loops lie, or nearly lie, in one plane; or nothing, where its loops cross or touch
+// or the face has no width somewhere, so that nothing fills it.
+//
+// **The same loops at the same places are always filled the same way**, and a face of four corners is cut across its
+// shorter middle line, or the first of two equal ones, where either would do.
+private[skin] filled(ps: []const real, loops: []const Buf[u32]) -> Option[Buf[u32]]
+    val plane = plane_of(ps, loops)
+
+    if plane.area == 0.0 then return None
+
+    val sheet = drawn_on(plane.normal, place_of(ps, usize(loops[0][0])))
+    val names: Buf[u32] = buf()
+    val flat: Buf[Point] = buf()
+
+    for l in loops
+        for c in l.view()
+            names.push(c)
+            flat.push(sheet.at(place_of(ps, usize(c))))
+
+    val n = names.len()
+    val cut: Buf[u32] = buf()
+
+    if n == 3 then
+        cut.extend([0, 1, 2])
+    elif n == 4 && loops.len == 1 then
+        val first = !has_no_width(flat[0], flat[1], flat[2]) && !has_no_width(flat[0], flat[2], flat[3])
+        val second = !has_no_width(flat[0], flat[1], flat[3]) && !has_no_width(flat[1], flat[2], flat[3])
+
+        if first && (!second || span(flat[0], flat[2]) <= span(flat[1], flat[3]) + TOUCH) then
+            cut.extend([0, 1, 2, 0, 2, 3])
+        else
+            cut.extend([0, 1, 3, 1, 2, 3])
+    else
+        val rounds: Buf[[]const Point] = buf()
+        var from = 0usize
+
+        for l in loops
+            rounds.push(flat.view()[from..<from + l.len()])
+            from += l.len()
+
+        for i in triangulate(rounds.view()).view() do cut.push(u32(i))
+
+        // Each opening is joined to the rest by a cut, which adds two triangles.
+        if cut.len() != 3 * (n + 2 * loops.len - 4) then return None
+    end if
+
+    if !widened(cut, flat.view()) then return None
+
+    val out: Buf[u32] = buf()
+
+    for i in cut.view() do out.push(names[usize(i)])
+
+    Some(out)
+end filled
+
+// Give every triangle a width, and say whether that could be done. One whose three corners lie along a line shares its
+// long side with a neighbour, and the two are cut the other way instead.
+private widened(cut: Buf[u32], flat: []const Point) -> bool
+    val count = cut.len() / 3
+
+    // Each turn leaves one triangle fewer without a width, or else the face cannot be filled.
+    for _ in 0..count
+        var thin: Option[usize] = None
+
+        for t in 0..<count
+            if has_no_width(flat[usize(cut[3 * t])], flat[usize(cut[3 * t + 1])], flat[usize(cut[3 * t + 2])]) then thin = Some(t)
+
+        val t = thin match
+            Some(t) -> t
+            None -> return true
+
+        if !cut_other_way(cut, flat, t) then return false
+
+    false
+end widened
+
+private cut_other_way(cut: Buf[u32], flat: []const Point, t: usize) -> bool
+    var k = 0usize
+
+    // The long side runs from corner `k` to the next, and the corner between its ends is the one after that.
+    for i in 1usize..<3
+        if span(flat[usize(cut[3 * t + i])], flat[usize(cut[3 * t + (i + 1) % 3])]) >
+            span(flat[usize(cut[3 * t + k])], flat[usize(cut[3 * t + (k + 1) % 3])]) then k = i
+
+    val a = cut[3 * t + k]
+    val b = cut[3 * t + (k + 1) % 3]
+    val m = cut[3 * t + (k + 2) % 3]
+
+    for s in 0..<cut.len() / 3
+        for j in 0usize..<3
+            if s != t && cut[3 * s + j] == b && cut[3 * s + (j + 1) % 3] == a then
+                val c = cut[3 * s + (j + 2) % 3]
+
+                cut[3 * t] = m
+                cut[3 * t + 1] = a
+                cut[3 * t + 2] = c
+                cut[3 * s] = m
+                cut[3 * s + 1] = c
+                cut[3 * s + 2] = b
+                return true
+
+    false
+end cut_other_way

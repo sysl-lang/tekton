@@ -1,0 +1,315 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.tekton.models.NONE
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Pulling faces out into new blocks, or pushing them in.
+//
+// - **Picked faces that share an edge go together**, the way they look on the whole: the average of where they look, each
+//   counting by its area. So one face goes straight out, and two sides of a box go out along the diagonal between them.
+//   Faces that meet only at a corner, or not at all, each go their own way.
+// - **A new wall stands on each edge round what is pulled**, but where the face beyond the edge already runs the way the
+//   pull goes: there the edge slides along that face, and it grows or shrinks. So the top of a box pulled up makes the
+//   box higher, a pocket's floor pushed down makes the pocket deeper, and a face with a hole through it takes the hole
+//   with it. `new_block` puts new walls there too, wherever the pull adds to the solid, so that the block has faces of
+//   its own.
+// - **Pushing in cuts into the solid, and never through it.** One that would reach another side is refused.
+
+// Pull the picked faces out by a distance, or push them in by one below zero. The distance is measured with the skin
+// stretched by `scale`, as it is seen. What is picked after is the same faces, where they have come to.
+//
+// A distance of nothing answers the same skin.
+extruded(skin: &Skin, picked: Picked, distance: real, scale: Vec3, new_block: bool = false) -> Result[Edited, string]
+    if picked.faces.is_empty() || !picked.edges.is_empty() || !picked.corners.is_empty() then return Err("Pick one or more faces to pull out or push in")
+
+    skin.held(picked)?
+
+    if !distance.is_finite() then return Err("The distance must be a number of millimetres")
+    if distance == 0.0 then return Ok(Edited(skin, picked))
+
+    val old = skin.positions.view()
+    val around = beyond_of(skin)
+    val region = regions_of(skin, picked, around)
+    val ways = pulls_of(skin, region, distance, scale)?
+    val ps = skin.positions.copy()
+
+    // Where each picked face's corner goes, by the region and the corner.
+    var copies: Map[u64, u32] = map()
+
+    // The edges that slide, by their ends as the face beyond has them, and the region they slide with.
+    var sliding: Map[u64, u32] = map()
+    val walls: Buf[Buf[u32]] = buf()
+    val walls_from: Buf[u32] = buf()
+
+    for f in 0..<skin.face_count()
+        if region[f] == NONE then continue
+
+        for l in skin.faces[f].loops.view()
+            for i in 0..<l.len()
+                val a = l[i]
+                val b = l[(i + 1) % l.len()]
+                val g = usize(around.get(way_key(b, a)).unwrap())
+
+                if region[g] == region[f] then continue
+
+                val a2 = copy_of(ps, &copies, region[f], a, ways[usize(region[f])].by)
+                val b2 = copy_of(ps, &copies, region[f], b, ways[usize(region[f])].by)
+
+                if slides(skin, g, a, b, ways[usize(region[f])], scale, new_block) then
+                    sliding.put(way_key(b, a), region[f])
+                    continue
+
+                val wall: Buf[u32] = buf()
+
+                wall.extend([a, b, b2, a2])
+                walls.push(wall)
+
+                // A block with walls of its own keeps them apart from the face they go on from.
+                walls_from.push(if runs_along(skin, g, ways[usize(region[f])], scale) then u32(g) else NONE)
+    end for
+
+    val loops = pulled_loops(skin, region, ways, ps, &copies, &sliding, walls)
+    val out: &Remaking = Remaking(old, ps, buf(), buf())
+
+    for f in 0..<skin.face_count()
+        if region[f] != NONE then
+            // Moved as it was, it is filled as it was.
+            val was = skin.faces[f]
+            val fill: Buf[u32] = buf()
+
+            for c in was.fill.view() do fill.push(copies.get(way_key(region[f], c)).unwrap_or(c))
+
+            out.put(Face(loops[f], fill), region[f] + 1, u32(f))
+        elif loops[f] == skin.faces[f].loops then
+            out.put(skin.faces[f], 0, u32(f))
+        elif fits(loops[f]) && plane_of(ps.view(), loops[f].view()).is_flat() then
+            out.put_flat(loops[f], u32(f)).map_err(_ -> too_far(distance))?
+        elif fits(loops[f]) then
+            out.put_split(ps.view(), loops[f], u32(f)).map_err(_ -> too_far(distance))?
+        else
+            return Err(too_far(distance))
+
+    for i in 0..<walls.len()
+        val round: Buf[Buf[u32]] = buf()
+
+        round.push(walls[i])
+        out.put_flat(round, walls_from[i]).map_err(_ -> too_far(distance))?
+
+    out.finished(skin, picked).map_err(fault ->
+        fault match
+            TooMany(n) -> too_many_faces(n)
+            _ -> too_far(distance))
+end extruded
+
+private too_far(distance: real) -> string =
+    if distance < 0.0 then "Pushed in that far it would reach or go through another side: push it in less"
+    else "Pulled out that far it would touch or go through another part: pull it out less"
+
+private fits(loops: Buf[Buf[u32]]) -> bool
+    for l in loops.view() do if l.len() < 3 then return false
+
+    true
+end fits
+
+private way_key(a: u32, b: u32) -> u64 = u64(a) << 32 | u64(b)
+
+// The face each side of an edge belongs to, by the ends of the edge in the order that face has them.
+private beyond_of(skin: &Skin) -> Map[u64, u32]
+    var out: Map[u64, u32] = map()
+
+    for f in 0..<skin.face_count()
+        for l in skin.faces[f].loops.view()
+            for i in 0..<l.len() do out.put(way_key(l[i], l[(i + 1) % l.len()]), u32(f))
+
+    out
+end beyond_of
+
+// The number of what each picked face goes with, `NONE` for one that is not picked.
+private regions_of(skin: &Skin, picked: Picked, around: Map[u64, u32]) -> []u32
+    val region: []u32 = [NONE; skin.face_count()]
+    val chosen: []bool = [false; skin.face_count()]
+    val waiting: Buf[usize] = buf()
+    var regions = 0u32
+
+    for f in picked.faces.view() do chosen[usize(f)] = true
+
+    for first in 0..<chosen.len
+        if !chosen[first] || region[first] != NONE then continue
+
+        region[first] = regions
+        waiting.push(first)
+
+        loop
+            val f = waiting.pop() match
+                Some(f) -> f
+                None -> break
+
+            for l in skin.faces[f].loops.view()
+                for i in 0..<l.len()
+                    val g = usize(around.get(way_key(l[(i + 1) % l.len()], l[i])).unwrap())
+
+                    if chosen[g] && region[g] == NONE then
+                        region[g] = regions
+                        waiting.push(g)
+
+        regions += 1
+    end for
+
+    region
+end regions_of
+
+// How faces that go together go: the offset in the skin's own space, and the way it goes as it is seen, at length one.
+private struct Pull
+    by: Vec3
+    way: Vec3
+
+// Where a face looks as it is seen, not at length one.
+private seen(normal: Vec3, scale: Vec3) -> Vec3 = shrunk(normal, scale)
+
+private pulls_of(skin: &Skin, region: []const u32, distance: real, scale: Vec3) -> Result[Buf[Pull], string]
+    val sums: Buf[Vec3] = buf()
+    val sizes: Buf[real] = buf()
+
+    for f in 0..<region.len
+        if region[f] == NONE then continue
+
+        while sums.len() <= usize(region[f])
+            sums.push(Vec3(0.0, 0.0, 0.0))
+            sizes.push(0.0)
+
+        val plane = plane_of(skin.positions.view(), skin.faces[f].loops.view())
+        val n = seen(plane.normal * plane.area, scale)
+
+        sums[usize(region[f])] = sums[usize(region[f])] + n
+        sizes[usize(region[f])] += n.length()
+
+    val out: Buf[Pull] = buf()
+
+    for i in 0..<sums.len()
+        // Faces all round something look every way at once, and what is left of the sum is rounding or chance.
+        if sums[i].length() < sizes[i] * NO_WAY then return Err("The picked faces look opposite ways, so there is no one way to pull them: pick fewer")
+
+        val way = sums[i].unit()
+
+        out.push(Pull(shrunk(way * distance, scale), if distance > 0.0 then way else way * -1.0))
+
+    Ok(out)
+end pulls_of
+
+private const NO_WAY: real = 0.001
+
+// The corner that one goes to with a region: a new one, since the old one stays where it is.
+private copy_of(ps: Buf[real], copies: *Map[u64, u32], region: u32, c: u32, by: Vec3) -> u32
+    val key = way_key(region, c)
+
+    copies.get(key) match
+        Some(there) -> there
+        None ->
+            val p = place_of(ps.view(), usize(c)) + by
+            val made = u32(ps.len() / 3)
+
+            ps.extend([p.x, p.y, p.z])
+            copies.put(key, made)
+            made
+end copy_of
+
+// Whether a face runs the way a pull goes.
+private runs_along(skin: &Skin, f: usize, pull: Pull, scale: Vec3) -> bool =
+    seen(skin.outward(int(f)), scale).unit().dot(pull.way).abs() <= ALONG
+
+// How far from square to a pull a face may look and still run along it, as a cosine: six thousandths of a degree, which is
+// more than the rounding of a model file's numbers turns it.
+private const ALONG: real = 0.0001
+
+// Whether the edge from `a` to `b` slides along the face beyond it. One that new walls would add to may have them instead;
+// one that lies ahead of the pull is always slid along, since a wall would lie on it.
+private slides(skin: &Skin, beyond: usize, a: u32, b: u32, pull: Pull, scale: Vec3, new_block: bool) -> bool
+    if !runs_along(skin, beyond, pull, scale) then return false
+    if !new_block then return true
+
+    val along = (skin.corner(int(a)) - skin.corner(int(b))).times(scale)
+
+    // The face beyond has the edge from `b` to `a`, and lies to the left of it seen from outside.
+    seen(skin.outward(int(beyond)), scale).cross(along).dot(pull.way) > 0.0
+end slides
+
+// The loops of every face with the corners it has now. A picked face has those its own went to, and the ones inside what
+// is pulled are moved where they are. A face that an edge slid along runs to where the edge is.
+private pulled_loops(skin: &Skin, region: []const u32, ways: Buf[Pull], ps: Buf[real], copies: *Map[u64, u32],
+                     sliding: *Map[u64, u32], walls: Buf[Buf[u32]]) -> Buf[Buf[Buf[u32]]]
+    val moved_: []bool = [false; skin.corner_count()]
+    val out: Buf[Buf[Buf[u32]]] = buf()
+
+    // How many loops and new walls stand at each corner, and how many of those only run past it on the way to its copy.
+    val passes: []u32 = [0; skin.corner_count()]
+    val past: []u32 = [0; skin.corner_count()]
+
+    for f in 0..<skin.face_count()
+        val loops: Buf[Buf[u32]] = buf()
+
+        for l in skin.faces[f].loops.view()
+            val round: Buf[u32] = buf()
+            val n = l.len()
+
+            for i in 0..<n
+                val c = l[i]
+
+                if region[f] != NONE then
+                    copies.get(way_key(region[f], c)) match
+                        Some(there) -> round.push(there)
+                        None ->
+                            round.push(c)
+
+                            if !moved_[usize(c)] then
+                                val p = skin.corner(int(c)) + ways[usize(region[f])].by
+
+                                moved_[usize(c)] = true
+                                ps[3 * usize(c)] = p.x
+                                ps[3 * usize(c) + 1] = p.y
+                                ps[3 * usize(c) + 2] = p.z
+
+                    continue
+
+                val came = sliding.get(way_key(l[(i + n - 1) % n], c))
+                val goes = sliding.get(way_key(c, l[(i + 1) % n]))
+
+                came match
+                    Some(r) -> round.push(copies.get(way_key(r, c)).unwrap())
+                    None -> ()
+
+                if came.is_some() && came == goes then continue
+
+                round.push(c)
+                passes[usize(c)] += 1
+
+                if came.is_some() || goes.is_some() then past[usize(c)] += 1
+
+                goes match
+                    Some(r) -> round.push(copies.get(way_key(r, c)).unwrap())
+                    None -> ()
+            end for
+
+            loops.push(round)
+
+        out.push(loops)
+    end for
+
+    for w in walls.view() do for k in 0usize..<2 do passes[usize(w[k])] += 1
+
+    // A corner that only two faces have, both of them slid along, has gone with the edge between them.
+    for f in 0..<skin.face_count()
+        if region[f] != NONE then continue
+
+        for k in 0..<out[f].len()
+            val l = out[f][k]
+            val kept: Buf[u32] = buf()
+
+            for c in l.view()
+                if usize(c) >= passes.len || !(passes[usize(c)] == 2 && past[usize(c)] == 2) then kept.push(c)
+
+            if kept.len() < l.len() then out[f][k] = kept
+
+    out
+end pulled_loops

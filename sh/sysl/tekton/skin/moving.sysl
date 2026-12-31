@@ -1,0 +1,419 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.manifold.Vec2 as Point
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.models.{NONE, gather_edges, pair_edges}
+import sh.sysl.tekton.space.{Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, Set, map, set}
+
+// Moving what is picked: some corners go elsewhere, and the faces follow.
+//
+// **What becomes of a face with a moved corner**, whatever order things were picked in:
+//
+// - One that is flat with its corners where they are now stays one face. So a face moved whole stays whole, and a box
+//   whose top is moved straight up stays a box.
+// - Any other is split, into as few pieces as the move leaves flat. Where moved corners stand out from the rest of the
+//   face they are cut off along the line between their two neighbours that did not move, so that pulling the corner of a
+//   square leaves two triangles; the part that did not move stays one face. What is still not flat is filled with
+//   triangles as the face was before the move, and those of them that lie in one plane are one face again.
+// - Two faces that did not lie in one plane and now do are one face, and a corner this leaves along a straight edge goes.
+//   Two that lay in one plane as two stay two.
+//
+// **A move is worked out from the skin it is asked of and nothing else**, so a drag that asks each time of the skin it
+// began with, and comes back to where it began, gives exactly that skin.
+
+// Move what is picked by an offset in the skin's own space. An offset of nothing answers the same skin.
+moved(skin: &Skin, picked: Picked, by: Vec3) -> Result[Edited, string]
+    if by == Vec3(0.0, 0.0, 0.0) then
+        skin.held(picked)?
+        return Ok(Edited(skin, picked))
+
+    remade(skin, picked, p -> p + by, true)
+end moved
+
+// Turn what is picked about a point, the skin being stretched by `scale` where it is seen, so that nothing is slanted
+// there.
+turned(skin: &Skin, picked: Picked, by: Quaternion[real], about: Vec3, scale: Vec3) -> Result[Edited, string] =
+    remade(skin, picked, p -> about + shrunk(vec3(by.rotate((p - about).times(scale).array())), scale), false)
+
+// Stretch what is picked about a point, along the skin's own axes. A stretch of nothing or less along an axis is refused.
+stretched(skin: &Skin, picked: Picked, by: Vec3, about: Vec3) -> Result[Edited, string]
+    if !(by.x > 0.0 && by.y > 0.0 && by.z > 0.0) then return Err("A size must be above zero")
+
+    remade(skin, picked, p -> about + (p - about).times(by), false)
+end stretched
+
+private[skin] shrunk(v: Vec3, scale: Vec3) -> Vec3 = Vec3(v.x / scale.x, v.y / scale.y, v.z / scale.z)
+
+private said(fault: Fault) -> string =
+    fault match
+        Shrunk -> "That would leave an edge or a face with no size"
+        Meets(_) -> "That would make the surface touch or pass through itself"
+        InsideOut -> "That would turn the object, or a part of it, inside out"
+        TooMany(n) -> too_many_faces(n)
+        Unusable(_) -> "That would leave a shape that cannot be made"
+
+// With every corner that is held where `to` sends it. `keeps_sizes` says that it leaves what is moved the size it is.
+private remade(skin: &Skin, picked: Picked, to: &Fn(Vec3) -> Vec3, keeps_sizes: bool) -> Result[Edited, string]
+    val held = skin.held(picked)?
+    val old = skin.positions.view()
+    val ps = skin.positions.copy()
+
+    for i in 0..<held.len
+        if held[i]
+            val p = to(place_of(old, i))
+
+            if !p.is_finite() then return Err("That is too far away")
+
+            ps[3 * i] = p.x
+            ps[3 * i + 1] = p.y
+            ps[3 * i + 2] = p.z
+
+    val out: &Remaking = Remaking(old, ps, buf(), buf())
+
+    for i in 0..<skin.face_count()
+        val f = skin.faces[i]
+        val (some, all) = how_held(f, held)
+
+        if !some then out.put(f, 0, u32(i))
+        elif all && keeps_sizes then out.put(f, 1, u32(i))
+        else out.follow(f, held, u32(i)).map_err(fault -> said(fault))?
+
+    out.finished(skin, picked).map_err(fault -> said(fault))
+end remade
+
+// Whether some of a face's corners are held, and whether all are.
+private how_held(f: &Face, held: []const bool) -> (bool, bool)
+    var some = false
+    var all = true
+
+    for l in f.loops.view() do for c in l.view() do if held[usize(c)] then some = true else all = false
+
+    (some, all)
+end how_held
+
+// The faces of a skin being made from those of another.
+private[skin] struct Remaking
+    // Where the corners were, and where they are. There may be more of them now.
+    old: []const real
+    ps: Buf[real]
+    faces: Buf[Placed]
+
+    // The face each came from, or `NONE` for one that is new.
+    from: Buf[u32]
+
+    put(&self, f: &Face, group: u32, from: u32)
+        self.faces.push(Placed(f, group))
+        self.from.push(from)
+
+    // A face of these loops, which lie in one plane.
+    put_flat(&self, loops: Buf[Buf[u32]], from: u32) -> Result[unit, Fault] =
+        filled(self.ps.view(), loops.view()) match
+            Some(fill) ->
+                self.put(Face(loops, fill), FRESH, from)
+                Ok(())
+            None -> Err(Fault.Shrunk)
+
+    // A face some of whose corners have moved: one face, or as many as it takes.
+    private follow(&self, f: &Face, held: []const bool, from: u32) -> Result[unit, Fault]
+        if plane_of(self.ps.view(), f.loops.view()).is_flat() then return self.put_flat(f.loops, from)
+
+        for piece in cut_off(self.old, f, held).view()
+            if plane_of(self.ps.view(), piece.view()).is_flat() then self.put_flat(piece, from)?
+            else self.put_split(self.old, piece, from)?
+
+        Ok(())
+    end follow
+
+    // The flat pieces of a face that is not flat any more, filled as it was at `before`.
+    put_split(&self, before: []const real, loops: Buf[Buf[u32]], from: u32) -> Result[unit, Fault]
+        val fill = filled(before, loops.view()).ok_or(Fault.Shrunk)?
+
+        // The corners by numbers of their own, so that the work goes with the face and not with the skin.
+        val names: Buf[u32] = buf()
+        var number: Map[u32, u32] = map()
+        val places: Buf[real] = buf()
+        val own: Buf[u32] = buf()
+
+        for c in fill.view()
+            own.push(number.get(c) match
+                Some(n) -> n
+                None ->
+                    val n = u32(names.len())
+
+                    number.put(c, n)
+                    names.push(c)
+                    places.extend(self.ps.view()[3 * usize(c)..<3 * usize(c) + 3])
+                    n)
+
+        val twin = pair_edges(gather_edges(own.view(), names.len()), own.view(), places.view()).map_err(p -> Fault.Meets(p))?
+
+        for piece in flat_faces(places.view(), own.view(), twin).view()
+            val named: Buf[Buf[u32]] = buf()
+
+            for l in piece.view()
+                val round: Buf[u32] = buf()
+
+                for c in l.view() do round.push(names[usize(c)])
+
+                named.push(round)
+
+            self.put_flat(named, from)?
+
+        Ok(())
+    end put_split
+
+    // The skin of the faces put here, with what is picked in it: `picked` in the numbers the corners and faces have here.
+    finished(&self, was: &Skin, picked: Picked) -> Result[Edited, Fault]
+        val (faces, into) = self.joined(was)?
+        val (ps, kept, now) = packed(self.ps, faces)
+        val skin = sound(ps, kept)?
+        var out = nothing_picked()
+
+        // A picked face is every piece it was split into.
+        for f in picked.faces.view()
+            for i in 0..<self.from.len()
+                if self.from[i] == u32(f) && !out.faces.contains(int(into[i])) then out.faces.push(int(into[i]))
+
+        for c in picked.corners.view() do if now[usize(c)] != NONE then out.corners.push(int(now[usize(c)]))
+
+        if picked.edges.len() > 0
+            var known: Set[SkinEdge] = set()
+
+            for e in skin.edges().view() do known.add(e)
+
+            for e in picked.edges.view()
+                if now[usize(e.a)] != NONE && now[usize(e.b)] != NONE then
+                    val edge = skin_edge(int(now[usize(e.a)]), int(now[usize(e.b)]))
+
+                    if known.has(edge) then out.edges.push(edge)
+
+        Ok(Edited(skin, out))
+    end finished
+
+    // The faces here with those made one that have come to lie in one plane, and which of them each has become.
+    private joined(&self, was: &Skin) -> Result[(Buf[Placed], []u32), Fault]
+        val count = self.faces.len()
+        val into: []u32 = [0; count]
+
+        for i in 0..<count do into[i] = u32(i)
+
+        val triangles: Buf[u32] = buf()
+        val face_of: Buf[u32] = buf()
+
+        for i in 0..<count
+            triangles.extend(self.faces[i].face.fill.view())
+
+            for _ in 0..<self.faces[i].face.fill.len() / 3 do face_of.push(u32(i))
+
+        val ts = triangles.view()
+        val twin = pair_edges(gather_edges(ts, self.ps.len() / 3), ts, self.ps.view()).map_err(p -> Fault.Meets(p))?
+
+        for t in twin do if t == NONE then return Err(Fault.Meets(Vec3(0.0, 0.0, 0.0)))
+
+        val loops: Buf[Buf[Buf[u32]]] = buf()
+
+        for i in 0..<count do loops.push(self.faces[i].face.loops)
+
+        var any = false
+
+        for h in 0..<twin.len
+            val f = face_of[h / 3]
+            val g = face_of[usize(twin[h]) / 3]
+
+            if f >= g || !self.come_together(was, usize(f), usize(g)) then continue
+
+            // The lower number stands for both, and the loops of all that have joined so far say where their plane is.
+            val a = root_of(into, f)
+            val b = root_of(into, g)
+
+            if a == b || !in_one_plane(self.ps.view(), loops[usize(a)].view(), loops[usize(b)].view()) then continue
+
+            val low = if a < b then a else b
+            val high = if a < b then b else a
+            val both = loops[usize(low)].copy()
+
+            both.extend(loops[usize(high)].view())
+
+            if !plane_of(self.ps.view(), both.view()).is_flat() then continue
+
+            loops[usize(low)] = both
+            into[usize(high)] = low
+            any = true
+        end for
+
+        if !any then return Ok((self.faces, into))
+
+        // The faces by their new numbers, in the order of the first of each.
+        val number: []u32 = [NONE; count]
+        var faces = 0usize
+
+        for i in 0..<count
+            if into[i] == u32(i) then
+                number[i] = u32(faces)
+                faces += 1
+
+        for i in 0..<count do number[i] = number[usize(root_of(into, u32(i)))]
+
+        val region: []u32 = [0; face_of.len()]
+
+        for t in 0..<region.len do region[t] = number[usize(face_of[t])]
+
+        val whole = loops_of(self.ps.view(), ts, twin, region, faces)
+        val members: []u32 = [0; faces]
+
+        for i in 0..<count do members[usize(number[i])] += 1
+
+        // One that joined no other keeps its loops as they are.
+        for i in 0..<count
+            if members[usize(number[i])] == 1 then whole[usize(number[i])] = self.faces[i].face.loops
+
+        // A corner may go if it was one of three faces' and the joining left it two.
+        val may: []bool = [false; self.ps.len() / 3]
+        val faces_there: []u32 = [0; may.len]
+        val left: []u32 = [0; may.len]
+
+        for f in self.faces.view() do for l in f.face.loops.view() do for c in l.view() do faces_there[usize(c)] += 1
+        for f in whole.view() do for l in f.view() do for c in l.view() do left[usize(c)] += 1
+        for i in 0..<may.len do may[i] = left[i] == 2 && faces_there[i] > 2
+
+        val done = straightened(self.ps.view(), whole, may)
+        val out: Buf[Placed] = buf()
+
+        for i in 0..<count
+            if into[i] != u32(i) then continue
+
+            val round = done[usize(number[i])]
+
+            if round == self.faces[i].face.loops then
+                out.push(self.faces[i])
+            else
+                out.push(Placed(Face(round, filled(self.ps.view(), round.view()).ok_or(Fault.Shrunk)?), FRESH))
+
+        Ok((out, number))
+    end joined
+
+    // Whether two neighbours were not in one plane before, being of two faces or new, so that lying in one now makes them
+    // one.
+    private come_together(&self, was: &Skin, f: usize, g: usize) -> bool
+        if self.faces[f].group == 0 && self.faces[g].group == 0 then return false
+
+        val a = self.from[f]
+        val b = self.from[g]
+
+        if a == b && a != NONE then return false
+        if !in_one_plane(self.ps.view(), self.faces[f].face.loops.view(), self.faces[g].face.loops.view()) then return false
+
+        a == NONE || b == NONE || !in_one_plane(self.old, was.faces[usize(a)].loops.view(), was.faces[usize(b)].loops.view())
+    end come_together
+end Remaking
+
+private root_of(into: []const u32, f: u32) -> u32
+    var at = f
+
+    while into[usize(at)] != at do at = into[usize(at)]
+
+    at
+end root_of
+
+// The parts of a face that moved corners stand out in, each cut off along the line between the corners beside them that did
+// not move, and what is left. Where that line would leave the face, or run through another corner of it, nothing is cut
+// there. Together the parts are the face as it was.
+private cut_off(ps: []const real, f: &Face, held: []const bool) -> Buf[Buf[Buf[u32]]]
+    val out: Buf[Buf[Buf[u32]]] = buf()
+    val round = f.loops[0]
+    val n = round.len()
+    val whole = f.loops
+    val sheet = drawn_on(plane_of(ps, f.loops.view()).normal, place_of(ps, usize(round[0])))
+    val gone: []bool = [false; n]
+
+    for i in 0..<n
+        // A run of moved corners begins after one that did not move.
+        if held[usize(round[i])] || !held[usize(round[(i + 1) % n])] then continue
+
+        val run: Buf[u32] = buf()
+
+        run.push(round[i])
+
+        var at = (i + 1) % n
+
+        while held[usize(round[at])]
+            run.push(round[at])
+            at = (at + 1) % n
+
+        run.push(round[at])
+
+        // Nothing is left on the other side of the line.
+        if at == i || run.len() == n then continue
+
+        if stands_out(ps, sheet, f, run.view()) then
+            for k in 1..<run.len() - 1 do gone[(i + k) % n] = true
+
+            val piece: Buf[Buf[u32]] = buf()
+
+            piece.push(run)
+            out.push(piece)
+    end for
+
+    if out.is_empty() then
+        out.push(whole)
+        return out
+
+    val rest: Buf[Buf[u32]] = buf()
+    val left: Buf[u32] = buf()
+
+    for i in 0..<n do if !gone[i] then left.push(round[i])
+
+    // Two pieces may have been cut along one line, and then nothing is between them.
+    if left.len() >= 3 then
+        rest.push(left)
+
+        for i in 1..<whole.len() do rest.push(whole[i])
+
+        out.push(rest)
+
+    out
+end cut_off
+
+// Whether the line from the last corner of a run to its first cuts those between them off from the rest of the face.
+private stands_out(ps: []const real, sheet: Drawn, f: &Face, run: []const u32) -> bool
+    val line: Buf[Point] = buf()
+
+    for c in run do line.push(sheet.at(place_of(ps, usize(c))))
+
+    val m = line.len()
+    var area = 0.0
+
+    for i in 1..<m - 1 do area += doubled(line[0], line[i], line[i + 1])
+
+    if area <= TOUCH * span(line[0], line[m - 1]) then return false
+
+    // The line may not cross the run's own sides either.
+    for i in 1..<m - 2
+        if doubled(line[0], line[m - 1], line[i]) * doubled(line[0], line[m - 1], line[i + 1]) <= 0.0 then return false
+
+    for l in f.loops.view()
+        for c in l.view()
+            if !run.contains(c) && is_within(line.view(), sheet.at(place_of(ps, usize(c)))) then return false
+
+    true
+end stands_out
+
+// Whether a point is in a polygon, or nearer to a side of it than what touches.
+private is_within(line: []const Point, p: Point) -> bool
+    var inside = false
+
+    for i in 0..<line.len
+        val a = line[i]
+        val b = line[(i + 1) % line.len]
+        val long_ = span(a, b)
+        val along = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (long_ * long_)
+        val k = along.max(0.0).min(1.0)
+
+        if (a.x + (b.x - a.x) * k - p.x).hypot(a.y + (b.y - a.y) * k - p.y) <= TOUCH then return true
+
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) then inside = !inside
+
+    inside
+end is_within

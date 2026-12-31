@@ -1,0 +1,211 @@
+module sh.sysl.tekton.skin
+
+import sh.sysl.tekton.models.{Boxes, NONE, before, boxes_of, digest_of, gather_edges, measured, pair_edges, solid_of, surfaces_of, surfaces_round, tally}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// Whether some faces are the skin of a real solid.
+//
+// What is asked: every edge has a length and every face an area and a plane; each edge has two faces, one each way; the faces round a
+// corner are one fan; no two faces touch or cross but along the edges and at the corners they share; and going in through
+// the surface leads into solid and out of it leads into the open, so nothing is inside out, no hollow lies outside and no
+// solid inside another.
+
+private[skin] enum Fault
+    // An edge or a face has no size.
+    Shrunk
+
+    // The surface touches or passes through itself here.
+    Meets(at: Vec3)
+
+    // Solid is outside and the open inside, for the whole or for one piece of it.
+    InsideOut
+
+    // More faces than a skin may have.
+    TooMany(faces: usize)
+
+    // Some face is not flat, or the kernel cannot use it.
+    Unusable(why: string)
+end Fault
+
+// How a triangle stands to the others, for a skin made from a sound one: those with one number stand to each other as they
+// did, so they are not looked at again. `FRESH` ones are looked at against all.
+private[skin] const FRESH: u32 = NONE
+
+// A face with how its triangles stand.
+private[skin] struct Placed
+    face: &Face
+    group: u32
+
+// The skin of these faces, or what is wrong with them.
+private[skin] sound(ps: Buf[real], faces: Buf[Placed]) -> Result[&Skin, Fault]
+    if faces.len() > MAX_FACES then return Err(Fault.TooMany(faces.len()))
+
+    val places = ps.view()
+    val triangles: Buf[u32] = buf()
+    val face_of: Buf[u32] = buf()
+    val group: Buf[u32] = buf()
+    val made: Buf[&Face] = buf()
+
+    for i in 0..<faces.len()
+        val f = faces[i].face
+
+        for l in f.loops.view()
+            for k in 0..<l.len()
+                val a = place_of(places, usize(l[k]))
+                val b = place_of(places, usize(l[(k + 1) % l.len()]))
+
+                if !((b - a).length() > TOUCH) then return Err(Fault.Shrunk)
+
+        if !plane_of(places, f.loops.view()).was_flat() then return Err(Fault.Unusable("a face is not flat"))
+
+        triangles.extend(f.fill.view())
+
+        for _ in 0..<f.fill.len() / 3
+            face_of.push(u32(i))
+            group.push(faces[i].group)
+
+        made.push(f)
+    end for
+
+    val ts = triangles.view()
+    val edges = gather_edges(ts, places.len / 3)
+
+    if !tally(edges, ts).clean() then return Err(Fault.Meets(crowded_place(places, ts, edges)))
+
+    val twin = pair_edges(edges, ts, places) match
+        Ok(t) -> t
+        Err(p) -> return Err(Fault.Meets(p))
+
+    second_fan(ts, twin, places.len / 3) match
+        Some(c) -> return Err(Fault.Meets(place_of(places, c)))
+        None -> ()
+
+    val tree: &Boxes = boxes_of(places, ts)
+
+    first_meeting(tree, places, ts, face_of.view(), group.view()) match
+        Some(p) -> return Err(Fault.Meets(p))
+        None -> ()
+
+    val volume = volume_inside(tree, places, ts, twin)?
+    val solid = solid_of(places, ts) match
+        Ok(s) -> s
+        Err(why) -> return Err(Fault.Unusable(why))
+
+    if solid.is_empty() || (solid.volume() - volume).abs() > 1.0e-4 * volume then
+        return Err(Fault.Unusable("the kernel makes another solid of it"))
+
+    Ok(Skin(ps, made, triangles, face_of, box_round(places), volume, solid, digest_of(places, loops_told(made).view())))
+end sound
+
+private box_round(ps: []const real) -> Aabb
+    val first = place_of(ps, 0)
+    var box = Aabb(first, first)
+
+    for i in 1..<ps.len / 3
+        val p = place_of(ps, i)
+
+        box = box.joined(Aabb(p, p))
+
+    box
+end box_round
+
+// Every loop, its length before its corners, and how many loops each face has.
+private loops_told(faces: Buf[&Face]) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    for f in faces.view()
+        out.push(u32(f.loops.len()))
+
+        for l in f.loops.view()
+            out.push(u32(l.len()))
+            out.extend(l.view())
+
+    out
+end loops_told
+
+// Somewhere along an edge that has not one face each way.
+private crowded_place(ps: []const real, triangles: []const u32, edges: []const u64) -> Vec3
+    var at = 0usize
+
+    while at < edges.len
+        val g = usize(edges[at] & 0xffffffff)
+        val paired = at + 1 < edges.len && edges[at] >> 32 == edges[at + 1] >> 32 &&
+            triangles[g] != triangles[usize(edges[at + 1] & 0xffffffff)]
+        val more = at + 2 < edges.len && edges[at + 2] >> 32 == edges[at] >> 32 && start_of(triangles, edges[at + 2]) == start_of(triangles, edges[at])
+
+        if !paired || more || start_of(triangles, edges[at]) != start_of(triangles, edges[at + 1]) then
+            return place_of(ps, usize(triangles[g]))
+
+        at += 2
+
+    place_of(ps, 0)
+end crowded_place
+
+// The lower corner of the edge an entry of `gather_edges` is for.
+private start_of(triangles: []const u32, entry: u64) -> u32
+    val h = usize(entry & 0xffffffff)
+    val a = triangles[h]
+    val b = triangles[if h % 3 == 2 then h - 2 else h + 1]
+
+    if a < b then a else b
+end start_of
+
+// A corner whose triangles are more than one fan, where the surface touches itself, if there is one.
+private second_fan(triangles: []const u32, twin: []const u32, corners: usize) -> Option[usize]
+    val seen: []bool = [false; triangles.len]
+    val met: []bool = [false; corners]
+
+    for start in 0..<triangles.len
+        if seen[start] then continue
+
+        val c = usize(triangles[start])
+
+        if met[c] then return Some(c)
+
+        met[c] = true
+
+        var h = start
+
+        loop
+            seen[h] = true
+            h = usize(twin[before(h)])
+
+            if h == start then break
+
+    None
+end second_fan
+
+// How deep a point is put under a surface to ask what it is inside of.
+private const UNDER: real = TOUCH * 0.25
+
+// The volume of closed surfaces that meet nowhere, or `InsideOut` where one of them faces the wrong way for where it is.
+private volume_inside(tree: &Boxes, ps: []const real, triangles: []const u32, twin: []const u32) -> Result[real, Fault]
+    val parts = surfaces_of(twin) match
+        Ok(p) -> p
+        Err(why) -> return Err(Fault.Unusable(why))
+    val volumes: Buf[real] = buf()
+    val samples: Buf[Vec3] = buf()
+    var total = 0.0
+
+    for i in 0..<parts.count()
+        val (volume, sample, _) = measured(ps, triangles, parts.triangles(i), UNDER)
+
+        volumes.push(volume)
+        samples.push(sample)
+        total += volume
+
+    if parts.count() == 1 then return if total > 0.0 then Ok(total) else Err(Fault.InsideOut)
+
+    var met = 0usize
+
+    for i in 0..<parts.count()
+        var solid_round = 0
+
+        for s in surfaces_round(tree, ps, triangles, parts.of_triangle, samples[i], &met).view()
+            if usize(s) != i then solid_round += if volumes[usize(s)] > 0.0 then 1 else -1
+
+        if solid_round != (if volumes[i] > 0.0 then 0 else 1) then return Err(Fault.InsideOut)
+
+    Ok(total)
+end volume_inside
