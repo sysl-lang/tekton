@@ -1,0 +1,285 @@
+module sh.sysl.tekton.soft
+
+import sh.sysl.tekton.joints.{Place, square_to}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The lumps a soft shape is made of: an egg, a straight limb, and a limb that bends.
+//
+// **A limb is a cross-section drawn along a line**, round at both ends. A section is four quarters of ovals that meet, so its
+// front may be fuller than its back and its left than its right, and it changes smoothly from one place along the line to the next.
+//
+// **Left is +x and front is -y** of the place a lump is made in, as they are of everything in Tekton that faces the front. Only what
+// of them is square to the line counts. A line that runs from the front to the back has its front on top.
+
+const KNOTS: int = 6
+
+// How far the skin of a straight limb is from its line on each side, at `KNOTS` places evenly along it, and how far the middle of its section
+// is moved to the left and to the front of the line.
+struct Girth
+    left: [6]real
+    right: [6]real
+    front: [6]real
+    back: [6]real
+    aside: [6]real
+    ahead: [6]real
+
+private val NONE: [6]real = [0.0; 6]
+
+// A girth that is the same on the left as on the right.
+girth(wide: [6]real, front: [6]real, back: [6]real, ahead: [6]real = NONE, aside: [6]real = NONE) -> Girth =
+    Girth(wide, wide, front, back, aside, ahead)
+
+// The same oval all along.
+even(wide: real, deep: real) -> Girth = girth([wide; 6], [deep; 6], [deep; 6])
+
+// A slice across a limb that bends: its middle, the way to its left and to its front, the way the limb goes there, and how far
+// its skin is on each side.
+struct Rib
+    at: Vec3
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    left: real
+    right: real
+    front: real
+    back: real
+
+    most -> real = self.left.max(self.right).max(self.front).max(self.back)
+end Rib
+
+struct Lump
+    // Where it begins, the way to its left and to its front, the way it goes, and how far.
+    from: Vec3
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    long: real
+    girth: Girth
+
+    // The slices of a limb that bends, and none of any other.
+    ribs: Buf[Rib]
+
+    // How far its round ends reach past its line at its beginning and its end.
+    first: real
+    last: real
+
+    // How widely it blends with what is before it, and where from: past `fades` from `joint` it blends by half of that,
+    // so that two sides that lie along each other meet in a crease and not in a gap too thin to draw.
+    blend: real
+    joint: Vec3
+    fades: real
+
+    // Whether it is taken away from what is before it.
+    scoop: bool
+
+    // Whether it blends as widely where the two skins run the same way, and so swells there.
+    full: bool
+
+    // A ball round all of it.
+    middle: Vec3
+    reach: real
+
+    // The same lump standing in a place.
+    carried(self, by: Place) -> Lump = self.moved(p -> by.apply(p), d -> by.direction(d))
+
+    // Its mirror image in the plane through the origin where this axis is 0.
+    mirrored(self, axis: int) -> Lump
+        val flip = (p: Vec3) -> p.with_axis(axis, 0.0 - p.axis(axis))
+
+        self.moved(flip, flip)
+    end mirrored
+
+    // Taken away from what is before it.
+    scooped(self) -> Lump
+        var out = self
+
+        out.scoop = true
+        out
+    end scooped
+
+    // Blending fully near `joint` alone, and by half past `fades` from it.
+    near_joint(self, joint: Vec3, fades: real) -> Lump
+        var out = self
+
+        out.joint = joint
+        out.fades = fades
+        out
+    end near_joint
+
+    // Blending as widely where its skin runs the same way as another, which makes the two a little fuller than either.
+    fully(self) -> Lump
+        var out = self
+
+        out.full = true
+        out
+    end fully
+
+    private moved(self, point: Vec3 -> Vec3, way: Vec3 -> Vec3) -> Lump
+        var out = self
+
+        out.from = point(self.from)
+        out.x = way(self.x)
+        out.y = way(self.y)
+        out.z = way(self.z)
+        out.joint = point(self.joint)
+        out.middle = point(self.middle)
+        out.ribs = buf()
+
+        for r in self.ribs.view() do out.ribs.push(Rib(point(r.at), way(r.x), way(r.y), way(r.z), r.left, r.right, r.front, r.back))
+
+        out
+    end moved
+end Lump
+
+// The way to the front of a section, whose line goes along `z` and whose left is `x`.
+private front_of(place: Place, x: Vec3, z: Vec3) -> Vec3
+    val y = z.cross(x)
+    val front = place.direction(Vec3(0.0, -1.0, 0.0))
+    val square = y.dot(front)
+    val facing = if square.abs() > 0.2 then square else y.dot(place.direction(Vec3(0.0, 0.0, 1.0)))
+
+    if facing < 0.0 then y * -1.0 else y
+end front_of
+
+// A straight limb from one point to another, both in `place`. Its `ends` reach as far as it is thin there, unless that is said. `left` is the way
+// to its left, as nearly as can be.
+limb(place: Place, from: Vec3, to: Vec3, g: Girth, blend: real, ends: real = 0.0, left: Vec3 = Vec3(1.0, 0.0, 0.0)) -> Lump
+    val (a, b) = (place.apply(from), place.apply(to))
+    val way = b - a
+    val long = way.length()
+    val z = if long < 1.0e-9 then place.direction(Vec3(0.0, 0.0, 1.0)) else way.unit()
+    val x = square_to(place.direction(left), z).unit()
+    var most = 0.0
+
+    for k in 0..<KNOTS
+        most = most.max(g.left[k].max(g.right[k]).max(g.front[k]).max(g.back[k]) + g.aside[k].abs().hypot(g.ahead[k]))
+
+    val first = if ends > 0.0 then ends else thin(g, 0)
+    val last = if ends > 0.0 then ends else thin(g, KNOTS - 1)
+
+    // A smooth curve through the knots may swell a little past them.
+    Lump(a, x, front_of(place, x, z), z, long, g, buf(), first, last, blend, a, 0.0, false, false, a + way * 0.5, (long / 2.0 + first.max(last)).hypot(most * 1.05))
+end limb
+
+private thin(g: Girth, k: int) -> real = ((g.left[k] + g.right[k]) / 2.0).min((g.front[k] + g.back[k]) / 2.0)
+
+// An egg about a point of `place`, as far from it as `half` along each axis.
+egg(place: Place, middle: Vec3, half: Vec3, blend: real) -> Lump
+    var l = limb(place, middle, middle, even(half.x, half.y), blend, half.z)
+
+    l.y = place.direction(Vec3(0.0, -1.0, 0.0))
+    l
+end egg
+
+// A limb through these slices, however its line bends. **It may not bend more sharply than it is thick**: the planes of two slices
+// may not cross inside it.
+through(ribs: Buf[Rib], first: real, last: real, blend: real) -> Lump
+    assert(ribs.len() > 1, "a limb goes through two slices or more")
+
+    var (low, high) = (ribs[0].at, ribs[0].at)
+    var most = first.max(last)
+
+    for r in ribs.view()
+        low = Vec3(low.x.min(r.at.x), low.y.min(r.at.y), low.z.min(r.at.z))
+        high = Vec3(high.x.max(r.at.x), high.y.max(r.at.y), high.z.max(r.at.z))
+        most = most.max(r.most)
+
+    val a = ribs[0]
+
+    Lump(a.at, a.x, a.y, a.z, 0.0, even(1.0, 1.0), ribs, first, last, blend, a.at, 0.0, false, false, (low + high) * 0.5, (high - low).length() / 2.0 + most)
+end through
+
+// What a bending limb is at one point of its line.
+struct Section
+    at: Vec3
+    left: real
+    right: real
+    front: real
+    back: real
+
+// How many slices there are between one section and the next.
+private const SLICES: int = 8
+
+// A limb whose line is a smooth curve through the middles of these sections, two or more and no two that follow each other in one place. Its front is
+// as near to `front` as can be where it begins, and is carried along it from there without a twist.
+bent(sections: []const Section, front: Vec3, blend: real) -> Lump
+    val n = int(sections.len)
+    val ribs: Buf[Rib] = buf()
+    var y = front
+
+    for i in 0..<n - 1
+        val (a, b) = (sections[i], sections[i + 1])
+        val gap = (b.at - a.at).length()
+        val (leave, arrive) = (slope(sections, i) * gap, slope(sections, i + 1) * gap)
+
+        for k in (if i == 0 then 0 else 1)..SLICES
+            val t = real(k) / real(SLICES)
+            val (t2, t3) = (t * t, t * t * t)
+            val at = a.at * (2.0 * t3 - 3.0 * t2 + 1.0) + leave * (t3 - 2.0 * t2 + t) + b.at * (3.0 * t2 - 2.0 * t3) + arrive * (t3 - t2)
+            val z = (a.at * (6.0 * t2 - 6.0 * t) + leave * (3.0 * t2 - 4.0 * t + 1.0) + b.at * (6.0 * t - 6.0 * t2) + arrive * (3.0 * t2 - 2.0 * t)).unit()
+            val s = swelling(sections, i, t)
+
+            y = square_to(y, z).unit()
+
+            // Which hand of the front is the left does not depend on which way the line is drawn.
+            var x = y.cross(z)
+
+            if ribs.len() == 0 && x.dot(Vec3(1.0, 0.0, 0.0)) < -1.0e-9 || ribs.len() > 0 && x.dot(ribs[ribs.len() - 1].x) < 0.0 then x = x * -1.0
+            ribs.push(Rib(at, x, y, z, s.left, s.right, s.front, s.back))
+        end for
+    end for
+
+    val last = sections[n - 1]
+    val ends = (s: Section) -> ((s.left + s.right) / 2.0).min((s.front + s.back) / 2.0)
+
+    through(ribs, ends(sections[0]), ends(last), blend)
+end bent
+
+// The first section near which a limb made by `bent` bends more sharply than it is thick, so that the plane of one slice cuts the skin of the next.
+sharp_bend(l: Lump) -> Option[int]
+    for i in 1..<l.ribs.len()
+        val (a, b) = (l.ribs[i - 1], l.ribs[i])
+
+        for (near, far) in [(a, b), (b, a)]
+            val sign = (far.at - near.at).dot(near.z)
+
+            for side in [far.x * far.left, far.x * -far.right, far.y * far.front, far.y * -far.back]
+                if (far.at + side - near.at).dot(near.z) * sign <= 0.0 then return Some(int(i + usize(SLICES) / 2) / SLICES)
+    end for
+
+    None
+end sharp_bend
+
+// The way a bending line goes through a section, for each millimetre along it.
+private slope(all: []const Section, i: int) -> Vec3
+    val n = int(all.len)
+
+    if n == 2 then return (all[1].at - all[0].at).unit()
+
+    // At an end it goes as an arc through the two that follow would.
+    if i == 0 then return ((all[1].at - all[0].at).unit() * 2.0 - slope(all, 1)).unit()
+    if i == n - 1 then return ((all[n - 1].at - all[n - 2].at).unit() * 2.0 - slope(all, n - 2)).unit()
+
+    val (before, after) = (all[i].at - all[i - 1].at, all[i + 1].at - all[i].at)
+    val (p, q) = (before.length(), after.length())
+    val way = before * (q / p) + after * (p / q)
+
+    // A line that turns straight back has no way of its own there.
+    if way.length() < 1.0e-6 * (p + q) then before.unit() else way * (1.0 / (p + q))
+end slope
+
+// How thick a limb is between two sections. **It swells no further than the thicker of them**, so a neck stays as thin as was asked.
+private swelling(all: []const Section, i: int, t: real) -> Section
+    val (a, b) = (all[i], all[i + 1])
+    val c = all[usize((i - 1).max(0))]
+    val d = all[usize((i + 2).min(int(all.len) - 1))]
+    val at = (p0: real, p1: real, p2: real, p3: real) -> curved(p0, p1, p2, p3, t).max(p1.min(p2)).min(p1.max(p2))
+
+    Section(a.at, at(c.left, a.left, b.left, d.left), at(c.right, a.right, b.right, d.right), at(c.front, a.front, b.front, d.front),
+            at(c.back, a.back, b.back, d.back))
+end swelling
+
+// The value between `p1` and `p2`, `u` of the way, on a smooth curve through four values evenly apart.
+curved(p0: real, p1: real, p2: real, p3: real, u: real) -> real =
+    p1 + 0.5 * u * (p2 - p0 + u * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + u * (3.0 * (p1 - p2) + p3 - p0)))

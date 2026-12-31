@@ -1,7 +1,8 @@
 module sh.sysl.tekton.figure
 
 import sh.sysl.manifold.{Manifold, Op, Vec3 as Point, batch, cylinder}
-import sh.sysl.tekton.joints.{Place, about, between_places, between_turns}
+import sh.sysl.tekton.joints.{HERE, Place, about, between_places, between_turns}
+import sh.sysl.tekton.soft.{Girth, Lump, Rib, Soft, curved, egg, even, girth, limb, soft, solid_of, through}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 
@@ -9,6 +10,9 @@ import sysl.buf.{Buf, buf}
 //
 // **Every measure here is a millimetre of a person 1750 high** and is scaled to the figure's height. A bone's lumps stand in the
 // place of its part, whose origin is its joint: a limb hangs from there along -z, its front is -y, and the figure's left is +x.
+//
+// **What runs from one part to another is a muscle, and is drawn as one**: from where it begins on the trunk to where it ends on the
+// limb. So the chest, the back and the seat follow an arm or a thigh wherever it is raised, and no joint has a ball of its own.
 //
 // **Cloth is the body a little larger, cut off by the kernel**: a surface found on a grid has no sharp edges of its own, and the
 // edge of a sleeve is one.
@@ -46,8 +50,11 @@ private sized(a: [6]real, by: real, more: real = 0.0) -> [6]real
 end sized
 
 // A girth in millimetres of the drawn person.
-private girth_of(m: &Making, wide: [6]real, deep: [6]real, behind: [6]real = [0.0; 6], aside: [6]real = [0.0; 6]) -> Girth =
-    girth(sized(wide, m.scale), sized(deep, m.scale), sized(behind, m.scale), sized(aside, m.scale))
+private girth_of(m: &Making, wide: [6]real, deep: [6]real, ahead: [6]real = [0.0; 6]) -> Girth
+    val d = sized(deep, m.scale)
+
+    girth(sized(wide, m.scale), d, d, sized(ahead, m.scale))
+end girth_of
 
 private v(m: &Making, x: real, y: real, z: real) -> Vec3 = Vec3(x * m.scale, y * m.scale, z * m.scale)
 
@@ -99,18 +106,22 @@ private trunk_at(m: &Making, y: real, z: real) -> Place
 end trunk_at
 
 // The trunk between two heights, `more` larger all round.
-private add_trunk(m: &Making, out: &Flesh, low: real, high: real, more: real)
+private trunk(m: &Making, low: real, high: real, more: real) -> Lump
     val sections = if m.woman then WOMAN else MAN
     val steps = int((high - low) / 22.0) + 1
+    val ribs: Buf[Rib] = buf()
 
     for k in 0..steps
         val z = low + (high - low) * real(k) / real(steps)
         val s = section_at(sections, z)
         val here = trunk_at(m, s.y, z)
+        val (wide, deep) = ((s.wide + more) * m.scale, (s.deep + more) * m.scale)
 
-        out.ribs.push(Rib(here.at, here.direction(Vec3(1.0, 0.0, 0.0)), here.direction(Vec3(0.0, 1.0, 0.0)), here.direction(Vec3(0.0, 0.0, 1.0)),
-                          (s.wide + more) * m.scale, (s.deep + more) * m.scale))
-end add_trunk
+        ribs.push(Rib(here.at, here.direction(Vec3(1.0, 0.0, 0.0)), here.direction(Vec3(0.0, -1.0, 0.0)), here.direction(Vec3(0.0, 0.0, 1.0)),
+                      wide, wide, deep, deep))
+
+    through(ribs, 20.0 * m.scale, 20.0 * m.scale, 0.0)
+end trunk
 
 // The section at a height, on a smooth curve through those there are.
 private section_at(all: []const Section, z: real) -> Section
@@ -127,81 +138,123 @@ private section_at(all: []const Section, z: real) -> Section
             curved(before.deep, a.deep, b.deep, after.deep, u))
 end section_at
 
-private curved(p0: real, p1: real, p2: real, p3: real, u: real) -> real =
-    p1 + 0.5 * u * (p2 - p0 + u * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + u * (3.0 * (p1 - p2) + p3 - p0)))
-
 // ## The limbs
 
-// The first `upto` of a girth, spread over all six places, `more` larger all round and `flare` larger again at its end.
-private first_part(a: [6]real, upto: real, more: real, flare: real) -> [6]real
+// How far the skin of a limb is from the line of its bone, at six places evenly from its upper joint to its lower one.
+private struct Form
+    outer: [6]real
+    inner: [6]real
+    front: [6]real
+    back: [6]real
+
+// The muscle on the front of the thigh is the fuller, and its inner side comes down lower, to the knee.
+private val THIGH: Form = Form([76.0, 85.0, 79.0, 68.0, 56.0, 50.0], [74.0, 82.0, 76.0, 66.0, 57.0, 51.0],
+                               [72.0, 85.0, 88.0, 80.0, 65.0, 54.0], [80.0, 84.0, 76.0, 64.0, 55.0, 51.0])
+
+// The calf is high on the back of the shin, a little lower on its inner side, and the bone in front is nearly straight.
+private val SHIN: Form = Form([50.0, 52.0, 52.0, 42.0, 32.0, 30.0], [51.0, 54.0, 56.0, 43.0, 31.0, 30.0],
+                              [54.0, 48.0, 42.0, 37.0, 33.0, 32.0], [51.0, 64.0, 71.0, 54.0, 38.0, 38.0])
+
+// The deltoid is the outer side of its upper third, the biceps the middle of its front, and the triceps its back, higher up.
+private val UPPER_ARM: Form = Form([40.0, 52.0, 48.0, 41.0, 37.0, 36.0], [40.0, 44.0, 42.0, 39.0, 36.0, 36.0],
+                                   [42.0, 48.0, 50.0, 47.0, 39.0, 33.0], [42.0, 48.0, 48.0, 43.0, 38.0, 34.0])
+
+// The forearm's muscles are near the elbow, the more of them on its outer side. The hand's palm is at its inner side.
+private val FOREARM_FORM: Form = Form([36.0, 42.0, 41.0, 32.0, 24.0, 20.0], [36.0, 39.0, 39.0, 31.0, 24.0, 20.0],
+                                      [33.0, 39.0, 41.0, 36.0, 30.0, 28.0], [34.0, 38.0, 40.0, 35.0, 30.0, 28.0])
+
+// A side of a limb from the part `low` of the way down it to the part `high`, `more` larger all round and `flare` larger again at its end.
+private spread(m: &Making, a: [6]real, thin: real, low: real, high: real, more: real, flare: real) -> [6]real
     var out: [6]real = [0.0; 6]
 
     for k in 0..<6
         val t = real(k) / 5.0
-        val i = if int(t * upto * 5.0) > 4 then 4 else int(t * upto * 5.0)
-        val u = t * upto * 5.0 - real(i)
 
-        out[k] = a[i] + (a[i + 1] - a[i]) * u + more + flare * t * t
+        out[k] = (along(a, low + (high - low) * t) * thin + more + flare * t * t) * m.scale
 
     out
-end first_part
+end spread
 
-private thigh_lump(m: &Making, side: Side, more: real, upto: real, flare: real) -> Lump
-    val s = side_sign(side)
+// The value the part `t` of the way along six, on a smooth curve.
+private along(a: [6]real, t: real) -> real
+    val i = if int(t * 5.0) > 4 then 4 else int(t * 5.0)
 
-    lump(m.of(side, HIP), v(m, 0.0, 0.0, 0.0), Vec3(0.0, 0.0, -measures(m.f.build).thigh * upto),
-         girth_of(m, first_part([80.0, 81.0, 74.0, 66.0, 57.0, 49.0], upto, more, flare),
-                  first_part([84.0, 88.0, 82.0, 72.0, 60.0, 51.0], upto, more, flare),
-                  first_part([2.0, -3.0, -6.0, -5.0, -2.0, 0.0], upto, 0.0, 0.0), [s * 2.0, s * 3.0, s * 2.0, 0.0, 0.0, 0.0]), 0.0)
-end thigh_lump
+    curved(a[usize((i - 1).max(0))], a[i], a[i + 1], a[usize((i + 2).min(5))], t * 5.0 - real(i))
+end along
+
+private formed(m: &Making, side: Side, f: Form, thin: real, low: real, high: real, more: real = 0.0, flare: real = 0.0) -> Girth
+    val of = (a: [6]real) -> spread(m, a, thin, low, high, more, flare)
+    val (left, right) = if side == Side.Left then (f.outer, f.inner) else (f.inner, f.outer)
+    val none: [6]real = [0.0; 6]
+
+    Girth(of(left), of(right), of(f.front), of(f.back), none, none)
+end formed
+
+private leg_thin(m: &Making) -> real = if m.woman then 0.96 else 1.0
+
+private arm_thin(m: &Making) -> real = if m.woman then 0.84 else 1.0
+
+// A thigh from the part `low` of the way down it to the part `high`.
+private thigh(m: &Making, side: Side, low: real, high: real, more: real, flare: real, blend: real) -> Lump
+    val long = measures(m.f.build).thigh
+
+    limb(m.of(side, HIP), Vec3(0.0, 0.0, -long * low), Vec3(0.0, 0.0, -long * high), formed(m, side, THIGH, leg_thin(m), low, high, more, flare), blend)
+end thigh
 
 // A leg from inside the shorts to inside the shoe.
 private[figure] leg(m: &Making, side: Side) -> &Manifold
-    val s = side_sign(side)
-    val size = measures(m.f.build)
     val (hip, shin) = (m.of(side, HIP), m.of(side, KNEE))
-    val f = fold(m, side, KNEE)
     val folded = Place(shin.at, between_turns(hip.turn, shin.turn, 0.5))
-    val thin = if m.woman then 0.95 else 1.0
-    val out = flesh(20.0 * m.scale)
+    val out = soft()
+
+    // How far the knee is folded, from 0 to 1.
+    val f = (m.f.now.pose.of(side_base(side) + KNEE)[0] / 90.0).min(1.0)
 
     // What the shorts hide is left out.
-    out.add(lump(hip, Vec3(0.0, 0.0, -size.thigh * 0.40), Vec3(0.0, 0.0, -size.thigh),
-                  girth_of(m, [71.0, 67.5, 62.0, 56.0, 50.5, 47.0 - 5.0 * f], [77.0, 73.5, 67.0, 59.0, 52.5, 48.0 - 5.0 * f], [-6.0, -5.5, -4.0, -2.5, -1.0, 0.0]), 0.0))
-    out.add(near_joint(lump(shin, v(m, 0.0, 0.0, 0.0), Vec3(0.0, 0.0, -size.shin),
-                             girth_of(m, sized([47.0 - 5.0 * f, 50.0, 53.0, 44.0, 35.0, 31.0], thin), sized([48.0 - 5.0 * f, 51.0, 55.0, 45.0, 36.0, 34.0], thin),
-                                      [1.0, 6.0, 10.0, 7.0, 3.0, 2.0], [0.0, s * 2.0, s * 1.0, 0.0, 0.0, 0.0]), (3.0 + 25.0 * f) * m.scale),
-                        shin.at, 170.0 * m.scale))
-    out.add(egg(folded, v(m, 0.0, -25.0, 0.0), v(m, 25.0, 19.0, 38.0), (5.0 + 9.0 * f) * m.scale))
-    solid_of_flesh(out, 8.0 * m.scale)
+    out.add(thigh(m, side, 0.40, 1.0, 0.0, 0.0, 0.0))
+    out.add(limb(shin, v(m, 0.0, 0.0, 0.0), Vec3(0.0, 0.0, -measures(m.f.build).shin), formed(m, side, SHIN, leg_thin(m), 0.0, 1.0), 26.0 * m.scale)
+                .near_joint(shin.at, 170.0 * m.scale))
+
+    // The kneecap lies on the front of the joint and hardly stands out from it, the less the further it is folded.
+    out.add(egg(folded, v(m, 0.0, -36.0 + 7.0 * f, 4.0), v(m, 28.0, 21.0, 40.0), 24.0 * m.scale))
+    solid_of(out, 8.0 * m.scale)
 end leg
 
-private upper_arm_lump(m: &Making, side: Side, more: real, upto: real, flare: real, blend: real) -> Lump
-    val thin = if m.woman then 0.84 else 1.0
-    val end = 35.0 - 3.0 * fold(m, side, ELBOW)
+private upper_arm(m: &Making, side: Side, high: real, more: real, flare: real, blend: real) -> Lump =
+    limb(m.of(side, SHOULDER), v(m, 0.0, 0.0, 0.0), Vec3(0.0, 0.0, -measures(m.f.build).upper_arm * high),
+         formed(m, side, UPPER_ARM, arm_thin(m), 0.0, high, more, flare), blend)
 
-    lump(m.of(side, SHOULDER), v(m, 0.0, 0.0, 0.0), Vec3(0.0, 0.0, -measures(m.f.build).upper_arm * upto),
-         girth_of(m, first_part(sized([42.0, 46.0, 45.0, 42.0, 38.0, end], thin), upto, more, flare),
-                  first_part(sized([46.0, 51.0, 49.0, 45.0, 39.0, end], thin), upto, more, flare), [0.0, -2.0, -4.0, -3.0, -1.0, 0.0]), blend)
-end upper_arm_lump
+// The forearm twists between the elbow, which only folds, and the wrist, which turns with the hand.
+private forearm(m: &Making, side: Side) -> Lump
+    val (elbow, fore) = (m.of(side, ELBOW), m.of(side, FOREARM))
+    val long = measures(m.f.build).forearm
+    val g = formed(m, side, FOREARM_FORM, arm_thin(m), 0.0, 1.0)
+    val ribs: Buf[Rib] = buf()
+
+    for k in 0..10
+        val t = real(k) / 10.0
+        val here = Place(elbow.at, between_turns(elbow.turn, fore.turn, t))
+
+        ribs.push(Rib(here.apply(Vec3(0.0, 0.0, -long * t)), here.direction(Vec3(1.0, 0.0, 0.0)), here.direction(Vec3(0.0, -1.0, 0.0)),
+                      here.direction(Vec3(0.0, 0.0, -1.0)), along(g.left, t), along(g.right, t), along(g.front, t), along(g.back, t)))
+
+    through(ribs, 33.0 * arm_thin(m) * m.scale, 20.0 * arm_thin(m) * m.scale, 22.0 * m.scale).near_joint(elbow.at, 120.0 * m.scale)
+end forearm
 
 // An arm from inside the sleeve to the tips of its fingers.
 private[figure] arm(m: &Making, side: Side) -> &Manifold
-    val size = measures(m.f.build)
-    val thin = if m.woman then 0.86 else 1.0
-    val (upper, elbow, fore) = (m.of(side, SHOULDER), m.of(side, ELBOW), m.of(side, FOREARM))
+    val (upper, elbow) = (m.of(side, SHOULDER), m.of(side, ELBOW))
     val half = Place(elbow.at, between_turns(upper.turn, elbow.turn, 0.5))
-    val f = fold(m, side, ELBOW)
-    val out = flesh(20.0 * m.scale)
+    val thin = arm_thin(m)
+    val out = soft()
 
-    out.add(upper_arm_lump(m, side, 0.0, 1.0, 0.0, 0.0))
-    out.add(near_joint(lump(fore, v(m, 0.0, 0.0, 0.0), Vec3(0.0, 0.0, -size.forearm),
-                             girth_of(m, sized([35.0 - 3.0 * f, 38.0, 38.0, 31.0, 24.0, 20.0], thin), sized([35.0 - 3.0 * f, 40.0, 42.0, 36.0, 30.0, 28.0], thin)),
-                             (3.0 + 19.0 * f) * m.scale),
-                        elbow.at, 120.0 * m.scale))
-    out.add(egg(half, v(m, 0.0, 18.0, 0.0), v(m, 20.0, 17.0, 22.0), (5.0 + 7.0 * f) * m.scale))
+    out.add(upper_arm(m, side, 1.0, 0.0, 0.0, 0.0))
+    out.add(forearm(m, side))
+
+    // The point of the elbow.
+    out.add(egg(half, v(m, 0.0, 19.0 * thin, 4.0), v(m, 17.0 * thin, 17.0 * thin, 32.0 * thin), 24.0 * m.scale))
     add_hand(m, out, side)
-    solid_of_flesh(out, 6.0 * m.scale)
+    solid_of(out, 6.0 * m.scale)
 end arm
 
 private struct Finger
@@ -215,7 +268,7 @@ private val FINGERS: [4]Finger = [Finger(-27.5, 92.0, 90.0, 9.8), Finger(-9.2, 1
 
 // The hand hangs from its wrist along -z, its thumb to the front and its palm to the middle of the body. A point of it is given as
 // how far out of the palm it is, how far behind the front, and how far down.
-private add_hand(m: &Making, out: &Flesh, side: Side)
+private add_hand(m: &Making, out: &Soft, side: Side)
     val wrist = m.of(side, WRIST)
     val closed = m.f.now.grip[if side == Side.Left then 0 else 1]
     val size = if m.woman then 0.92 else 1.0
@@ -226,8 +279,8 @@ private add_hand(m: &Making, out: &Flesh, side: Side)
 
         girth_of(m, sized(line, size), sized(line, size))
 
-    out.add(lump(wrist, at(Vec3(0.0, 0.0, -8.0)), at(Vec3(2.0, 1.0, 88.0)),
-                  girth_of(m, sized([19.0, 19.0, 18.0, 17.0, 15.5, 13.0], size), sized([27.0, 31.0, 37.0, 41.0, 42.0, 40.0], size)), 10.0 * m.scale))
+    out.add(limb(wrist, at(Vec3(0.0, 0.0, -8.0)), at(Vec3(2.0, 1.0, 88.0)),
+                 girth_of(m, sized([19.0, 19.0, 18.0, 17.0, 15.5, 13.0], size), sized([27.0, 31.0, 37.0, 41.0, 42.0, 40.0], size)), 14.0 * m.scale))
 
     for f in FINGERS
         // Each joint of a finger folds towards the palm; an open hand is a little bent all the same.
@@ -241,8 +294,8 @@ private add_hand(m: &Making, out: &Flesh, side: Side)
             // The fingers draw together to their tips, so that each lies against the next all along.
             val q = Vec3(on.x, f.y * [0.93, 0.87, 0.80][k], on.z)
 
-            out.add(lump(wrist, at(p), at(q), tapered(f.round * [1.0, 0.95, 0.88][k], f.round * [0.95, 0.88, 0.78][k]),
-                         (if k == 0 then 9.0 else 5.0) * m.scale))
+            out.add(limb(wrist, at(p), at(q), tapered(f.round * [1.0, 0.95, 0.88][k], f.round * [0.95, 0.88, 0.78][k]),
+                         (if k == 0 then 9.0 else 5.0) * m.scale).fully())
             p = q
             angle += if k == 0 then 4.0 + 88.0 * closed else 3.0 + 52.0 * closed
     end for
@@ -257,7 +310,7 @@ private add_hand(m: &Making, out: &Flesh, side: Side)
     for k in 0..<3
         val q = p + (Vec3(flat[k].x * out_of, flat[k].y, flat[k].z) * (1.0 - closed) + fist[k] * closed).unit() * [42.0, 33.0, 26.0][k]
 
-        out.add(lump(wrist, at(p), at(q), tapered([14.0, 11.5, 10.2][k], [11.5, 10.2, 8.4][k]), (if k == 0 then 16.0 else 0.0) * m.scale))
+        out.add(limb(wrist, at(p), at(q), tapered([14.0, 11.5, 10.2][k], [11.5, 10.2, 8.4][k]), (if k == 0 then 16.0 else 0.0) * m.scale).fully())
         p = q
 end add_hand
 
@@ -265,25 +318,21 @@ end add_hand
 private[figure] head(m: &Making) -> &Manifold
     val top = m.part(NECK)
     val thin = if m.woman then 0.86 else 1.0
-    val out = flesh()
+    val out = soft()
 
     out.add(egg(top, v(m, 0.0, -8.0, 198.0), v(m, 76.0, 95.0, 84.0), 0.0))
-    out.add(egg(top, v(m, 0.0, -42.0, 150.0), v(m, 65.0, 54.0, 70.0), 44.0 * m.scale))
-    out.add(egg(top, v(m, 0.0, -62.0, 108.0), v(m, 34.0, 26.0, 26.0), 44.0 * m.scale))
-    out.add(near_joint(lump(top, top.undone().apply(trunk_at(m, 18.0, 1425.0).at), v(m, 0.0, 6.0, 126.0),
-                            girth_of(m, sized([80.0, 66.0, 53.0, 49.0, 48.0, 48.0], thin), sized([70.0, 64.0, 55.0, 51.0, 51.0, 52.0], thin)), 24.0 * m.scale),
-                       top.apply(v(m, 0.0, -45.0, 100.0)), 90.0 * m.scale))
+    out.add(egg(top, v(m, 0.0, -42.0, 150.0), v(m, 65.0, 54.0, 70.0), 44.0 * m.scale).fully())
+    out.add(egg(top, v(m, 0.0, -62.0, 108.0), v(m, 34.0, 26.0, 26.0), 44.0 * m.scale).fully())
+    out.add(limb(top, top.undone().apply(trunk_at(m, 18.0, 1425.0).at), v(m, 0.0, 6.0, 126.0),
+                 girth_of(m, sized([80.0, 66.0, 53.0, 49.0, 48.0, 48.0], thin), sized([70.0, 64.0, 55.0, 51.0, 51.0, 52.0], thin)), 24.0 * m.scale)
+                .near_joint(top.apply(v(m, 0.0, -45.0, 100.0)), 90.0 * m.scale).fully())
 
-    for s in [1.0, -1.0] do out.add(egg(top, v(m, s * 74.0, 2.0, 166.0), v(m, 12.0, 18.0, 29.0), 15.0 * m.scale))
+    for s in [1.0, -1.0] do out.add(egg(top, v(m, s * 74.0, 2.0, 166.0), v(m, 12.0, 18.0, 29.0), 15.0 * m.scale).fully())
 
-    solid_of_flesh(out, 6.0 * m.scale)
+    solid_of(out, 6.0 * m.scale)
 end head
 
 // ## Cutting
-
-// How far a knee or an elbow is folded, from 0 where it is straight to 1. **Two round ends that meet in a straight limb would swell where
-// they blend**, so there they hardly do; in a folded one they blend widely, to fill the crease, and are smaller by what that adds.
-private fold(m: &Making, side: Side, joint: int) -> real = (m.f.now.pose.of(side_base(side) + joint)[0] / 70.0).max(0.0).min(1.0)
 
 private point(p: Vec3) -> Point = Point(p.x, p.y, p.z)
 
@@ -313,25 +362,33 @@ private const SHORTS: real = 0.62
 // The shirt ends at the waist, above where a raised thigh comes, so that its hem is one even line however the figure stands.
 private const HEM: real = 1008.0
 
+// How far the trunk of the shirt goes below its hem, and that of the shorts above it.
+private const OVERLAP: real = 30.0
+
+// What of a muscle's line is on the trunk: the point `at` of the upper spine's part.
+private anchored(m: &Making, side: Side, at: Vec3) -> Vec3 = m.part(UPPER_SPINE).apply(v(m, side_sign(side) * at.x, at.y, at.z))
+
+// A muscle from a point of the space the figure stands in to another, broad along `left` and thin across it.
+private muscle(m: &Making, from: Vec3, to: Vec3, broad: [6]real, thick: [6]real, blend: real, left: Vec3) -> Lump =
+    limb(HERE, from, to, girth_of(m, broad, thick), blend * m.scale, 0.0, left)
+
 // The trunk from the hem to the neck and the chest on it, this much larger than the body.
-private add_chest(m: &Making, out: &Flesh, more: real)
+private add_chest(m: &Making, out: &Soft, more: real)
     val upper = m.part(UPPER_SPINE)
     val on = more - 9.0
 
-    add_trunk(m, out, HEM - 30.0, 1462.0, more)
+    out.add(trunk(m, HEM - OVERLAP, 1462.0, more))
 
-    for side in SIDES
-        val s = side_sign(side)
-
-        if m.woman then out.add(egg(upper, v(m, s * 58.0, -62.0, 92.0), v(m, 60.0 + on, 46.0 + on, 56.0 + on), 34.0 * m.scale))
-        else out.add(egg(upper, v(m, s * 66.0, -64.0, 122.0), v(m, 78.0 + on, 34.0 + on, 52.0 + on), 44.0 * m.scale))
+    if m.woman
+        for side in SIDES do out.add(egg(upper, v(m, side_sign(side) * 58.0, -62.0, 92.0), v(m, 60.0 + on, 46.0 + on, 56.0 + on), 34.0 * m.scale))
 end add_chest
 
 private[figure] shirt(m: &Making) -> &Manifold
     val upper = m.part(UPPER_SPINE)
-    val thin = if m.woman then 0.88 else 1.0
+    val up = upper.direction(Vec3(0.0, 0.0, 1.0))
+    val thin = if m.woman then 0.86 else 1.0
     val long = measures(m.f.build).upper_arm
-    val out = flesh(20.0 * m.scale)
+    val out = soft()
     var hems: Buf[&Manifold] = buf()
     var sleeves: Buf[&Manifold] = buf()
 
@@ -340,67 +397,82 @@ private[figure] shirt(m: &Making) -> &Manifold
     for side in SIDES
         val s = side_sign(side)
         val shoulder = m.of(side, SHOULDER)
+        val on_arm = (x: real, y: real, z: real) -> shoulder.apply(v(m, s * x, y, z))
 
         // From the neck over the collar bone and the shoulder blade to the shoulder.
-        out.add(lump(upper, v(m, s * 30.0, 13.0, 262.0), upper.undone().apply(shoulder.at) + v(m, s * -12.0, 2.0, 6.0),
-                      girth_of(m, sized([50.0, 52.0, 53.0, 52.0, 50.0, 47.0], thin), sized([42.0, 43.0, 44.0, 44.0, 43.0, 42.0], thin)),
-                      46.0 * m.scale, 0.0, Vec3(0.0, 1.0, 0.0)))
+        out.add(muscle(m, anchored(m, side, Vec3(26.0, 14.0, 256.0)), shoulder.at + up * (4.0 * m.scale), sized([52.0, 54.0, 55.0, 53.0, 49.0, 44.0], thin),
+                       sized([46.0, 46.0, 45.0, 44.0, 43.0, 42.0], thin), 46.0, upper.direction(Vec3(0.0, 1.0, 0.0))).fully())
 
-        out.add(near_joint(upper_arm_lump(m, side, 7.0, SLEEVE + 0.12, 4.0, 56.0 * m.scale), shoulder.at, 340.0 * m.scale))
+        // The chest from beside the breastbone, and the back from below the shoulder blade, both to the arm a hand's breadth under the shoulder.
+        out.add(muscle(m, anchored(m, side, Vec3(52.0, -58.0, 118.0)), on_arm(-6.0, -10.0, -62.0), sized([46.0, 54.0, 52.0, 44.0, 36.0, 28.0], thin),
+                       sized([34.0, 40.0, 40.0, 36.0, 32.0, 26.0], thin), 40.0, up).fully())
+        out.add(muscle(m, anchored(m, side, Vec3(88.0, 34.0, 62.0)), on_arm(-6.0, 12.0, -72.0), sized([48.0, 58.0, 58.0, 50.0, 40.0, 30.0], thin),
+                       sized([32.0, 40.0, 42.0, 40.0, 34.0, 28.0], thin), 44.0, up).fully())
+        out.add(upper_arm(m, side, SLEEVE + 0.12, 7.0, 4.0, 44.0 * m.scale).near_joint(shoulder.at, 340.0 * m.scale).fully())
         sleeves.push(past_hem(shoulder, long * SLEEVE, 120.0 * m.scale, 92.0 * m.scale, 92.0 * m.scale))
     end for
 
     // What ends a sleeve is wide enough for all that it is blended with, and leaves the ribs beside it as they are, and a skin of a millimetre and a half on them.
-    val ribs = flesh(20.0 * m.scale)
+    val ribs = soft()
 
     add_chest(m, ribs, 10.5)
-    hems.push(batch(sleeves.view(), Op.Add).difference(solid_of_flesh(ribs, 9.0 * m.scale)))
+    hems.push(batch(sleeves.view(), Op.Add).difference(solid_of(ribs, 9.0 * m.scale)))
 
     val ring = if m.woman then 52.0 else 60.0
     val neck = Place(trunk_at(m, 8.0, 1452.0).at, upper.turn * about(Vec3(1.0, 0.0, 0.0), 17.0))
 
     hems.push(standing_in(cylinder(140.0 * m.scale, ring * m.scale, ring * 1.25 * m.scale, 64), neck))
 
-    val pelvis = m.f.now.pelvis
-    val up = pelvis.direction(Vec3(0.0, 0.0, 1.0))
+    val hem = waist(m)
+    val above = hem.direction(Vec3(0.0, 0.0, 1.0))
 
-    hems_cut(solid_of_flesh(out, 9.0 * m.scale), hems)
-        .trim_by_plane(up.x, up.y, up.z, up.dot(pelvis.apply(v(m, 0.0, 0.0, HEM - 927.5))))
+    hems_cut(solid_of(out, 9.0 * m.scale), hems).trim_by_plane(above.x, above.y, above.z, above.dot(hem.at))
 end shirt
 
-// One side of the seat, which goes part of the way with the thigh.
-private seat(m: &Making, side: Side, more: real) -> Lump
-    val hip = m.of(side, HIP)
-    val half = Place(hip.at, between_turns(m.f.now.pelvis.turn, hip.turn, 0.45))
+// Where the shirt ends: a level line round the waist of somebody who stands, which rises in front as the thighs do, since a shirt is
+// pushed up in a lap.
+private waist(m: &Making) -> Place
+    var bend = 0.0
 
-    egg(half, v(m, side_sign(side) * -14.0, 52.0, -22.0), v(m, 74.0 + more, 60.0 + more, 72.0 + more), 44.0 * m.scale)
-end seat
+    for side in SIDES do bend += m.f.now.pose.of(side_base(side) + HIP)[0].max(0.0) / 2.0
+
+    val pelvis = m.f.now.pelvis
+    val back = Vec3(0.0, 95.0 * m.scale, (HEM - 927.5) * m.scale)
+
+    Place(pelvis.apply(back), pelvis.turn * about(Vec3(1.0, 0.0, 0.0), 0.0 - (bend * 0.22).min(24.0)))
+end waist
 
 private[figure] shorts(m: &Making) -> &Manifold
+    val pelvis = m.f.now.pelvis
     val long = measures(m.f.build).thigh
-    val out = flesh(20.0 * m.scale)
+    val out = soft()
     var hems: Buf[&Manifold] = buf()
 
-    add_trunk(m, out, 832.0, 1035.0, 3.0)
+    out.add(trunk(m, 850.0, 1130.0, 3.0))
 
     for side in SIDES
         val hip = m.of(side, HIP)
-        var cloth = near_joint(thigh_lump(m, side, 7.0, SHORTS + 0.14, 7.0), hip.at, 330.0 * m.scale)
+        val s = side_sign(side)
 
         // Its round top is low, so that it does not swell the waist over the shirt.
-        cloth.first = 58.0 * m.scale
-        cloth.blend = 60.0 * m.scale
+        var cloth = thigh(m, side, 0.0, SHORTS + 0.14, 7.0, 7.0, 56.0 * m.scale).near_joint(hip.at, 330.0 * m.scale).fully()
+
+        cloth.first = 44.0 * m.scale
         out.add(cloth)
-        out.add(seat(m, side, 0.0))
+
+        // The seat, from the back of the pelvis to the back of the thigh.
+        out.add(muscle(m, pelvis.apply(v(m, s * 46.0, 58.0, 26.0)), hip.apply(v(m, s * -2.0, 40.0, -92.0)), [48.0, 62.0, 70.0, 70.0, 64.0, 56.0],
+                       [42.0, 56.0, 64.0, 62.0, 54.0, 46.0], 44.0, pelvis.direction(Vec3(1.0, 0.0, 0.0))).fully())
         hems.push(past_hem(hip, long * SHORTS, 150.0 * m.scale, 96.0 * m.scale, 104.0 * m.scale))
     end for
 
-    // What would swell out over the shirt at the waist, whose hem is one line all round.
-    val waist = section_at(if m.woman then WOMAN else MAN, HEM)
+    // The shirt is over the shorts, so above its hem they are drawn in.
+    val hem = waist(m)
+    val at = section_at(if m.woman then WOMAN else MAN, HEM)
 
-    hems.push(standing_in(cylinder(70.0 * m.scale, 1.0, 0.9, 64).scale((waist.wide + 13.0) * m.scale, (waist.deep + 13.0) * m.scale, 1.0)
-                              .translate(0.0, waist.y * m.scale, (HEM - 927.5 + 2.0) * m.scale), m.f.now.pelvis))
-    hems_cut(solid_of_flesh(out, 7.0 * m.scale), hems)
+    hems.push(standing_in(cylinder(170.0 * m.scale, 1.0, 0.9, 64).scale((at.wide + 13.0) * m.scale, (at.deep + 13.0) * m.scale, 1.0)
+                              .translate(0.0, (at.y - 95.0) * m.scale, 2.0 * m.scale), hem))
+    hems_cut(solid_of(out, 7.0 * m.scale), hems)
 end shorts
 
 // How thick the sole of a shoe is.
@@ -409,8 +481,8 @@ private const SOLE: real = 25.0
 // A shoe and its sole, which is a little wider all round.
 private[figure] shoe(m: &Making, side: Side) -> (&Manifold, &Manifold)
     val (foot, toes) = (m.of(side, ANKLE), m.of(side, TOES))
-    val upper = solid_of_flesh(foot_flesh(m, side, 0.0), 7.0 * m.scale)
-    val wider = solid_of_flesh(foot_flesh(m, side, 4.0), 7.0 * m.scale)
+    val upper = solid_of(foot_shape(m, side, 0.0), 7.0 * m.scale)
+    val wider = solid_of(foot_shape(m, side, 4.0), 7.0 * m.scale)
     val throat = standing_in(cylinder(80.0 * m.scale, 200.0 * m.scale, 200.0 * m.scale, 16).rotate(-14.0, 0.0, 0.0)
                                  .translate(0.0, 0.0, 14.0 * m.scale), foot)
 
@@ -433,43 +505,43 @@ private slab(m: &Making, foot: Place, toes: Place, z: real, up: bool) -> &Manifo
 end slab
 
 // The heel, the instep and the ball of a foot in its shoe, then the toes, and then what goes round the ankle.
-private foot_flesh(m: &Making, side: Side, more: real) -> &Flesh
+private foot_shape(m: &Making, side: Side, more: real) -> &Soft
     val s = side_sign(side)
     val size = measures(m.f.build)
     val (sole, toe_sole) = (-size.ankle / m.scale, -size.toe_height / m.scale)
     val foot = m.of(side, ANKLE)
-    val out = flesh()
+    val out = soft()
 
-    out.add(lump(foot, v(m, 0.0, 30.0, sole + 20.0), v(m, s * 1.0, -122.0, sole + 14.0),
+    out.add(limb(foot, v(m, 0.0, 30.0, sole + 20.0), v(m, s * 1.0, -122.0, sole + 14.0),
                  girth_of(m, sized([37.0, 37.0, 37.0, 40.0, 45.0, 48.0], 1.0, more), sized([62.0, 66.0, 66.0, 62.0, 56.0, 50.0], 1.0, more)), 0.0,
                  (36.0 + more) * m.scale))
-    out.add(lump(m.of(side, TOES), v(m, 0.0, 20.0, toe_sole + 14.0), v(m, s * -4.0, -22.0, toe_sole + 14.0),
+    out.add(limb(m.of(side, TOES), v(m, 0.0, 20.0, toe_sole + 14.0), v(m, s * -4.0, -22.0, toe_sole + 14.0),
                  girth_of(m, sized([48.0, 48.0, 48.0, 47.0, 46.0, 46.0], 1.0, more), sized([51.0, 50.0, 48.0, 46.0, 45.0, 45.0], 1.0, more)),
-                 30.0 * m.scale, (52.0 + more) * m.scale))
-    out.add(lump(foot, v(m, 0.0, 4.0, 40.0), v(m, 0.0, -16.0, -26.0),
+                 30.0 * m.scale, (52.0 + more) * m.scale).fully())
+    out.add(limb(foot, v(m, 0.0, 4.0, 40.0), v(m, 0.0, -16.0, -26.0),
                  girth_of(m, sized([40.0, 40.0, 40.0, 39.0, 38.0, 37.0], 1.0, more), sized([44.0, 44.0, 47.0, 51.0, 54.0, 55.0], 1.0, more)), 30.0 * m.scale,
-                 10.0 * m.scale))
+                 10.0 * m.scale).fully())
     out
-end foot_flesh
+end foot_shape
 
 // Short hair, or hair in a bun.
 private[figure] hair(m: &Making) -> &Manifold
     val top = m.part(NECK)
-    val out = flesh()
+    val out = soft()
 
     out.add(egg(top, v(m, 0.0, -6.0, 201.0), v(m, 83.0, 101.0, 90.0), 0.0))
 
-    if m.woman then out.add(egg(top, v(m, 0.0, 100.0, 236.0), v(m, 37.0, 35.0, 37.0), 12.0 * m.scale))
+    if m.woman then out.add(egg(top, v(m, 0.0, 100.0, 236.0), v(m, 37.0, 35.0, 37.0), 12.0 * m.scale).fully())
 
     // The hairline goes round over the forehead and down the temples, back over the ears, and level across the neck.
-    val face = flesh()
+    val face = soft()
 
     face.add(egg(top, v(m, 0.0, -98.0, 130.0), v(m, 100.0, 92.0, 102.0), 0.0))
-    face.add(lump(top, v(m, -120.0, -26.0, 142.0), v(m, 120.0, -26.0, 142.0), even(54.0 * m.scale, 54.0 * m.scale), 46.0 * m.scale, 0.0, Vec3(0.0, 1.0, 0.0)))
+    face.add(limb(top, v(m, -120.0, -26.0, 142.0), v(m, 120.0, -26.0, 142.0), even(54.0 * m.scale, 54.0 * m.scale), 46.0 * m.scale, 0.0, Vec3(0.0, 1.0, 0.0)).fully())
 
     val up = top.direction(Vec3(0.0, 0.0, 1.0))
 
-    solid_of_flesh(out, 7.0 * m.scale).difference(solid_of_flesh(face, 8.0 * m.scale))
+    solid_of(out, 7.0 * m.scale).difference(solid_of(face, 8.0 * m.scale))
         .trim_by_plane(up.x, up.y, up.z, up.dot(top.apply(v(m, 0.0, 0.0, 122.0))))
 end hair
 

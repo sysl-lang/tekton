@@ -1,0 +1,243 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, HostValue, Slate}
+import sh.sysl.tekton.joints.{HERE, Place}
+import sh.sysl.tekton.soft.{Lump, MOST_LUMPS, Section, bent, egg, points_in, sharp_bend, soft, solid_of}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The words for soft shapes: lumps, and the solid they melt into.
+//
+// **A lump is no solid.** It stands about the origin until it is moved, since it is put where its middle should be, and it is
+// built with the others in one piece when `soft` is called.
+
+// A lump as a script holds it. `blend` is nothing where the script did not say how widely it melts.
+private[script] struct Melting
+    lump: Lump
+    blend: Option[real]
+
+    // Half its thickness where it is thinnest.
+    thin: real
+
+    with_lump(self, l: Lump) -> Melting = Melting(l, self.blend, self.thin)
+end Melting
+
+// The most sections the line of a limb may go through.
+private const MOST_SECTIONS: usize = 32
+
+// The most points of the kernel's grid one soft shape may take, and all that a script makes. The first takes about a second.
+private const MOST_POINTS: real = 1.2e7
+private const ALL_POINTS: real = 6.0e7
+
+// How many triangles go along a soft shape when a script does not say how fine it is, and how many of the kernel's points that may take.
+private const USUAL_FINE: real = 110.0
+private const USUAL_POINTS: real = 1.5e6
+
+private[script] define_soft(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "egg", args ->
+        val c = call(session, "`egg`", args, 0, 1, 3, "a diameter, or a width, a depth and a height", ["blend"])?
+
+        if c.count == 2 then return Err("`egg` takes a diameter, or a width, a depth and a height, and this gives it 2 values")
+
+        val w = c.length(0, "width")?
+        val (d, h) = if c.count == 3 then (c.length(1, "depth")?, c.length(2, "height")?) else (w, w)
+
+        for x in [w, d, h] do side_problem(Vec3(x, x, x)) match
+            Some(why) -> return Err(why)
+            None -> ()
+
+        val half = Vec3(w, d, h) * 0.5
+
+        kept_lump(session, Melting(egg(HERE, Vec3(0.0, 0.0, 0.0), half, 0.0), blend_option(c)?, half.x.min(half.y).min(half.z))))?
+
+    define(s, session, "limb", args ->
+        val c = call(session, "`limb`", args, 0, 1, 1, "a list of the points it goes through, such as `[[0, 0, 0, 30], [0, 0, 90, 20]]`", ["blend", "front"])?
+        val given = c.at(0).as_list().ok_or(s"`limb` takes a list of the points it goes through, and this is ${c.given(0)}")?
+
+        if given.len() < 2 || given.len() > MOST_SECTIONS
+            return Err(s"`limb` goes through 2 to ${MOST_SECTIONS} points, and this list has ${given.len()}")
+
+        val sections: Buf[Section] = buf()
+
+        for i in 0..<given.len()
+            val here = section_in(session, given[i], i + 1)?
+
+            if i > 0 && (here.at - sections[i - 1].at).length() < MIN_SIDE
+                return Err(s"points ${i} and ${i + 1} of `limb` are in one place")
+
+            sections.push(here)
+
+        val front = c.option("front") match
+            Some(v) -> way_in(session, v)?
+            None -> usual_front(sections[1].at - sections[0].at)
+        val way = (sections[1].at - sections[0].at).unit()
+
+        if front.cross(way).length() < 0.05 then return Err("`front` of `limb` must point away from its line, and this points along it")
+
+        val l = bent(sections.view(), front, 0.0)
+
+        sharp_bend(l) match
+            Some(near) -> return Err(s"this limb bends more sharply than it is thick near point ${near + 1}: make it thinner there, bend it less, or make two limbs that meet")
+            None -> ()
+
+        var thin = 1.0e9
+
+        for x in sections.view() do thin = thin.min((x.left + x.right) / 2.0).min((x.front + x.back) / 2.0)
+
+        kept_lump(session, Melting(l, blend_option(c)?, thin)))?
+
+    define(s, session, "lump_at", args ->
+        val c = call(session, "`.at`", args, 1, 2, 3, "how far to move along x, y and z", [])?
+        val m = lump_subject(c)?
+        val by = Vec3(c.number(0, "x")?, c.number(1, "y")?, if c.count == 3 then c.number(2, "z")? else 0.0)
+
+        kept_lump(session, m.with_lump(m.lump.carried(Place(by, HERE.turn)))))?
+
+    define(s, session, "lump_turned", args ->
+        val c = call(session, "`.turned`", args, 1, 3, 3, "the degrees to turn about x, y and z", [])?
+        val m = lump_subject(c)?
+
+        kept_lump(session, m.with_lump(m.lump.carried(Place(HERE.at, turn_by(c.axes()?))))))?
+
+    define(s, session, "lump_mirrored", args ->
+        val c = call(session, "`.mirrored`", args, 1, 1, 1, "an axis, which is \"x\", \"y\" or \"z\"", [])?
+        val m = lump_subject(c)?
+        val axis = c.at(0) match
+            Text(name) -> ["x", "y", "z"].index_of(name)
+            _ -> None
+
+        kept_lump(session, m.with_lump(m.lump.mirrored(int(axis.ok_or(s"`.mirrored` takes \"x\", \"y\" or \"z\", and this is ${c.given(0)}")?)))))?
+
+    define(s, session, "lump_scooped", args ->
+        val c = call(session, "`.scooped`", args, 1, 0, 0, "nothing", [])?
+        val m = lump_subject(c)?
+
+        kept_lump(session, m.with_lump(m.lump.scooped())))?
+
+    define(s, session, "lump_described", args ->
+        Ok(Text(session.lump_of(args.at(0)) match
+            Some(m) -> if m.lump.ribs.len() > 0 then "Limb" else "Egg"
+            None -> "a lump")))?
+
+    for word in ["in_row", "in_ring", "scaled", "colored", "rounded", "chamfered", "hollow", "turned_in_place"]
+        define(s, session, "lump_" + word, _ -> Err(s"`.${word}` is for a solid: make one of lumps first, with `soft([a, b])`"))?
+
+    define(s, session, "lump_joined", _ -> Err("lumps melt together in a list, `soft([a, b])`, and one is taken away with `.scooped()`"))?
+
+    define(s, session, "soft", args -> melted_solid(session, args))
+end define_soft
+
+// `soft([a, b, c], { blend, fine })`.
+private melted_solid(session: &Session, args: Args) -> Result[HostValue, string]
+    val c = call(session, "`soft`", args, 0, 1, 1, "a list of lumps, made with `egg` and `limb`", ["blend", "fine"])?
+    val given = c.at(0).as_list().ok_or(s"`soft` takes a list of lumps, made with `egg` and `limb`, and this is ${c.given(0)}")?
+
+    if given.len() == 0 then return Err("`soft` takes a list of lumps, and this one is empty")
+    if given.len() > MOST_LUMPS then return Err(s"`soft` takes at most ${MOST_LUMPS} lumps, and this list has ${given.len()}")
+
+    val usual = blend_option(c)?
+    val shape = soft()
+    var thin = 1.0e9
+
+    for i in 0..<given.len()
+        val m = session.lump_of(given[i]).ok_or(s"`soft` takes lumps, made with `egg` and `limb`, and number ${i + 1} is ${said(session, given[i])}")?
+
+        if i == 0 && m.lump.scoop then return Err("the first lump of `soft` has nothing before it to be scooped out of")
+
+        var l = m.lump
+
+        l.blend = m.blend.unwrap_or(usual.unwrap_or(m.thin))
+        thin = thin.min(m.thin)
+        shape.add(l)
+    end for
+
+    val fine = number_option(c, "fine")? match
+        Some(f) -> if f > 0.0 then f else return Err(s"`fine` of `soft` must be more than 0, and this is ${plain(f)}")
+        None -> usual_fine(points_in(shape, 1.0), thin)
+    val points = points_in(shape, fine)
+
+    if points > MOST_POINTS
+        return Err(s"this soft shape would be too fine to build: triangles of ${plain(fine)} mm are too small for its size, or a lump of it is far from the rest")
+
+    session.points += points
+
+    if session.points > ALL_POINTS then return Err("this script makes too many soft shapes: make them less fine")
+
+    session.charge(4, 0)?
+
+    val solid = solid_of(shape, fine)
+
+    if solid.is_empty() then return Err("nothing is left of this soft shape")
+
+    session.kept(from_surface("Soft shape", solid, UNCOLORED)?)
+end melted_solid
+
+// Triangles small enough for the whole of a shape and for its thinnest lump, as long as they are not too many. `volume` is
+// that of the box it stands in.
+private usual_fine(volume: real, thin: real) -> real = (volume.cbrt() / USUAL_FINE).min(thin / 3.0).max((volume / USUAL_POINTS).cbrt())
+
+private blend_option(c: Call) -> Result[Option[real], string]
+    val given = number_option(c, "blend")?
+
+    given match
+        Some(b) -> if b < 0.0 then return Err(s"`blend` of ${c.spoken} must be 0 or more, and this is ${plain(b)}")
+        None -> ()
+
+    Ok(given)
+end blend_option
+
+private kept_lump(session: &Session, m: Melting) -> Result[HostValue, string]
+    session.charge(2, 0)?
+    session.kept_lump(m)
+
+private lump_subject(c: Call) -> Result[Melting, string] =
+    c.session.lump_of(c.args.at(0)).ok_or(s"${c.spoken} belongs after a lump and a dot")
+
+// The front of a limb is the front, or the top where it goes from the front to the back.
+private usual_front(way: Vec3) -> Vec3 = if way.y.abs() > 0.9 * way.length() then Vec3(0.0, 0.0, 1.0) else Vec3(0.0, -1.0, 0.0)
+
+private way_in(session: &Session, v: HostValue) -> Result[Vec3, string]
+    val way = vector(session, v, "`front` of `limb`")?
+
+    if way.length() < 1.0e-9 then Err("`front` of `limb` points nowhere: one of its three numbers must not be 0") else Ok(way.unit())
+end way_in
+
+// One point of a limb: `[x, y, z, width]`, `[x, y, z, width, depth]`, or a record that says how far the skin is to the front and to the back.
+private section_in(session: &Session, v: HostValue, number: usize) -> Result[Section, string]
+    val what = s"point ${number} of `limb`"
+    val shapes = s"${what} is written `[x, y, z, width]`, `[x, y, z, width, depth]` or `{ at: [x, y, z], width, front, back }`"
+
+    v match
+        Record(fields) ->
+            var at: Option[Vec3] = None
+            var sizes: [3]Option[real] = [None; 3]
+
+            for f in fields.view()
+                if f.name == "at" then at = Some(vector(session, f.value, s"`at` of ${what}")?)
+                else
+                    val i = ["width", "front", "back"].index_of(f.name).ok_or(s"${shapes}, and has no `${f.name}`")?
+
+                    sizes[i] = Some(length_in(session, f.value, s"`${f.name}` of ${what}")?)
+
+            val place = at.ok_or(s"${shapes}, and this has no `at`")?
+            val half = sizes[0].ok_or(s"${shapes}, and this has no `width`")? / 2.0
+
+            checked(Section(place, half, half, sizes[1].unwrap_or(half), sizes[2].unwrap_or(half)))
+        _ ->
+            val n = v.as_list().ok_or(s"${shapes}, and this is ${said(session, v)}")?
+
+            if n.len() != 4 && n.len() != 5 then return Err(s"${shapes}, and this has ${values(n.len())}")
+
+            val at = Vec3(number_in(session, n[0], s"x of ${what}")?, number_in(session, n[1], s"y of ${what}")?, number_in(session, n[2], s"z of ${what}")?)
+            val half = length_in(session, n[3], s"the width of ${what}")? / 2.0
+            val deep = if n.len() == 5 then length_in(session, n[4], s"the depth of ${what}")? / 2.0 else half
+
+            checked(Section(at, half, half, deep, deep))
+end section_in
+
+// A section whose sides a shape may have.
+private checked(s: Section) -> Result[Section, string]
+    side_problem(Vec3(s.left + s.right, s.front + s.back, s.left + s.right)) match
+        Some(why) -> Err(why)
+        None -> Ok(s)
+end checked
