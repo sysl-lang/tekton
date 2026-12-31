@@ -98,7 +98,8 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `document` | the tree of operations, its commands and undo, and the kernel's meshes cached per node, each in its node's own space. Nodes are replaced, not edited, so old roots are the history | Manifold |
 | `joints` | things with joints: hinges, sliders and balls, their ranges, positions and blends of them, and reaching for a point | quaternion |
 | `soft` | soft shapes: eggs and limbs that melt into one another, or are scooped out, as one smooth solid | Manifold, quaternion |
-| `figure` | a person on such joints: proportions, ranges, hands and feet put in place, positions with a name, and the body's surface | Manifold, quaternion |
+| `skinning` | any closed mesh bent by any tree of joints, loose layers over it, and a smooth seam onto another solid | Manifold, quaternion |
+| `figure` | a person on such joints: proportions, ranges, hands and feet put in place, positions with a name, and two bodies, a drawn mesh and one of soft shapes | Manifold, quaternion |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
 | `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does; the same for what is picked of an editable mesh | quaternion |
@@ -111,3 +112,8 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
 | `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--save`; and `--import` of a model file | |
+
+## Thanks
+
+The mesh of a person comes from the base mesh and targets of [MakeHuman](https://github.com/makehumancommunity/makehuman), which its
+makers released under CC0 1.0. [`tools/person`](tools/person/README.md) makes it. Tekton is not affiliated with the MakeHuman project.

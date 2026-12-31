@@ -880,7 +880,9 @@ faces the front (-y), and its left is towards x.
 
 | word | what it does |
 |---|---|
-| `figure({ height, build, skin, hair, shirt, shorts, shoes, soles })` | a person standing, 1750 mm high; `build` is `"man"` or `"woman"`, the rest are colours |
+| `figure({ height, build, body, handle, skin, hair, shirt, shorts, shoes, soles })` | a person standing, 1750 mm high; `build` is `"man"` or `"woman"`, and the rest are colours |
+| `body: "mesh"` | the usual body, a drawn mesh; `"soft"` is the one of soft shapes |
+| `handle: 28` | how thick, in millimetres, what the hands close round is, from 20 to 50; a `grip` of 1 touches it |
 | `.posed(name)` | `"standing"`, `"squat"`, `"plank"`, `"hinge"`, `"lunge"`, `"overhead"`, `"sitting"` on a seat 0.235 of the height high, `"lying"` on the back, or `"hanging"` from a bar |
 | `.set({ knees: 40, left_elbow: 90, neck: { turn: 30 } })` | joints in degrees. `shoulders`, `hips`, `wrists`, `ankles` and the spine have `bend`, `out` and `turn`; elbows, `forearms`, knees and `toes` have one number. `grip` is from 0, open, to 1, closed |
 | `.pelvis([x, y, z], { lean, side, turn })` | the hips put there and the trunk leaned; the feet stay |
@@ -906,13 +908,28 @@ A machine has `.set`, `.where`, `.hold`, `.at`, `.turned`, `.parts()` and `blend
 The examples are `script/biceps_curl.sl`, `script/thruster.sl`, `script/squat.sl` with its depth on a slider, and `script/robot_arm.sl` with
 its target on three. A bench or a bar is a `box` or a `cylinder` beside the figure.
 
-**The body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
+**There are two bodies on the one skeleton**, and every word works alike on both.
+
+- **`"mesh"`**, the usual one, is a drawn body bent by its joints (§ Skins on joints): skin, shirt and shorts are three meshes, and the
+  head, the hair and the shoes are Tekton's own. The data, `figure/person.bin`, is 0.86 MB inside the program, one side of the body with
+  the other mirrored. It takes about three tenths of a second for a position.
+- **`"soft"`** is made of soft shapes, and is described below.
+
+The mesh is made from the base mesh and targets of **MakeHuman**, with thanks to its makers, who released them under **CC0 1.0**.
+`figure/person.txt` names every source and `tools/person/README.md` says how to make the data again. Tekton is not affiliated with the
+MakeHuman project. It is a mean of several builds, with a plain head and nothing under the clothes, so that it looks like nobody.
+
+`figure/person.sysl` holds only what is truly a person's: where its joints are in the drawing, which of them have a half-way bone or a fold, how
+a resting hand lies, and how thick a finger is. **What the mesh body cannot do**: it has two builds and no others, a height only
+scales it, its clothes follow the skin and do not hang or swing, and its fingers have no words of their own beside `grip`.
+
+**The soft body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
 joint and no ring round a straight one. The trunk is one limb carried up the bending spine. Hulls and lofts were the alternative; a hull
 cannot be hollow behind a knee, and lofts joined at a shoulder show their seam in every position but one. **Edges are the
 kernel's**: a hem, a neckline and a sole are cut, as a grid rounds what is sharp. A position takes about three tenths of a second to
 rebuild on an M5 Pro.
 
-**What makes the shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
+**What makes the soft shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
 
 - **A limb** is a `Form`: how far its skin is from the bone on the outer side, the inner side, the front and the back, at six places evenly from
   its upper joint to its lower one. The calf is the second and third of the shin's back, and the deltoid the second of the upper arm's outer
@@ -937,6 +954,32 @@ meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
 
 Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
 document holds no figure of its own, only the script that makes it.
+
+## Skins on joints
+
+`skinning` bends any closed mesh by any tree of joints (§ Figures and machines). It knows nothing of people, documents or slate: a tail,
+a lamp's hose or a fork is bent by the same code as a person, and its tests bend those.
+
+- **A `Skin`** is a mesh as it was drawn, with up to four bones and their shares at each corner. It may be open: `solid_of` closes every
+  open edge with a lid made after the bending, so what comes out is a closed solid that can be cut and exported.
+- **A `Rig`** says, for each part of the tree, where it stood in the drawing and what its joint wants. A joint may have a bone that goes
+  **half way**, for what lies over the joint itself; a limb may **share its twist** along its length, as a forearm does; and a joint may
+  ask that the **fold** inside it be smoothed as it closes. These are numbers for each joint and no code for any one of them.
+- **A `Layer`** is a loose sheet over a skin: how far each of its corners is lifted off the surface, and the least it may ever be. It is bent
+  with what is under it, laid again on what has come to face up, evened where it folds, and its open edges are evened too, so a hem
+  stays a clean line and nothing comes through it.
+- **`seated`** brings the edge of a mesh onto another solid's surface through a stretch of a given length, so the two meet with no step.
+- **`closed_round`** (in `joints`) closes a chain of hinges round a thing that is known only by how far a point is from it: each joint turns
+  until its link touches, or until the next one would have no room.
+
+**Bones are blended linearly**, corner by corner, with the half-way bones and the shared twist added. Three ways were compared in the same
+positions. Plain linear blending draws a forearm in when it is twisted and a shoulder when it is raised. Dual quaternions keep the
+thickness, but swell at a raised shoulder and a deep hip. The half-way bones cure what the first does wrong and add none of the second's faults.
+
+**The shares are worked out beforehand**, outside Tekton (`tools/person/`), as heat that spreads from each bone over the surface: a
+Laplacian with cotangent weights, and each corner drawn to its nearest bone with the strength 4 / distance². They are smoothed, cut to
+the four largest without a jump, and made to sum to one. Working them out in Tekton, for any model that is read, and words of a script that
+give a model joints, are not there yet; `skinning` would take them as it is.
 
 ## Soft shapes
 

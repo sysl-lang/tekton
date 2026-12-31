@@ -8,19 +8,25 @@ import sysl.buf.{Buf, buf}
 //
 // Two surfaces that merely cross show a line, since they face different ways where they cross. **So the skin is drawn onto the other's
 // surface before it ends**: it lies on it for a way, and then goes in under it so gradually that the two are nearly one where they cross.
+// It is drawn only to what faces as it does itself, not to whatever is nearest, or it would jump from one side of a hollow to the other.
+//
+// Where the other solid is cut off within the skin, give the whole of it here and join the one that is cut: the skin should lie on it before the cut.
 
 // How far outside the other's surface the skin lies before it goes in, and how far inside it ends.
 private const OUTSIDE: real = 0.8
-private const INSIDE: real = 2.5
+private const INSIDE: real = 4.0
 
 // How far along the skin lies on the other's surface, and from where it goes in, of the way to its end.
-private const LYING: real = 0.5
-private const GOING_IN: real = 0.6
+private const LYING: real = 0.35
+private const GOING_IN: real = 0.72
+
+// How alike the two must face, as the cosine between them, and how often the way each corner goes is evened with its neighbours'.
+private const ALIKE: real = 0.4
+private const EVENING: int = 8
 
 // The corners with those that near the end of the skin drawn onto `onto`. `along` is how far each is on that way, from 0, where the skin
 // is still its own, to 1 at its end.
-seated(corners: Buf[Vec3], along: Buf[real], onto: &Manifold) -> Buf[Vec3]
-    val out = corners.copy()
+seated(skin: &Skin, corners: Buf[Vec3], along: Buf[real], onto: &Manifold) -> Buf[Vec3]
     var low = Vec3(1.0e9, 1.0e9, 1.0e9)
     var high = Vec3(-1.0e9, -1.0e9, -1.0e9)
 
@@ -34,9 +40,13 @@ seated(corners: Buf[Vec3], along: Buf[real], onto: &Manifold) -> Buf[Vec3]
 
     val near = faces_within(onto, low - NEAR_BY, high + NEAR_BY)
 
-    if near.len() == 0 then return out
+    if near.len() == 0 then return corners.copy()
 
-    for i in 0..<corners.len()
+    val n = corners.len()
+    val own = facings(skin, corners)
+    var way: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+
+    for i in 0..<n
         if along[i] <= 0.0 then continue
 
         val p = corners[i]
@@ -45,6 +55,8 @@ seated(corners: Buf[Vec3], along: Buf[real], onto: &Manifold) -> Buf[Vec3]
         var facing = Vec3(0.0, 0.0, 1.0)
 
         for f in near.view()
+            if f.facing.dot(own[i]) < ALIKE then continue
+
             val q = nearest_on(f, p)
             val d = (p - q).dot(p - q)
 
@@ -53,11 +65,32 @@ seated(corners: Buf[Vec3], along: Buf[real], onto: &Manifold) -> Buf[Vec3]
                 at = q
                 facing = f.facing
 
-        val own = 1.0 - eased(along[i] / LYING)
-        val off = OUTSIDE - (OUTSIDE + INSIDE) * eased((along[i] - GOING_IN) / (1.0 - GOING_IN))
+        // Nothing there faces as it does.
+        if best > 1.0e17 then continue
 
-        out[i] = p * own + (at + facing * off) * (1.0 - own)
+        way[i] = (at + facing * OUTSIDE - p) * eased(along[i] / LYING)
     end for
+
+    for _ in 0..<EVENING
+        val sum: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+        val count: []real = [0.0; n]
+
+        for i in 0..<skin.triangles.len()
+            val a = usize(skin.triangles[i])
+
+            sum[a] = sum[a] + way[usize(skin.triangles[after(i)])]
+            count[a] += 1.0
+
+        for i in 0..<n do if along[i] > 0.0 && count[i] > 0.0 then way[i] = (way[i] + sum[i] * (1.0 / count[i])) * 0.5
+
+    val out: Buf[Vec3] = buf()
+
+    for i in 0..<n do out.push(corners[i] + way[i])
+
+    // Last its end goes in, by what the evening must not take away.
+    val now = facings(skin, out)
+
+    for i in 0..<n do out[i] = out[i] - now[i] * ((OUTSIDE + INSIDE) * eased((along[i] - GOING_IN) / (1.0 - GOING_IN)))
 
     out
 end seated
