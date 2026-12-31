@@ -159,7 +159,7 @@ split only as far as it must be**, and by a rule in which the order of picking h
 3. Faces that *come* into one plane by the edit become one, and a corner left on a straight edge goes. Two that lay in one
    plane before stay two.
 
-Turning and stretching what is picked are the same edit with other places for the corners.
+The pieces are the same ones, in the same order, however far a drag has gone. Turning and stretching what is picked are the same edit with other places for the corners.
 
 **Extruding.** Picked faces that share an edge go together, along the average of the ways they look, each weighed by its area on
 the board; faces apart go each their own way. Faces that look opposite ways, or all round, have no way to go and are refused.
@@ -175,7 +175,9 @@ ways, no edge or triangle with no size, flat faces, nothing touching or crossing
 with, each piece the right way out and each hollow inside a piece, and the limits of a mesh. What fails is refused in a
 sentence, as "That would make the surface touch or pass through itself". Triangles that moved
 together or did not move are not looked at against each other again. **So the whole check runs at each step of a drag**, and there is
-no lesser one for while the button is down: SPEEDS
+no lesser one for while the button is down. An edit of a ball of 1,000 faces takes 0.6 to 1 ms, of 5,000 about 5 ms and of
+10,000 6 to 14 ms; making its skin takes 2, 12 and 25 ms. A disc of 1,000 sides, whose two round faces are of many narrow
+triangles, takes 12 to 25 ms an edit.
 
 ## Files
 
