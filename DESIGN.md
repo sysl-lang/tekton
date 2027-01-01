@@ -936,7 +936,7 @@ Nothing finds that out or says so, except that corners were pulled in. The cover
 
 The faces of both sides keep the groups of the faces they came from, and walls are in `rim` alone; with no rim there is no such group.
 
-**Time.** 200 thousand four-sided faces wholly covered take 72 ms flat and 120 ms bent, and 154 ms where every corner is pulled in, in a release
+**Time.** 200 thousand four-sided faces wholly covered take about 70 ms, and 90 to 150 where every corner is pulled in, in a release
 build on an Apple silicon Mac.
 
 ## The layers
