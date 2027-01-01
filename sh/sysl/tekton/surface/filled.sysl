@@ -1,0 +1,362 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.{NONE, counted}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Putting the smoothest surface its surroundings allow in place of part of a surface.
+
+// How often the plate is laid, each time on the shape the last one had.
+private const TIMES: int = 3
+
+// A corner joined to more than this many others is kept apart in the equations, where it would join all of those.
+private const MANY: usize = 64
+
+impl Surface
+    // The surface with what is in an area rubbed out and the gap filled by a thin plate, which goes on from the rest in place
+    // and in slope, with no step and no crease, and bends as little as it can between.
+    //
+    // **First the corners are spread evenly**: each that moves goes to the mean of those it shares an edge with, all at
+    // once, the rest holding. So nothing is left of how they lay, and a crowded part makes no spikes. The plate is laid
+    // on the shape that makes, and then twice more, each time on the shape the last had, so that it is as stiff as its own size
+    // says.
+    //
+    // **An open rim** in the area is filled first, as a line of its own, between what is left of it outside the area,
+    // and the rest then meets it in place, free to lean. A rim with fewer than two corners outside the area has nothing to
+    // go by, and stays as it is for the rest to meet.
+    //
+    // **Refused** is an area that holds all of a piece that has no open rim, or all but one or two corners of what hangs together:
+    // no surface goes through so few more than any other.
+    //
+    // Every corner with an amount above 0 is part of the gap, and then goes as much of the way from its old place as its
+    // amount, so a fade mixes the old and the new.
+    filled(&self, area: &Area) -> Result[&Reshaped, string]
+        area.fits(self)?
+
+        val marks = moving(self, area)
+        var any = false
+
+        for m in marks do if m then any = true
+
+        if !any then return Ok(Reshaped(self, 0, None))
+
+        val rims = self.facts().rims
+
+        for rim in rims.view() do hold_rim(rim, marks)
+
+        val p = patch_of(self, beside(self, marks), rims.view())
+        val free: []bool = [false; p.size()]
+        val line: []bool = [false; p.size()]
+
+        for i in 0..<p.size()
+            free[i] = marks[usize(p.corners[i])] && p.on_rim[i] == 0
+            line[i] = marks[usize(p.corners[i])] && p.on_rim[i] > 0
+
+        enough_round(self, p, free, line)?
+
+        val x: []Vec3 = [Vec3(0.0, 0.0, 0.0); p.size()]
+
+        for i in 0..<x.len do x[i] = p.places[i]
+
+        spread(rim_edges(p), line, x)
+        spread(face_edges(self, p), free, x)
+
+        val of_rim: &Plate = plate_over(line, rows_of_rim(self, p, marks))
+        val of_faces: &Plate = plate_over(free, rows_of_faces(self, p, marks))
+        val nothing: []Vec3 = [Vec3(0.0, 0.0, 0.0); p.size()]
+
+        for _ in 0..<TIMES
+            of_rim.lay(rim_net_of(p, x), nothing, x)
+            of_faces.lay(net_of(p, x), rim_bends(p, x), x)
+
+        for i in 0..<p.size() do if line[i] then free[i] = true
+
+        reshaped(self, area, p, free, x)
+    end filled
+end Surface
+
+// Take the corners of a rim out of what moves where fewer than two of them stay. The ends of a rim that is cut off stay.
+private hold_rim(rim: Rim, marks: []bool)
+    val corners = rim.corners.view()
+    var stay = 0
+
+    if !rim.closed then
+        marks[usize(corners[0])] = false
+        marks[usize(corners[corners.len - 1])] = false
+
+    for c in corners do if !marks[usize(c)] then stay += 1
+
+    if stay < 2 then
+        for c in corners do marks[usize(c)] = false
+end hold_rim
+
+// The corners that move and all that share a triangle or a side with them.
+private beside(s: &Surface, marks: []const bool) -> []bool
+    val out: []bool = [false; marks.len]
+
+    for f in 0..<s.face_count()
+        val face = s.face(f)
+        var any = false
+
+        for c in face do if marks[usize(c)] then any = true
+
+        if any then
+            for c in face do out[usize(c)] = true
+
+    out
+end beside
+
+// Nothing where every part that moves has something round it, or a sentence.
+private enough_round(s: &Surface, p: &Patch, free: []const bool, line: []const bool) -> Result[unit, string]
+    val n = p.size()
+    val parent: []u32 = [0; n]
+    val edges: Buf[Edge] = buf()
+
+    for i in 0..<n do parent[i] = u32(i)
+
+    each_side(s, p, (a, b) -> edges.push(Edge(a, b)))
+
+    for e in edges.view()
+        if (free[usize(e.a)] || line[usize(e.a)]) && (free[usize(e.b)] || line[usize(e.b)]) then join(parent, e.a, e.b)
+
+    // For each part, the different corners round it, three being enough. A part with some of a rim in it has enough.
+    val round: []Edge = [Edge(NONE, NONE); n]
+    val count: []u32 = [0; n]
+
+    for i in 0..<n do if line[i] then count[usize(root(parent, u32(i)))] = 3
+
+    for e in edges.view()
+        for (a, b) in [(e.a, e.b), (e.b, e.a)]
+            if !free[usize(a)] || free[usize(b)] || line[usize(b)] then continue
+
+            val part = usize(root(parent, a))
+
+            if count[part] >= 3 || round[part].a == b || round[part].b == b then continue
+
+            round[part] = Edge(b, round[part].a)
+            count[part] += 1
+
+    for c in 0..<s.corner_count()
+        if p.here[c] == NONE || !free[usize(p.here[c])] then continue
+
+        val many = count[usize(root(parent, p.here[c]))]
+
+        if many == 0 then
+            return Err(s"The area holds a whole piece of the surface, the one with corner ${c}, so there is nothing round it to fill it from")
+
+        if many < 3 then
+            return Err(s"The part of the area with corner ${c} has only ${counted(usize(many), "corner", "corners")} of the surface round it, and it takes three to fill from")
+
+    Ok(())
+end enough_round
+
+// Both corners of every side of the faces, where both are in the patch, as many times as there are faces beside it.
+private each_side(s: &Surface, p: &Patch, go: (u32, u32) -> unit)
+    for f in 0..<s.face_count()
+        val face = s.face(f)
+
+        for i in 0..<face.len
+            val a = p.here[usize(face[i])]
+            val b = p.here[usize(face[if i + 1 == face.len then 0usize else i + 1])]
+
+            if a != NONE && b != NONE && a != b then go(a, b)
+end each_side
+
+private face_edges(s: &Surface, p: &Patch) -> Buf[Entry]
+    val out: Buf[Entry] = buf()
+
+    each_side(s, p, (a, b) -> out.push(Entry(a, b, -1.0)))
+    out
+end face_edges
+
+private rim_edges(p: &Patch) -> Buf[Entry]
+    val out: Buf[Entry] = buf()
+
+    for e in p.open.view() do out.push(Entry(e.a, e.b, -1.0))
+
+    out
+end rim_edges
+
+// Put each free corner at the mean of those it has an edge to, all at once.
+private spread(edges: Buf[Entry], free: []const bool, x: []Vec3)
+    val (name, count) = numbered(free)
+
+    if count == 0 then return
+
+    val inner: Buf[Entry] = buf()
+    val diagonal: []real = [0.0; count]
+    val right: []Vec3 = [Vec3(0.0, 0.0, 0.0); count]
+
+    for e in edges.view()
+        val (a, b) = (usize(e.a), usize(e.b))
+
+        if free[a] then diagonal[usize(name[a])] -= e.value
+        if free[b] then diagonal[usize(name[b])] -= e.value
+
+        if free[a] && free[b] then
+            inner.push(Entry(name[a], name[b], e.value))
+        elif free[a] then
+            right[usize(name[a])] = right[usize(name[a])] - x[b] * e.value
+        elif free[b] then
+            right[usize(name[b])] = right[usize(name[b])] - x[a] * e.value
+
+    val m = sparse_of(diagonal, inner.view())
+    val out = factored(m, cut_order(m, [false; count])).solve(right)
+
+    for i in 0..<free.len do if free[i] then x[i] = out[usize(name[i])]
+end spread
+
+// A number for each of some corners, in order, and how many there are.
+private numbered(marks: []const bool) -> ([]u32, usize)
+    val name: []u32 = [NONE; marks.len]
+    var count = 0u32
+
+    for i in 0..<marks.len
+        if marks[i] then
+            name[i] = count
+            count += 1
+
+    (name, usize(count))
+end numbered
+
+// Where the bend is counted: at each corner that moves and each beside it, which is what carries the slope over, but not on a rim.
+private rows_of_faces(s: &Surface, p: &Patch, marks: []const bool) -> []bool
+    val near = beside(s, marks)
+    val out: []bool = [false; p.size()]
+
+    for i in 0..<out.len do out[i] = near[usize(p.corners[i])] && p.on_rim[i] == 0
+
+    out
+end rows_of_faces
+
+// The same along a rim: where it goes on both ways and no farther.
+private rows_of_rim(s: &Surface, p: &Patch, marks: []const bool) -> []bool
+    val near = beside(s, marks)
+    val out: []bool = [false; p.size()]
+
+    for i in 0..<out.len do out[i] = near[usize(p.corners[i])] && p.on_rim[i] == 2
+
+    out
+end rows_of_rim
+
+// How the surface bends at its rims, which is as they do.
+private rim_bends(p: &Patch, x: []const Vec3) -> []Vec3
+    val out: []Vec3 = [Vec3(0.0, 0.0, 0.0); p.size()]
+
+    if p.open.len() == 0 then return out
+
+    val net = rim_net_of(p, x)
+    val normals = normals_of(p, x)
+
+    for i in 0..<out.len do if p.on_rim[i] == 2 then out[i] = out_of(pull(net.stiff, i, x) * (1.0 / net.mass[i]), normals[i])
+
+    out
+end rim_bends
+
+// A row of a matrix times some places.
+private pull(m: &Sparse, i: usize, x: []const Vec3) -> Vec3
+    var sum = x[i] * m.diagonal[i]
+
+    for k in usize(m.starts[i])..<usize(m.starts[i + 1]) do sum = sum + x[usize(m.to[k])] * m.value[k]
+
+    sum
+end pull
+
+private struct Plate
+    free: []bool
+
+    // The corners where the bend is counted.
+    rows: []bool
+
+    // The order the unknowns are best taken in, once it has been found.
+    order: []u32
+
+    // Move the free corners to where the squares of the bends are least, each times its mass. `bends` are bends that are known, at
+    // corners where none is counted.
+    //
+    // The unknowns are how far each corner goes, so one that nothing holds stays. Where a corner is joined to very many others its
+    // bend is an unknown too, for its square would join each of them to every other.
+    lay(&self, net: &Net, bends: []const Vec3, x: []Vec3)
+        val (name, moved) = numbered(self.free)
+
+        if moved == 0 then return
+
+        val apart: Buf[u32] = buf()
+
+        for i in 0..<x.len do if self.rows[i] && net.stiff.starts[i + 1] - net.stiff.starts[i] > u32(MANY) then apart.push(u32(i))
+
+        val count = moved + apart.len()
+        val diagonal: []real = [0.0; count]
+        val right: []Vec3 = [Vec3(0.0, 0.0, 0.0); count]
+        val entries: Buf[Entry] = buf()
+        val names: Buf[u32] = buf()
+        val values: Buf[real] = buf()
+        var hub = moved
+
+        for i in 0..<x.len
+            val known = bends[i]
+
+            if !self.rows[i] && known == Vec3(0.0, 0.0, 0.0) then continue
+
+            names.clear()
+            values.clear()
+
+            if self.free[i] then
+                names.push(name[i])
+                values.push(net.stiff.diagonal[i])
+
+            for k in usize(net.stiff.starts[i])..<usize(net.stiff.starts[i + 1])
+                val j = usize(net.stiff.to[k])
+
+                if self.free[j] then
+                    names.push(name[j])
+                    values.push(net.stiff.value[k])
+
+            if !self.rows[i] then
+                for a in 0..<names.len() do right[usize(names[a])] = right[usize(names[a])] - known * values[a]
+
+                continue
+
+            val bend = pull(net.stiff, i, x)
+
+            if hub < count && usize(apart[hub - moved]) == i then
+                for a in 0..<names.len() do entries.push(Entry(names[a], u32(hub), values[a]))
+
+                diagonal[hub] = -net.mass[i]
+                right[hub] = bend * -1.0
+                hub += 1
+                continue
+
+            val over = 1.0 / net.mass[i]
+
+            for a in 0..<names.len()
+                val w = values[a] * over
+
+                right[usize(names[a])] = right[usize(names[a])] - bend * w
+                diagonal[usize(names[a])] += values[a] * w
+
+                for b in a + 1..<names.len() do entries.push(Entry(names[a], names[b], values[b] * w))
+        end for
+
+        val m = sparse_of(diagonal, entries.view())
+
+        if self.order.len == 0 then
+            val late: []bool = [false; count]
+
+            for i in moved..<count do late[i] = true
+
+            self.order = cut_order(m, late)
+
+        val by = factored(m, self.order).solve(right)
+
+        for i in 0..<x.len do if self.free[i] then x[i] = x[i] + by[usize(name[i])]
+    end lay
+end Plate
+
+private plate_over(free: []const bool, rows: []bool) -> &Plate
+    val own: []bool = [false; free.len]
+
+    for i in 0..<own.len do own[i] = free[i]
+
+    Plate(own, rows, [])
+end plate_over
