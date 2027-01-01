@@ -1201,7 +1201,8 @@ show(bottle.solid())
 - **A document holds the file as text, as it holds a data file**, under the same limits: 16 MB, UTF-8, 64 MB for one script. So it opens
   the same elsewhere, in the format data files have. A file asked for by `model` too is held twice, as a model and as text.
 - **Limits.** The surfaces of a run may come to 10 million corners altogether, counting every one made and the sides of its faces where
-  it has faces of its own, the smallest counting for 250; and the questions and changes may go through 100 million corners, sides and rows.
+  it has faces of its own, the smallest counting for 250; and the questions and changes may go through a billion corners, sides and rows, which is some 20 seconds
+  of the dearest of them on an Apple silicon Mac and less of the rest.
 - A surface of 20 thousand corners with ten tables of 20 thousand rows each shifted in, made into a solid, takes 0.19 s from
   the start of the program, reading the 8 MB of files included, on an Apple silicon Mac.
 
@@ -1235,10 +1236,14 @@ show(s.turned(upper, 0, 20, 0).solid())
 - **`.pushed` moves the two skins of a thin wall apart or together**, since they face against each other. To dent a wall and keep its thickness, use `.moved`.
 - **`.smoothed` and `.filled`** (§ Making part of a surface smooth) print how many triangles of theirs now face against the surface round them, where any do.
   What is thinner than the size `.smoothed` is given, as a stalk or a fin, is drawn out by it: leave such a part out of the area, as in `s.smoothed(s.area() - s.near(stalk, 5), 8)`.
-- **Limits.** An area counts as a surface of as many corners does against the 10 million of a run. Of the 100 million that may be gone through,
-  growing, shrinking and softening take ten times the corners and sides of the surface, a push four times, and `.seen` a quarter of the corners for each place of its outline. Smoothing takes 400 for every corner
-  it works on, those of the area and those round it within the size, and filling 10 for every corner times the root of their number. So one run may smooth all of a surface of 200 thousand
-  corners once, which takes some seconds, or one of 13 thousand some seventeen times, and fill a part of some 46 thousand corners once.
+- **Limits.** An area counts as a surface of as many corners does against the 10 million of a run. Of the billion that may be gone through,
+  growing, shrinking and softening take four times the corners and sides of the surface, a push twice, and `.seen` a quarter of the corners for each place of its outline.
+  Smoothing takes 3 for every corner it works on, those of the area and those round it within the size, times the root of their number, and filling 10 for every corner times
+  that root, and more by as many times as there are more than 50 thousand. So one run may smooth all of a surface of 200 thousand corners three times, or one of
+  13 thousand over two hundred times, and fill a part of some 115 thousand corners once.
+- **What these are measured by**: a script of one word again and again, as time the processor worked, for each 100 million counted. Filling takes 1.3 to 2.7 s,
+  smoothing 0.1 to 2.3 s, the more the larger the size, growing 0.8 to 3.8 s, softening 0.8 to 1.4 s, a cover 0.1 to 1.3 s, `.finer` 0.8 to 1 s, `.near` 0.2 s and the other changes under 1 s, on surfaces of
+  16 to 390 thousand corners on an Apple silicon Mac. So the dearest run the limit lets through is some 20 to 25 s of filling.
 
 `script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each.
 
@@ -1255,15 +1260,16 @@ show(s.cover(band, { thick: 2, gap: 0.3 }).solid().colored("#e8862e"))
 ```
 
 - **`thick` must be given**, in millimetres and above 0. `gap` is how far off the surface the inner side lies, 0 when not given; below 0 it is sunk in.
-- **Its edge runs where the area is at one half**, through the faces. With a `fade` that is half of the fade outside the shape, and the edge is smooth; the edge of
-  a sharp area goes from corner to corner in steps, so give an area a fade of a face or two before it is covered.
+- **Its edge runs where the area is at one half**, through the faces. **An area of only 0 and 1 is cut in a zigzag**, since the edge then goes halfway between corners that
+  are in and corners that are out, from face to face. A `fade` of two or three faces, or `.softened` by as much, gives a smooth edge; a `fade` puts it half
+  of the fade outside the shape.
 - **It is a surface as any other**, and every word of one works on it. It has the groups `outer`, `inner` and `rim`, the walls round its edges, besides those
   it came with; there is no `rim` where what is covered has no edge. A name that is taken gets a number, as `outer_2` on the cover of a cover.
 - **Its corners are new ones**, so an area or a table of the surface under it does not fit it: make areas of the cover itself.
 - **An area of another surface with as many corners is used as it is**, since corners keep their numbers. So the area may be chosen on a surface as it was drawn and
   cover a smoothed form of it, which lies evenly over small detail: `s.smoothed(a, 20).cover(a, { thick: 2 })`.
 - **What it warns of is printed**: where the surface bends in too sharply for the layer, whose corners are then pulled in, and where an edge is too sharp for it.
-- **Limits.** A cover takes 40 for each corner and side of the surface it is made on, whatever the area, and what comes out counts as a surface with faces of its own.
+- **Limits.** A cover takes 10 for each corner and side of the surface it is made on, whatever the area, and what comes out counts as a surface with faces of its own.
 
 `script/grip_sleeve.sl` is an example, a sleeve with a window in it for the handle of a screwdriver, with sliders for its thickness, its length and the window.
 
