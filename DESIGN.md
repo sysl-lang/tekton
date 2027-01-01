@@ -1093,8 +1093,8 @@ thickness, but swell at a raised shoulder and a deep hip. The half-way bones cur
 
 **The shares of any closed surface are worked out from its joints** (`bound`), as heat that spreads from each bone over the surface (Baran and
 Popović, "Automatic Rigging and Animation of 3D Characters", 2007): a Laplacian with cotangent weights, and each corner drawn to its nearest bone with the
-strength 4 / distance². Where two parts have some of a corner, the bone half way between them takes as much from both. They are cut to the four largest
-without a jump, by taking off the fifth, and sum to one.
+strength 4 / distance². Where two parts have some of a corner, the bone half way between them takes as much from both. They sum to one, and
+**a corner goes with every bone that has some of it**: where a neck and two legs meet there are seven, and keeping the four largest left the skin there ragged.
 
 - **The equations are solved by conjugate gradients**, scaled by the diagonal. The matrix is symmetric and has seven numbers in a row; a direct solver would
   fill it in, and its steps here go as the corners across a limb and not as their number. It stops where no share would change by a hundred-millionth, and

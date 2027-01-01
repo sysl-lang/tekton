@@ -38,9 +38,20 @@ struct Follower
 end Follower
 
 // A surface with a tree of joints in it.
+//
+// **A corner goes with as many bones as have some of it**, and not with the four largest as the corners of a drawn skin do. Where a neck and two
+// legs come together there are seven, all about as large. To keep four of those makes what is left of them nearly nothing, and the skin
+// there ragged.
 struct Bound
     rig: &Rig
+
+    // The surface to make a solid of. It has no shares itself.
     skin: &Skin
+
+    // The bones of corner `i` and its shares of them are from `start[i]` to `start[i + 1]` in these.
+    start: Buf[u32]
+    bones: Buf[u16]
+    shares: Buf[real]
     surface: &Surface
     followers: Buf[Follower]
 
@@ -50,8 +61,24 @@ struct Bound
     // Where the corners stand when the parts stand like this.
     bent(&self, now: Buf[Place]) -> Buf[Vec3]
         val motion = self.rig.moved(now)
+        val out: Buf[Vec3] = buf()
 
-        evened(self.rig, motion, self.skin, self.skin.bent(motion))
+        out.reserve(self.skin.at.len())
+        for i in 0..<self.skin.at.len() do out.push(self.moved(motion, i, self.skin.at[i], true))
+
+        out
+
+    // A point that goes with corner `i`, or a direction there.
+    private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3
+        var q = Vec3(0.0, 0.0, 0.0)
+
+        for k in usize(self.start[i])..<usize(self.start[i + 1])
+            val bone = motion.bones[usize(self.bones[k])]
+
+            q = q + (if point then bone.apply(p) else bone.direction(p)) * self.shares[k]
+
+        q
+    end moved
 
     // The box of the corners that go with a follower more than with any other, with the corners standing at `corners`.
     box_of(&self, follower: usize, corners: Buf[Vec3]) -> Option[(Vec3, Vec3)]
@@ -138,8 +165,9 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
     for i in 0..<n do if turns(tree.joints[i]) then rig.change(int(i), (p) -> p.halved())
 
     val corners = s.at.len()
-    val of: Buf[[4]u16] = buf()
-    val shares: Buf[[4]real] = buf()
+    val start: Buf[u32] = buf()
+    val of: Buf[u16] = buf()
+    val shares: Buf[real] = buf()
     val leading: []u16 = [u16(0); corners]
     val follows: []real = [0.0; n + 1]
     val own: []real = [0.0; n + 1]
@@ -154,17 +182,17 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
 
         whole += sharing.area[v]
 
-        val (b, w) = four_of(rig, tree, own)
-
-        of.push(b)
-        shares.push(w)
+        start.push(u32(of.len()))
+        share_out(rig, tree, own, of, shares)
     end for
+
+    start.push(u32(of.len()))
 
     val followers: Buf[Follower] = buf()
 
     for k in 0..n do followers.push(Follower(int(k) - 1, bones[k], if whole > 0.0 then follows[k] / whole else 0.0, inside(made, bones[k])))
 
-    Ok(Bound(rig, new_skin(s.at, of, shares, s.triangles), s, followers, leading))
+    Ok(Bound(rig, new_skin(s.at, buf(), buf(), s.triangles), start, of, shares, s, followers, leading))
 end bound
 
 private turns(j: Joint) -> bool = j.kind == Kind.Hinge || j.kind == Kind.Ball
@@ -272,32 +300,24 @@ private inside(s: &Surface, bone: Buf[Stretch]) -> real
     real(n) / real(PLACES * int(bone.len()))
 end inside
 
-// The four bones of a rig that a corner goes with, whose shares of the ground and the parts are `own`.
+// The least share that is kept. Every share is made less by this, so that one comes to nothing with no step.
+private const LEAST_SHARE: real = 1.0e-4
+
+// Add the bones of a rig that a corner goes with, and its shares of them, where those of the ground and the parts are `own`.
 //
 // Where two parts that are joined both have some of a corner, the bone half way between them takes as much from each, so that the corner
 // only ever goes between two that are nearly alike. What a part has is divided among those it is joined to by how much they have.
-//
-// **The fifth is taken off the other four**, so a bone that comes to be among the four begins at nothing and no step is left in the skin.
-private four_of(rig: &Rig, tree: &Tree, own: []real) -> ([4]u16, [4]real)
+private share_out(rig: &Rig, tree: &Tree, own: []real, bones: Buf[u16], shares: Buf[real])
     val n = own.len - 1
     val left: []real = [0.0; n + 1]
     val beside: []real = [0.0; n + 1]
-    var bones: [5]u16 = [0; 5]
-    var most: [5]real = [0.0; 5]
+    val first = shares.len()
+    var sum = 0.0
 
     val add = (bone: int, share: real) ->
-        var k = 5usize
-
-        while k > 0 && share > most[k - 1]
-            if k < 5
-                most[k] = most[k - 1]
-                bones[k] = bones[k - 1]
-
-            k -= 1
-
-        if k < 5
-            most[k] = share
-            bones[k] = u16(bone)
+        if share > LEAST_SHARE
+            bones.push(u16(bone))
+            shares.push(share - LEAST_SHARE)
 
     for k in 0..n do left[k] = own[k]
 
@@ -323,22 +343,6 @@ private four_of(rig: &Rig, tree: &Tree, own: []real) -> ([4]u16, [4]real)
 
     for k in 0..n do add(rig.bone(int(k) - 1), left[k])
 
-    var out: [4]u16 = [0; 4]
-    var shares: [4]real = [0.0; 4]
-    var sum = 0.0
-
-    for k in 0..<4 do sum += most[k] - most[4]
-
-    // Five as large as each other leave nothing of any, and are shared by the first four.
-    val off = if sum > 1.0e-9 then most[4] else 0.0
-
-    sum = 0.0
-
-    for k in 0..<4 do sum += most[k] - off
-
-    for k in 0..<4
-        out[k] = bones[k]
-        shares[k] = if sum > 0.0 then (most[k] - off) / sum elif k == 0 then 1.0 else 0.0
-
-    (out, shares)
-end four_of
+    for i in first..<shares.len() do sum += shares[i]
+    for i in first..<shares.len() do shares[i] /= sum
+end share_out
