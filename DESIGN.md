@@ -925,7 +925,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1001,6 +1001,7 @@ measure.
 | `s.turned(a, x, y, z, { about: place })`, `s.stretched(a, x, y, z, { about: place })` | turned and stretched where the area is |
 | `s.smoothed(a, mm)` | without detail smaller than that, from crest to crest, where the area is |
 | `s.filled(a)` | with what is in the area rubbed out and filled smoothly from what is round it |
+| `s.cover(a, { thick: 2, gap: 0 })` | a closed layer of even thickness over the area, a surface of its own (Covers in a script, below) |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
@@ -1189,6 +1190,31 @@ show(s.turned(upper, 0, 20, 0).solid())
   corners once, which takes some seconds, or one of 13 thousand some seventeen times, and fill a part of some 46 thousand corners once.
 
 `script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each.
+
+**Covers in a script.** `s.cover(a, { thick: 2, gap: 0.5 })` answers a closed layer over the part of the surface where the area is one half or more
+(`script/cover_words.sysl`), such as a sleeve, a boot or a pad that follows what it lies on:
+
+```slate
+val s = surface("bottle.obj")
+val top = s.box().max.z
+val band = s.beside([0, 0, top * 0.2], [0, 0, 1], { fade: 4 }) - s.beside([0, 0, top * 0.5], [0, 0, 1], { fade: 4 })
+
+show(s.solid())
+show(s.cover(band, { thick: 2, gap: 0.3 }).solid().colored("#e8862e"))
+```
+
+- **`thick` must be given**, in millimetres and above 0. `gap` is how far off the surface the inner side lies, 0 when not given; below 0 it is sunk in.
+- **Its edge runs where the area is at one half**, through the faces. With a `fade` that is half of the fade outside the shape, and the edge is smooth; the edge of
+  a sharp area goes from corner to corner in steps, so give an area a fade of a face or two before it is covered.
+- **It is a surface as any other**, and every word of one works on it. It has the groups `outer`, `inner` and `rim`, the walls round its edges, besides those
+  it came with; there is no `rim` where what is covered has no edge. A name that is taken gets a number, as `outer_2` on the cover of a cover.
+- **Its corners are new ones**, so an area or a table of the surface under it does not fit it: make areas of the cover itself.
+- **An area of another surface with as many corners is used as it is**, since corners keep their numbers. So the area may be chosen on a surface as it was drawn and
+  cover a smoothed form of it, which lies evenly over small detail: `s.smoothed(a, 20).cover(a, { thick: 2 })`.
+- **What it warns of is printed**: where the surface bends in too sharply for the layer, whose corners are then pulled in, and where an edge is too sharp for it.
+- **Limits.** A cover takes 40 for each corner and side of the surface it is made on, whatever the area, and what comes out counts as a surface with faces of its own.
+
+`script/grip_sleeve.sl` is an example, a sleeve with a window in it for the handle of a screwdriver, with sliders for its thickness, its length and the window.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
