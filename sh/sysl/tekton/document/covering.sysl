@@ -25,16 +25,40 @@ private const LEAST_COVER: real = 0.001
 // The most pairs of triangles that are looked at, past which what is left stays as the kernel has it.
 private const MOST_PAIRS: int = 2000000
 
-// A triangle of the mesh that may be covered: the smallest box that holds it, the part it is of with that one's tint, and the
-// one before it in the same cell, or -1.
-private struct Under
-    face: Face
-    low: Vec3
-    high: Vec3
+// A triangle of the mesh that may be covered: the part it is of with that one's tint, and the one before it in the same cell,
+// or -1. The triangles themselves, and the smallest box that holds each, are in lists of their own beside these.
+private struct Link
     owner: int
     tint: int
     before: int
-end Under
+
+private struct Unders
+    links: Buf[Link]
+    boxes: Buf[Aabb]
+    faces: Buf[Face]
+
+    // The last triangle there is in each cell.
+    cells: Map[u64, int]
+end Unders
+
+// Rooms, and the smallest box that holds them all.
+private struct Rooms
+    each: Buf[Aabb]
+    all: Aabb
+
+    private add(&self, room: Aabb)
+        self.each.push(room)
+        self.all = self.all.joined(room)
+
+    // Whether a box reaches into one of them.
+    private hold(&self, box: Aabb) -> bool
+        if !meet(self.all, box) then return false
+
+        for r in self.each.view() do if meet(r, box) then return true
+
+        false
+    end hold
+end Rooms
 
 private struct Face
     a: Vec3
@@ -61,42 +85,48 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
     var out: Buf[f32] = buf()
     var runs: Buf[ColorRun] = buf()
     val (over, under) = meetings(doc, parts)
-    var all: Buf[Under] = buf()
+    val u: &Unders = Unders(buf(), buf(), buf(), map())
+    val (vertices, indices) = (mesh.vertices.view(), mesh.indices.view())
+    val corner = (i: usize) ->
+        val at = usize(indices[i]) * FLOATS_PER_VERTEX
 
-    // The last triangle there is in each cell.
-    var cells: Map[u64, int] = map()
+        Vec3(real(vertices[at]), real(vertices[at + 1]), real(vertices[at + 2]))
 
     for r in 0..<owners.len()
-        val rooms = under[usize(owners[r])].view()
+        val rooms = under[usize(owners[r])]
 
-        if rooms.len == 0 then continue
+        if rooms.each.len() == 0 then continue
 
         val tint = parts[usize(owners[r])].part.tint
         var i = usize(of.starts[r])
 
         while i < usize(of.starts[r + 1])
-            val (a, b, c) = (corner_at(mesh, i), corner_at(mesh, i + 1), corner_at(mesh, i + 2))
+            val (a, b, c) = (corner(i), corner(i + 1), corner(i + 2))
 
-            if touches(rooms, a, b, c) && face_of(a, b, c) is Some(f)
+            val box = Aabb(least(a, b, c), greatest(a, b, c))
+
+            if rooms.hold(box) && face_of(a, b, c) is Some(f)
                 val k = cells_of(f)
                 val key = key_of(k[0].floor(), k[1].floor(), k[2].floor(), k[3].floor())
-                val before = cells.get(key).unwrap_or(-1)
+                val before = u.cells.get(key).unwrap_or(-1)
 
-                cells.put(key, int(all.len()))
-                all.push(Under(f, least(a, b, c), greatest(a, b, c), owners[r], tint, before))
+                u.cells.put(key, int(u.links.len()))
+                u.links.push(Link(owners[r], tint, before))
+                u.boxes.push(box)
+                u.faces.push(f)
 
             i += 3
     end for
 
-    if all.len() == 0 then return (out, runs)
+    if u.links.len() == 0 then return (out, runs)
 
     var pairs = 0
 
     for back in 1..<parts.len()
         val q = parts.len() - 1 - back
-        val rooms = over[q].view()
+        val rooms = over[q]
 
-        if rooms.len == 0 || pairs > MOST_PAIRS then continue
+        if rooms.each.len() == 0 || pairs > MOST_PAIRS then continue
 
         val tint = parts[q].part.tint
         val turned = parts[q].space.reflects()
@@ -107,9 +137,11 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
         while t < from.len
             val (a, b, c) = (from[t], from[t + 1], from[t + 2])
 
+            val box = Aabb(least(a, b, c), greatest(a, b, c))
+
             // A reflection turns the corners of every triangle the other way round.
-            if touches(rooms, a, b, c) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f)
-                cover_all(f, int(q), tint, all.view(), &cells, &pairs, &out)
+            if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f)
+                cover_all(f, box, int(q), tint, u, &pairs, &out)
 
             t += 3
 
@@ -135,10 +167,11 @@ private beside(v: real) -> (real, real)
 end beside
 
 // Cover what a face of part `q` shares with those of later ones in another colour.
-private cover_all(f: Face, q: int, tint: int, all: []const Under, cells: *Map[u64, int], pairs: *int, out: *Buf[f32])
+private cover_all(f: Face, box: Aabb, q: int, tint: int, u: &Unders, pairs: *int, out: *Buf[f32])
     val k = cells_of(f)
+    val edge = Vec3(ONE_PLANE, ONE_PLANE, ONE_PLANE)
+    val wide = Aabb(box.min - edge, box.max + edge)
     val ((x, x2), (y, y2), (z, z2), (far, far2)) = (beside(k[0]), beside(k[1]), beside(k[2]), beside(k[3]))
-    val (low, high) = (least(f.a, f.b, f.c), greatest(f.a, f.b, f.c))
 
     for way in 0..<16
         // A cell that is its own neighbour is looked into once.
@@ -146,31 +179,31 @@ private cover_all(f: Face, q: int, tint: int, all: []const Under, cells: *Map[u6
 
         val key = key_of(if (way & 1) != 0 then x2 else x, if (way & 2) != 0 then y2 else y, if (way & 4) != 0 then z2 else z,
                          if (way & 8) != 0 then far2 else far)
-        var at = cells.get(key).unwrap_or(-1)
+        var at = u.cells.get(key).unwrap_or(-1)
 
         while at >= 0 && *pairs <= MOST_PAIRS
-            val u = all[usize(at)]
+            val link = u.links[usize(at)]
 
-            if u.owner > q && u.tint != tint
+            if link.owner > q && link.tint != tint
                 *pairs += 1
 
-                if high.x > u.low.x - ONE_PLANE && low.x < u.high.x + ONE_PLANE && high.y > u.low.y - ONE_PLANE &&
-                   low.y < u.high.y + ONE_PLANE && high.z > u.low.z - ONE_PLANE && low.z < u.high.z + ONE_PLANE then cover(f, u.face, out)
+                if meet(wide, u.boxes[usize(at)]) then cover(f, u.faces[usize(at)], out)
 
-            at = u.before
+            at = link.before
     end for
 end cover_all
 
 // The rooms in which each part may cover a later one of another colour, and those in which it may be covered by an earlier one:
 // what their boxes share. What is cut out does neither, since what a hole leaves is the hole's.
-private meetings(doc: &Document, parts: *Buf[Shown]) -> (Buf[Buf[Aabb]], Buf[Buf[Aabb]])
-    var over: Buf[Buf[Aabb]] = buf()
-    var under: Buf[Buf[Aabb]] = buf()
+private meetings(doc: &Document, parts: *Buf[Shown]) -> (Buf[&Rooms], Buf[&Rooms])
+    val over: Buf[&Rooms] = buf()
+    val under: Buf[&Rooms] = buf()
     var boxes: Buf[Option[Aabb]] = buf()
+    val nowhere = Aabb(Vec3(1.0e300, 1.0e300, 1.0e300), Vec3(-1.0e300, -1.0e300, -1.0e300))
 
     for p in parts.view()
-        over.push(buf())
-        under.push(buf())
+        over.push(Rooms(buf(), nowhere))
+        under.push(Rooms(buf(), nowhere))
         boxes.push(if p.cut then None else doc.solid_box(p.part).map(b -> p.space.box_of(b)))
 
     for later in 1..<parts.len()
@@ -181,60 +214,58 @@ private meetings(doc: &Document, parts: *Buf[Shown]) -> (Buf[Buf[Aabb]], Buf[Buf
                                     Vec3(a.max.x.min(b.max.x) + ONE_PLANE, a.max.y.min(b.max.y) + ONE_PLANE, a.max.z.min(b.max.z) + ONE_PLANE))
 
                     if room.min.x <= room.max.x && room.min.y <= room.max.y && room.min.z <= room.max.z
-                        over[first].push(room)
-                        under[later].push(room)
+                        over[first].add(room)
+                        under[later].add(room)
 
     (over, under)
 end meetings
 
-// Whether the box of a triangle reaches into one of these rooms.
-private touches(rooms: []const Aabb, a: Vec3, b: Vec3, c: Vec3) -> bool
-    val (low_x, high_x) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x))
-    val (low_y, high_y) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y))
-    val (low_z, high_z) = (a.z.min(b.z).min(c.z), a.z.max(b.z).max(c.z))
+private meet(a: Aabb, b: Aabb) -> bool =
+    a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y && a.min.z <= b.max.z && a.max.z >= b.min.z
 
-    for r in rooms
-        if low_x <= r.max.x && high_x >= r.min.x && low_y <= r.max.y && high_y >= r.min.y && low_z <= r.max.z && high_z >= r.min.z then return true
-
-    false
-end touches
-
-private corner_at(mesh: &Mesh, i: usize) -> Vec3 = mesh.position(mesh.indices[i])
+// A shape with no more corners than three cuts give a triangle.
+private struct Shape
+    at: [6]Vec3
+    count: usize
 
 // What two triangles that look one way from one plane share, as triangles.
 private cover(f: Face, under: Face, out: *Buf[f32])
     if f.n.dot(under.n) < 0.9999 || (under.a - f.a).dot(f.n).abs() > ONE_PLANE then return
 
-    var shape: Buf[Vec3] = buf()
-
-    shape.extend([f.a, f.b, f.c])
+    var shape = Shape([f.a, f.b, f.c, f.c, f.c, f.c], 3)
 
     for (p, q) in [(under.a, under.b), (under.b, under.c), (under.c, under.a)]
         shape = on_side(shape, p, under.n.cross(q - p))
 
-        if shape.len() < 3 then return
+        if shape.count < 3 then return
 
     var area = 0.0
 
-    for i in 1..<shape.len() - 1 do area += (shape[i] - shape[0]).cross(shape[i + 1] - shape[0]).dot(f.n) * 0.5
+    for i in 1..<shape.count - 1 do area += (shape.at[i] - shape.at[0]).cross(shape.at[i + 1] - shape.at[0]).dot(f.n) * 0.5
 
     if area < LEAST_COVER then return
 
-    for i in 1..<shape.len() - 1
-        for p in [shape[0], shape[i], shape[i + 1]]
+    for i in 1..<shape.count - 1
+        for p in [shape.at[0], shape.at[i], shape.at[i + 1]]
             out.extend([f32(p.x), f32(p.y), f32(p.z), f32(f.n.x), f32(f.n.y), f32(f.n.z)])
 end cover
 
-// What of a shape is on the side of a line, through `p`, that `inward` points to.
-private on_side(shape: Buf[Vec3], p: Vec3, inward: Vec3) -> Buf[Vec3]
-    var out: Buf[Vec3] = buf()
+// What of a shape is on the side of a line, through `p`, that `inward` points to. Rounding may make a line cross a shape
+// that is nearly flat more often than twice, and the corners there is no room for are left out.
+private on_side(shape: Shape, p: Vec3, inward: Vec3) -> Shape
+    var out = Shape(shape.at, 0)
 
-    for i in 0..<shape.len()
-        val (a, b) = (shape[i], shape[(i + 1) % shape.len()])
+    for i in 0..<shape.count
+        val (a, b) = (shape.at[i], shape.at[(i + 1) % shape.count])
         val (u, v) = ((a - p).dot(inward), (b - p).dot(inward))
 
-        if u >= 0.0 then out.push(a)
-        if (u > 0.0 && v < 0.0) || (u < 0.0 && v > 0.0) then out.push(a + (b - a) * (u / (u - v)))
+        if u >= 0.0 && out.count < 6
+            out.at[out.count] = a
+            out.count += 1
+
+        if ((u > 0.0 && v < 0.0) || (u < 0.0 && v > 0.0)) && out.count < 6
+            out.at[out.count] = a + (b - a) * (u / (u - v))
+            out.count += 1
 
     out
 end on_side
