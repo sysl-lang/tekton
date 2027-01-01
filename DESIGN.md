@@ -976,7 +976,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1461,7 +1461,9 @@ for f in rod.facts() do print(f)
 | `skinned(solid, { soft })` | the solid, with no joints yet. `soft` is how many times as long as usual the stretch is in which it bends, from 0.25 to 4 |
 | `.hinge`, `.slider`, `.ball`, `.fixed` `(name, { on, at, turned, axis, ..., end })` | a joint. Its part runs from `at` to the joints on it. `end` says where it runs to instead, and it then reaches out from there to each joint on it that stands aside |
 | `.set`, `.reach`, `.where`, `.hold`, `.at`, `.turned`, `.parts()`, `blend` | as a machine's. `.parts()[0]` is the bent solid, to cut, colour or join |
-| `.facts()` | a list with a record for what stands still, whose `joint` is `null`, and one for each joint: how much of the surface `follows` it, from 0 to 1, the box that is in now as `min` and `max`, and how much of its bone is `inside` the solid |
+| `.carry(name, solid)` | another solid that lies on it and bends with it, a layer (What goes with the joints, below) |
+| `.carry(name, solid, { on: joint })` | a stiff thing, which goes whole with that joint |
+| `.facts()` | a list with a record for what stands still, whose `joint` is `null`, and one for each joint: how much of the surface `follows` it, from 0 to 1, the box that is in now as `min` and `max`, and how much of its bone is `inside` the solid. Then one for each thing carried: its `name`, its `joint` or `null`, its box now, and how far its `nearest` and its `farthest` corner are from the surface with the joints at rest, less than nothing for one inside the solid |
 
 **Where a part goes.** The last joint of a limb goes on the way the one before it went, out to the skin. One that stands alone, or is one of several
 on the same part, or stands elsewhere than where the part under it ends, is asked for an `end`. What stands still is what lies behind the first joint. To say so
@@ -1478,6 +1480,26 @@ bend: a straight rod has one from about 75 degrees. Its faces cross there and th
 
 Which of the surface follows which joint is worked out when it is first needed, once in a run for a solid and its joints, and not
 again for another position. `script/lizard.sl` is the example: a soft shape with 17 joints, in three positions.
+
+**What goes with the joints.** A hose has a sleeve over it and a clamp on it, an arm its soft boots, an animal a collar and a saddle cloth:
+
+```slate
+val k = rod.carry("sleeve", tube(24, 120, 1).at(0, 0, 40).colored("#8d99ae")).
+    carry("clamp", tube(28, 10, 4).at(0, 0, 170).colored("#c0c6cc"), { on: "high" })
+
+show(k.set({ low: 30, high: 40 }))
+```
+
+- **A layer bends as what is under it does**: each of its corners takes the shares of the place on the surface it lies over. It gets more corners where it bends, as the
+  solid itself does, so a box of 12 triangles will do for a strip.
+- **A stiff thing keeps its shape to the last bit**, whatever bends beside it, and the gap to what bends is the script's to leave. `on: null` is refused: what stands still
+  can be carried by a `.fixed` joint.
+- **Both are given where they stand with the joints at rest**, and go along with every word of the solid. Joints may be added after them too.
+- `.parts()` is the skinned solid and then what it carries, in the order it was given, and `show` shows them all, each in its own colour. A layer is drawn smooth, as the skinned
+  solid is, and a stiff thing as it was.
+- **A layer farther off than a quarter of the solid's size** is spoken of, as it is most likely in the wrong place. Only the solid itself is looked at for going through itself.
+
+`script/hose.sl` is the example: a hose with three joints, a ribbed sleeve, a bellows, a clamp and a nozzle.
 
 **In a running Tekton** a script item's state (`GET /tekton/state`) has `printed`, so the facts and the warnings are read there too.
 
@@ -1530,6 +1552,22 @@ Times on an M5 Pro, for a solid with 8 joints: 10 ms for 1,000 triangles (which 
 **What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
 limb's thickness, and not along the whole limb. Skin has no weight and no muscle, so a limb does not bulge: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in
 numbers.
+
+**What lies on a skin takes its shares from the place it lies over** (`lying_on`), mixed evenly between the three corners of the face there.
+
+- **Which place that is** is not always the nearest: between two limbs that lie close, the outer side of one's sleeve is nearer to the other limb. Nor does a corner's own side tell, as the
+  outer side of one sleeve there looks just like the inner side of the other's. So each corner is first asked how much farther off the nearest face is that looks the other way, which is how sure its
+  place is. Each piece of the layer is then gone over from its surest corner on, always to the surest beside those done, and a corner takes the nearest place whose face does not look
+  against what its neighbours lie on. The corners between the limbs come last, between others that are settled. So the inner and the outer side of a layer always go with the same
+  limb, and nothing is asked about which side is which.
+- **The nearest face that looks some way** is found in the boxes that the surface keeps its triangles in, each of which also knows which ways its triangles look.
+- **It is worked out once in a run** for a solid and a skin, and counts against the same limits. 48,672 triangles over 100,352 take 0.15 s, and then 1 ms for a position and 9 ms to make a solid of it;
+  12 ms in all in a script.
+- **Nothing pushes a layer out.** A sleeve 1 mm off a rod 20 mm thick is from 0.85 to 1.11 mm off it in a bend by 45 degrees, and in one by 90 from 0.99 to 1.19 on the outside, while inside the bend, where the
+  rod goes through itself, it is up to 0.54 mm in the rod. So a thin layer shows through at a sharp bend, and waves as high as a bellows' go through each other inside one. A larger `soft` helps: with 2.5, the sleeve and the
+  bellows of `script/hose.sl`, 0.4 mm off, do not touch the hose bent by 72 degrees.
+- **What it cannot tell** is where a whole piece of a layer lies between two limbs and nowhere else, as a button there: it goes with the nearer. And a layer thicker than the limb under it, with
+  another as close, may take some of that one's.
 
 **The person's shares are worked out beforehand**, outside Tekton (`tools/person/`), by the same equations with steps measured for a person, and are not touched
 by any of this.
