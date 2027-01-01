@@ -732,7 +732,8 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, and two are soft (§ Soft shapes). The tests run them all.
+made of an outline, with its holes in a row. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
+(§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -779,6 +780,9 @@ measure.
 | `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
 | `.lofted(top, h)` | from this outline on the ground to another at that height |
 | `model(name)`, `model(name, { unit: "inch" })` | the solid in a model file beside the script |
+| `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
+| `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
+| `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
 | `param(name, default, options)` | a parameter's value |
 | `figure(options)` | a person who can be posed (§ Figures and machines) |
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
@@ -1122,6 +1126,71 @@ numbers.
 
 **The person's shares are worked out beforehand**, outside Tekton (`tools/person/`), by the same equations with steps measured for a person, and are not touched
 by any of this.
+
+## One mesh in several forms
+
+`forms/` holds one mesh drawn in several forms, what other programs call shape keys or morph targets, and answers the mesh between
+them for any amount of each. So one model has a slider from slim to stout, from shut to open, from new to worn. Nothing in it
+knows what the mesh is of.
+
+```slate
+val cup = model("cup.obj")
+val f = forms(cup, { open: model("cup open.obj"), worn: model("cup worn.obj") })
+
+print(f)
+show(f.blend({ open: param("open", 0.4, { min: 0, max: 1 }), worn: 1 }).colored("#4f8f8b"))
+```
+
+- **A blend is the base and, for each form, its amount times the way each corner goes from the base to it.** 0 is the base and 1 the
+  form, corner for corner, amounts add, and a form that is not named has 0. The order of the names means nothing. An amount may be from -10 to 10: past
+  1 is further than the form, and below 0 the other way.
+- **A corner goes along a straight line.** So half of a form that is turned is not half the turn but the straight way across, which is
+  narrower: 1.5% at 20 degrees, 13% at 60. What turns about an axis is a joint (§ Figures and machines), or has a form for each step of its turn.
+- **The plainest way to say it is a record**, in both words: the names are the script's own, a slider goes where its amount is, and `{ belly, twist }` is
+  enough where the parameters are called as the forms are.
+- **What `.blend` answers is a solid like any other**, a mesh: placed, coloured, hollowed, cut, joined, found and changed by asking, exported. It stands
+  where its corners came to, and has the colour of the base.
+
+**A form is another solid of the same build**, and corner 7 of one is corner 7 of the other: as many corners, and the same three in
+every triangle. **A match is never guessed.** What does not match is refused at the line of `forms`, with how many corners each has, or the first triangle
+that differs and where. Two solids are of one build where
+
+- one was made of the other by `.moved`, `.turned` or `.stretched` with a question, or by moving, turning and scaling the whole;
+- both were read from files that were written of one mesh, its corners moved and nothing else done. These keep what the reading gave them, of any
+  size up to its limits. A model of several parts is one solid of them all, as below;
+- or both come out alike as editable meshes, which is what any other solid is taken as, with its limit of 10,000 faces. **The kernel numbers the corners of
+  what it builds by where they stand**, so two solids built by the same words with other sizes are often not drawn alike, and then they are refused. Where one of the solids was changed by asking, all of them
+  are taken as editable meshes, so that a model and what was made of it still match.
+
+**Which triangles fill a flat face is no difference.** A form that lifts one corner of a box folds its top along a diagonal, and the base
+is then drawn with that diagonal too, its surface the same. Two forms that fold one face along different lines have no mesh in common and are refused.
+
+**What reading a file does to the order of corners:**
+
+| file | the order |
+|---|---|
+| OBJ | corners are numbered as the lines of faces first name them, and those no face names go. Two files with the same lines of faces agree, wherever their corners are |
+| 3MF | the file's own order, less the corners no triangle has |
+| STL | it has no numbers: a corner is a place, numbered as the triangles first come to it. Two agree where they have the same triangles in the same order and the same corners meet in both |
+| mended | what closes, drops or joins something numbers anew. Two files mended alike still agree; where pieces that overlap were joined by the kernel they seldom do |
+
+So a list of moves by the corner numbers of an OBJ, such as a MakeHuman `.target`, is not read: nothing keeps those numbers. It would take the file's own number of each
+corner carried through the reading, the mending and a saved document, and a way for a script, and a document that holds it, to ask for a file that is no model.
+
+**What a blend can break is told.** One that encloses nothing, or is inside out, is refused at its line with the amounts. One that touches or passes through itself, or is folded
+over so that triangles lie back on those beside them, is made, and a line is printed saying so, as it is for a model file. `.facts` tells the same of any amounts without making anything,
+so that a script, or whoever writes it, can look before it chooses:
+
+- `f.facts()` has how many `corners` and `triangles` there are, and for each of `forms` its `name`, how many `corners` it moves, the `furthest` of them in
+  millimetres, and the box of what moves as `min` and `max`, over the base and the form. `print(f)` says the same in lines.
+- `f.facts({ open: 2 })` has the `size`, the `volume`, which is below 0 for one inside out, how many triangles are `turned_over`, and a place where it `crosses`
+  itself, or null. Where the base has pieces that touch already, only what passes right through is told.
+
+**The forms are matched once in a run**, and a blend is adding up. Ten forms of a mesh of 100,000 triangles are matched in a few hundredths of a second, and each blend of them,
+looked at and made a solid, takes 0.12 seconds.
+The meshes of all the forms and blends of a run may come to 10 million triangles, and a mesh has at most 200 forms.
+
+`script/twist_vase.sl` is a vase of one prism with a slider each for its belly, its twist and its lip.
 
 ## Soft shapes
 

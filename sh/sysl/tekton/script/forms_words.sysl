@@ -1,0 +1,252 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, Field, HostValue, Slate}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Node, Transform, restored_mesh}
+import sh.sysl.tekton.forms.{BlendFacts, Forms, MOST_AMOUNT, MOST_FORMS, Mesh, blend_problem, forms_of}
+import sh.sysl.tekton.models.{MAX_TRIANGLES, figure, kept_shape, seen_smooth}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The words for one mesh in several forms: `forms(base, { open: other })`, and the blend of them.
+//
+// **The forms are matched once, when `forms` is called**, and a blend of them is then only adding up. What a blend answers is a
+// solid like any other, a mesh, which stands where its corners came to.
+
+// The forms a script holds, and how a blend of them looks: as the base does.
+private[script] struct Formed
+    forms: &Forms
+    tint: int
+    smooth: bool
+end Formed
+
+// The most triangles all the forms and all the blends of one run may come to.
+private const MOST_FORMED: usize = 2 * MAX_TRIANGLES
+
+// What a mesh a blend makes is called.
+private const BLEND: string = "Blend"
+
+private[script] define_forms(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "forms", args ->
+        val c = call(session, "`forms`", args, 0, 2, 2, "a solid, and its other forms with their names, such as `{ open: other }`", [])?
+        val base = session.solid_of(c.at(0)).ok_or(s"`forms` takes the solid that is the base first, and this is ${c.given(0)}")?
+        val given = record_in(session, c.at(1)).ok_or(s"`forms` takes the other forms with their names, such as `{ open: other }`, and this is ${c.given(1)}")?
+
+        if given.len() == 0 then return Err("`forms` takes at least one form besides the base")
+        if given.len() > MOST_FORMS then return Err(s"`forms` takes at most ${MOST_FORMS} forms, and here are ${given.len()}")
+
+        val solids: Buf[&Solid] = buf()
+
+        for f in given.view()
+            solids.push(session.solid_of(f.value).ok_or(s"`${f.name}` of `forms` must be a solid, and this is ${said(session, f.value)}")?)
+
+        // A solid that was changed by asking has its corners by other numbers than the file it was read from, so the base it was
+        // changed from is then taken as the same editable mesh.
+        var whole = is_plain_mesh(base.node)
+
+        for solid in solids.view() do whole = whole && is_plain_mesh(solid.node)
+
+        val drawn = mesh_of(session, base, whole).map_err(why -> s"the base of `forms` cannot be used. ${why}")?
+        val others: Buf[(string, Mesh)] = buf()
+
+        for i in 0..<given.len()
+            others.push((given[i].name, mesh_of(session, solids[i], whole).map_err(why -> s"`${given[i].name}` of `forms` cannot be used. ${why}")?))
+
+        session.charge(2, long(given.len()))?
+        session.kept_forms(Formed(forms_of(drawn, others.view())?, base.node.tint, base.node.shape.map(shape -> shape.smooth).unwrap_or(false))))?
+
+    define(s, session, "forms_blend", args ->
+        val c = call(session, "`.blend`", args, 1, 1, 1, "how much of each form, such as `{ open: 0.5 }`", [])?
+        val f = forms_subject(c)?
+        val (amounts, spoken) = amounts_in(c, f)?
+
+        count_formed(session, f.forms.base.triangle_count())?
+        session.charge(1, 0)?
+
+        val mesh = f.forms.blended(amounts)
+        val facts = f.forms.facts_of(mesh)
+
+        blend_problem(mesh, facts) match
+            Some(why) -> return Err(s"the blend ${spoken} ${why}")
+            None -> ()
+
+        if facts.crosses is Some(p)
+            session.say_once(s"The blend ${spoken} touches or passes through itself near (${figure(p.x)}, ${figure(p.y)}, ${figure(p.z)}), so its volume may be wrong there")
+
+        if facts.turned_over > 0
+            session.say_once(s"The blend ${spoken} is folded over: ${if facts.turned_over == 1 then "1 triangle lies" else s"${facts.turned_over} triangles lie"} back on the ones beside")
+
+        session.kept(blended_solid(mesh, f).map_err(why -> s"the blend ${spoken} cannot be made: ${why}")?))?
+
+    define(s, session, "forms_facts", args ->
+        val c = call(session, "`.facts`", args, 1, 0, 1, "nothing, or how much of each form, such as `{ open: 0.5 }`", [])?
+        val f = forms_subject(c)?
+
+        count_formed(session, f.forms.base.triangle_count())?
+
+        if c.count == 0
+            session.charge(0, long(f.forms.forms.len()) * FACTS_COST)?
+            return Ok(facts_of_forms(f.forms))
+
+        val (amounts, _) = amounts_in(c, f)?
+
+        Ok(facts_of_blend(f.forms.facts_of(f.forms.blended(amounts)))))?
+
+    define(s, session, "forms_described", args ->
+        Ok(Text(session.forms_held(args.at(0)) match
+            Some(f) -> told(f.forms)
+            None -> "a mesh in several forms")))?
+
+    for word in ["at", "turned", "turned_in_place", "in_row", "in_ring", "scaled", "mirrored", "colored", "rounded", "chamfered", "hollow",
+                 "find", "moved", "stretched", "extruded"]
+        define(s, session, "forms_" + word, _ -> Err(s"`.${word}` is for a solid: make one of the forms first, with `.blend({ ... })`"))?
+
+    define(s, session, "forms_joined", _ -> Err("only solids are joined and cut: make one of the forms first, with `.blend({ ... })`"))
+end define_forms
+
+// What the facts of a form count for among all a script makes, about what they take of slate's memory.
+private const FACTS_COST: long = 32
+
+private forms_subject(c: Call) -> Result[&Formed, string] =
+    c.session.forms_held(c.args.at(0)).ok_or(s"${c.spoken} belongs after what `forms` answers and a dot")
+
+private count_formed(session: &Session, triangles: usize) -> Result[unit, string]
+    session.formed_triangles += triangles
+
+    if session.formed_triangles > MOST_FORMED then Err(s"the forms of a script and the blends of them may come to at most ${MOST_FORMED} triangles") else Ok(())
+end count_formed
+
+// The fields of a record that is none of the things a script makes.
+private record_in(session: &Session, v: HostValue) -> Option[Buf[Field]]
+    if session.solid_of(v).is_some() || session.outline_of(v).is_some() || session.jointed_of(v).is_some() || session.lump_of(v).is_some() ||
+        session.forms_held(v).is_some() then return None
+
+    v match
+        Record(fields) -> Some(fields)
+        _ -> None
+end record_in
+
+// How much of each form a call asks for, in the forms' own order, and the same as a sentence says it.
+private amounts_in(c: Call, f: &Formed) -> Result[([]real, string), string]
+    val given = record_in(c.session, c.at(0)).ok_or(s"${c.spoken} takes how much of each form, such as `{ open: 0.5 }`, and this is ${c.given(0)}")?
+    val amounts: []real = [0.0; f.forms.forms.len()]
+
+    for field in given.view()
+        val i = f.forms.named(field.name) match
+            Some(i) -> i
+            None ->
+                val names: Buf[string] = buf()
+
+                for form in f.forms.forms.view() do names.push(form.name)
+
+                return Err(s"there is no form `${field.name}`: there ${if names.len() == 1 then "is" else "are"} ${listed(names.view())}")
+        val amount = number_in(c.session, field.value, s"the amount of `${field.name}`")?
+
+        if amount.abs() > MOST_AMOUNT
+            return Err(s"the amount of `${field.name}` must be from ${plain(-MOST_AMOUNT)} to ${plain(MOST_AMOUNT)}, where 0 is the base and 1 the form, and this is ${plain(amount)}")
+
+        amounts[i] = amount
+    end for
+
+    var spoken = ""
+
+    for i in 0..<amounts.len
+        if amounts[i] != 0.0
+            spoken = spoken + (if spoken == "" then "" else ", ") + s"${f.forms.forms[i].name}: ${plain(amounts[i])}"
+
+    Ok((amounts, if spoken == "" then "{}" else s"{ ${spoken} }"))
+end amounts_in
+
+// Whether a solid is a mesh as it was read or made, whose corners have the numbers they were given.
+private is_plain_mesh(n: &Node) -> bool = n.shape.is_some() && !n.is_hollow
+
+// The triangles of a solid where it stands: of a mesh its own, and of any other solid those of the editable mesh it is or can be
+// turned into.
+private mesh_of(session: &Session, s: &Solid, plain_mesh: bool) -> Result[Mesh, string]
+    val out: Buf[real] = buf()
+
+    if plain_mesh
+        val shape = s.node.shape.unwrap()
+        val mirror = s.node.mirror
+        val middle = shape.bounds.center()
+        val origin = middle.with_axis(2, shape.bounds.min.z)
+
+        count_formed(session, shape.triangle_count())?
+
+        for i in 0..<shape.vertex_count()
+            var p = Vec3(shape.positions[3 * i], shape.positions[3 * i + 1], shape.positions[3 * i + 2])
+
+            for axis in 0..<3 do if mirror.on(axis) then p = p.with_axis(axis, 2.0 * middle.axis(axis) - p.axis(axis))
+
+            put_at(out, s.node.transform.apply(p - origin))
+
+        return Ok(Mesh(out, if mirror.x != mirror.y != mirror.z then turned_over(shape.triangles) else shape.triangles))
+    end if
+
+    val node = session.editable(s)?
+    val skin = node.skin.unwrap()
+
+    count_formed(session, skin.triangle_count())?
+
+    for i in 0..<skin.corner_count() do put_at(out, node.transform.apply(skin.corner(int(i))))
+
+    Ok(Mesh(out, skin.triangles))
+end mesh_of
+
+private put_at(out: Buf[real], p: Vec3) = out.extend([p.x, p.y, p.z])
+
+// Each triangle the other way round, as a mirror shows it.
+private turned_over(triangles: Buf[u32]) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    for t in 0..<triangles.len() / 3 do out.extend([triangles[3 * t], triangles[3 * t + 2], triangles[3 * t + 1]])
+
+    out
+end turned_over
+
+private blended_solid(mesh: Mesh, f: &Formed) -> Result[&Solid, string]
+    val made = kept_shape(mesh.positions, mesh.triangles)?
+    val shape = if f.smooth then seen_smooth(made) else made
+    val at = shape.bounds.center().with_axis(2, shape.bounds.min.z)
+
+    Ok(Solid(restored_mesh(0, shape, BLEND, Transform(at, Quaternion.identity(), Vec3(1.0, 1.0, 1.0)), f.tint, false), 1, 1, shape.triangle_count()))
+end blended_solid
+
+// ## What is told of them
+
+private facts_of_forms(forms: &Forms) -> HostValue
+    val list: Buf[HostValue] = buf()
+
+    for f in forms.facts().view()
+        list.push(record([("name", Text(f.name)), ("corners", Int(long(f.corners))), ("furthest", Real(f.furthest)),
+                          ("min", f.box.map(b -> place_value(b.min)).unwrap_or(HostValue.Null)),
+                          ("max", f.box.map(b -> place_value(b.max)).unwrap_or(HostValue.Null))]))
+
+    record([("corners", Int(long(forms.base.corner_count()))), ("triangles", Int(long(forms.base.triangle_count()))), ("forms", List(list))])
+end facts_of_forms
+
+private facts_of_blend(f: BlendFacts) -> HostValue =
+    record([("size", place_value(f.size)), ("volume", Real(f.volume)), ("turned_over", Int(long(f.turned_over))),
+            ("crosses", f.crosses.map(p -> place_value(p)).unwrap_or(HostValue.Null))])
+
+private record(given: []const (string, HostValue)) -> HostValue
+    val fields: Buf[Field] = buf()
+
+    for (name, v) in given do fields.push(Field(name, v))
+
+    HostValue.Record(fields)
+end record
+
+// The forms as `print` says them, a line each.
+private told(forms: &Forms) -> string
+    var out = s"Forms of a mesh of ${forms.base.corner_count()} corners and ${forms.base.triangle_count()} triangles"
+
+    for f in forms.facts().view()
+        out = out + "\n" + (f.box match
+            Some(b) ->
+                s"${f.name}: moves ${if f.corners == 1 then "1 corner" else s"${f.corners} corners"}, the furthest ${figure(f.furthest)} mm, between " +
+                    s"(${figure(b.min.x)}, ${figure(b.min.y)}, ${figure(b.min.z)}) and (${figure(b.max.x)}, ${figure(b.max.y)}, ${figure(b.max.z)})"
+            None -> s"${f.name}: moves nothing")
+
+    out
+end told
