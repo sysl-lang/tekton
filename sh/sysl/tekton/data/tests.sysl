@@ -1,0 +1,153 @@
+module sh.sysl.tekton.data
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{repeat, str_builder}
+
+// What is read as a table and what is refused, with its line.
+
+private table(text: string) -> &Table = read_table(text).map_err(why -> s"${why}:\n${text}").unwrap()
+
+private wrong(text: string) -> string =
+    read_table(text) match
+        Ok(t) -> panic(s"expected a refusal, and read ${t.told()} from:\n${text}")
+        Err(why) -> why
+
+// The rows, each as its numbers with a space between, and a bar between rows.
+private rows(text: string) -> string
+    val t = table(text)
+    var out = ""
+
+    for r in 0..<t.rows()
+        if r > 0 then out += "|"
+
+        for c in 0..<t.length(r) do out = s"${out}${if c > 0 then " " else ""}${t.at(r, c)}"
+
+    out
+end rows
+
+private names(text: string) -> string
+    var out = ""
+
+    for n in table(text).names.view() do out = s"${out}[${n}]"
+
+    out
+end names
+
+@test
+numbers_are_parted_by_spaces_tabs_commas_and_semicolons()
+    val want = rows("1 2 3\n4 5 6")
+
+    for text in ["1,2,3\n4,5,6\n", "1;2;3\n4;5;6", "1\t2\t3\n4\t5\t6", "1, 2, 3\n4 ,5 , 6", "  1   2 \t 3  \n\t4  5  6\t", "1,2;3\n4 5,6",
+                 "1 2 3\r\n4 5 6\r\n", "1 2 3\r4 5 6\r", "\n\n1 2 3\n  \n\t\n4 5 6\n\n", "# a\n1 2 3 # b\n#\n4 5 6#c"]
+        assert_eq(rows(text), want, text)
+
+    assert_eq(rows("-1.5 +2 .5 5. 1e3 -2.5E-3 -0"), "-1.5 2 0.5 5 1000 -0.0025 -0", "every way to write one")
+end numbers_are_parted_by_spaces_tabs_commas_and_semicolons
+
+@test
+rows_may_differ_in_length()
+    val t = table("1\n2 3 4\n5 6")
+
+    assert_eq((t.rows(), t.columns, t.least), (3usize, 3usize, 1usize))
+    assert_eq((t.length(0), t.length(1), t.length(2), t.at(2, 1)), (1usize, 3usize, 2usize, 6.0))
+    assert_eq(t.told(), "3 rows of 1 to 3 numbers")
+    assert_eq(table("5").told(), "1 row of 1 number")
+end rows_may_differ_in_length
+
+@test
+a_file_with_no_numbers_is_a_table_of_no_rows()
+    for text in ["", "\n", "# nothing\n\n", "   "]
+        val t = table(text)
+
+        assert_eq((t.rows(), t.columns, t.told()), (0usize, 0usize, "no rows"))
+
+    val named = table("x,y\n")
+
+    assert_eq((named.rows(), named.names.len(), named.told()), (0usize, 2usize, "no rows\nColumns: \"x\", \"y\""))
+end a_file_with_no_numbers_is_a_table_of_no_rows
+
+@test
+a_first_line_of_no_numbers_names_the_columns()
+    assert_eq(names("x,y\n1,2"), "[x][y]")
+    assert_eq(names("x y  z\n1 2 3"), "[x][y][z]")
+    assert_eq(names("# made by hand\n\nx;y\n1;2"), "[x][y]", "after what is passed over")
+    assert_eq(names("Height (mm), Step 2 ,y\n1,2,3"), "[Height (mm)][Step 2][y]", "a name between commas may hold spaces, and a number in it")
+    assert_eq(names("First one\tSecond\t\tThird\n1\t2\t3"), "[First one][Second][Third]", "and one between tabs")
+    assert_eq(names("\"Length, mm\",\"a \"\"b\"\"\"\n1,2"), "[Length, mm][a \"b\"]", "in quotes, as spreadsheets write them")
+    assert_eq(names(",x,y\n0,1,2"), "[][x][y]", "and a column may have none")
+    assert_eq(names("1,2\n3,4"), "", "numbers are no names")
+    assert_eq(rows("x,y\n1,2"), "1 2", "and the names are no row")
+
+    val t = table("x,y,x\n1,2,3")
+
+    assert_eq(t.named("y"), Ok(1usize))
+    assert_eq(t.named("x"), Err("two columns are called \"x\", so say which by its number from 0"))
+    assert_eq(t.named("z"), Err("there is no column \"z\": there is \"x\", \"y\", \"x\""))
+    assert_eq(table("1").named("z"), Err("there is no column \"z\": the columns have no names, only numbers from 0"))
+end a_first_line_of_no_numbers_names_the_columns
+
+@test
+what_is_no_finite_number_is_refused_with_its_line()
+    for (text, bad) in [("1 2\n3 4O\n", "4O"), ("1 2\n0x10 2", "0x10"), ("1 2\nnan 2", "nan"), ("1 2\n-inf 2", "-inf"), ("1 2\n1e999 2", "1e999"),
+                        ("1 2\n1_000 2", "1_000"), ("1 2\n- 2", "-"), ("1 2\n1.2.3 2", "1.2.3"), ("1 2\nx y", "x"), ("1 2\n1e 2", "1e")]
+        assert_eq(wrong(text), s"Line 2: \"${bad}\" is not a finite number", text)
+
+    assert_eq(wrong("# one\r\n\r\n1 2\r\n3 b\r\n"), "Line 4: \"b\" is not a finite number", "every line counts, each once")
+    assert_eq(wrong("1 2\n3 \u{0}"), "Line 2: \"\\u0000\" is not a finite number", "and it is shown on one line")
+
+    // Names and numbers together are neither.
+    val hint = ". A first line that names the columns has no number among the names"
+
+    assert_eq(wrong("x 2\n1 2"), "Line 1: \"x\" is not a finite number" + hint)
+    assert_eq(wrong("nan nan\n1 2"), "Line 1: \"nan\" is not a finite number" + hint)
+
+    val long = wrong("1\n" + repeat("é", 100))
+
+    assert(long.len < 150 && long.contains("é...\""), long)
+end what_is_no_finite_number_is_refused_with_its_line
+
+@test
+a_number_left_out_is_refused_and_moves_no_other()
+    assert_eq(wrong("1,2,3\n1,,3"), "Line 2: there is no number before a `,`")
+    assert_eq(wrong("1;2\n;2"), "Line 2: there is no number before a `;`")
+    assert_eq(wrong("1,2\n1,2, # more"), "Line 2: there is no number at its end, after the last `,` or `;`")
+
+@test
+bytes_are_read_as_utf8_with_or_without_a_mark()
+    assert_eq(read_data("\u{feff}1 2".bytes).unwrap().text, "1 2")
+    assert_eq(read_data("é".bytes).unwrap().text, "é")
+    assert_eq(read_data("".bytes).unwrap().text, "")
+    assert_eq(read_data([49u8, 10u8, 255u8, 10u8]).err(), Some("Line 2: this is not UTF-8 text"))
+    assert_eq(read_data([255u8, 254u8, 49u8, 0u8]).err(), Some("Line 1: this is not UTF-8 text"), "UTF-16")
+    assert_eq(data_file("\u{feff}a").unwrap().text, "\u{feff}a", "a text that is known is taken whole")
+end bytes_are_read_as_utf8_with_or_without_a_mark
+
+@test
+a_file_may_be_as_large_as_the_limit_and_no_larger()
+    val most = repeat("1", MAX_DATA_BYTES)
+
+    assert(read_data(most.bytes).is_ok())
+    assert_eq(read_data((most + "1").bytes).err(), Some(TOO_LARGE))
+    assert_eq(data_file(most + "1").err(), Some(TOO_LARGE))
+
+@test
+a_table_is_read_once_and_files_are_the_same_by_their_text()
+    val file = data_file("1 2").unwrap()
+
+    assert(file.table().unwrap() === file.table().unwrap())
+    assert(file.same_as(data_file("1 2").unwrap()) && !file.same_as(data_file("1 3").unwrap()))
+    assert_eq(data_file("a 1").unwrap().table().err().is_some(), true)
+
+@test
+a_hundred_thousand_rows_are_read()
+    var b = str_builder()
+
+    b.push("x,y,z\n")
+
+    for i in 0..<100000 do b.push(s"${i},${real(i) / 8.0},-1e-3\n")
+
+    val t = table(b.finish())
+
+    assert_eq((t.rows(), t.columns, t.at(99999, 0), t.at(99999, 1), t.at(50000, 2)), (100000usize, 3usize, 99999.0, 12499.875, -0.001))
+end a_hundred_thousand_rows_are_read

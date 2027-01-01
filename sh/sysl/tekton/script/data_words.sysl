@@ -1,0 +1,145 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{HostValue, Slate}
+import sh.sysl.tekton.data.Table
+import sysl.buf.{Buf, buf}
+
+// Data files in a script: the words `text` and `table`, and what a table answers after a dot.
+//
+// **A table stays outside slate.** A script holds only its number, so a file of a hundred thousand rows takes none of the
+// script's memory and none of its steps, and only the rows and columns it asks for become lists.
+
+// The most the texts, rows and columns a script takes into slate may come to, in bytes, a number counting for `VALUE_COST`.
+const MAX_TAKEN: usize = 256 * 1024 * 1024
+private const VALUE_COST: usize = 16
+
+// A table by the name its script gives the file.
+private[script] struct Named
+    name: string
+    table: &Table
+
+    shown -> string = s"\"${self.name}\""
+
+private[script] define_data(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "text", args ->
+        val c = call(session, "`text`", args, 0, 1, 1, "the name of a data file", [])?
+        val name = data_asked(c, "text")?
+        val read = session.data_named(name)?
+
+        take(session, read.text.len)?
+        Ok(Text(read.text)))?
+
+    define(s, session, "table", args ->
+        val c = call(session, "`table`", args, 0, 1, 1, "the name of a data file", [])?
+        val name = data_asked(c, "table")?
+
+        session.tables_known.get(name) match
+            Some(known) -> return Ok(known)
+            None -> ()
+
+        val table = session.data_named(name)?.table().map_err(why -> s"\"${name}\" cannot be used. ${why}")?
+        val made = session.kept_table(Named(name, table))?
+
+        session.tables_known.put(name, made)
+        Ok(made))?
+
+    define(s, session, "table_at", args ->
+        val c = call(session, "`.at` of a table", args, 1, 2, 2, "a row and a column", [])?
+        val t = table_subject(c)?
+        val row = row_in(c, t)?
+        val column = column_in(c, 1, t)?
+
+        reaches(t, row, column)?
+        Ok(number_value(t.table.at(row, column))))?
+
+    define(s, session, "table_row", args ->
+        val c = call(session, "`.row` of a table", args, 1, 1, 1, "a row", [])?
+        val t = table_subject(c)?
+        val row = row_in(c, t)?
+        val length = t.table.length(row)
+        val out: Buf[HostValue] = buf()
+
+        take(session, length * VALUE_COST)?
+
+        for i in 0..<length do out.push(number_value(t.table.at(row, i)))
+
+        Ok(List(out)))?
+
+    define(s, session, "table_column", args ->
+        val c = call(session, "`.column` of a table", args, 1, 1, 1, "a column", [])?
+        val t = table_subject(c)?
+        val column = column_in(c, 0, t)?
+        val out: Buf[HostValue] = buf()
+
+        take(session, t.table.rows() * VALUE_COST)?
+
+        for row in 0..<t.table.rows()
+            reaches(t, row, column)?
+            out.push(number_value(t.table.at(row, column)))
+
+        Ok(List(out)))?
+
+    define(s, session, "table_described", args ->
+        Ok(Text(session.table_of(args.at(0)) match
+            Some(t) -> s"Table ${t.shown}: ${t.table.told()}"
+            None -> "a table")))
+end define_data
+
+private data_asked(c: Call, word: string) -> Result[string, string] =
+    c.at(0) match
+        Text(given) -> data_name(word, given)
+        _ -> Err(s"`${word}` takes the name of a data file in quotes, and this is ${c.given(0)}")
+
+// Count what is about to be handed to slate, or say why there has been too much.
+private take(session: &Session, bytes: usize) -> Result[unit, string]
+    session.taken += bytes
+
+    if session.taken > MAX_TAKEN then Err("this script takes too much out of its data files: keep what `text`, `.row` and `.column` answer, and ask once")
+    else Ok(())
+end take
+
+private table_subject(c: Call) -> Result[Named, string] =
+    c.session.table_of(c.args.at(0)).ok_or(s"${c.spoken} belongs after what `table` answers and a dot")
+
+private row_in(c: Call, t: Named) -> Result[usize, string]
+    val rows = t.table.rows()
+
+    if rows == 0 then return Err(s"${t.shown} has no rows")
+
+    val n = number_in(c.session, c.at(0), s"the row of ${c.spoken}")?
+
+    if n != n.round() || n < 0.0 || n >= real(rows)
+        return Err(s"${t.shown} has ${if rows == 1 then "one row, which is 0" else s"rows 0 to ${rows - 1}"}, and this asks for row ${plain(n)}")
+
+    Ok(usize(n))
+end row_in
+
+// The column an argument names, or numbers from 0. A row may be too short to have it all the same.
+private column_in(c: Call, i: usize, t: Named) -> Result[usize, string]
+    c.at(i) match
+        Text(name) -> return t.table.named(name).map_err(why -> s"in ${t.shown} ${why}")
+        _ -> ()
+
+    val n = number_in(c.session, c.at(i), s"the column of ${c.spoken}")?
+    val columns = t.table.columns
+
+    if n == n.round() && n >= 0.0 && n < real(columns) then return Ok(usize(n))
+
+    Err(if columns == 0 then s"${t.shown} has no rows"
+        else s"${t.shown} has ${if columns == 1 then "one column, which is 0" else s"columns 0 to ${columns - 1}"}, and this asks for column ${plain(n)}")
+end column_in
+
+// Refuse a column that this row is too short to have.
+private reaches(t: Named, row: usize, column: usize) -> Result[unit, string]
+    val length = t.table.length(row)
+
+    if column < length then return Ok(())
+
+    Err(s"row ${row} of ${t.shown} has ${if length == 1 then "1 number" else s"${length} numbers"}, so nothing in column ${column}, counted from 0")
+end reaches
+
+// Past this a real may stand for more than one whole number.
+private const MOST_WHOLE: real = 9007199254740992.0
+
+// A number as slate would write it: one that is whole is a whole number there, which a loop and a list count by.
+private number_value(x: real) -> HostValue = if x == x.round() && x.abs() <= MOST_WHOLE then Int(long(x)) else Real(x)

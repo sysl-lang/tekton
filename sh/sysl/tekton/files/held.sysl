@@ -3,15 +3,16 @@ module sh.sysl.tekton.files
 import sh.sysl.hocon.Value
 import sh.sysl.parsing.{Source, Span}
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.document.{Node, ScriptModel, Transform, color_from, held_models, held_place, script_model, too_many_held}
-import sh.sysl.tekton.models.{ORIGIN, Part, Place, format_key, model_of, parse_format}
-import sh.sysl.tekton.script.model_name
+import sh.sysl.tekton.data.{DataFile, data_file}
+import sh.sysl.tekton.document.{Contents, Node, ScriptFile, Transform, color_from, held_files, held_place, script_file, too_many_held}
+import sh.sysl.tekton.models.{Model, ORIGIN, Part, Place, format_key, model_of, parse_format}
+import sh.sysl.tekton.script.{data_name, model_name}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 import sysl.encoding.json.quoted
 import sysl.text.StrBuilder
 
-// The model files a document's scripts use, in its file: each once, however many scripts hold it, by the name they give it.
+// The files a document's scripts use, in its file: each once, however many scripts hold it, by the name they give it.
 //
 //     models = [
 //       {
@@ -32,51 +33,82 @@ import sysl.text.StrBuilder
 // the file's own numbers. What a part does not have is not written, nor a place that is the file's origin.
 //
 // The ids are from 1 in the order the scripts first use them. A script says which it holds as `models = [1, 2]`.
+//
+// Where there is a data file among them, the list is called `files` instead, in the document and in each script, and holds both
+// kinds. A data file is its text as it was read, and has nothing else:
+//
+//     files = [
+//       { id = 1, name = "motor mount.stl", ... }
+//       {
+//         id = 2
+//         name = "outline.csv"
+//         text = """x,y
+//     0,0
+//     """
+//       }
+//     ]
 
-private const MODEL: string = "this model"
+private const MODELS: string = "models"
+private const FILES: string = "files"
 
-// The models of a document being written, the first with the id 1.
-private[files] struct Models
-    all: Buf[&ScriptModel]
+// The files of a document being written, the first with the id 1.
+private[files] struct Files
+    all: Buf[&ScriptFile]
 
     any(&self) -> bool = self.all.len() > 0
 
+    any_data(&self) -> bool
+        for f in self.all.view() do if f.data().is_some() then return true
+
+        false
+    end any_data
+
+    // What the list is called, in the document and in a script.
+    key(&self) -> string = if self.any_data() then FILES else MODELS
+
     // The ids of these, as a script says them.
-    ids_of(&self, models: []const &ScriptModel) -> string
+    ids_of(&self, files: []const &ScriptFile) -> string
         var out = ""
 
-        for m in models do out = s"${out}${if out == "" then "" else ", "}${held_place(self.all.view(), m).unwrap() + 1}"
+        for f in files do out = s"${out}${if out == "" then "" else ", "}${held_place(self.all.view(), f).unwrap() + 1}"
 
         out
     end ids_of
 
     write(&self, b: &StrBuilder, shapes: &Shapes)
-        b.push("models = [\n")
+        b.push(s"${self.key()} = [\n")
 
         for i in 0..<self.all.len()
-            val m = self.all[i]
+            b.push(s"  {\n    id = ${i + 1}\n    name = ${quoted(self.all[i].name)}\n")
 
-            b.push(s"  {\n    id = ${i + 1}\n    name = ${quoted(m.name)}\n    format = ${format_key(m.model.format)}\n")
+            self.all[i].contents match
+                OfModel(model) -> write_model(b, model, shapes)
+                OfData(data) -> b.push(s"    text = ${whole_text(data.text)}\n")
 
-            if m.model.notes.len() > 0
-                b.push("    notes = [\n")
-
-                for note in m.model.notes.view() do b.push(s"      ${quoted(note)}\n")
-
-                b.push("    ]\n")
-
-            b.push("    parts = [\n")
-
-            for p in m.model.parts.view() do b.push(s"      ${part_text(p, shapes)}\n")
-
-            b.push("    ]\n  }\n")
-        end for
+            b.push("  }\n")
 
         b.push("]\n")
     end write
-end Models
+end Files
 
-private[files] models_under(root: &Node) -> &Models = Models(held_models(root))
+private write_model(b: &StrBuilder, model: &Model, shapes: &Shapes)
+    b.push(s"    format = ${format_key(model.format)}\n")
+
+    if model.notes.len() > 0
+        b.push("    notes = [\n")
+
+        for note in model.notes.view() do b.push(s"      ${quoted(note)}\n")
+
+        b.push("    ]\n")
+
+    b.push("    parts = [\n")
+
+    for p in model.parts.view() do b.push(s"      ${part_text(p, shapes)}\n")
+
+    b.push("    ]\n")
+end write_model
+
+private[files] files_under(root: &Node) -> &Files = Files(held_files(root))
 
 private part_text(p: Part, shapes: &Shapes) -> string
     var out = s"mesh = ${shapes.id_of(p.shape)}"
@@ -95,99 +127,129 @@ private part_text(p: Part, shapes: &Shapes) -> string
     s"{ ${out} }"
 end part_text
 
-// A model of a file being read, the line it stands on, and whether a script holds it.
-private[files] struct KeptModel
+// A script's file in a document being read, the line it stands on, and whether a script holds it.
+private[files] struct KeptFile
     id: long
     line: usize
-    model: &ScriptModel
+    file: &ScriptFile
     used: bool
 
-private[files] struct KeptModels
-    all: Buf[&KeptModel]
+private[files] struct KeptFiles
+    all: Buf[&KeptFile]
 
-    // The model with this id, which a script then holds.
-    model(&self, id: long) -> Option[&ScriptModel]
+    // What a sentence calls one of them: a model where the document lists `models`.
+    noun: string
+
+    // The file with this id, which a script then holds.
+    file(&self, id: long) -> Option[&ScriptFile]
         for k in self.all.view()
             if k.id == id
                 k.used = true
-                return Some(k.model)
+                return Some(k.file)
 
         None
-    end model
+    end file
 
-    // The first model no script holds, and its line.
+    // The first file no script holds, and its line.
     unused(&self) -> Option[(long, usize)]
         for k in self.all.view() do if !k.used then return Some((k.id, k.line))
 
         None
     end unused
-end KeptModels
+end KeptFiles
 
-// The models a file says its scripts hold, or the line and the problem. **None is taken on trust**: the shapes have been seen
-// to (`kept_shapes`), and a name no script could ask by, a place that is none and more than a document takes are refused here.
-private[files] kept_models(root: Value, src: Source, shapes: &KeptShapes) -> Result[&KeptModels, string]
-    val out: &KeptModels = KeptModels(buf())
+// The list of files of a document or of a script, as `files` or as `models`, with what it is called, or nothing.
+private[files] files_listed(v: Value, src: Source) -> Result[Option[(Value, string)], string]
+    (v.get(MODELS), v.get(FILES)) match
+        (Some(_), Some(both)) -> refused(src, both.span, "`files` holds the models too, so there is no `models` beside it")
+        (Some(listed), None) -> Ok(Some((listed, MODELS)))
+        (None, Some(listed)) -> Ok(Some((listed, FILES)))
+        (None, None) -> Ok(None)
+end files_listed
+
+// The files a document says its scripts hold, or the line and the problem. **None is taken on trust**: the shapes have been
+// seen to (`kept_shapes`), and a name no script could ask by, a place that is none and more than a document takes are refused
+// here.
+private[files] kept_files(root: Value, src: Source, shapes: &KeptShapes) -> Result[&KeptFiles, string]
+    val out: &KeptFiles = KeptFiles(buf(), "file")
     var placed = 0usize
-    val listed = root.get("models") match
-        Some(v) -> v
+    val (listed, key) = files_listed(root, src)? match
+        Some(both) -> both
         None -> return Ok(out)
 
-    if !listed.is_arr() then return refused(src, listed.span, "`models` must be a list")
+    if key == MODELS then out.noun = "model"
+
+    if !listed.is_arr() then return refused(src, listed.span, s"`${key}` must be a list")
 
     for v in listed.items().view()
-        check_keys(v, src, "a model", ["id", "name", "format", "notes", "parts"])?
+        val is_data = key == FILES && v.is_obj() && v.get("text").is_some()
+        val what = s"this ${out.noun}"
 
-        val given = needed_of(v, src, "id", MODEL)?
+        check_keys(v, src, s"a ${out.noun}", if is_data then ["id", "name", "text"][..] else ["id", "name", "format", "notes", "parts"][..])?
+
+        val given = needed_of(v, src, "id", what)?
         val id = given.as_long().unwrap_or(0)
 
-        if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, "the `id` of a model must be a whole number above zero")
+        if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, s"the `id` of a ${out.noun} must be a whole number above zero")
 
-        for k in out.all.view() do if k.id == id then return refused(src, given.span, s"model ${id} is there twice")
+        for k in out.all.view() do if k.id == id then return refused(src, given.span, s"${out.noun} ${id} is there twice")
 
-        val name = text_of(v, src, "name", MODEL)?
+        val name = text_of(v, src, "name", what)?
 
-        if model_name(name) != Ok(name) then return refused(src, v.get("name").unwrap().span, s"no script can use a model called ${quoted(name)}")
+        if (if is_data then data_name("text", name) else model_name(name)) != Ok(name)
+            return refused(src, v.get("name").unwrap().span, s"no script can use a ${out.noun} called ${quoted(name)}")
 
-        val format = parse_format(text_of(v, src, "format", MODEL)?) match
-            Some(f) -> f
-            None -> return refused(src, v.get("format").unwrap().span, "`format` must be stl, obj or 3mf")
-        var notes: Buf[string] = buf()
-        var parts: Buf[Part] = buf()
+        val contents = if is_data then Contents.OfData(data_of(v, src, what)?) else Contents.OfModel(model_in(v, src, shapes, s"${out.noun} ${id}", &placed)?)
 
-        v.get("notes") match
-            Some(all) ->
-                if !all.is_arr() then return refused(src, all.span, "`notes` must be a list")
-
-                for note in all.items().view()
-                    note.as_text() match
-                        Some(text) -> notes.push(text)
-                        None -> return refused(src, note.span, "a note must be text in quotes")
-            None -> ()
-
-        val all = needed_of(v, src, "parts", MODEL)?
-
-        if !all.is_arr() || all.items().is_empty() then return refused(src, all.span, "the `parts` of a model must be a list with at least one")
-
-        for p in all.items().view()
-            val part = part_of(p, src, shapes, int(parts.len()))?
-
-            placed += part.shape.triangle_count()
-
-            too_many_held(placed) match
-                Some(why) -> return refused(src, p.span, why)
-                None -> ()
-
-            parts.push(part)
-
-        val model = model_of(format, parts, notes) match
-            Ok(m) -> m
-            Err(why) -> return refused(src, v.span, s"model ${id} cannot be used. ${why}")
-
-        out.all.push(KeptModel(id, src.locate(v.span.start).line, script_model(name, model), false))
+        out.all.push(KeptFile(id, src.locate(v.span.start).line, script_file(name, contents), false))
     end for
 
     Ok(out)
-end kept_models
+end kept_files
+
+private data_of(v: Value, src: Source, what: string) -> Result[&DataFile, string] =
+    data_file(text_of(v, src, "text", what)?) match
+        Ok(data) -> Ok(data)
+        Err(why) -> refused(src, v.span, s"${what} cannot be used. ${why}")
+
+// The model in an entry, `called` in a sentence, which adds what it places to what those before it do.
+private model_in(v: Value, src: Source, shapes: &KeptShapes, called: string, placed: *usize) -> Result[&Model, string]
+    val what = "this model"
+    val format = parse_format(text_of(v, src, "format", what)?) match
+        Some(f) -> f
+        None -> return refused(src, v.get("format").unwrap().span, "`format` must be stl, obj or 3mf")
+    var notes: Buf[string] = buf()
+    var parts: Buf[Part] = buf()
+
+    v.get("notes") match
+        Some(all) ->
+            if !all.is_arr() then return refused(src, all.span, "`notes` must be a list")
+
+            for note in all.items().view()
+                note.as_text() match
+                    Some(text) -> notes.push(text)
+                    None -> return refused(src, note.span, "a note must be text in quotes")
+        None -> ()
+
+    val all = needed_of(v, src, "parts", what)?
+
+    if !all.is_arr() || all.items().is_empty() then return refused(src, all.span, "the `parts` of a model must be a list with at least one")
+
+    for p in all.items().view()
+        val part = part_of(p, src, shapes, int(parts.len()))?
+
+        *placed += part.shape.triangle_count()
+
+        too_many_held(*placed) match
+            Some(why) -> return refused(src, p.span, why)
+            None -> ()
+
+        parts.push(part)
+
+    model_of(format, parts, notes) match
+        Ok(m) -> Ok(m)
+        Err(why) -> refused(src, v.span, s"${called} cannot be used. ${why}")
+end model_in
 
 private part_of(v: Value, src: Source, shapes: &KeptShapes, item: int) -> Result[Part, string]
     val what = "this part"

@@ -1,0 +1,126 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.models.{MAX_TRIANGLES, NONE, Piece, Shape, fill_face, mend, renamed}
+import sh.sysl.tekton.skin.skin_of_solid
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort
+
+// From a surface to triangles and to a closed solid, and back from a solid.
+
+// Triangles that fill the faces of a surface, those of a face together and the faces in order.
+struct Filling
+    // Three of the surface's corners a triangle, wound the way the face is.
+    corners: Buf[u32]
+
+    // The face each triangle is of.
+    faces: Buf[u32]
+end Filling
+
+impl Surface
+    // The faces cut into triangles, concave ones properly: a face of `n` corners is `n - 2` of them.
+    triangles(&self) -> Filling
+        val corners: Buf[u32] = buf()
+        val faces: Buf[u32] = buf()
+        val places: Buf[Vec3] = buf()
+        val count = self.round.len() - 2 * self.face_count()
+
+        corners.reserve(3 * count)
+        faces.reserve(count)
+
+        for f in 0..<self.face_count()
+            val face = self.face(f)
+
+            if face.len == 3 then
+                corners.extend(face)
+                faces.push(u32(f))
+                continue
+
+            places.clear()
+
+            for c in face do places.push(self.corner(usize(c)))
+
+            for i in fill_face(places.view()).view() do corners.push(face[usize(i)])
+            for _ in 2..<face.len do faces.push(u32(f))
+
+        Filling(corners, faces)
+    end triangles
+
+    // The closed solid of the whole surface, mended as a model file's is, with a sentence for each thing that was done to
+    // it; or why there is none. The corners of the solid are numbered anew.
+    solid(&self) -> Result[(&Shape, Buf[string]), string]
+        val positions: Buf[real] = buf()
+        val triangles: Buf[u32] = buf()
+        val name: []u32 = [NONE; self.corner_count()]
+
+        for c in self.triangles().corners.view() do triangles.push(renamed(self.positions(), usize(c), positions, name))
+
+        mend(Piece("", positions, triangles))
+    end solid
+
+// The surface of a solid: each flat area one face where the solid can be edited as a mesh (`skin`), and its triangles
+// where it cannot, which is where it has too many faces or touches itself. A flat area with an opening in it is its triangles,
+// since a face here has one way round it. It has no groups.
+surface_of(solid: &Manifold) -> Result[&Surface, string]
+    if solid.is_empty() then return Err("There is nothing solid to take a surface of")
+
+    if solid.num_tri() > MAX_TRIANGLES then
+        return Err(s"The solid is ${solid.num_tri()} triangles, and the most a surface is made of is ${MAX_TRIANGLES}")
+
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+
+    skin_of_solid(solid) match
+        Ok(skin) ->
+            for f in skin.faces.view()
+                if f.loops.len() == 1 && once_round(f.loops[0].view()) then
+                    starts.push(u32(round.len()))
+                    round.extend(f.loops[0].view())
+                else
+                    add_triangles(f.fill.view(), round, starts)
+
+            starts.push(u32(round.len()))
+            return Ok(surface_from(skin.positions, round, starts, buf()))
+        Err(_) -> ()
+
+    val mesh = solid.to_mesh64()
+    val props = mesh.vert_properties()
+    val wide = mesh.num_prop()
+    val name: Buf[u32] = buf()
+    val places: Buf[real] = buf()
+    val triangles: Buf[u32] = buf()
+
+    for i in 0..<mesh.num_vert()
+        name.push(u32(i))
+        places.extend(props.view()[wide * i..<wide * i + 3])
+
+    val from = mesh.merge_from_vert()
+    val to = mesh.merge_to_vert()
+
+    for i in 0..<from.len() do name[usize(from[i])] = u32(to[i])
+
+    for c in mesh.tri_verts().view() do triangles.push(name[usize(c)])
+
+    add_triangles(triangles.view(), round, starts)
+    starts.push(u32(round.len()))
+    Ok(surface_from(places, round, starts, buf()))
+end surface_of
+
+private add_triangles(triangles: []const u32, round: Buf[u32], starts: Buf[u32])
+    for t in 0..<triangles.len / 3
+        starts.push(u32(round.len()))
+        round.extend(triangles[3 * t..<3 * t + 3])
+end add_triangles
+
+// Whether a way round a face passes no corner twice.
+private once_round(corners: []const u32) -> bool
+    var sorted: Buf[u32] = buf()
+
+    sorted.extend(corners)
+    sort(sorted.view_mut())
+
+    for i in 1..<sorted.len() do if sorted[i] == sorted[i - 1] then return false
+
+    true
+end once_round
