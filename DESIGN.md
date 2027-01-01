@@ -270,7 +270,7 @@ A group is drawn in a colour of its own or in those of its parts (`Node.own_colo
 begins in its own, its first solid part's, and a scripted item in its parts'. **Either way it is one solid with one mesh**, so
 nothing else about it is different: selecting, moving, snapping, contact, measuring and export know nothing of it.
 
-- **In the panel** is a row of swatches: the renderer's six colours, and for a group whose parts have more than one colour
+- **At the end of the panel** is a row of swatches: the renderer's six colours, and for a group whose parts have more than one colour
   another, striped with them, **Each part's own**. A colour chosen for a group is for all of it and turns its parts' off. Both
   are commands of the document (`set_color`, `show_part_colors`), each one undo step for everything selected.
 - **The kernel says what each triangle came from**: a number for every solid it was first given, where that solid stands, and
@@ -280,6 +280,7 @@ nothing else about it is different: selecting, moving, snapping, contact, measur
 - **The faces a hole leaves are in the hole's colour**, since they are the hole's faces. Inside a script's part, which has one
   colour, they are in the part's.
 - **A part that is a group** shows its one colour, or its parts' where it is told to itself.
+- **A scripted item that gives up its script** goes on showing its parts' colours as a group, unless they are all one.
 - **Where two parts take up the same room in one plane, the first part's colour is seen**, whatever a parameter is set to
   (`covering.sysl`). Which of the two faces the kernel keeps changes with the shapes, so where it kept the later one the first's
   is drawn over it, a hair nearer the eye. Drawn as things of their own, as `--picture` draws a script's parts, two such faces
