@@ -1106,7 +1106,7 @@ So a list of moves by the corner numbers of an OBJ, such as a MakeHuman `.target
 corner carried through the reading, the mending and a saved document, and a way for a script, and a document that holds it, to ask for a file that is no model.
 
 **What a blend can break is told.** One that encloses nothing, or is inside out, is refused at its line with the amounts. One that touches or passes through itself, or is folded
-over so that triangles look against those beside them, is made, and a line is printed saying so, as it is for a model file. `.facts` tells the same of any amounts without making anything,
+over so that triangles lie back on those beside them, is made, and a line is printed saying so, as it is for a model file. `.facts` tells the same of any amounts without making anything,
 so that a script, or whoever writes it, can look before it chooses:
 
 - `f.facts()` has how many `corners` and `triangles` there are, and for each of `forms` its `name`, how many `corners` it moves, the `furthest` of them in
