@@ -1,7 +1,8 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Canceller, HostValue, Ref}
-import sh.sysl.tekton.document.{Document, Drawings, MAX_NESTING, Node, Parameter, ScriptModel, Setting, new_document, new_drawings, script_model}
+import sh.sysl.tekton.data.DataFile
+import sh.sysl.tekton.document.{Contents, Document, Drawings, FileKind, MAX_NESTING, Node, Parameter, ScriptFile, Setting, new_document, new_drawings, script_file}
 import sh.sysl.tekton.models.{MAX_TRIANGLES, Model}
 import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.skin.Skin
@@ -45,8 +46,11 @@ const MAX_MODEL_TRIANGLES: usize = MAX_TRIANGLES
 const MAX_SKIN_TRIANGLES: usize = 1000000
 private const LEAST_SKIN: usize = 250
 
-// The most model files a script may ask for by name, those that are not there among them.
-const MAX_MODELS: usize = 100
+// The most files a script may ask for by name, those that are not there among them.
+const MAX_FILES: usize = 100
+
+// The most the data files a script asks for may come to altogether, in bytes.
+const MAX_ALL_DATA: usize = 64 * 1024 * 1024
 
 // The most a script may print, in bytes. What comes after is left out, and the last line says so.
 const MAX_PRINTED: usize = 64 * 1024
@@ -77,6 +81,10 @@ private[script] struct Wrapping
     // And for a mesh in several forms.
     wrap_forms: Ref
     forms_number: Ref
+
+    // And for a table, which is given how many rows and columns it has and what those are called too.
+    wrap_table: Ref
+    table_number: Ref
 end Wrapping
 
 private[script] struct Session
@@ -85,6 +93,11 @@ private[script] struct Session
     jointed: Buf[&Jointed]
     lumps: Buf[Melting]
     formed: Buf[&Formed]
+    tables: Buf[Named]
+
+    // Each table as slate holds it, by the name of its file, and how much of the data files slate has been handed.
+    tables_known: Map[string, HostValue]
+    taken: usize
 
     // How many triangles the forms and the blends of them have come to.
     formed_triangles: usize
@@ -117,10 +130,12 @@ private[script] struct Session
     set: []const (string, Setting)
     parameters: Buf[Parameter]
 
-    // How a model file is found by its name, what has been asked for, by its name, and those that were there.
+    // How a file is found by its name, what has been asked for, by what it is to be read as and its name, and those that
+    // were there. `data_bytes` is what the data files among them come to.
     find: Finder
-    models_asked: Map[string, Result[&Model, string]]
-    models: Buf[&ScriptModel]
+    asked_files: Map[string, Result[Contents, string]]
+    files: Buf[&ScriptFile]
+    data_bytes: usize
 
     lines: Buf[string]
     printed_bytes: usize
@@ -194,6 +209,24 @@ private[script] struct Session
 
         if i >= 0 && i < long(self.formed.len()) then Some(self.formed[usize(i)]) else None
 
+    // A table as slate holds it.
+    kept_table(&self, t: Named) -> Result[HostValue, string]
+        self.tables.push(t)
+
+        val names: Buf[HostValue] = buf()
+
+        for name in t.table.names.view() do names.push(Text(name))
+
+        self.wrapping.expect("the words of a script").wrap_table.call([Int(long(self.tables.len()) - 1), Int(long(t.table.rows())),
+                                                                       Int(long(t.table.columns)), List(names)]).map_err(stop -> stop.message)
+    end kept_table
+
+    // The table a value slate handed over stands for, or nothing for any other value.
+    table_of(&self, v: HostValue) -> Option[Named]
+        val i = self.wrapping?.table_number.call([Other(v.as_ref()?)]).ok()?.as_int()?
+
+        if i >= 0 && i < long(self.tables.len()) then Some(self.tables[usize(i)]) else None
+
     // The solids of a thing with joints, made where it stands.
     solids_of_jointed(&self, j: &Jointed) -> Result[Buf[&Solid], string]
         j.thing match
@@ -237,24 +270,53 @@ private[script] struct Session
         if self.skin_triangles > MAX_SKIN_TRIANGLES then Err("this script asks about and changes too many faces, edges and corners") else Ok(())
     end count_skin
 
-    // The model file of this name, found once however often it is asked for, or why it cannot be used.
-    model_named(&self, name: string) -> Result[&Model, string]
-        self.models_asked.get(name) match
+    // The model file of this name, or why it cannot be used.
+    model_named(&self, name: string) -> Result[&Model, string] =
+        self.file_named(AsModel, name)? match
+            OfModel(m) -> Ok(m)
+            OfData(_) -> Err(s"\"${name}\" is no model")
+
+    // The data file of this name, or why it cannot be used.
+    data_named(&self, name: string) -> Result[&DataFile, string] =
+        self.file_named(AsData, name)? match
+            OfData(d) -> Ok(d)
+            OfModel(_) -> Err(s"\"${name}\" is no data file")
+
+    // The file of this name read as this, found once however often it is asked for.
+    private file_named(&self, kind: FileKind, name: string) -> Result[Contents, string]
+        val key = (if kind == FileKind.AsModel then "model " else "data ") + name
+
+        self.asked_files.get(key) match
             Some(known) -> return known
             None -> ()
 
-        if self.models_asked.len() == MAX_MODELS then return Err(s"a script may use at most ${MAX_MODELS} model files")
+        if self.asked_files.len() == MAX_FILES then return Err(s"a script may use at most ${MAX_FILES} files")
 
-        val found = (self.find)(name)
+        val found = self.looked_for(kind, name)
 
-        self.models_asked.put(name, found)
+        self.asked_files.put(key, found)
 
         found match
-            Ok(model) -> self.models.push(script_model(name, model))
+            Ok(contents) -> self.files.push(script_file(name, contents))
             Err(_) -> ()
 
         found
-    end model_named
+    end file_named
+
+    // Once the data files have come to too much no other is read, whatever its size.
+    private looked_for(&self, kind: FileKind, name: string) -> Result[Contents, string]
+        val too_much = s"the data files of a script may come to at most ${MAX_ALL_DATA / (1024 * 1024)} MB altogether, and with \"${name}\" these come to more"
+
+        if kind == FileKind.AsData && self.data_bytes > MAX_ALL_DATA then return Err(too_much)
+
+        val found = (self.find)(kind, name)?
+
+        found match
+            OfData(d) -> self.data_bytes += d.text.len
+            OfModel(_) -> ()
+
+        if kind == FileKind.AsData && self.data_bytes > MAX_ALL_DATA then Err(too_much) else Ok(found)
+    end looked_for
 
     // Why what an outline makes cannot be made, if it cannot.
     sketch_problem(&self, node: &Node) -> Result[Option[string], string]
@@ -343,5 +405,5 @@ private[script] new_session(set: []const (string, Setting), stop: &sync Cancelle
         Some(root) -> drawings.keep(root)
         None -> ()
 
-    Session(buf(), buf(), buf(), buf(), buf(), 0, 0.0, 0, buf(), 0, 0, 0, 0, new_document(), 0, 0, 0, drawings, stop, None, set, buf(), find, map(), buf(), buf(), 0, false, buf())
+    Session(buf(), buf(), buf(), buf(), buf(), buf(), map(), 0, 0, 0.0, 0, buf(), 0, 0, 0, 0, new_document(), 0, 0, 0, drawings, stop, None, set, buf(), find, map(), buf(), 0, buf(), 0, false, buf())
 end new_session

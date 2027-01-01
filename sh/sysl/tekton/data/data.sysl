@@ -1,0 +1,283 @@
+module sh.sysl.tekton.data
+
+import sysl.buf.{Buf, buf}
+import sysl.crypto.sha256
+import sysl.encoding.hex_string
+import sysl.encoding.json.quoted
+import sysl.text.{from_utf8, is_char_boundary, parse_real, replace_all}
+
+// Data files: text, and the table of numbers a text may hold.
+//
+// This touches no disk. It is handed the bytes of a file, and answers what is in them or one plain sentence saying why it
+// cannot be used.
+
+// The largest data file, in bytes.
+const MAX_DATA_BYTES: usize = 16 * 1024 * 1024
+
+// A data file as it was read. Its text and its digest are never changed once made.
+struct DataFile
+    text: string
+
+    // The SHA-256 of the text, in hexadecimal: two files with one digest are the same file.
+    digest: string
+
+    // The table in it, or why there is none, once it has been asked for.
+    private known: Option[Result[&Table, string]]
+
+    // The table in it, read the first time it is asked for, or why there is none.
+    table(&self) -> Result[&Table, string]
+        self.known match
+            Some(answer) -> return answer
+            None -> ()
+
+        val answer = read_table(self.text)
+
+        self.known = Some(answer)
+        answer
+    end table
+
+    same_as(&self, other: &DataFile) -> bool = self === other || self.digest == other.digest
+end DataFile
+
+// The data file with this text, or why there is none.
+data_file(text: string) -> Result[&DataFile, string]
+    if text.len > MAX_DATA_BYTES then return Err(TOO_LARGE)
+
+    val digest = sha256(text.bytes)
+
+    Ok(DataFile(text, hex_string(digest[..]), None))
+end data_file
+
+const TOO_LARGE: string = "The file is larger than 16 MB, which is the most a data file may be"
+
+// The data file in these bytes, or why there is none. A mark of its encoding at its start is no part of it.
+read_data(bytes: []const u8) -> Result[&DataFile, string]
+    if bytes.len > MAX_DATA_BYTES then return Err(TOO_LARGE)
+
+    from_utf8(bytes) match
+        Ok(text) -> data_file(if text.starts_with("\u{feff}") then text[3..] else text)
+        Err(e) ->
+            var line = 1
+
+            for b in bytes[0..<e.offset] do if b == u8('\n') then line += 1
+
+            Err(s"Line ${line}: this is not UTF-8 text")
+end read_data
+
+// A table of numbers. Its rows may differ in length.
+struct Table
+    // Every number, row after row, and where each row begins among them, with where the last one ends.
+    values: Buf[real]
+    starts: Buf[usize]
+
+    // What the file calls its columns, or nothing where it does not say.
+    names: Buf[string]
+
+    // How many numbers the longest row and the shortest have.
+    columns: usize
+    least: usize
+
+    rows(&self) -> usize = self.starts.len() - 1
+
+    // How many numbers a row has.
+    length(&self, row: usize) -> usize = self.starts[row + 1] - self.starts[row]
+
+    at(&self, row: usize, column: usize) -> real = self.values[self.starts[row] + column]
+
+    // Which column has this name, or why none can be told by it.
+    named(&self, name: string) -> Result[usize, string]
+        var found: Option[usize] = None
+
+        for i in 0..<self.names.len()
+            if self.names[i] == name
+                if found.is_some() then return Err(s"two columns are called ${shown(name)}, so say which by its number from 0")
+
+                found = Some(i)
+
+        found.ok_or(if self.names.len() == 0 then s"there is no column ${shown(name)}: the columns have no names, only numbers from 0"
+                    else s"there is no column ${shown(name)}: there is ${self.names_shown()}")
+    end named
+
+    // The names of the columns as a sentence lists them, the first of many.
+    private names_shown(&self) -> string
+        var out = ""
+
+        for i in 0..<self.names.len().min(MOST_NAMES) do out = s"${out}${if i == 0 then "" else ", "}${shown(self.names[i])}"
+
+        if self.names.len() > MOST_NAMES then s"${out} and ${self.names.len() - MOST_NAMES} more" else out
+    end names_shown
+
+    // What it holds, in a line, and a second for the names of its columns.
+    told(&self) -> string
+        if self.rows() == 0 then return s"no rows${self.names_told()}"
+
+        val across = if self.least == self.columns then counted(self.columns, "number") else s"${self.least} to ${self.columns} numbers"
+
+        s"${counted(self.rows(), "row")} of ${across}${self.names_told()}"
+    end told
+
+    private names_told(&self) -> string = if self.names.len() == 0 then "" else s"\nColumns: ${self.names_shown()}"
+end Table
+
+private const MOST_NAMES: usize = 12
+private const MOST_SHOWN: usize = 40
+
+private counted(n: usize, what: string) -> string = if n == 1 then s"1 ${what}" else s"${n} ${what}s"
+
+// A piece of a file in a sentence: in quotes, on one line, and not at any length.
+private shown(text: string) -> string
+    if text.len <= MOST_SHOWN then return quoted(text)
+
+    var end = MOST_SHOWN
+
+    while !is_char_boundary(text.bytes[end]) do end -= 1
+
+    quoted(text[0..<end] + "...")
+end shown
+
+// The table in a text, or the line that is none and why.
+//
+// **A row is a line, and its numbers are parted by spaces, tabs, commas or semicolons**, any number of spaces and tabs
+// counting as one. What a `#` and all after it say is passed over, and so is a line with nothing else. A comma or a
+// semicolon with no number before or after it is refused, since a number left out would move those after it a column.
+//
+// **The first line that is not passed over may name the columns**, where none of its names is a number.
+read_table(text: string) -> Result[&Table, string]
+    val b = text.bytes
+    val t: &Table = Table(buf(), buf(), buf(), 0, 0)
+    var line = 1
+    var from = 0usize
+    var first = true
+
+    t.starts.push(0)
+
+    loop
+        var end = from
+
+        while end < b.len && b[end] != u8('\n') && b[end] != u8('\r') do end += 1
+
+        val row = bare(text[from..<end])
+
+        if row != ""
+            val names = if first then names_in(row) else None
+
+            names match
+                Some(given) -> t.names = given
+                None -> read_row(t, row).map_err(why -> s"Line ${line}: ${why}${if first then NAMES_HINT else ""}")?
+
+            first = false
+        end if
+
+        if end == b.len then return Ok(t)
+
+        from = if b[end] == u8('\r') && end + 1 < b.len && b[end + 1] == u8('\n') then end + 2 else end + 1
+        line += 1
+    end loop
+end read_table
+
+private const NAMES_HINT: string = ". A first line that names the columns has no number among the names"
+
+// A line without its comment and the blanks around it.
+private bare(line: string) -> string
+    val b = line.bytes
+    var from = 0usize
+    var end = 0usize
+
+    while end < b.len && b[end] != u8('#') do end += 1
+    while from < end && is_blank(b[from]) do from += 1
+    while end > from && is_blank(b[end - 1]) do end -= 1
+
+    line[from..<end]
+end bare
+
+private is_blank(c: u8) -> bool = c == u8(' ') || c == u8('\t')
+
+private is_mark(c: u8) -> bool = c == u8(',') || c == u8(';')
+
+// Put the numbers of a line in the table as a row.
+private read_row(t: &Table, line: string) -> Result[unit, string]
+    val b = line.bytes
+    var i = 0usize
+
+    // Whether a number has to come next, as at the start and after a comma.
+    var due = true
+
+    while i < b.len
+        if is_blank(b[i])
+            i += 1
+        elif is_mark(b[i])
+            if due then return Err(s"there is no number before a `${line[i..<i + 1]}`")
+
+            due = true
+            i += 1
+        else
+            val from = i
+
+            while i < b.len && !is_blank(b[i]) && !is_mark(b[i]) do i += 1
+
+            t.values.push(number(line[from..<i]).ok_or(s"${shown(line[from..<i])} is not a finite number")?)
+            due = false
+    end while
+
+    if due then return Err("there is no number at its end, after the last `,` or `;`")
+
+    val length = t.values.len() - t.starts[t.starts.len() - 1]
+
+    t.columns = t.columns.max(length)
+    t.least = if t.starts.len() == 1 then length else t.least.min(length)
+    t.starts.push(t.values.len())
+    Ok(())
+end read_row
+
+// A finite number in decimal digits, with a sign, a point and a power of ten or without, and nothing else.
+private number(text: string) -> Option[real]
+    for c in text.bytes
+        if !(c >= u8('0') && c <= u8('9') || c == u8('.') || c == u8('-') || c == u8('+') || c == u8('e') || c == u8('E')) then return None
+
+    parse_real(text).ok().filter(x -> x.is_finite())
+end number
+
+// The names of the columns in a line, or nothing where a number is among them, one that is not finite too.
+//
+// Names with a comma or a semicolon between them, or else a tab, may hold spaces. A name may stand in double quotes, as
+// spreadsheets write one, and then hold anything.
+private names_in(line: string) -> Option[Buf[string]]
+    val b = line.bytes
+    val out: Buf[string] = buf()
+    var marks = false
+    var tabs = false
+    var inside = false
+
+    for c in b
+        if c == u8('"') then inside = !inside
+
+        if !inside && is_mark(c) then marks = true
+        if !inside && c == u8('\t') then tabs = true
+
+    inside = false
+
+    var from = 0usize
+
+    for i in 0..b.len
+        if i < b.len && b[i] == u8('"') then inside = !inside
+
+        val ends = i == b.len || !inside && (if marks then is_mark(b[i]) elif tabs then b[i] == u8('\t') else is_blank(b[i]))
+
+        if ends
+            val name = bare_name(line[from..<i])
+
+            if parse_real(name).is_ok() then return None
+            if marks || name != "" then out.push(name)
+
+            from = i + 1
+    end for
+
+    Some(out)
+end names_in
+
+private bare_name(text: string) -> string
+    val name = text.trim()
+
+    if name.len < 2 || !name.starts_with("\"") || !name.ends_with("\"") then name
+    else replace_all(name[1..<name.len - 1], "\"\"", "\"").trim()
+end bare_name

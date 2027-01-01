@@ -1,0 +1,70 @@
+module sh.sysl.tekton.script
+
+import sh.sysl.tekton.data.DataFile
+import sh.sysl.tekton.document.{Contents, FileKind, ScriptFile, file_called}
+import sh.sysl.tekton.models.Model
+import sysl.text.split
+
+// Files in a script: what one may be called there, and where it is found.
+//
+// **A script never reaches the disk.** `model("mount.stl")` and `table("points.csv")` hand the name to whoever runs the
+// script, as a `Finder`, and what that answers is all there is. A script that comes from a file is given its own folder
+// (`files/beside.sysl`), and one in a document the files the document holds with it (`held_files_of`), so a document opens
+// the same wherever it is.
+
+// How a run finds a file by the name its script gives, which `model_name` or `data_name` has seen to, read as what the
+// script asks for; or a sentence saying why there is none.
+type Finder = &Fn(FileKind, string) -> Result[Contents, string]
+
+// The finder of a script that comes from nowhere.
+no_files(kind: FileKind, name: string) -> Result[Contents, string] = Err(s"there is no \"${name}\": this script has no folder to find it in")
+
+// The finder of a script a document holds: the files it holds with it.
+private[script] held_files_of(files: []const &ScriptFile) -> Finder =
+    (kind, name) -> file_called(files, kind, name) match
+        Some(f) -> Ok(f.contents)
+        None -> Err(s"there is no \"${name}\" with this script, which holds the files it asked for when it was loaded: " +
+                    "have it ask for this one whatever its parameters are, and reload the script")
+
+// What a script calls a file, with nothing in it that says nothing, or why a script may not ask for it: a file in the
+// script's folder or below it, by a name that is the same on every computer. `word` is what it asks with.
+private[script] file_name(word: string, given: string) -> Result[string, string]
+    val called = shown_name(given)
+
+    if given == "" then return Err(s"`${word}` takes the name of a file, and this one is empty")
+    if given.contains("\\") then return Err(s"folders in the name of a file are parted by `/`, and ${called} has a `\\`")
+
+    if given.starts_with("/") || given.starts_with("~")
+        return Err(s"`${word}` reads files beside the script or in a folder there, so ${called} must be named from the script's folder")
+
+    for b in given.bytes do if b < 32 || b == 127 then return Err("the name of this file has a character no name should have")
+
+    var out = ""
+
+    for part in split(given, "/")
+        if part == ".." then return Err(s"`${word}` reads files beside the script or in a folder there, and ${called} leads out of it")
+
+        if part != "" && part != "." then out = if out == "" then part else s"${out}/${part}"
+
+    Ok(out)
+end file_name
+
+private[script] shown_name(given: string) -> string = if given.len <= 100 then s"\"${given}\"" else "this name"
+
+// What a script calls a data file, or why it may not ask for it. It may have any extension and none, and neither it nor a
+// folder on the way to it may be one that is hidden.
+data_name(word: string, given: string) -> Result[string, string]
+    val name = file_name(word, given)?
+
+    if name == "" || given.ends_with("/") then return Err(s"`${word}` reads a file, and ${shown_name(given)} names a folder")
+
+    if is_hidden(name) then return Err(s"`${word}` reads no hidden files, whose names begin with a dot, and ${shown_name(given)} is one or is in one")
+
+    Ok(name)
+end data_name
+
+// Whether a part of this path begins with a dot.
+is_hidden(name: string) -> bool
+    for part in split(name, "/") do if part.starts_with(".") then return true
+
+    false

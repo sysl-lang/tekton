@@ -1,0 +1,303 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.{data_file, read_data}
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Script, Setting, new_document}
+import sh.sysl.tekton.models.read_model
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{from_utf8, repeat, replace_all, str_builder}
+
+// The words `text` and `table`: what they answer, what they refuse, and how a scripted item holds its data files.
+
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+
+// A folder of files by their text, which may be changed, and what has been asked of it.
+private struct Shelf
+    files: Map[string, string]
+    asked: Buf[string]
+
+    put(&self, name: string, text: string) = self.files.put(name, text)
+
+    finder(&self) -> Finder = (kind, name) ->
+        val text = self.files.get(name).ok_or(s"there is no \"${name}\" in the script's folder")?
+
+        self.asked.push(name)
+
+        kind match
+            AsModel -> read_model(name, text.bytes).map(m -> Contents.OfModel(m))
+            AsData -> data_file(text).map(d -> Contents.OfData(d))
+    end finder
+end Shelf
+
+private shelf() -> &Shelf
+    val s: &Shelf = Shelf(map(), buf())
+
+    s.put("size.csv", "Width, Depth, height\n10,20,5\n30,10.5,4\n")
+    s.put("ragged.txt", "1\n2 3 4\n")
+    s.put("none.txt", "# nothing\n")
+    s.put("note.txt", "hello\nthere \"you\"\n")
+    s.put("bad.csv", "x,y\n1,2\n1,b\n")
+    s.put("roof.obj", PYRAMID)
+    s
+end shelf
+
+private printed(source: string, find: Finder = shelf().finder()) -> string =
+    run_script(source + "\nshow(box(1, 1, 1))", "test.sl", find = find).map_err(why -> s"${why}").unwrap().printed
+
+private refusal(source: string, find: Finder = shelf().finder()) -> string =
+    run_script("\n" + source + "\nshow(box(1, 1, 1))", "test.sl", find = find) match
+        Ok(_) -> panic(s"expected a refusal of ${source}")
+        Err(why) -> s"${why}"
+
+@test
+text_is_what_the_file_holds()
+    assert_eq(printed("print(text(\"note.txt\"))"), "hello\nthere \"you\"\n\n")
+    assert_eq(printed("print(text(\"note.txt\").length, text(\"./note.txt\") == text(\"note.txt\"))"), "18 true\n")
+    assert_eq(printed("print(text(\"bad.csv\").split(\"\\n\").length)"), "4\n", "a text is no table, and need not be one")
+
+@test
+a_table_says_its_rows_columns_and_names()
+    assert_eq(printed("val t = table(\"size.csv\")\nprint(t.rows, t.columns, t.names)"), "2 3 [\"Width\", \"Depth\", \"height\"]\n")
+    assert_eq(printed("val t = table(\"ragged.txt\")\nprint(t.rows, t.columns, t.names)"), "2 3 []\n")
+    assert_eq(printed("val t = table(\"none.txt\")\nprint(t.rows, t.columns, t.names, t.column(0) catch e -> e)"),
+              "0 0 [] \"none.txt\" has no rows\n")
+    assert_eq(printed("print(table(\"size.csv\"))\nprint(table(\"ragged.txt\"))"),
+              "Table \"size.csv\": 2 rows of 3 numbers\nColumns: \"Width\", \"Depth\", \"height\"\nTable \"ragged.txt\": 2 rows of 1 to 3 numbers\n")
+end a_table_says_its_rows_columns_and_names
+
+@test
+a_number_a_row_and_a_column_are_taken_by_number_and_by_name()
+    val t = "val t = table(\"size.csv\")\n"
+
+    assert_eq(printed(t + "print(t.at(0, 0), t.at(1, 1), t.at(1, \"Depth\"), t.at(1, \"height\"), t.at(1.0, 0.0))"), "10 10.5 10.5 4 30\n")
+    assert_eq(printed(t + "print(t.row(0), t.row(1))"), "[10, 20, 5] [30, 10.5, 4]\n")
+    assert_eq(printed(t + "print(t.column(1), t.column(\"Width\"))"), "[20, 10.5] [10, 30]\n")
+    assert_eq(printed("val t = table(\"ragged.txt\")\nprint(t.row(0), t.row(1), t.column(0))"), "[1] [2, 3, 4] [1, 2]\n")
+    assert_eq(printed(t + "var n = 0\nfor i in 0..<t.at(0, \"height\")\n    n = n + 1\nprint(n)"), "5\n", "a whole number is one to count by")
+
+    val made = script_document(run_script(t + "show(box(t.at(1, 0), t.at(1, 1), t.at(1, 2)))", "test.sl", find = shelf().finder()).unwrap()).unwrap()
+
+    assert_eq(made.solid_bounds().unwrap().size(), Vec3(30.0, 10.5, 4.0))
+end a_number_a_row_and_a_column_are_taken_by_number_and_by_name
+
+@test
+what_a_table_does_not_have_is_refused_at_the_line_with_what_there_is()
+    for (asked, why) in [
+        ("t.at(2, 0)", "\"size.csv\" has rows 0 to 1, and this asks for row 2"),
+        ("t.at(-1, 0)", "\"size.csv\" has rows 0 to 1, and this asks for row -1"),
+        ("t.row(0.5)", "\"size.csv\" has rows 0 to 1, and this asks for row 0.5"),
+        ("t.at(0, 3)", "\"size.csv\" has columns 0 to 2, and this asks for column 3"),
+        ("t.column(-1)", "\"size.csv\" has columns 0 to 2, and this asks for column -1"),
+        ("t.at(0, \"width\")", "in \"size.csv\" there is no column \"width\": there is \"Width\", \"Depth\", \"height\""),
+        ("t.at(\"x\", 0)", "the row of `.at` of a table must be a number, and this is the text \"x\""),
+        ("t.at(0)", "`.at` of a table takes a row and a column, and this gives it 1 value"),
+        ("t.at(0 / 0, 0)", "the row of `.at` of a table must be a finite number, and this is not a number")]
+        assert_eq(refusal(s"val t = table(\"size.csv\")\n${asked}"), s"test.sl:3: ${why}")
+
+    val ragged = "val t = table(\"ragged.txt\")\n"
+
+    assert_eq(refusal(ragged + "t.at(0, 1)"), "test.sl:3: row 0 of \"ragged.txt\" has 1 number, so nothing in column 1, counted from 0")
+    assert_eq(refusal(ragged + "t.column(2)"), "test.sl:3: row 0 of \"ragged.txt\" has 1 number, so nothing in column 2, counted from 0")
+    assert_eq(refusal("table(\"none.txt\").row(0)"), "test.sl:2: \"none.txt\" has no rows")
+    assert_eq(refusal("box(1, 1, table(\"size.csv\"))"), "test.sl:2: the height of `box` must be a number, and this is a table")
+    assert_eq(refusal("show(table(\"size.csv\"))"), "test.sl:2: `show` takes one solid, and this is a table")
+end what_a_table_does_not_have_is_refused_at_the_line_with_what_there_is
+
+@test
+what_is_no_table_says_its_own_line()
+    assert_eq(refusal("table(\"bad.csv\")"), "test.sl:2: \"bad.csv\" cannot be used. Line 3: \"b\" is not a finite number")
+    assert(refusal("table(\"note.txt\")").contains("Line 2: \"there\" is not a finite number"))
+
+@test
+a_table_cannot_be_changed()
+    assert(run_script("val t = table(\"size.csv\")\nt.rows = 5", "test.sl", find = shelf().finder()).is_err())
+    assert(run_script("val t = table(\"size.csv\")\npush(t.names, \"a\")", "test.sl", find = shelf().finder()).is_err())
+
+@test
+only_files_beside_the_script_that_are_not_hidden_are_asked_for()
+    val s = shelf()
+
+    for word in ["text", "table"]
+        val wrong = (name: string) -> refusal(s"${word}(\"${name}\")", s.finder())
+        val out = s"test.sl:2: `${word}` reads files beside the script or in a folder there, "
+
+        for name in ["/etc/passwd", "~/a.csv"] do assert_eq(wrong(name), s"${out}so \"${name}\" must be named from the script's folder")
+        for name in ["../a.csv", "a/../../b.csv", ".."] do assert_eq(wrong(name), s"${out}and \"${name}\" leads out of it")
+
+        for name in [".env", "a/.git/config", "./.a.csv", "..a"]
+            assert_eq(wrong(name), s"test.sl:2: `${word}` reads no hidden files, whose names begin with a dot, and \"${name}\" is one or is in one")
+
+        for name in [".", "a/", "./"] do assert_eq(wrong(name), s"test.sl:2: `${word}` reads a file, and \"${name}\" names a folder")
+
+        assert_eq(wrong(""), s"test.sl:2: `${word}` takes the name of a file, and this one is empty")
+        assert_eq(wrong("a\\\\b.csv"), "test.sl:2: folders in the name of a file are parted by `/`, and \"a\\b.csv\" has a `\\`")
+        assert_eq(wrong("a\\nb"), "test.sl:2: the name of this file has a character no name should have")
+        assert_eq(refusal(s"${word}(3)"), s"test.sl:2: `${word}` takes the name of a data file in quotes, and this is 3")
+        assert_eq(refusal(s"${word}()"), s"test.sl:2: `${word}` takes the name of a data file, and this gives it nothing")
+        assert_eq(wrong("gone.csv"), "test.sl:2: there is no \"gone.csv\" in the script's folder")
+    end for
+
+    assert_eq(s.asked.len(), 0, "and nothing was looked for")
+    assert(refusal("text(\"a.csv\")", no_files).contains("this script has no folder to find it in"))
+end only_files_beside_the_script_that_are_not_hidden_are_asked_for
+
+@test
+a_file_may_be_asked_for_as_everything_it_can_be_read_as()
+    val s = shelf()
+    val run = run_script("val m = model(\"roof.obj\")\nprint(text(\"roof.obj\").length, table(\"size.csv\").rows, text(\"size.csv\").length)\ntable(\"./size.csv\")\nshow(m)",
+                         "test.sl", find = s.finder()).unwrap()
+
+    assert_eq(run.printed, s"${PYRAMID.len} 2 43\n")
+    assert_eq(s.asked.view(), ["roof.obj", "roof.obj", "size.csv"][..], "once as a model and once as data, and a text and a table are one file")
+    assert_eq((run.files.len(), run.files[0].kind, run.files[1].kind), (3usize, FileKind.AsModel, FileKind.AsData))
+end a_file_may_be_asked_for_as_everything_it_can_be_read_as
+
+@test
+the_words_are_names_a_script_may_take_for_its_own()
+    assert_eq(printed("val text = \"a\"\nval table = 3\nprint(text, table)"), "a 3\n")
+
+// ## What bounds a script
+
+@test
+a_large_table_costs_a_script_neither_its_memory_nor_its_steps()
+    val b = str_builder()
+
+    for i in 0..<1000000 do b.push(s"${i % 1000} 1.5 2\n")
+
+    val s = shelf()
+
+    s.put("large.txt", b.finish())
+    assert_eq(printed("val t = table(\"large.txt\")\nprint(t.rows, t.at(999999, 0))", s.finder()), "1000000 999\n")
+end a_large_table_costs_a_script_neither_its_memory_nor_its_steps
+
+@test
+a_script_may_take_only_so_much_into_slate()
+    val s = shelf()
+
+    s.put("big.txt", repeat("1 2 3 4 5 6 7 8\n", 65536))
+    assert(refusal("while true\n    text(\"big.txt\")", s.finder()).contains("takes too much out of its data files"))
+    assert(refusal("val t = table(\"big.txt\")\nwhile true\n    t.column(0)", s.finder()).contains("takes too much out of its data files"))
+    assert(refusal("val t = table(\"big.txt\")\nwhile true\n    t.row(0) catch e -> 1", s.finder()).contains("too much to do"))
+end a_script_may_take_only_so_much_into_slate
+
+@test
+the_data_files_of_a_script_come_to_so_much_altogether()
+    val s = shelf()
+
+    for i in 0..<6 do s.put(s"${i}.txt", repeat(s"${i}", 16 * 1024 * 1024))
+
+    assert_eq(printed("for i in 0..<4\n    table(s\"${i}.txt\") catch e -> 1\nprint(1)", s.finder()), "1\n", "as much as there may be")
+    s.asked.clear()
+
+    val told = printed("for i in 0..<6\n    table(s\"${i}.txt\") catch e -> if i > 3 then print(e)", s.finder())
+
+    assert(told.contains("at most 64 MB altogether, and with \"4.txt\""), told)
+    assert(told.contains("and with \"5.txt\""), told)
+    assert_eq(s.asked.len(), 5, "and once they do no other is read")
+end the_data_files_of_a_script_come_to_so_much_altogether
+
+// ## A scripted item
+
+private const PART: string =
+    raw"""
+    val row = param("row", 0, { min: 0, max: 1, step: 1 })
+    val noted = param("noted", false)
+    val t = table("size.csv")
+
+    show(box(t.at(row, 0), t.at(row, 1), t.at(row, 2)))
+    if noted then print(text("note.txt"))
+    """
+
+private with_part(s: &Shelf) -> (&Document, int)
+    val doc = new_document()
+    val id = add_script(doc, "part.sl", PART, find = s.finder()).map_err(why -> s"${why}").unwrap()
+
+    (doc, id)
+end with_part
+
+private script_of_item(doc: &Document, id: int) -> &Script = doc.find(id).unwrap().script.unwrap()
+
+private said(r: Result[unit, Failure]) -> Result[unit, string] = r.map_err(why -> s"${why}")
+
+private wide(doc: &Document) -> real = doc.solid_bounds().unwrap().size().x
+
+@test
+an_item_holds_its_data_and_a_change_reads_none()
+    val s = shelf()
+    val (doc, id) = with_part(s)
+    val held = script_of_item(doc, id).files[0].data().unwrap()
+
+    s.files = map()
+    said(set_parameter(doc, id, "row", Number(1.0))).unwrap()
+    assert_eq((wide(doc), s.asked.len()), (30.0, 1usize), "the other row, with its file gone")
+    assert(script_of_item(doc, id).files[0].data().unwrap() === held, "the same file, with the table that was read from it")
+    assert_eq(said(set_parameter(doc, id, "noted", Flag(true))),
+              Err("part.sl:6: there is no \"note.txt\" with this script, which holds the files it asked for when it was loaded: " +
+                  "have it ask for this one whatever its parameters are, and reload the script"))
+end an_item_holds_its_data_and_a_change_reads_none
+
+@test
+a_reload_reads_data_anew_and_the_same_data_is_no_step()
+    val s = shelf()
+    val (doc, id) = with_part(s)
+    val held = script_of_item(doc, id).files[0].data().unwrap()
+    val reload = () -> said(replace_source(doc, id, PART, find = s.finder()))
+    val before = doc.describe()
+
+    reload().unwrap()
+    assert_eq(doc.describe(), before, "nothing changed")
+
+    s.put("size.csv", "1 2 3\n4 5 6")
+    reload().unwrap()
+    assert_eq(wide(doc), 1.0)
+    doc.undo()
+    assert_eq(wide(doc), 10.0, "one step, which brings the old numbers back")
+    doc.redo()
+    assert_eq(wide(doc), 1.0)
+
+    // Numbers that make the same part are still a change, since another value of a parameter may use them.
+    s.put("size.csv", "1 2 3\n7 5 6")
+    reload().unwrap()
+    said(set_parameter(doc, id, "row", Number(1.0))).unwrap()
+    assert_eq(wide(doc), 7.0)
+
+    s.put("size.csv", "1 2")
+
+    val was = doc.describe()
+
+    assert_eq(reload(), Err("part.sl:5: \"size.csv\" has one row, which is 0, and this asks for row 1"))
+    assert_eq(doc.describe(), was, "what fails changes nothing")
+    assert(held.same_as(data_file("Width, Depth, height\n10,20,5\n30,10.5,4\n").unwrap()))
+end a_reload_reads_data_anew_and_the_same_data_is_no_step
+
+@test
+equal_data_is_held_once_by_two_items()
+    val s = shelf()
+    val (doc, id) = with_part(s)
+    val other = add_script(doc, "other.sl", PART, find = s.finder()).unwrap()
+
+    assert_eq(s.asked.len(), 2, "each found its own")
+    assert(script_of_item(doc, id).files[0].data().unwrap() === script_of_item(doc, other).files[0].data().unwrap(), "and they are one")
+
+// ## The example, with the data that stands beside it
+
+@test
+the_example_is_one_solid_at_every_size()
+    val source = from_utf8(embed("wing_rib.sl")).unwrap()
+    val points = embed("wing_rib.csv")
+    val find: Finder = (kind, name) -> if name == "wing_rib.csv" then read_data(points).map(d -> Contents.OfData(d)) else Err("it is not there")
+
+    for (chord, thick, spar) in [(150.0, 4.0, 6.0), (80.0, 1.0, 7.0), (80.0, 10.0, 2.0), (250.0, 10.0, 7.0)]
+        val run = run_script(source, "wing_rib.sl", [("chord", Setting.Number(chord)), ("thick", Setting.Number(thick)), ("spar", Setting.Number(spar))], find = find)
+        val doc = script_document(run.map_err(why -> s"${why}").unwrap()).unwrap()
+        val size = doc.solid_bounds().unwrap().size()
+        val solid = doc.solid_of(doc.items()[0])
+
+        assert_near(size.x, chord, 1.0e-4, "as long as it was asked to be")
+        assert_near(size.y, 0.12142 * chord, 1.0e-4, "as high as the points are")
+        assert_near(size.z, thick, 1.0e-6)
+        assert_eq((solid.decompose().len(), solid.genus()), (1usize, 1), "one piece with one hole through it")
+    end for
+end the_example_is_one_solid_at_every_size

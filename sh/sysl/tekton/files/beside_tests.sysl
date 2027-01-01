@@ -1,9 +1,11 @@
 module sh.sysl.tekton.files
 @tests
 
+import sh.sysl.tekton.data.MAX_DATA_BYTES
+import sh.sysl.tekton.document.{Contents, FileKind}
 import sh.sysl.tekton.models.Model
-import sysl.fs.{make_dir, make_temp_dir, remove_dir_all, remove_file, set_permissions, symlink, write_text}
-import sysl.text.replace_all
+import sysl.fs.{make_dir, make_temp_dir, remove_dir_all, remove_file, set_permissions, symlink, write_bytes, write_text}
+import sysl.text.{repeat, replace_all}
 
 // The model files a script finds beside it, and what it does not reach.
 
@@ -22,18 +24,23 @@ private with_folder(body: (string, string) -> unit)
     remove_dir_all(dir).unwrap()
 end with_folder
 
-private high(found: Result[&Model, string]) -> real = found.unwrap().bounds.max.z
+private high(found: Result[Contents, string]) -> real = model_of_contents(found).bounds.max.z
+
+private model_of_contents(found: Result[Contents, string]) -> &Model =
+    found.unwrap() match
+        OfModel(m) -> m
+        OfData(_) -> panic("expected a model")
 
 @test
 a_model_is_found_beside_the_script_and_in_the_folders_there()
     with_folder((dir, script) ->
-        val find = models_beside(script)
+        val find = files_beside(script)
 
-        assert_eq((high(find("roof.obj")), high(find("parts/small roof.obj"))), (10.0, 5.0))
-        assert_eq(find("gone.stl").err(), Some("there is no \"gone.stl\" in the script's folder"))
-        assert_eq(find("roof.obj/roof.obj").err(), Some("there is no \"roof.obj/roof.obj\" in the script's folder"))
-        assert_eq(model_path(script, "parts/a.stl"), s"${dir}/in/parts/a.stl")
-        assert_eq(model_path("part.sl", "a.stl"), "./a.stl"))
+        assert_eq((high(find(AsModel, "roof.obj")), high(find(AsModel, "parts/small roof.obj"))), (10.0, 5.0))
+        assert_eq(find(AsModel, "gone.stl").err(), Some("there is no \"gone.stl\" in the script's folder"))
+        assert_eq(find(AsModel, "roof.obj/roof.obj").err(), Some("there is no \"roof.obj/roof.obj\" in the script's folder"))
+        assert_eq(path_beside(script, "parts/a.stl"), s"${dir}/in/parts/a.stl")
+        assert_eq(path_beside("part.sl", "a.stl"), "./a.stl"))
 end a_model_is_found_beside_the_script_and_in_the_folders_there
 
 @test
@@ -44,22 +51,22 @@ a_link_out_of_the_folder_is_refused_and_one_inside_it_is_not()
         symlink(dir, s"${dir}/in/out").unwrap()
         symlink("parts/small roof.obj", s"${dir}/in/near.obj").unwrap()
 
-        val find = models_beside(script)
+        val find = files_beside(script)
 
         for name in ["link.obj", "up.obj", "out/secret.obj"]
-            assert_eq(find(name).err(), Some(s"\"${name}\" is a link that leads out of the script's folder"))
+            assert_eq(find(AsModel, name).err(), Some(s"\"${name}\" is a link that leads out of the script's folder"))
 
-        assert_eq(high(find("near.obj")), 5.0, "inside it")
+        assert_eq(high(find(AsModel, "near.obj")), 5.0, "inside it")
 
         // A folder whose name only begins as the script's does is outside it.
         make_dir(s"${dir}/in2").unwrap()
         write_text(s"${dir}/in2/a.obj", PYRAMID).unwrap()
         symlink(s"${dir}/in2/a.obj", s"${dir}/in/two.obj").unwrap()
-        assert(find("two.obj").is_err(), "a name that begins alike")
+        assert(find(AsModel, "two.obj").is_err(), "a name that begins alike")
 
         // The folder may itself be reached by a link.
         symlink(s"${dir}/in", s"${dir}/here").unwrap()
-        assert_eq(high(models_beside(s"${dir}/here/part.sl")("roof.obj")), 10.0))
+        assert_eq(high(files_beside(s"${dir}/here/part.sl")(AsModel, "roof.obj")), 10.0))
 end a_link_out_of_the_folder_is_refused_and_one_inside_it_is_not
 
 @test
@@ -67,12 +74,12 @@ a_file_is_read_once_by_whatever_names_and_again_for_the_next_run()
     with_folder((dir, script) ->
         symlink("roof.obj", s"${dir}/in/same.obj").unwrap()
 
-        val find = models_beside(script)
-        val first = find("roof.obj").unwrap()
+        val find = files_beside(script)
+        val first = model_of_contents(find(AsModel, "roof.obj"))
 
         write_text(s"${dir}/in/roof.obj", replace_all(PYRAMID, "10", "20")).unwrap()
-        assert(find("roof.obj").unwrap() === first && find("same.obj").unwrap() === first, "one model by two names")
-        assert_eq(high(models_beside(script)("roof.obj")), 20.0, "read afresh"))
+        assert(model_of_contents(find(AsModel, "roof.obj")) === first && model_of_contents(find(AsModel, "same.obj")) === first, "one model by two names")
+        assert_eq(high(files_beside(script)(AsModel, "roof.obj")), 20.0, "read afresh"))
 end a_file_is_read_once_by_whatever_names_and_again_for_the_next_run
 
 @test
@@ -84,11 +91,59 @@ what_cannot_be_read_or_is_no_model_says_so()
         set_permissions(s"${dir}/in/shut.obj", 0).unwrap()
         make_dir(s"${dir}/in/folder.stl").unwrap()
 
-        val find = models_beside(script)
+        val find = files_beside(script)
 
-        assert_eq(find("empty.stl").err(), Some("\"empty.stl\" cannot be used. The file is empty"))
-        assert_eq(find("folder.stl").err(), Some("\"folder.stl\" is not a file"))
-        assert(find("open.obj").err().unwrap().starts_with("\"open.obj\" cannot be used. "), find("open.obj").err().unwrap())
-        assert(find("shut.obj").err().unwrap().starts_with("\"shut.obj\" cannot be read: "), find("shut.obj").err().unwrap())
+        assert_eq(find(AsModel, "empty.stl").err(), Some("\"empty.stl\" cannot be used. The file is empty"))
+        assert_eq(find(AsModel, "folder.stl").err(), Some("\"folder.stl\" is not a file"))
+        assert(find(AsModel, "open.obj").err().unwrap().starts_with("\"open.obj\" cannot be used. "), find(AsModel, "open.obj").err().unwrap())
+        assert(find(AsModel, "shut.obj").err().unwrap().starts_with("\"shut.obj\" cannot be read: "), find(AsModel, "shut.obj").err().unwrap())
         remove_file(s"${dir}/in/shut.obj").unwrap())
 end what_cannot_be_read_or_is_no_model_says_so
+
+// ## Data files
+
+private text_of_data(found: Result[Contents, string]) -> string =
+    found.unwrap() match
+        OfData(d) -> d.text
+        OfModel(_) -> panic("expected data")
+
+@test
+data_is_found_beside_the_script_by_any_extension_and_read_afresh_for_the_next_run()
+    with_folder((dir, script) ->
+        write_text(s"${dir}/in/parts/points", "\u{feff}1 2\n").unwrap()
+
+        val find = files_beside(script)
+
+        assert_eq(text_of_data(find(AsData, "parts/points")), "1 2\n", "its mark is left out")
+        assert_eq(text_of_data(find(AsData, "roof.obj")), PYRAMID, "a model file as it is written")
+        assert_eq(high(find(AsModel, "roof.obj")), 10.0, "and as a model")
+        write_text(s"${dir}/in/parts/points", "3 4\n").unwrap()
+        assert_eq(text_of_data(find(AsData, "parts/points")), "1 2\n")
+        assert_eq(text_of_data(files_beside(script)(AsData, "parts/points")), "3 4\n"))
+end data_is_found_beside_the_script_by_any_extension_and_read_afresh_for_the_next_run
+
+@test
+data_out_of_the_folder_hidden_too_large_or_no_text_is_refused()
+    with_folder((dir, script) ->
+        write_text(s"${dir}/in/.keys", "1").unwrap()
+        make_dir(s"${dir}/in/.git").unwrap()
+        write_text(s"${dir}/in/.git/config", "1").unwrap()
+        symlink(".keys", s"${dir}/in/open.txt").unwrap()
+        symlink(".git", s"${dir}/in/git").unwrap()
+        symlink("../secret.obj", s"${dir}/in/up.txt").unwrap()
+        write_bytes(s"${dir}/in/bytes.txt", [49u8, 10u8, 255u8]).unwrap()
+        write_text(s"${dir}/in/most.txt", repeat("1", MAX_DATA_BYTES)).unwrap()
+        write_text(s"${dir}/in/more.txt", repeat("1", MAX_DATA_BYTES + 1)).unwrap()
+
+        val find = files_beside(script)
+        val why = (name: string) -> find(AsData, name).err().unwrap()
+
+        assert_eq(why("up.txt"), "\"up.txt\" is a link that leads out of the script's folder")
+        assert_eq(why("open.txt"), "\"open.txt\" is a link that leads to a hidden file")
+        assert_eq(why("git/config"), "\"git/config\" is a link that leads to a hidden file")
+        assert_eq(why("bytes.txt"), "\"bytes.txt\" cannot be used. Line 2: this is not UTF-8 text")
+        assert_eq(why("more.txt"), "\"more.txt\" cannot be used. The file is larger than 16 MB, which is the most a data file may be")
+        assert(find(AsData, "most.txt").is_ok())
+        assert_eq(why("parts"), "\"parts\" is not a file")
+        assert_eq(why("gone.txt"), "there is no \"gone.txt\" in the script's folder"))
+end data_out_of_the_folder_hidden_too_large_or_no_text_is_refused

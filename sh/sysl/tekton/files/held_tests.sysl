@@ -3,7 +3,7 @@ module sh.sysl.tekton.files
 
 import sh.sysl.manifold.{Manifold, cube, sphere}
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.document.{Document, Node, Primitive, Script, Setting, new_document}
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Node, Primitive, Script, Setting, new_document}
 import sh.sysl.tekton.models.{Format, Model, ORIGIN, Part, Place, Shape, kept_shape, model_of, read_model}
 import sh.sysl.tekton.script.{Finder, OPENING_SECONDS, add_script, replace_source, run_items, set_parameter}
 import sh.sysl.tekton.space.Vec3
@@ -51,13 +51,17 @@ private lid() -> &Model
                                 Part("", None, block, ORIGIN, 1)], ["Left out 1 thing\nand a \"line\""])
 end lid
 
+// The finder of models found by this, which finds no data.
+private[files] only_models(find: &Fn(string) -> Result[&Model, string]) -> Finder =
+    (kind, name) -> if kind == FileKind.AsModel then find(name).map(m -> Contents.OfModel(m)) else Err(s"there is no data \"${name}\" here")
+
 private files(name: string) -> Result[&Model, string] =
     name match
         "roof.obj" -> read_model(name, PYRAMID.bytes)
         "parts/lid.3mf" -> Ok(lid())
         _ -> Err(s"there is no \"${name}\" here")
 
-private with_part(values: []const (string, Setting) = [], find: Finder = files) -> &Document
+private with_part(values: []const (string, Setting) = [], find: Finder = only_models(files)) -> &Document
     val doc = new_document()
 
     add_script(doc, "part.sl", PART, values, find).map_err(why -> s"${why}").unwrap()
@@ -120,7 +124,7 @@ end the_models_of_a_script_are_written_with_it_and_come_back_to_the_same_solid
 a_document_whose_scripts_use_no_model_is_written_as_it_was_before()
     val doc = new_document()
 
-    add_script(doc, "part.sl", "show(box(1, 1, 1))", find = files).unwrap()
+    add_script(doc, "part.sl", "show(box(1, 1, 1))", find = only_models(files)).unwrap()
     assert(document_text(doc).starts_with("tekton = 7\n") && !document_text(doc).contains("models"), document_text(doc))
     doc.import_model(files("roof.obj").unwrap(), "roof.obj").unwrap()
     assert(document_text(doc).starts_with("tekton = 8\n") && !document_text(doc).contains("models"), "a mesh is no script's model")
@@ -132,7 +136,7 @@ a_shape_and_a_model_are_written_once_however_they_are_used()
 
     doc.import_model(files("roof.obj").unwrap(), "roof.obj").unwrap()
 
-    val again = add_script(doc, "other.sl", "show(model(\"roof.obj\").at(0, 0, 1))\nshow(model(\"./roof.obj\"))", find = files).unwrap()
+    val again = add_script(doc, "other.sl", "show(model(\"roof.obj\").at(0, 0, 1))\nshow(model(\"./roof.obj\"))", find = only_models(files)).unwrap()
 
     doc.duplicate_selected(5.0).unwrap()
 
@@ -145,9 +149,9 @@ a_shape_and_a_model_are_written_once_however_they_are_used()
 
     assert_eq(document_text(back), text)
 
-    val shape = script_in(back, 1).models[0].model.parts[0].shape
+    val shape = script_in(back, 1).files[0].model().unwrap().parts[0].shape
 
-    assert(script_in(back, again).models[0] === script_in(back, 1).models[0], "one model in the document opened")
+    assert(script_in(back, again).files[0] === script_in(back, 1).files[0], "one model in the document opened")
     assert(back.find(copy).unwrap().children[0].shape.unwrap() === shape && back.items()[1].shape.unwrap() === shape, "and one shape")
 end a_shape_and_a_model_are_written_once_however_they_are_used
 
@@ -155,10 +159,10 @@ end a_shape_and_a_model_are_written_once_however_they_are_used
 @test
 two_files_that_are_the_same_are_two_models_of_one_shape()
     val doc = new_document()
-    val find: Finder = name -> read_model(name, PYRAMID.bytes)
+    val find = only_models(name -> read_model(name, PYRAMID.bytes))
 
     add_script(doc, "part.sl", "show(model(\"a.obj\"))\nshow(model(\"b.obj\").at(20, 0))", find = find).unwrap()
-    assert(script_in(doc, 1).models[0].model.parts[0].shape !== script_in(doc, 1).models[1].model.parts[0].shape, "read apart")
+    assert(script_in(doc, 1).files[0].model().unwrap().parts[0].shape !== script_in(doc, 1).files[1].model().unwrap().parts[0].shape, "read apart")
 
     val text = document_text(doc)
 
@@ -169,12 +173,12 @@ end two_files_that_are_the_same_are_two_models_of_one_shape
 @test
 two_models_of_one_name_in_two_scripts_are_kept_apart()
     val doc = with_part()
-    val find: Finder = name -> read_model(name, replace_all(PYRAMID, "10", "20").bytes)
+    val find = only_models(name -> read_model(name, replace_all(PYRAMID, "10", "20").bytes))
     val other = add_script(doc, "other.sl", "show(model(\"roof.obj\"))", find = find).unwrap()
     val back = reopened(document_text(doc))
 
     for (id, z) in [(1, 10.0), (other, 20.0)]
-        assert_eq(script_in(back, id).models[0].model.bounds.max.z, z, "its own")
+        assert_eq(script_in(back, id).files[0].model().unwrap().bounds.max.z, z, "its own")
 end two_models_of_one_name_in_two_scripts_are_kept_apart
 
 @test
@@ -201,12 +205,12 @@ a_script_whose_model_the_document_lacks_says_why_and_nothing_is_lost()
         val script = script_in(doc, 1)
 
         assert_eq(s"${script.fault.unwrap()}",
-                  "part.sl:4: there is no \"roof.obj\" with this script, which holds the models it asked for when it was loaded: " +
+                  "part.sl:4: there is no \"roof.obj\" with this script, which holds the files it asked for when it was loaded: " +
                   "have it ask for this one whatever its parameters are, and reload the script")
         assert_eq(document_text(doc), bad, "and it is written back as it was")
 
         // Reloading brings it back.
-        replace_source(doc, 1, script.source, find = files).map_err(why -> s"${why}").unwrap()
+        replace_source(doc, 1, script.source, find = only_models(files)).map_err(why -> s"${why}").unwrap()
         assert(script_in(doc, 1).fault.is_none() && doc.items()[0].children.len() == 2)
 end a_script_whose_model_the_document_lacks_says_why_and_nothing_is_lost
 
@@ -298,7 +302,7 @@ a_script_with_a_model_is_run_only_while_there_is_time()
 
     val late = run_items(items, 100, 1, None, 0.0).items[0].script.unwrap()
 
-    assert(late.fault.unwrap().sentence.starts_with("This script was not run") && late.models.len() == 2, "and it keeps its models")
+    assert(late.fault.unwrap().sentence.starts_with("This script was not run") && late.files.len() == 2, "and it keeps its models")
     assert(run_items(items, 100, 1, None, OPENING_SECONDS).items[0].script.unwrap().fault.is_none())
 end a_script_with_a_model_is_run_only_while_there_is_time
 
@@ -309,6 +313,6 @@ a_document_read_again_shares_the_shapes_that_are_the_same()
     val text = replace_all(document_text(doc), "    source = ", "    values { hole = 4 }\n    source = ")
     val next = document_from_text(text, doc.next_revision, Some(doc)).unwrap()
 
-    assert(script_in(next, 1).models[0].model.parts[0].shape === script_in(doc, 1).models[0].model.parts[0].shape)
+    assert(script_in(next, 1).files[0].model().unwrap().parts[0].shape === script_in(doc, 1).files[0].model().unwrap().parts[0].shape)
     assert(next.items()[0].children[1].children[0].shape.unwrap() === doc.items()[0].children[1].children[0].shape.unwrap())
 end a_document_read_again_shares_the_shapes_that_are_the_same
