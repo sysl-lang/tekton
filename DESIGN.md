@@ -727,6 +727,7 @@ scripts or documents.
 | `only(names)`, `without(names)` | some of the faces; corners keep their numbers and faces are numbered anew in the same order |
 | `box()`, `middle()`, `box_of(name)`, `middle_of(name)` | of the corners the faces use; the middle is the mean of them, each counted once |
 | `moved`, `turned`, `scaled`, `with_corners(positions)` | the same faces with other places for the corners |
+| `finer(times, sharp)` | more faces, on a smooth curve (below); `finer_counts(times)` tells how many corners and faces before it is done |
 | `facts()` | what it is made of, its pieces, its open edges and their rims, edges with more than two faces, neighbours that face against each other |
 | `triangles()` | triangles over the surface's own corners, and the face each is of |
 | `solid()` | the closed solid `models` mends it into, with its notes, or why there is none |
@@ -744,6 +745,20 @@ So `only` and `without` refuse to leave nothing, and a scale is above zero along
 one rim, and a rim passes no corner twice: at a corner it goes on round the faces that meet there, so pieces that touch keep
 rims of their own, and openings that touch at a corner are two. Where an edge with more than two faces is in the way a rim may
 be cut off, and `closed` is then false. A rim runs the way the first of its faces goes along it.
+
+**Finer** (`surface/finer.sysl`) is the rule of Catmull and Clark, 1 to 4 times. Each time a face of `n` sides becomes `n` four-sided
+ones, which follow each other in the order of the faces and are in the groups the face was in. The corners there were keep their
+numbers and are moved to where the rule has them; after them are numbered those on the edges, and then those in the faces.
+
+- **A crease** is an edge that is open, one with more than two faces, and one whose faces turn from each other by more than `sharp` degrees as the
+  surface is given; without `sharp` no edge is one for its angle. What is a crease at first is one to the end. A corner with two creases is placed
+  by them alone, so a rim is a smooth curve of its own and two surfaces with the same rim still fit.
+- **A corner stays where it is** where three or more creases meet, which is so of a crease that runs out at a rim; where one face has it to
+  itself; where pieces touch that share no edge there, so that they do not pull at each other; and where no face uses it.
+- **A smooth surface is drawn in**: it lies inside its corners, a cube's going to 5/9 of the way from its middle at once and to half of it in the end.
+- **At most 2.5 million faces** come out, and 20 million places of faces in groups. More is refused, with the count, before the work is done.
+
+13 thousand four-sided faces are made 208 thousand in 10 ms, in a release build on an Apple silicon Mac.
 
 **What is refused.** An STL and a 3MF, which have no such numbering, and whatever `models` refuses in an OBJ, with the
 same limits; also more than 100 thousand names, and more than 20 million places of faces in groups. A face the file gives with
@@ -849,7 +864,8 @@ measure.
 | `s.at(x, y, z)`, `s.turned(x, y, z)`, `s.scaled(f)`, `s.scaled(x, y, z)` | as of a solid |
 | `s.shifted(t, { amount: 1, scale: 1, first: 0 })` | the corners a table names, moved |
 | `s.facts()` | what it is made of, as a record |
-| `s.solid()` | the closed solid of it, mended as a model file is |
+| `s.finer()`, `s.finer(2)`, `s.finer(2, { sharp: 40 })` | more faces on a smooth curve, 1 to 4 times over; an edge that turns by more than `sharp` degrees stays a crease |
+| `s.solid()`, `s.solid({ smooth: true })` | the closed solid of it, mended as a model file is; `smooth` has it drawn with shading that runs across faces |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
@@ -984,6 +1000,12 @@ show(bottle.solid())
   `amount` is from -10 to 10. A corner named twice moves by both. So several tables, one after another, each with its own amount,
   mix several drawn variants of one thing. A row with another count of numbers, a corner that is no whole number and one the surface has
   not are refused with the row, counted from 0 as `.row` counts.
+- **A surface drawn with few faces** is made to look smooth in two ways. `.finer` gives it more faces, by which its shape changes and what is printed too;
+  the old corners keep their numbers, so a table drawn for the file is still good, but it then moves one corner among many, so tables go first and
+  `.finer` last. `.solid({ smooth: true })` changes only how the solid is drawn: an edge that turns by more than 40 degrees still shows.
+- **What was asked to be drawn smooth stays so** when it is moved, turned, scaled, mirrored, coloured, hollowed, joined or cut, and what it is joined
+  to is then drawn so too. It is not any more once it is an editable mesh, as after `.moved` and `.stretched` of a solid, or once its item is
+  ungrouped, saved and opened: a file says nothing of it.
 - **`.facts()`** answers `corners`, `faces`, `threes`, `fours` and `more` (faces by their sides), `pieces`, `open_edges`, `rims` (how many),
   `longest_rims` (up to 100 of `{ corners, length, closed }`, the longest first), `crowded_edges` (with more than two faces) and `against_edges`
   (whose two faces face against each other).
@@ -996,7 +1018,7 @@ show(bottle.solid())
 - A surface of 20 thousand corners with ten tables of 20 thousand rows each shifted in, made into a solid, takes 0.19 s from
   the start of the program, reading the 8 MB of files included, on an Apple silicon Mac.
 
-`script/bottle.sl` is an example, a bottle with a slider for each of the two tables beside it and a stopper measured from its mouth.
+`script/bottle.sl` is an example, a bottle with a slider for each of the two tables beside it, made finer and drawn smooth, and a stopper measured from its mouth.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
@@ -1149,7 +1171,7 @@ rebuild on an M5 Pro.
 - **The hem of the shirt** is level round a straight body and rises in front as the thighs do (`waist`), as a shirt is pushed up in a lap.
 
 A body is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
-meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
+meet at more than 40 degrees. Soft shapes, a solid bent by joints inside it and the solid of a surface that asks for it are drawn that way, and nothing else.
 
 **What a tree of joints cannot do**, and where it would go:
 
