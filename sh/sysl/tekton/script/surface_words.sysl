@@ -1,0 +1,409 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, Field, HostValue, Slate}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Transform, restored_mesh, size_doubt, size_problem, unit_hint}
+import sh.sysl.tekton.models.{Shape, Unit, counted, figure, is_model_file, millimetres_in, parse_unit, quoted}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sh.sysl.tekton.surface.{Rim, Surface, read_surface}
+import sysl.buf.{Buf, buf}
+import sysl.path.{extension, stem}
+import sysl.slices.sort_by
+import sysl.text.to_lower
+
+// A surface as it was drawn, in a script: the word `surface`, and what it answers after a dot.
+//
+// **A surface stays outside slate**, which holds its number. What changes one answers another, and the corners keep the
+// numbers the file gave them through every change, so a table of moves drawn for the file is good for what was made of it.
+//
+// **It stands where it was drawn**, and is not put on z = 0 as a model is, and the solid of it stands there too.
+
+// A surface a script holds, by the file it is from, or with no name where a solid gave it.
+private[script] struct Drawn
+    surface: &Surface
+    name: string
+
+    // How many corners and sides of faces it has, which is what going through it takes.
+    size: usize
+
+    shown -> string = if self.name == "" then "the surface" else s"\"${self.name}\""
+end Drawn
+
+// The most corners all the surfaces of one run may come to. The sides of the faces count as corners do where a surface has
+// faces of its own, which it has when it is read, taken from a solid, or is some of another's. It bounds the memory they
+// hold, some 24 bytes a corner. The smallest counts for `LEAST_SURFACE`.
+const MAX_SURFACE_CORNERS: usize = 10000000
+private[script] const LEAST_SURFACE: usize = 250
+
+// The most corners, sides of faces and rows of tables that the questions about surfaces and the changes of them may go
+// through in one run, which bounds their time to a second or so.
+const MAX_SURFACE_WORK: usize = 100000000
+
+// The furthest from 0 the amount of a table of moves may be.
+private const MOST_SHIFT: real = 10.0
+
+// How many groups `print` tells of, and how many rims `facts`.
+private const GROUPS_TOLD: usize = 8
+private const RIMS_TOLD: usize = 100
+
+// What a mesh made of a surface with no file is called.
+private const SURFACE: string = "Surface"
+
+private[script] define_surface(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "surface", args ->
+        val c = call(session, "`surface`", args, 0, 1, 1, "the name of an .obj file, or a solid", ["unit"])?
+
+        session.solid_of(c.at(0)) match
+            Some(solid) ->
+                if c.option("unit").is_some() then return Err("`unit` of `surface` is for a file: a solid is in millimetres")
+
+                val made = session.surface_of_solid(solid).map_err(why -> s"`surface` cannot use this solid. ${why}")?
+
+                return kept_whole(session, drawn(made, ""))
+            None -> ()
+
+        c.at(0) match
+            Text(given) -> from_file(c, surface_name(given)?)
+            _ -> Err(s"`surface` takes the name of an .obj file in quotes, or a solid, and this is ${c.given(0)}"))?
+
+    define(s, session, "surface_only", args -> some_groups(session, "`.only`", args, true))?
+    define(s, session, "surface_without", args -> some_groups(session, "`.without`", args, false))?
+
+    define(s, session, "surface_middle", args ->
+        val c = call(session, "`.middle`", args, 1, 0, 1, "nothing, or the name of a group", [])?
+        val d = surface_subject(c)?
+
+        session.count_work(d.size)?
+        Ok(standing_at(if c.count == 0 then d.surface.middle() else d.surface.middle_of(group_name(c)?)?)))?
+
+    define(s, session, "surface_box", args ->
+        val c = call(session, "`.box`", args, 1, 0, 1, "nothing, or the name of a group", [])?
+        val d = surface_subject(c)?
+
+        session.count_work(d.size)?
+        Ok(box_value(if c.count == 0 then d.surface.box() else d.surface.box_of(group_name(c)?)?)))?
+
+    define(s, session, "surface_corner", args ->
+        val c = call(session, "`.corner`", args, 1, 1, 1, "the number of a corner", [])?
+        val d = surface_subject(c)?
+
+        Ok(standing_at(d.surface.corner(usize(c.whole(0, "number", 0, int(d.surface.corner_count()) - 1)?)))))?
+
+    define(s, session, "surface_at", args ->
+        val c = call(session, "`.at`", args, 1, 2, 3, "how far to move along x, y and z", [])?
+        val d = surface_subject(c)?
+        val by = Vec3(c.number(0, "x")?, c.number(1, "y")?, if c.count == 3 then c.number(2, "z")? else 0.0)
+
+        kept_placed(c, d, () -> d.surface.moved(by)))?
+
+    define(s, session, "surface_turned", args ->
+        val c = call(session, "`.turned`", args, 1, 3, 3, "the degrees to turn about x, y and z", [])?
+        val d = surface_subject(c)?
+        val turn = turn_by(c.axes()?)
+
+        kept_placed(c, d, () -> d.surface.turned(turn, ORIGIN)))?
+
+    define(s, session, "surface_scaled", args ->
+        val c = call(session, "`.scaled`", args, 1, 1, 3, "one factor, or one each for x, y and z", [])?
+        val d = surface_subject(c)?
+
+        if c.count == 2 then return Err("`.scaled` takes one factor, or one each for x, y and z, and this gives it 2 values")
+
+        val x = c.length(0, if c.count == 3 then "x" else "factor")?
+        val by = if c.count == 3 then Vec3(x, c.length(1, "y")?, c.length(2, "z")?) else Vec3(x, x, x)
+
+        kept_placed(c, d, () -> d.surface.scaled(by, ORIGIN)))?
+
+    define(s, session, "surface_shifted", args ->
+        val c = call(session, "`.shifted`", args, 1, 1, 1, "a table of corners and how far each moves", ["amount", "scale", "first"])?
+        val d = surface_subject(c)?
+        val t = session.table_of(c.at(0)).ok_or(s"`.shifted` takes a table whose rows are a corner, x, y and z, and this is ${c.given(0)}")?
+        val amount = shift_option(c, "amount", 1.0)?
+        val scale = shift_option(c, "scale", 1.0)?
+        val first = shift_option(c, "first", 0.0)?
+
+        if amount.abs() > MOST_SHIFT
+            return Err(s"`amount` of `.shifted` must be from ${plain(-MOST_SHIFT)} to ${plain(MOST_SHIFT)}, and this is ${plain(amount)}")
+
+        if first != 0.0 && first != 1.0
+            return Err(s"`first` of `.shifted` is the number the table gives the first corner, 0 or 1, and this is ${plain(first)}")
+
+        session.count_work(t.table.rows())?
+        kept_placed(c, d, () -> shifted(d, t, amount * scale, first)))?
+
+    define(s, session, "surface_facts", args ->
+        val c = call(session, "`.facts`", args, 1, 0, 0, "nothing", [])?
+        val d = surface_subject(c)?
+
+        session.count_work(d.size)?
+        session.charge(0, long(RIMS_TOLD))?
+        Ok(facts_value(d.surface)))?
+
+    define(s, session, "surface_solid", args ->
+        val c = call(session, "`.solid`", args, 1, 0, 0, "nothing", [])?
+        val d = surface_subject(c)?
+
+        session.count_built(triangles_in(d))?
+        session.charge(1, 0)?
+
+        val (shape, notes) = d.surface.solid().map_err(why -> s"${d.shown} cannot be made a solid. ${why}")?
+
+        size_problem(shape.bounds) match
+            Some(why) -> return Err(s"${d.shown} cannot be made a solid. ${why}")
+            None -> ()
+
+        for note in notes.view() do session.say_once(s"${if d.name == "" then SURFACE else d.name}: ${note}")
+
+        session.kept(solid_as_drawn(shape, d)))?
+
+    define(s, session, "surface_described", args ->
+        Ok(Text(session.surface_held(args.at(0)) match
+            Some(d) -> told_of(d)
+            None -> "a surface")))?
+
+    for word in ["turned_in_place", "in_row", "in_ring", "mirrored", "colored", "rounded", "chamfered", "hollow", "find", "moved", "stretched", "extruded"]
+        define(s, session, "surface_" + word, _ -> Err(s"`.${word}` is for a solid: make the surface one first, with `.solid()`"))?
+
+    define(s, session, "surface_joined", _ -> Err("only solids are joined and cut: make the surface one first, with `.solid()`"))
+end define_surface
+
+private val ORIGIN: Vec3 = Vec3(0.0, 0.0, 0.0)
+
+private surface_subject(c: Call) -> Result[Drawn, string] =
+    c.session.surface_held(c.args.at(0)).ok_or(s"${c.spoken} belongs after what `surface` answers and a dot")
+
+private drawn(s: &Surface, name: string) -> Drawn
+    var sides = 0usize
+
+    for f in 0..<s.face_count() do sides += s.face(f).len
+
+    Drawn(s, name, s.corner_count() + sides)
+end drawn
+
+// How many triangles its faces come to.
+private triangles_in(d: Drawn) -> usize = d.size - d.surface.corner_count() - 2 * d.surface.face_count()
+
+// ## Making one
+
+// What a script calls the file of a surface, or why it may not ask for it.
+private surface_name(given: string) -> Result[string, string]
+    val name = data_name("surface", given)?
+
+    to_lower(extension(name).unwrap_or("")) match
+        "obj" -> Ok(name)
+        _ ->
+            if is_model_file(name)
+                Err(s"`surface` reads .obj files, and ${shown_name(given)} has no numbering of its corners and faces to keep: read it as a solid with `model`")
+            else Err(s"`surface` reads .obj files, and ${shown_name(given)} is none")
+end surface_name
+
+// The surface of a file, read once in a run for each unit it is asked for in.
+//
+// **The file is held as the text it is**, as a data file, so a document that holds the script reads the same surface from it.
+private from_file(c: Call, name: string) -> Result[HostValue, string]
+    val session = c.session
+    val unit = surface_unit(c)?
+    val by = millimetres_in(unit.unwrap_or(Unit.Millimetre))
+    val key = s"${plain(by)} ${name}"
+
+    session.surfaces_known.get(key) match
+        Some(known) -> return Ok(known)
+        None -> ()
+
+    val data = session.data_named(name)?
+    val (read, notes) = read_surface(name, data.text.bytes).map_err(why -> s"\"${name}\" cannot be used. ${why}")?
+    val sized = if by == 1.0 then read else read.scaled(Vec3(by, by, by), ORIGIN).map_err(why -> s"\"${name}\" cannot be used. ${why}")?
+
+    if unit.is_none() then doubt_about(read.box()).map(doubt -> session.say_once(s"${name}: ${doubt}"))
+
+    for note in notes.view() do session.say_once(s"${name}: ${note}")
+
+    val made = kept_whole(session, drawn(sized, name))?
+
+    session.surfaces_known.put(key, made)
+    Ok(made)
+end from_file
+
+// That a file was probably drawn in another unit. A surface may be flat, and then no unit would do and nothing is said.
+private doubt_about(box: Aabb) -> Option[string]
+    size_doubt(box, true) match
+        Some(doubt) -> return Some(doubt)
+        None -> ()
+
+    val hint = unit_hint(box, true)
+
+    if hint == "" then None else size_problem(box).map(why -> why + hint)
+end doubt_about
+
+private surface_unit(c: Call) -> Result[Option[Unit], string]
+    val given = c.option("unit") match
+        Some(v) -> v
+        None -> return Ok(None)
+    val unit = given match
+        Text(key) -> parse_unit(key)
+        _ -> None
+
+    if unit.is_none() then return Err(s"`unit` of `surface` must be \"mm\", \"cm\", \"inch\" or \"m\", and this is ${said(c.session, given)}")
+
+    Ok(unit)
+end surface_unit
+
+// Keep a surface with faces of its own, whose groups slate is given a list of.
+private kept_whole(session: &Session, d: Drawn) -> Result[HostValue, string]
+    session.count_surface(d.size)?
+    session.charge(1, long(d.surface.groups().len))?
+    session.kept_surface(d)
+end kept_whole
+
+// Keep the surface before the dot with other places for its corners, which have been counted before they are made.
+private kept_placed(c: Call, d: Drawn, make: () -> Result[&Surface, string]) -> Result[HostValue, string]
+    c.session.count_surface(d.surface.corner_count())?
+    c.session.count_work(d.surface.corner_count())?
+    c.session.charge(1, 0)?
+
+    val made = make().map_err(why -> s"${c.spoken} cannot be done. ${why}")?
+
+    c.session.kept_surface_like(Drawn(made, d.name, d.size), c.args.at(0))
+end kept_placed
+
+// ## Groups
+
+private group_name(c: Call) -> Result[string, string] =
+    c.at(0).as_text().ok_or(s"${c.spoken} takes the name of a group in quotes, and this is ${c.given(0)}")
+
+// `.only(names)` and `.without(names)`.
+private some_groups(session: &Session, spoken: string, args: Args, keep: bool) -> Result[HostValue, string]
+    val c = call(session, spoken, args, 1, 1, 1, "the name of a group, or a list of names", [])?
+    val d = surface_subject(c)?
+    val names: Buf[string] = buf()
+
+    c.at(0) match
+        Text(name) -> names.push(name)
+        List(given) -> for v in given.view() do names.push(v.as_text().ok_or(s"${spoken} takes names of groups in quotes, and one of these is ${said(session, v)}")?)
+        _ -> return Err(s"${spoken} takes the name of a group in quotes, or a list of them, and this is ${c.given(0)}")
+
+    session.count_work(d.size)?
+
+    for name in names.view() do session.count_work(d.surface.group(name)?.faces().len)?
+
+    kept_whole(session, drawn(if keep then d.surface.only(names.view())? else d.surface.without(names.view())?, d.name))
+end some_groups
+
+// ## Moving corners by a table
+
+private shift_option(c: Call, name: string, usual: real) -> Result[real, string] =
+    c.option(name) match
+        Some(v) -> number_in(c.session, v, s"`${name}` of ${c.spoken}")
+        None -> Ok(usual)
+
+// The surface with each corner a row names moved by `by` times what the row says. `first` is the number the table gives the
+// first corner. A corner named again is moved again.
+private shifted(d: Drawn, t: Named, by: real, first: real) -> Result[&Surface, string]
+    val corners = real(d.surface.corner_count())
+    val places: Buf[real] = buf()
+
+    places.extend(d.surface.positions())
+
+    for row in 0..<t.table.rows()
+        val length = t.table.length(row)
+
+        if length != 4
+            return Err(s"Row ${row} of ${t.shown} has ${counted(length, "number", "numbers")}, and each should have 4: a corner, x, y and z")
+
+        val n = t.table.at(row, 0)
+        val corner = n - first
+
+        if n != n.round() then return Err(s"Row ${row} of ${t.shown} names corner ${plain(n)}, which is no whole number")
+
+        if corner < 0.0 || corner >= corners
+            return Err(s"Row ${row} of ${t.shown} names corner ${plain(n)}, and ${d.shown} has corners ${plain(first)} to ${plain(corners - 1.0 + first)}")
+
+        val at = 3 * usize(corner)
+
+        for axis in 0..<3 do places[at + axis] += by * t.table.at(row, axis + 1)
+    end for
+
+    d.surface.with_corners(places.view())
+end shifted
+
+// ## A solid of it
+
+private solid_as_drawn(shape: &Shape, d: Drawn) -> &Solid
+    val at = shape.bounds.center().with_axis(2, shape.bounds.min.z)
+    val name = stem(d.name).filter(s -> s != "").unwrap_or(SURFACE)
+
+    Solid(restored_mesh(0, shape, name, Transform(at, Quaternion.identity(), Vec3(1.0, 1.0, 1.0)), UNCOLORED, false), 1, 1, shape.triangle_count())
+end solid_as_drawn
+
+// ## What is told of one
+
+private fields_of(given: []const (string, HostValue)) -> HostValue
+    val fields: Buf[Field] = buf()
+
+    for (name, v) in given do fields.push(Field(name, v))
+
+    HostValue.Record(fields)
+end fields_of
+
+// A length without the rounding a turn leaves in it.
+private near_length(x: real) -> HostValue = HostValue.Real((x * 1.0e9).round() / 1.0e9 + 0.0)
+
+// A place as `.where` of a figure or a machine answers one, turned no way.
+private standing_at(p: Vec3) -> HostValue =
+    fields_of([("x", near_length(p.x)), ("y", near_length(p.y)), ("z", near_length(p.z)), ("turn", HostValue.List(zeros()))])
+
+private zeros() -> Buf[HostValue]
+    val out: Buf[HostValue] = buf()
+
+    for _ in 0..<3 do out.push(HostValue.Real(0.0))
+
+    out
+end zeros
+
+private axes_value(p: Vec3) -> HostValue = fields_of([("x", near_length(p.x)), ("y", near_length(p.y)), ("z", near_length(p.z))])
+
+private box_value(b: Aabb) -> HostValue = fields_of([("min", axes_value(b.min)), ("max", axes_value(b.max)), ("size", axes_value(b.size()))])
+
+private facts_value(s: &Surface) -> HostValue
+    val f = s.facts()
+    val count = (n: usize) -> HostValue.Int(long(n))
+    var lengths: Buf[(real, usize)] = buf()
+    val rims: Buf[HostValue] = buf()
+
+    for i in 0..<f.rims.len() do lengths.push((length_of(s, f.rims[i]), i))
+
+    // The longest first, and those of one length in the order they were found.
+    sort_by(lengths.view_mut(), (a, b) -> if a.0 != b.0 then a.0 > b.0 else a.1 < b.1)
+
+    for (length, i) in lengths.view()[0..<lengths.len().min(RIMS_TOLD)]
+        rims.push(fields_of([("corners", count(f.rims[i].corners.len())), ("length", near_length(length)), ("closed", HostValue.Bool(f.rims[i].closed))]))
+
+    fields_of([("corners", count(f.corners)), ("faces", count(f.faces)), ("threes", count(f.threes)), ("fours", count(f.fours)), ("more", count(f.more)),
+               ("pieces", count(f.pieces)), ("open_edges", count(f.open_edges)), ("rims", count(f.rims.len())), ("longest_rims", HostValue.List(rims)),
+               ("crowded_edges", count(f.crowded.len())), ("against_edges", count(f.against.len()))])
+end facts_value
+
+private length_of(s: &Surface, rim: Rim) -> real
+    val corners = rim.corners.view()
+    var length = 0.0
+
+    for i in 1..<corners.len do length += (s.corner(usize(corners[i])) - s.corner(usize(corners[i - 1]))).length()
+
+    if rim.closed then length += (s.corner(usize(corners[0])) - s.corner(usize(corners[corners.len - 1]))).length()
+
+    length
+end length_of
+
+// A surface as `print` says it: what it has, and its first groups.
+private told_of(d: Drawn) -> string
+    val groups = d.surface.groups()
+    val shown = if groups.len > GROUPS_TOLD + 1 then GROUPS_TOLD else groups.len
+    var out = s"Surface${if d.name == "" then "" else s" \"${d.name}\""}: ${counted(d.surface.corner_count(), "corner", "corners")}, " +
+        counted(d.surface.face_count(), "face", "faces")
+
+    if groups.len == 0 then return out + ", no groups"
+
+    for g in groups[0..<shown] do out = out + s"\n${quoted(g.name.bytes)}: ${counted(g.faces().len, "face", "faces")}"
+
+    if shown < groups.len then s"${out}\nand ${groups.len - shown} more groups" else out
+end told_of
