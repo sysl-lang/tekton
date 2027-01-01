@@ -987,7 +987,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1073,11 +1073,10 @@ measure.
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
 | `param(name, default, options)` | a parameter's value |
-| `figure(options)` | a person who can be posed (§ Figures and machines) |
-| `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
+| `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Machines) |
 | `skinned(solid)`, `skinned(surface)` | one solid with joints put inside it, which bends as one skin (§ One solid with joints in it) |
 | `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
-| `show(solid)` | hand over a part; a script calls it at least once. A figure or a machine is as many parts as it has solids |
+| `show(solid)` | hand over a part; a script calls it at least once. A machine is as many parts as it has solids |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
 of its wall in millimetres, as one resized by hand does; inside a combination they are scaled with it. A stretch across a
@@ -1351,65 +1350,35 @@ the status line. A `.sl` file named on the command line with no batch option, or
 document that holds it, selected. That document has no file, so saving asks where and never writes over the script.
 Dragging the item never rewrites source, and the window has no editor for it.
 
-## Figures and machines
+## Machines
 
-A script can make a thing with joints and put it in a position: a person for a diagram of an exercise, a robot arm, a lamp. Two
-modules hold what is known of them, and neither knows of slate or of a document.
+A script can make a thing with joints and put it in a position: a robot arm, a crane, a lamp. What is known of joints is in the
+module `joints`, which knows nothing of slate or of a document.
 
-**`joints` is the general half.** A tree of named joints, each standing in a place of the part it is on: fixed, a hinge with a
+**A machine is a tree of named joints**, each standing in a place of the part it is on: fixed, a hinge with a
 range or without end, a slider, and a ball, whose range is a cone and a twist or three angles. A **pose** is what every
 joint is set to, a plain value that is compared, copied and blended. From a pose come the places of all the parts. `reach`
 sets the joints between the ground and a part so that a point of it comes to a target, and the part is turned as asked
 if that was asked. It goes step by step (damped least squares) from up to ten beginnings that are always the same, keeps
 every joint in its range, always ends, and says how far off it stopped.
 
-**`figure` is a person on it**: 21 joints, with the lengths of the bones as parts of the height (Drillis and Contini, as Winter
-gives them) and ordinary adult ranges of motion (AAOS, as Norkin and White tabulate them; the wider ones are named in
-`skeleton.sysl`). Its arms and legs are solved exactly, since two bones and a distance make one triangle; what is left to choose is
-which way the elbow or the knee points. A knee points over its toes, and an elbow a little out and never inside the hand,
-unless a script says otherwise.
-
 **One rule for ranges.** A number a script writes is refused at its line when it is past a joint's range. What Tekton works
-out, by reaching, by moving the hips or by blending, is held at the range, and a hand or a foot that falls short is
-said in what the script prints: "the left hand cannot get there: it stops 12.7 mm away".
-
-**What stays.** A foot stays where it stands, and a hand where `.reach` put it, while the hips and the spine move, until a joint of
-that limb is set. A blend carries what stays in both positions straight from one place to the other, so planted feet
-stay flat. All else turns, so no bone changes its length.
+out, by reaching or by blending, is held at the range, and a part that falls short is
+said in what the script prints: "`hook` cannot reach there: it stops 12.7 mm away". In a blend every joint turns or slides, so
+no part changes its length.
 
 ```slate
-// Half way down a squat, holding a dumbbell at the chest.
-val me = figure({ height: 1700, build: "woman", shirt: "#c8553d" })
-val down = me.posed("squat")
-val up = down.pelvis([0, 7, 880], { lean: 0 })
-val half = blend(up, down, 0.5)
-val chest = half.where("upper_spine")
-val held = half.reach("hands", [35, chest.y - 260, chest.z + 60], { palm: "in", grip: 0.6 })
+// A crane half way from rest to its load, with a crate on its hook.
+val crane = jointed(box(100, 100, 20)).
+    hinge("post", box(10, 10, 100), { at: [0, 0, 20] }).
+    hinge("boom", box(10, 10, 80), { at: [0, 0, 100], axis: "y", from: -90, to: 120 }).
+    slider("hook", box(4, 4, 10), { at: [0, 0, 80], from: 0, to: 40 })
+val there = crane.reach("hook", [60, 60, 180])
+val half = blend(crane, there, 0.5)
 
-show(held)
-show(held.hold("hands", (cylinder(28, 200) + cylinder(116, 58) + cylinder(116, 58).at(0, 0, 142)).at(0, 0, -100)))
+show(half)
+show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 ```
-
-A figure is six solids of a colour each: skin, hair, shirt, shorts, shoes and soles. It stands on the ground in the middle of x and y,
-faces the front (-y), and its left is towards x.
-
-| word | what it does |
-|---|---|
-| `figure({ height, build, body, handle, skin, hair, shirt, shorts, shoes, soles })` | a person standing, 1750 mm high; `build` is `"man"` or `"woman"`, and the rest are colours |
-| `body: "mesh"` | the usual body, a drawn mesh; `"soft"` is the one of soft shapes |
-| `handle: 28` | how thick, in millimetres, what the hands close round is, from 20 to 50; a `grip` of 1 touches it |
-| `.posed(name)` | `"standing"`, `"squat"`, `"plank"`, `"hinge"`, `"lunge"`, `"overhead"`, `"sitting"` on a seat 0.235 of the height high, `"lying"` on the back, or `"hanging"` from a bar |
-| `.set({ knees: 40, left_elbow: 90, neck: { turn: 30 } })` | joints in degrees. `shoulders`, `hips`, `wrists`, `ankles` and the spine have `bend`, `out` and `turn`; elbows, `forearms`, knees and `toes` have one number. `grip` is from 0, open, to 1, closed |
-| `.pelvis([x, y, z], { lean, side, turn })` | the hips put there and the trunk leaned; the feet stay |
-| `.reach("hands", [x, y, z], { thumb, palm, fingers, elbow, grip })` | a hand put at a point. For `"hands"` the point is the left one's, and the right one has its mirror image. A direction is `"in"`, `"out"`, `"up"`, `"down"`, `"front"`, `"back"` or a list |
-| `.reach("left_foot", [x, y, z], { toes, heel, knee })` | a foot, its toes so far out and its heel so far raised |
-| `.mirrored()` | left and right changed over |
-| `blend(a, b, t)` | the part `t` of the way from one position to the other; `t` may be a slider |
-| `.where(name)` | `{ x, y, z, turn }` of a joint, `"pelvis"`, `"left_hand"` or `"hands"` |
-| `.hold(name, solid)` | the solid put in a hand, or in both. **It is made about the origin with its handle along x** |
-| `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
-
-A machine has `.set`, `.where`, `.hold`, `.at`, `.turned`, `.parts()` and `blend` too, and these of its own:
 
 | word | what it does |
 |---|---|
@@ -1418,59 +1387,25 @@ A machine has `.set`, `.where`, `.hold`, `.at`, `.turned`, `.parts()` and `blend
 | `.slider(name, solid, options)` | the same for one that slides along its axis, in millimetres |
 | `.ball(name, solid, { on, at, turned, axis, cone, twist })` | one that leans up to `cone` degrees and twists up to `twist` either way |
 | `.fixed(name, solid, { on, at, turned })` | one that does not move by itself |
+| `.set({ boom: 40, neck: { bend: 10, turn: 30 } })` | joints in degrees or millimetres. A ball has `bend`, `out` and `turn`, and one that is not named stays as it was |
 | `.reach(name, [x, y, z], { point, turn })` | a point of that part brought to a target, and the part turned like that |
+| `blend(a, b, t)` | the part `t` of the way from one setting of a machine to another; `t` may be a slider |
+| `.where(name, { point })` | `{ x, y, z, turn }` of a part, or of a point of it |
+| `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
+| `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
 
-The examples are `script/biceps_curl.sl`, `script/thruster.sl`, `script/squat.sl` with its depth on a slider, and `script/robot_arm.sl` with
-its target on three. A bench or a bar is a `box` or a `cylinder` beside the figure.
-
-**There are two bodies on the one skeleton**, and every word works alike on both.
-
-- **`"mesh"`**, the usual one, is a drawn body bent by its joints (§ Skins on joints): skin, shirt and shorts are three meshes, and the
-  head, the hair and the shoes are Tekton's own. The data, `figure/person.bin`, is 0.86 MB inside the program, one side of the body with
-  the other mirrored. It takes about six tenths of a second for a position
-  on an M5 Pro.
-- **`"soft"`** is made of soft shapes, and is described below.
-
-The mesh is made from the base mesh and targets of **MakeHuman**, with thanks to its makers, who released them under **CC0 1.0**.
-`figure/person.txt` names every source and `tools/person/README.md` says how to make the data again. Tekton is not affiliated with the
-MakeHuman project. It is a mean of several builds, with a plain head and nothing under the clothes, so that it looks like nobody.
-
-`figure/person.sysl` holds only what is truly a person's: where its joints are in the drawing, which of them have a half-way bone or a fold, how
-a resting hand lies, and how thick a finger is. **What the mesh body cannot do**: it has two builds and no others, a height only
-scales it, its clothes follow the skin and do not hang or swing, and its fingers have no words of their own beside `grip`. A collar stands a
-little off the neck of somebody who leans forward, a shirt clings to the seat in a plank, and the shorts pucker where the legs part.
-
-**The soft body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
-joint and no ring round a straight one. The trunk is one limb carried up the bending spine. Hulls and lofts were the alternative; a hull
-cannot be hollow behind a knee, and lofts joined at a shoulder show their seam in every position but one. **Edges are the
-kernel's**: a hem, a neckline and a sole are cut, as a grid rounds what is sharp. A position takes about half a second to
-rebuild on an M5 Pro.
-
-**What makes the soft shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
-
-- **A limb** is a `Form`: how far its skin is from the bone on the outer side, the inner side, the front and the back, at six places evenly from
-  its upper joint to its lower one. The calf is the second and third of the shin's back, and the deltoid the second of the upper arm's outer
-  side.
-- **A muscle that runs from the trunk to a limb** is a limb of its own, from where it begins on the one to where it ends on the other: the
-  chest, the back, the slope of the neck, and the seat. So it follows an arm that is raised or a thigh that is bent, and no joint has a cap.
-- **A kneecap and the point of an elbow** are eggs that stand half way between the two bones and hardly show.
-- **The trunk** is `MAN` and `WOMAN`, tables of the half-width, the depth and the middle of the oval at each height.
-- **The hem of the shirt** is level round a straight body and rises in front as the thighs do (`waist`), as a shirt is pushed up in a lap.
-
-A body is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
-meet at more than 40 degrees. Soft shapes, a solid bent by joints inside it and the solid of a surface that asks for it are drawn that way, and nothing else.
+`script/robot_arm.sl` is an example, with its target on three sliders.
 
 **What a tree of joints cannot do**, and where it would go:
 
 - **A loop**: a four-bar linkage, a crank and its piston, a ring of atoms. It would be a list of pairs of points that must
   meet beside the tree, which `reach` would solve for all at once as it now does for one.
-- **Joints that drive each other**, as gears do. It would be a rule by which one joint's value follows another's, applied where a
-  figure's collar bones are set from its arms (`settled`).
-- **Forces**, weight and balance. Nothing knows how heavy a part is. A script that puts the hips in the wrong place has a figure
-  that would fall over.
+- **Joints that drive each other**, as gears do. It would be a rule by which one joint's value follows another's, applied before the places
+  of the parts are worked out.
+- **Forces**, weight and balance. Nothing knows how heavy a part is, or whether what is made would fall over.
 
 Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
-document holds no figure of its own, only the script that makes it.
+document holds no machine of its own, only the script that makes it.
 
 ### One solid with joints in it
 
@@ -1574,8 +1509,8 @@ show(k.set({ low: 30, high: 40 }))
 
 ## Skins on joints
 
-`skinning` bends any closed mesh by any tree of joints (§ Figures and machines). It knows nothing of people, documents or slate: a tail,
-a lamp's hose or a fork is bent by the same code as a person, and its tests bend those.
+`skinning` bends any closed mesh by any tree of joints (§ Machines). It knows nothing of documents or slate: a tail,
+a lamp's hose and a fork are bent by the same code, and its tests bend those.
 
 - **A `Skin`** is a mesh as it was drawn, with up to four bones and their shares at each corner. It may be open: `solid_of` closes every
   open edge with a lid made after the bending, so what comes out is a closed solid that can be cut and exported.
@@ -1651,9 +1586,6 @@ numbers.
 - **What it cannot tell** is where a whole piece of a layer lies between two limbs and nowhere else, as a button there: it goes with the nearer. And a layer thicker than the limb under it, with
   another as close, may take some of that one's.
 
-**The person's shares are worked out beforehand**, outside Tekton (`tools/person/`), by the same equations with steps measured for a person, and are not touched
-by any of this.
-
 ## One mesh in several forms
 
 `forms/` holds one mesh drawn in several forms, what other programs call shape keys or morph targets, and answers the mesh between
@@ -1672,7 +1604,7 @@ show(f.blend({ open: param("open", 0.4, { min: 0, max: 1 }), worn: 1 }).colored(
   form, corner for corner, amounts add, and a form that is not named has 0. The order of the names means nothing. An amount may be from -10 to 10: past
   1 is further than the form, and below 0 the other way.
 - **A corner goes along a straight line.** So half of a form that is turned is not half the turn but the straight way across, which is
-  narrower: 1.5% at 20 degrees, 13% at 60. What turns about an axis is a joint (§ Figures and machines), or has a form for each step of its turn.
+  narrower: 1.5% at 20 degrees, 13% at 60. What turns about an axis is a joint (§ Machines), or has a form for each step of its turn.
 - **The plainest way to say it is a record**, in both words: the names are the script's own, a slider goes where its amount is, and `{ belly, twist }` is
   enough where the parameters are called as the forms are.
 - **What `.blend` answers is a solid like any other**, a mesh: placed, coloured, hollowed, cut, joined, found and changed by asking, exported. It stands
@@ -1701,7 +1633,7 @@ is then drawn with that diagonal too, its surface the same. Two forms that fold 
 | STL | it has no numbers: a corner is a place, numbered as the triangles first come to it. Two agree where they have the same triangles in the same order and the same corners meet in both |
 | mended | what closes, drops or joins something numbers anew. Two files mended alike still agree; where pieces that overlap were joined by the kernel they seldom do |
 
-So a list of moves by the corner numbers of an OBJ, such as a MakeHuman `.target`, cannot be used: `table` or `text` reads the
+So a list of moves by the corner numbers of an OBJ, as some programs keep their morph targets, cannot be used: `table` or `text` reads the
 file, but nothing keeps those numbers. It would take the file's own number of each corner carried through the reading, the mending and a saved document.
 
 **What a blend can break is told.** One that encloses nothing, or is inside out, is refused at its line with the amounts. One that touches or passes through itself, or is folded
@@ -1721,8 +1653,8 @@ The meshes of all the forms and blends of a run may come to 10 million triangles
 
 ## Soft shapes
 
-A handle, an animal or a person is made of **lumps that melt into one another**. The module is `soft`; it knows of no figure, document or
-script, and the figure and the script's words are made with it.
+A handle or an animal is made of **lumps that melt into one another**. The module is `soft`; it knows of no document or
+script, and the script's words are made with it.
 
 ```slate
 val body = limb([[0, -30, 40, 28], [0, 30, 40, 24]])
@@ -1731,6 +1663,9 @@ val eye = egg(6).at(6, -42, 48).scooped()
 
 show(soft([body, leg, leg.mirrored("x"), eye, eye.mirrored("x")], { blend: 6 }).colored("#b98a5e"))
 ```
+
+What is soft is **drawn smooth**: its shape says so, and its mesh carries the surface's normals, with an edge kept wherever two faces
+meet at more than 40 degrees. So are a solid bent by joints inside it and the solid of a surface that asks for it, and nothing else.
 
 | word | what it does |
 |---|---|
