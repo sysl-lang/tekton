@@ -1,0 +1,190 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.Setting
+import sh.sysl.tekton.models.{Model, read_model}
+import sysl.text.{from_utf8, lines}
+
+// One solid with joints in it: where they are put, how it bends, what is said of it, and what is refused.
+
+private val LIZARD = from_utf8(embed("lizard.sl")).unwrap()
+private val DOG = from_utf8(embed("soft_dog.sl")).unwrap()
+private val MOTOR = embed("motor.stl")
+
+// A rod 200 high with a joint half way up and one at three quarters.
+private val ROD = "val m = skinned(cylinder(20, 200).colored(\"#336699\")).hinge(\"low\", { at: [0, 0, 100], axis: \"y\", from: -90, to: 120 })" +
+                  ".hinge(\"top\", { at: [0, 0, 150], axis: \"y\", from: -90, to: 90 })\n"
+
+private printed(source: string) -> string = run_script(source + "\nshow(box(1, 1, 1))", "test.sl").unwrap().printed
+
+private refused(source: string, wanted: string)
+    val why = failure(ROD + "\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(3), s"the line of ${source}")
+
+@test
+a_solid_bends_at_joints_put_where_they_belong_in_it()
+    assert_eq(printed(ROD + "val p = m.where(\"top\")\nprint(p.x, p.y, p.z)"), "0 0 150\n", "a joint is where it was put, whatever it is on")
+    assert_eq(printed(ROD + "val p = m.set({ low: 90 }).where(\"top\")\nprint(round(p.x), p.y, round(p.z))"), "50 0 100\n", "and goes with the one it is on")
+
+    val stood = box_from(ROD + "show(m)")
+    val bent = box_from(ROD + "show(m.set({ low: 90 }))")
+
+    assert_near(stood.max.z, 200.0, 1.0e-4, "unset it is as it was")
+    assert_near(bent.max.x, 100.0, 0.1, "its end lies out to the side")
+    assert_near(bent.min.z, 0.0, 0.05, "and its foot where it was")
+    assert_near(volume_from(ROD + "show(m.set({ low: 45 }))") / volume_from(ROD + "show(m)"), 1.0, 0.02, "of the same volume")
+end a_solid_bends_at_joints_put_where_they_belong_in_it
+
+@test
+what_is_bent_is_one_solid_like_any_other()
+    val doc = document_from(ROD + "show(m.set({ low: 60 }).at(5, 0, 0))\nval s = m.set({ low: 60 }).parts()[0]\nshow((s - box(300, 300, 50)).colored(\"#cc0000\").at(300, 0, 0))\n" +
+                            "show(m.set({ low: 60 }).hold(\"top\", sphere(30)))")
+
+    assert_eq(doc.items().len, 3)
+    assert_eq(doc.items()[0].tint, document_from("show(box(1, 1, 1).colored(\"#336699\"))").items()[0].tint, "in the solid's own colour")
+    assert_eq(doc.items()[1].tint, document_from("show(box(1, 1, 1).colored(\"#cc0000\"))").items()[0].tint, "or in another")
+    assert_near(doc.bounds_of(doc.items()[1]).min.z, 50.0, 1.0e-4, "cut level")
+    assert_near(doc.bounds_of(doc.items()[0]).min.x, -5.0, 1.0, "moved")
+    assert_near(doc.bounds_of(doc.items()[2]).center().x, 50.0 * (60.0 * 3.141592653589793 / 180.0).sin() + 15.0 * (60.0 * 3.141592653589793 / 180.0).sin(), 1.0, "what is held goes along")
+    assert_eq(doc.final_solid().unwrap().decompose().len(), 2, "each of one piece, and the ball joined to the first")
+end what_is_bent_is_one_solid_like_any_other
+
+@test
+it_reaches_and_blends_as_a_machine_does()
+    assert_eq(printed(ROD + "val p = m.reach(\"top\", [60, 0, 150], { point: [0, 0, 50] }).where(\"top\", { point: [0, 0, 50] })\nprint(round(p.x), round(p.y), round(p.z))"), "60 0 150\n")
+    assert(printed(ROD + "m.reach(\"top\", [900, 0, 0])").contains("`top` cannot reach there: it stops "), "too far")
+    assert_eq(printed(ROD + "val p = blend(m, m.set({ low: 90 }), 0.5).where(\"top\")\nprint(round(p.x), round(p.z))"), "35 135\n")
+end it_reaches_and_blends_as_a_machine_does
+
+@test
+what_follows_which_joint_is_worked_out_once()
+    val run = (source: string) -> run_script(source, "test.sl").unwrap().worked_out
+    val twice = "val make = s -> skinned(s).hinge(\"a\", { at: [0, 0, 50], end: [0, 0, 100] })\nval rod = cylinder(10, 100)\n"
+
+    assert_eq(run(ROD + "for a in [0, 10, 20, 30] do show(m.set({ low: a }))\nm.facts()"), 1, "for every position")
+    assert_eq(run(twice + "show(make(rod).set({ a: 10 }))\nshow(make(rod).set({ a: 20 }))"), 1, "and for the same solid and joints put together again")
+    assert_eq(run(twice + "show(make(rod))\nshow(make(rod.at(1, 0, 0)))\nshow(skinned(rod, { soft: 2 }).hinge(\"a\", { at: [0, 0, 50], end: [0, 0, 100] }))"), 3, "but not for others")
+    assert_eq(run(ROD + "print(m.set({ low: 20 }).where(\"top\"))\nshow(box(1, 1, 1))"), 0, "nor before it is needed")
+end what_follows_which_joint_is_worked_out_once
+
+@test
+facts_say_how_much_follows_each_joint_and_where()
+    val said = printed(ROD + "for f in m.facts() do print(f.joint, round(f.follows * 100), round(f.min[2]), round(f.max[2]), f.inside)")
+
+    assert_eq(said, "null 50 0 100 1\nlow 24 100 150 1\ntop 26 150 200 1\n")
+
+    // Of a position they say where the skin is now.
+    val moved = printed(ROD + "val f = m.set({ low: 90 }).at(0, 0, 7).facts()[2]\nprint(f.joint, round(f.max[0]), round(f.max[2]))")
+
+    assert_eq(moved, "top 100 117\n")
+end facts_say_how_much_follows_each_joint_and_where
+
+@test
+what_looks_wrong_is_said_without_being_asked()
+    assert_eq(printed(ROD + "m.facts()"), "", "nothing, where nothing is")
+
+    val outside = printed("val m = skinned(cylinder(20, 200)).fixed(\"foot\", { at: [0, 0, 0], end: [0, 0, 100] }).hinge(\"top\", { on: \"foot\", at: [0, 0, 100], end: [0, 0, 200] })" +
+                          ".hinge(\"wing\", { on: \"foot\", at: [90, 0, 50], end: [120, 0, 50] })\nm.facts()\nm.set({ top: 5 }).facts()")
+
+    assert_eq(outside, "`wing` is outside the solid: its bone goes from [90, 0, 50] to [120, 0, 50]\n" +
+                       "nothing follows `wing`: every part of the surface is nearer to another bone, and its bone goes from [90, 0, 50] to [120, 0, 50]\n", "once, for all positions")
+    assert(printed("val m = skinned(cylinder(20, 200)).hinge(\"top\", { at: [0, 0, 150], end: [0, 0, 300] })\nm.facts()")
+               .contains("`top` is more outside the solid than in it"))
+
+    val folded = run_script(ROD + "show(m.set({ low: 120 }))\nshow(m.set({ low: 20 }))", "test.sl").unwrap().printed
+
+    assert(folded.starts_with("the surface goes through itself in this position, where `low` meets what stands still, over "), folded)
+    assert_eq(lines(folded).len, 1, "and only of the one that does")
+end what_looks_wrong_is_said_without_being_asked
+
+@test
+a_wrong_use_is_refused_at_its_line()
+    refused("skinned(4)", "`skinned` takes the solid that is to bend, and this is 4")
+    refused("skinned(box(1, 1, 1), { soft: 9 })", "`soft` of `skinned` must be from 0.25 to 4 times as soft as usual, and this is 9")
+    refused("skinned(box(1, 1, 1), { hard: 9 })", "`skinned` has no option `hard`: it has `soft`")
+    refused("m.hinge(\"a\", box(1, 1, 1))", "`.hinge` takes a name and options here, as all the joints share the one solid they are in, and this gives it 2 values")
+    refused("m.hinge(\"low\", { at: [0, 0, 20] })", "there is already a joint called `low`")
+    refused("m.hinge(\"a\", { on: \"mid\" })", "this machine has no joint `mid`: it has `low` and `top`")
+    refused("m.hinge(\"a\", { end: 4 })", "`end` of `.hinge` must be written `[x, y, z]`, and this is 4")
+    refused("m.set({ low: 121 })", "`low` goes from -90 to 120 degrees, and this is 121")
+    refused("show(skinned(box(9, 9, 99)).hinge(\"a\", { at: [0, 0, 50] }))",
+            "nothing says which way the part of `a` goes from its joint: give it an `end`, a point of the solid as in `{ end: [0, 0, 100] }`")
+    refused("show(skinned(box(9, 9, 9) - box(20, 20, 20)).hinge(\"a\", { at: [0, 0, 5], end: [0, 0, 9] }))",
+            "the solid these joints are in cannot be made: The holes in this group cut away all of its solid")
+    refused("skinned(box(1, 1, 1)).facts()", "there are no joints in this solid yet: put some in with `.hinge`, `.slider`, `.ball` or `.fixed`")
+    refused("jointed(box(1, 1, 1)).facts()", "`.facts` is for a solid with joints in it, made with `skinned`, and the parts of this are solids of their own")
+    refused("figure().facts()", "`.facts` is for a solid with joints in it, made with `skinned`, and this is a figure")
+    refused("jointed(box(1, 1, 1)).hinge(\"a\", box(1, 1, 1), { end: [0, 0, 1] })", "`.hinge` has no option `end`: it has `on`, `at`, `turned`, `axis`, `from`, `to` and `start`")
+    refused("jointed(box(1, 1, 1)).hinge(\"a\")", "`.hinge` takes a name and a solid, and this gives it 1 value")
+    refused("m.posed(\"squat\")", "`.posed` is for a figure, and this is a machine")
+end a_wrong_use_is_refused_at_its_line
+
+@test
+a_run_may_work_out_and_bend_only_so_much()
+    val far = "val s = sphere(100, { sides: 512 })\nfor i in 1..200 do skinned(s.at(i, 0, 0)).hinge(\"a\", { at: [i, 0, 50], end: [i, 0, 100] }).facts()"
+
+    assert_eq(failure(far).sentence, "this script has too many joints put into solids of too many triangles")
+    assert(failure("val m = skinned(sphere(100, { sides: 512 })).hinge(\"a\", { at: [0, 0, 50], end: [0, 0, 100] })\nfor i in 1..100 do m.set({ a: i / 10 }).parts()")
+               .sentence.contains("the solids this script bends may come to at most"))
+end a_run_may_work_out_and_bend_only_so_much
+
+private beside(name: string) -> Result[&Model, string] = if name == "motor.stl" then read_model(name, MOTOR) else Err("it is not there")
+
+@test
+a_solid_from_a_file_bends()
+    val source = "val m = skinned(model(\"motor.stl\")).hinge(\"shaft\", { at: [0, 0, 29], end: [0, 0, 40], axis: \"y\", from: -90, to: 90 })\nshow(m.set({ shaft: 45 }))\n" +
+                 "for f in m.facts() do print(f.joint, round(f.follows * 100), round(f.max[2]))"
+    val run = run_script(source, "m.sl", find = only_models(beside)).unwrap()
+    val doc = script_document(run).unwrap()
+    val b = doc.bounds_of(doc.items()[0])
+
+    assert(run.printed.ends_with(" 40\n") && !run.printed.contains("outside"), run.printed)
+    assert_near(b.min.x, -17.5, 0.01, "its body stays")
+    assert(b.max.z < 39.0 && b.max.z > 35.0, s"and the shaft leans: ${b.max.z}")
+end a_solid_from_a_file_bends
+
+@test
+a_soft_dog_goes_by_its_joints()
+    // The dog of the example, which shows itself and its eyes, with joints put in it after.
+    val source = DOG + "\nval d = skinned(dog).fixed(\"body\", { at: [0, 20, 48], end: [0, -24, 48] })." +
+                 "hinge(\"left\", { on: \"body\", at: [9, -27, 40], end: [10, -26, 3], axis: \"x\", from: -60, to: 60 })." +
+                 "hinge(\"right\", { on: \"body\", at: [-9, -27, 40], end: [-10, -26, 3], axis: \"x\", from: -60, to: 60 })\n" +
+                 "val f = d.facts()\nprint(abs(f[2].follows - f[3].follows) < 0.001, f[2].follows > 0.05)\nshow(d.set({ left: -30 }))"
+    val run = run_script(source, "dog.sl").unwrap()
+    val doc = script_document(run).unwrap()
+    val (stands, steps) = (doc.bounds_of(doc.items()[0]), doc.bounds_of(doc.items()[doc.items().len - 1]))
+
+    assert_eq(run.printed, "true true\n", "its two front legs have as much each, and nothing is amiss")
+    assert((steps.min.y - stands.min.y).abs() < 1.0 && (steps.max.z - stands.max.z).abs() < 1.0, s"the tail and the head stay: ${steps.min.y}, ${stands.min.y}, ${steps.max.z}, ${stands.max.z}")
+    assert((steps.min.z - stands.min.z).abs() < 0.5, "and three feet stay on the ground")
+end a_soft_dog_goes_by_its_joints
+
+@test
+a_dog_walks_and_no_part_of_it_goes_through_another()
+    // Its front legs go opposite ways from a chest that its neck leans out of.
+    val source = DOG + "\nval d = skinned(dog).fixed(\"body\", { at: [0, 20, 48], end: [0, -24, 48] })." +
+                 "ball(\"neck\", { on: \"body\", at: [0, -30, 52], cone: 60, twist: 60 }).ball(\"head\", { at: [0, -42, 68], end: [0, -66, 69], cone: 40, twist: 40 })." +
+                 "hinge(\"left\", { on: \"body\", at: [9, -27, 40], axis: \"x\", from: -60, to: 60 }).hinge(\"left_knee\", { at: [10, -25, 22], end: [10, -30, 3], axis: \"x\", from: -90, to: 90 })." +
+                 "hinge(\"right\", { on: \"body\", at: [-9, -27, 40], axis: \"x\", from: -60, to: 60 }).hinge(\"right_knee\", { at: [-10, -25, 22], end: [-10, -30, 3], axis: \"x\", from: -90, to: 90 })\n" +
+                 "show(d.set({ left: -35, left_knee: 20, right: 30, neck: { bend: -15 }, head: { bend: 20 } }))"
+
+    assert_eq(run_script(source, "dog.sl").unwrap().printed, "", "no part of it goes through another")
+end a_dog_walks_and_no_part_of_it_goes_through_another
+
+@test
+the_lizard_walks_and_curls_its_tail()
+    for (stride, curl) in [(1.0, 30.0), (0.5, 35.0), (0.0, 0.0)]
+        val run = run_script(LIZARD, "lizard.sl", [("stride", Setting.Number(stride)), ("curl", Setting.Number(curl))]).unwrap()
+        val doc = script_document(run).unwrap()
+
+        assert_eq(doc.items().len, 3)
+        assert_eq(run.worked_out, 1)
+        assert_eq(lines(run.printed).len, 18, run.printed)
+        assert(!run.printed.contains("outside") && !run.printed.contains("nothing follows") && !run.printed.contains("goes through itself"), run.printed)
+
+        for item in doc.items()
+            assert_near(doc.solid_of(item).volume() / doc.solid_of(doc.items()[0]).volume(), 1.0, 0.03, "each of the same volume")
+            assert_eq(doc.solid_of(item).decompose().len(), 1, "and of one piece")
+end the_lizard_walks_and_curls_its_tail

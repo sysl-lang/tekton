@@ -789,7 +789,8 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. Four more have joints (§ Figures and machines), two are soft (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
+(§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -855,6 +856,7 @@ measure.
 | `param(name, default, options)` | a parameter's value |
 | `figure(options)` | a person who can be posed (§ Figures and machines) |
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
+| `skinned(solid)` | one solid with joints put inside it, which bends as one skin (§ One solid with joints in it) |
 | `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
 | `show(solid)` | hand over a part; a script calls it at least once. A figure or a machine is as many parts as it has solids |
 
@@ -1161,6 +1163,49 @@ meet at more than 40 degrees. Nothing else in Tekton is drawn that way.
 Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
 document holds no figure of its own, only the script that makes it.
 
+### One solid with joints in it
+
+`skinned(solid)` is for what should bend and not come apart at its joints: an animal, a cable, a model read from a file. **It is a machine
+with one solid for all its joints**, so it has the words of a machine with the same names, options, ranges and refusals, and two things differ:
+
+```slate
+val rod = skinned(cylinder(20, 200)).
+    hinge("low", { at: [0, 0, 70], axis: "y", from: -90, to: 90 }).
+    hinge("high", { at: [0, 0, 140], axis: "y", from: -90, to: 90 })
+
+show(rod.set({ low: 30, high: 40 }))
+for f in rod.facts() do print(f)
+```
+
+- **A joint has no solid of its own**, only a name and its options.
+- **`at` is where the joint is in the solid as it stands**, whatever it is on, as the solid is there before its joints are. `axis` is along the
+  solid's own axes too, unless the joint is `turned`.
+
+| word | what it does |
+|---|---|
+| `skinned(solid, { soft })` | the solid, with no joints yet. `soft` is how many times as long as usual the stretch is in which it bends, from 0.25 to 4 |
+| `.hinge`, `.slider`, `.ball`, `.fixed` `(name, { on, at, turned, axis, ..., end })` | a joint. Its part runs from `at` to the joints on it. `end` says where it runs to instead, and it then reaches out from there to each joint on it that stands aside |
+| `.set`, `.reach`, `.where`, `.hold`, `.at`, `.turned`, `.parts()`, `blend` | as a machine's. `.parts()[0]` is the bent solid, to cut, colour or join |
+| `.facts()` | a list with a record for what stands still, whose `joint` is `null`, and one for each joint: how much of the surface `follows` it, from 0 to 1, the box that is in now as `min` and `max`, and how much of its bone is `inside` the solid |
+
+**Where a part goes.** The last joint of a limb goes on the way the one before it went, out to the skin. One that stands alone, or is one of several
+on the same part, or stands elsewhere than where the part under it ends, is asked for an `end`. What stands still is what lies behind the first joint. To say so
+oneself, and to have several joints on it, begin with `.fixed("body", { at, end })`.
+
+**How far a bend reaches.** As usual, the skin of a limb goes over from one part to the next, from a twentieth to all but a twentieth, within half the limb's thickness on
+either side of the joint. A limb takes hold of what it stands on as far. So a joint close under the skin bends it sharply: 2 mm under it, the skin goes over within about that. In a crossbar 16 mm thick, with a limb on one end leaning by 40 degrees,
+the bar moves 0.6 mm beside the limb, 0.04 mm in the middle and nothing at the far end; with `soft: 0.25`, 0.2 mm beside the limb and nothing in the middle. **A stiff thing wants a small `soft`** and its joint at
+the face the limb stands on, and not in the middle of the bar, or the part of the bar above the joint goes with the limb.
+
+**What is said without being asked**, among what the script prints: a joint outside the solid, one that nothing follows, and a position in
+which the surface goes through itself, with the two parts, the place and how many millimetres across it is. That last is exact, and a small one is the crease inside a sharp
+bend: a straight rod has one from about 75 degrees. Its faces cross there and the solid is not clean to print.
+
+Which of the surface follows which joint is worked out when it is first needed, once in a run for a solid and its joints, and not
+again for another position. `script/lizard.sl` is the example: a soft shape with 17 joints, in three positions.
+
+**In a running Tekton** a script item's state (`GET /tekton/state`) has `printed`, so the facts and the warnings are read there too.
+
 ## Skins on joints
 
 `skinning` bends any closed mesh by any tree of joints (§ Figures and machines). It knows nothing of people, documents or slate: a tail,
@@ -1182,10 +1227,37 @@ a lamp's hose or a fork is bent by the same code as a person, and its tests bend
 positions. Plain linear blending draws a forearm in when it is twisted and a shoulder when it is raised. Dual quaternions keep the
 thickness, but swell at a raised shoulder and a deep hip. The half-way bones cure what the first does wrong and add none of the second's faults.
 
-**The shares are worked out beforehand**, outside Tekton (`tools/person/`), as heat that spreads from each bone over the surface: a
-Laplacian with cotangent weights, and each corner drawn to its nearest bone with the strength 4 / distance². They are smoothed, cut to
-the four largest without a jump, and made to sum to one. Working them out in Tekton, for any model that is read, and words of a script that
-give a model joints, are not there yet; `skinning` would take them as it is.
+**The shares of any closed surface are worked out from its joints** (`bound`), as heat that spreads from each bone over the surface (Baran and
+Popović, "Automatic Rigging and Animation of 3D Characters", 2007): a Laplacian with cotangent weights, and each corner drawn to its nearest bone with the
+strength 4 / distance². Where two parts have some of a corner, the bone half way between them takes as much from both. They sum to one, and
+**a corner goes with every bone that has some of it**: where a neck and two legs meet there are seven, and keeping the four largest left the skin there ragged.
+
+- **The equations are solved by conjugate gradients**, scaled by the diagonal. The matrix is symmetric and has seven numbers in a row; a direct solver would
+  fill it in, and its steps here go as the corners across a limb and not as their number. It stops where no share would change by a hundred-millionth, and
+  the same input gives the same bits.
+- **Shares cannot be negative.** Every weight of the Laplacian is held between 0.01 and 10, so no corner is ever warmer than the warmest beside it, however thin or
+  blunt the triangles are. What that costs is that over needles the heat spreads a little unevenly.
+- **How near a bone is counts through the solid and along its skin, and never across the air between two limbs.** A corner that sees a bone is as far from it
+  as the straight way is long. Where that way leaves the solid and goes into it again, the bone is as far as the way over the skin to a corner that does
+  see it, and on. So a finger does not take the skin of the next, and the end of a crossbar still knows its own stem. A way into a hollow and no
+  further is clear, so a hose has its bone in its hollow. It costs a ray or two for each corner. What it cannot tell apart is two limbs that are
+  joined where they touch: those are one.
+- **A piece of the surface that sees no bone**, as a ring round a finger, goes with the nearest bones, seen or not. It bends with them, and is not kept stiff.
+- **A coarse surface gets more corners where it bends** (`refined`). A side is divided until it is no longer than 0.35 of its distance from the nearest joint, and
+  flat faces are divided as Delaunay would, so that a box of 12 triangles bends and a cylinder's strips do not turn into needles. No point of the surface moves by more than a
+  ten-millionth of its size. A rod takes some 1,800 triangles for each joint.
+- **At most 400,000 triangles**, those added among them; past that it is refused.
+- **Where a position crosses itself** every side is tried against every triangle that is near it, and a crossing that was there before the joints moved does not count.
+
+Times on an M5 Pro, for a solid with 8 joints: 10 ms for 1,000 triangles (which become 3,000), 40 ms for 10,000 and 1.1 s for 100,000, once; and then for each position 4 ms,
+15 ms and 0.11 s, three quarters of it to see whether it crosses itself. A script may ask for some seconds of it in one run.
+
+**What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
+limb's thickness, and not along the whole limb. Skin has no weight and no muscle, so a limb does not bulge: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in
+numbers.
+
+**The person's shares are worked out beforehand**, outside Tekton (`tools/person/`), by the same equations with steps measured for a person, and are not touched
+by any of this.
 
 ## One mesh in several forms
 
@@ -1396,7 +1468,7 @@ Everything runs without a window, so a test or an agent can use the application 
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
     `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, for a mesh its `name` and how many
     `triangles` it has, for an editable mesh its `name` and how many `faces`, `edges` and `corners`, and for a scripted
-    item also `script`: its `name`, `parameters` as `--parameters` prints them, `values`, and `failure`, which is `null`
+    item also `script`: its `name`, `parameters` as `--parameters` prints them, what the script `printed`, `values`, and `failure`, which is `null`
     or the `sentence`, `line` and `printed` of the run that left it with no parts), `selection` (ids, in the order
     chosen), `camera` (`target`, `distance`, `yaw`, `tilt`, `fov`, `projection` as `perspective` or `orthographic`, and
     `view`: the named view it is at or turning to, or `custom`), `file` (the path, or `null`), `dirty`, `rigid` and

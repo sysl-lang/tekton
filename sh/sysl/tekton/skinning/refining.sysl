@@ -1,0 +1,291 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// More corners where a surface is to bend, and a better division of its flat faces.
+//
+// A flat face bends only at its corners, and a box has none between its ends. So each side near a joint is divided until it is short
+// beside its distance from the joint. **The surface stays where it is**: every new corner lies in the middle of a side, and a side is laid
+// otherwise only across a flat face, where that makes no difference to the face.
+//
+// **Flat faces are divided as Delaunay would**, each side across one turned to join the other two corners wherever that makes the sharpest corners
+// blunter. Drawing programs leave needles in flat faces, and a share that is worked out over needles is uneven. It also keeps the number of triangles
+// down: a strip along a cylinder is divided like a ladder, by its two long sides, and its slanting sides turn into rungs.
+
+// How long a side may be, as a part of its distance from the nearest joint. The skin goes over from one bone to the next in a stretch
+// of about the limb's thickness, and six or seven corners lie in it.
+private const SHORT: real = 0.35
+
+// The distance below which a side is as far away as this from a joint, as a part of the whole size. A joint may lie in the surface itself.
+private const CLOSE: real = 0.005
+
+// How far a corner may lie out of the plane of a face to count as in it, as a part of the whole size.
+private const FLAT: real = 1.0e-7
+
+// The same surface with its sides divided near `joints`, or nothing where it would come to more than `most` triangles. `finer` is how
+// many times as short the sides are to be. One that needs nothing done is answered itself.
+refined(s: &Surface, joints: Buf[Vec3], finer: real, most: usize) -> Option[&Surface]
+    if joints.len() == 0 then return Some(s)
+
+    val m: &Divided = Divided(s.at.copy(), s.triangles.copy(), twins_of(s.triangles), joints, finer, s.size() * CLOSE, s.size() * FLAT, buf(), buf(), false)
+
+    for h in 0..<m.triangles.len() do m.unsure.push(u32(h))
+
+    m.lay_flat()
+    m.waiting = buf()
+
+    for t in 0..<m.triangles.len() / 3 do m.waiting.push(u32(t))
+
+    // Those that change are looked at again, after the rest.
+    var next = 0usize
+
+    while next < m.waiting.len()
+        val t = usize(m.waiting[next])
+
+        next += 1
+
+        m.longest(t) match
+            Some(h) ->
+                if m.triangles.len() / 3 + 2 > most then return None
+
+                m.split(m.in_the_way_of(m.longer_beyond(h)))
+                m.waiting.push(u32(t))
+            None -> ()
+    end while
+
+    Some(if m.changed then surface_of(m.at, m.triangles) else s)
+end refined
+
+// No triangle on the other side.
+private const NONE: u32 = 0xffffffff
+
+// A surface being divided. A side is named by the place of its first corner in `triangles`, and `twin` is the same side in the triangle beyond
+// it.
+private struct Divided
+    at: Buf[Vec3]
+    triangles: Buf[u32]
+    twin: Buf[u32]
+    joints: Buf[Vec3]
+    finer: real
+
+    // The least distance from a joint that counts, and the most a flat face may be out of flat.
+    least: real
+    flat: real
+
+    // The triangles whose sides may be too long, and the sides that may lie the wrong way across a flat face.
+    waiting: Buf[u32]
+    unsure: Buf[u32]
+    changed: bool
+
+    private point(&self, h: usize) -> Vec3 = self.at[usize(self.triangles[h])]
+    private opposite(&self, h: usize) -> usize = after(after(h))
+    private length(&self, h: usize) -> real = (self.point(after(h)) - self.point(h)).length()
+
+    private is_too_long(&self, h: usize) -> bool
+        if self.twin[h] == NONE || self.triangles[self.opposite(h)] == self.triangles[self.opposite(usize(self.twin[h]))] then return false
+
+        val side = Stretch(self.point(h), self.point(after(h)))
+        val long = (side.b - side.a).length() * self.finer
+
+        if long <= self.least * SHORT then return false
+
+        for j in self.joints.view() do if long > SHORT * side.distance(j).max(self.least) then return true
+
+        false
+    end is_too_long
+
+    // Whether the two triangles at a side lie in one plane.
+    private is_flat(&self, h: usize) -> bool
+        val (a, b, c, d) = (self.point(h), self.point(after(h)), self.point(self.opposite(h)), self.point(self.opposite(usize(self.twin[h]))))
+        val (up, down) = ((b - a).cross(c - a), (d - a).cross(b - a))
+        val wide = up.length().max(down.length())
+
+        up.dot(down) >= 0.0 && up.dot(d - a).abs() <= self.flat * wide
+    end is_flat
+
+    // The longest of a triangle's sides that are too long, if any is. One between two faces comes before one across a face, as dividing
+    // those is often all that the one across needs.
+    longest(&self, t: usize) -> Option[usize]
+        var out: Option[usize] = None
+        var (most, across) = (0.0, true)
+
+        for h in 3 * t..<3 * t + 3
+            if !self.is_too_long(h) then continue
+
+            val (long, flat) = (self.length(h), self.is_flat(h))
+
+            if out.is_none() || across && !flat || across == flat && long > most
+                out = Some(h)
+                most = long
+                across = flat
+
+        out
+    end longest
+
+    // The side to divide before this one: of the triangle beyond it, or of one beyond that, for as long as they have a longer one. Dividing
+    // the longest first keeps a triangle's corners from becoming sharp.
+    longer_beyond(&self, h: usize) -> usize
+        var at = h
+
+        loop
+            self.longest(usize(self.twin[at]) / 3) match
+                Some(next) -> if self.length(next) > self.length(at) * (1.0 + 1.0e-9) && self.is_flat(next) == self.is_flat(h) then at = next else return at
+                None -> return at
+    end longer_beyond
+
+    // The side to divide in the place of one across a flat face: one round its two triangles that is an edge of the face, and so near to
+    // the middle of it that a corner there would leave needles between the two. That is a side seen from there at more than a right angle.
+    in_the_way_of(&self, h: usize) -> usize
+        if !self.is_flat(h) then return h
+
+        val g = usize(self.twin[h])
+        val middle = (self.point(h) + self.point(g)) * 0.5
+        var out = h
+        var most = 0.0
+
+        for side in [after(h), self.opposite(h), after(g), self.opposite(g)]
+            val long = self.length(side)
+
+            if long <= most || self.twin[side] == NONE || (self.point(side) - middle).dot(self.point(after(side)) - middle) >= 0.0 then continue
+            if self.is_flat(side) then continue
+
+            out = side
+            most = long
+
+        out
+    end in_the_way_of
+
+    private put(&self, h: usize, corner: u32, twin: u32)
+        self.triangles[h] = corner
+        self.join(h, twin)
+
+    private join(&self, h: usize, twin: u32)
+        self.twin[h] = twin
+
+        if twin != NONE then self.twin[usize(twin)] = u32(h)
+    end join
+
+    // Put a corner in the middle of a side, which makes four triangles of the two at it.
+    split(&self, h: usize)
+        val g = usize(self.twin[h])
+        val (a, b, c, d) = (self.triangles[h], self.triangles[g], self.triangles[self.opposite(h)], self.triangles[self.opposite(g)])
+        val (bc, ca, ad, db) = (self.twin[after(h)], self.twin[self.opposite(h)], self.twin[after(g)], self.twin[self.opposite(g)])
+        val m = u32(self.at.len())
+
+        self.at.push((self.point(h) + self.point(g)) * 0.5)
+        self.changed = true
+
+        val (first, second, third) = (3 * (h / 3), 3 * (g / 3), self.triangles.len())
+        val fourth = third + 3
+
+        for _ in 0..<6
+            self.triangles.push(0)
+            self.twin.push(NONE)
+
+        self.put(first, a, u32(second))
+        self.put(first + 1, m, u32(third + 2))
+        self.put(first + 2, c, ca)
+        self.put(second, m, u32(first))
+        self.put(second + 1, a, ad)
+        self.put(second + 2, d, u32(fourth + 1))
+        self.put(third, m, u32(fourth))
+        self.put(third + 1, b, bc)
+        self.put(third + 2, c, u32(first + 1))
+        self.put(fourth, b, u32(third))
+        self.put(fourth + 1, m, u32(second + 2))
+        self.put(fourth + 2, d, db)
+
+        for t in [first, second, third, fourth]
+            self.waiting.push(u32(t / 3))
+            for k in 0usize..<3 do self.unsure.push(u32(t + k))
+
+        self.lay_flat()
+    end split
+
+    // Turn each side that lies the wrong way across a flat face, until none does.
+    lay_flat(&self)
+        while self.unsure.len() > 0
+            val h = usize(self.unsure.pop().unwrap())
+
+            if !self.lies_wrong(h) then continue
+
+            self.changed = true
+
+            val g = usize(self.twin[h])
+            val (a, b, c, d) = (self.triangles[h], self.triangles[g], self.triangles[self.opposite(h)], self.triangles[self.opposite(g)])
+            val (bc, ca, ad, db) = (self.twin[after(h)], self.twin[self.opposite(h)], self.twin[after(g)], self.twin[self.opposite(g)])
+            val (first, second) = (3 * (h / 3), 3 * (g / 3))
+
+            self.put(first, a, ad)
+            self.put(first + 1, d, u32(second + 2))
+            self.put(first + 2, c, ca)
+            self.put(second, d, db)
+            self.put(second + 1, b, bc)
+            self.put(second + 2, c, u32(first + 1))
+
+            for t in [first, second]
+                self.waiting.push(u32(t / 3))
+                for k in 0usize..<3 do self.unsure.push(u32(t + k))
+        end while
+    end lay_flat
+
+    // Whether the other two corners are better joined than the ends of this side: the two triangles are in one plane, the corners that
+    // look at the side come to more than half a turn, and what is between all four has no dent.
+    private lies_wrong(&self, h: usize) -> bool
+        if self.twin[h] == NONE then return false
+
+        val g = usize(self.twin[h])
+        val (a, b, c, d) = (self.point(h), self.point(g), self.point(self.opposite(h)), self.point(self.opposite(g)))
+        val (ca, cb, da, db) = (a - c, b - c, a - d, b - d)
+        val long = ca.length() * cb.length() * da.length() * db.length()
+
+        if ca.cross(cb).length() * da.dot(db) + da.cross(db).length() * ca.dot(cb) >= -1.0e-7 * long then return false
+        if !self.is_flat(h) then return false
+
+        val facing = (b - a).cross(c - a) + (d - a).cross(b - a)
+        val (one, two) = ((d - a).cross(c - a), (b - d).cross(c - d))
+
+        // Each of the two must be a triangle and face as the old ones did.
+        if one.dot(facing) <= 1.0e-9 * facing.dot(facing) || two.dot(facing) <= 1.0e-9 * facing.dot(facing) then return false
+
+        !self.are_joined(h)
+    end lies_wrong
+
+    // Whether the corners that look at a side are joined already, by a side elsewhere.
+    private are_joined(&self, h: usize) -> bool
+        val d = self.triangles[self.opposite(usize(self.twin[h]))]
+        val begun = self.opposite(h)
+        var at = begun
+
+        loop
+            if self.triangles[after(at)] == d || self.twin[at] == NONE then return true
+
+            at = after(usize(self.twin[at]))
+
+            if at == begun then return false
+    end are_joined
+end Divided
+
+// The same side in the triangle beyond it, for every side. One that is not in two triangles, one each way, has none.
+private twins_of(triangles: Buf[u32]) -> Buf[u32]
+    var met: Map[u64, u32] = map()
+    val out: Buf[u32] = buf()
+
+    for h in 0..<triangles.len()
+        out.push(NONE)
+
+        val (a, b) = (u64(triangles[h]), u64(triangles[after(h)]))
+
+        met.get((b << 32) | a) match
+            Some(g) ->
+                if out[usize(g)] == NONE
+                    out[h] = g
+                    out[usize(g)] = u32(h)
+            None -> ()
+
+        met.put((a << 32) | b, u32(h))
+
+    out
+end twins_of
