@@ -1,0 +1,216 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.{MAX_COORDINATE, counted, figure, usable}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A layer of even thickness over a part of a surface, as a closed surface of its own.
+
+struct Cover
+    surface: &Surface
+
+    // Where each corner of the cover came from, by its number: a place on an edge of the surface that was covered, or one of
+    // its corners. The corners of the outer side come first and those of the inner side after them in the same order, so half
+    // the number on from a corner is the one that lies under it.
+    origins: Buf[Crossing]
+
+    // The names of the three groups that were added. Nothing is in a group of the third name where there is no rim, and so
+    // there is none.
+    outer: string
+    inner: string
+    rim: string
+
+    // How many places on the surface have the layer pulled in over them, and the outer corner over the first.
+    pulled: usize
+    first_pulled: Option[usize]
+
+    // What there is to warn of, a sentence each.
+    notes: Buf[string]
+
+    // How many corners the surface that was covered has.
+    private[surface] corners_before: usize
+
+    // What each corner of the cover has of something that the surface has one number of at every corner, going evenly along
+    // the edges.
+    carried(&self, numbers: []const real) -> Result[Buf[real], string]
+        if numbers.len != self.corners_before then
+            return Err(s"There are ${counted(numbers.len, "number", "numbers")}, and the surface under the cover has ${corners_told(self.corners_before)}")
+
+        val out: Buf[real] = buf()
+
+        out.reserve(self.origins.len())
+
+        for o in self.origins.view()
+            val from = numbers[usize(o.a)]
+
+            out.push(if o.a == o.b then from else from + (numbers[usize(o.b)] - from) * o.along)
+
+        Ok(out)
+    end carried
+end Cover
+
+impl Surface
+    // A layer over the part of the surface where an area has one half or more. Its inner side lies `gap` millimetres out
+    // from the surface, or in where that is below 0, and its outer side `thickness` farther.
+    //
+    // **It is always closed**, and no edge of it has more than two faces: both sides are joined by a wall round every rim of
+    // what is covered, and along an edge where the surface does not go on from one face into one other that faces the same way.
+    // What is covered whole, and is closed, has two shells, the inner one facing inwards. The
+    // edge of the cover is where `rims` has it, and goes through the faces.
+    //
+    // **Distance is measured square to the faces** (`Sums.way`), and the layer is pulled in where it would fold over
+    // (`Pulling`).
+    cover(&self, area: &Area, gap: real, thickness: real) -> Result[&Cover, string]
+        area.fits(self)?
+
+        if !(gap.abs() <= MAX_COORDINATE) then return Err("The gap under a cover must be a number of millimetres within 1000 km")
+
+        if !(thickness > 0.0 && thickness <= MAX_COORDINATE) then
+            return Err("The thickness of a cover must be a number of millimetres above 0 and within 1000 km")
+
+        val far = gap + thickness
+        val cut = cut_out(self, area, gap.abs().max(far.abs()))
+        val many = cut.places.len()
+
+        if cut.faces.len() == 0 then return Err("Nothing is covered: no face has any of its area where the amount is one half or more")
+
+        // Two sides that go the same way are pulled in together, by what the farther of them needs, so they stay apart.
+        val together = gap * far >= 0.0
+        val outer = pulled_in(cut, if together && far <= 0.0 then gap else far)
+        val inner = if together then outer else pulled_in(cut, gap)
+        val places: Buf[real] = buf()
+        val origins: Buf[Crossing] = buf()
+
+        places.reserve(6 * many)
+        origins.reserve(2 * many)
+
+        for (distance, parts) in [(far, outer.parts), (gap, inner.parts)]
+            for i in 0..<many
+                val p = cut.places[i] + cut.ways[i] * (distance * parts[i])
+
+                usable(p.x, p.y, p.z) match
+                    Some(why) -> return Err(s"A corner of the cover ${why}")
+                    None -> ()
+
+                places.extend(p.array())
+                origins.push(cut.origins[i])
+
+        var pulled = 0usize
+        var first: Option[usize] = None
+
+        for i in 0..<many
+            if outer.parts[i] < 1.0 || inner.parts[i] < 1.0 then
+                if pulled == 0 then first = Some(i)
+
+                pulled += 1
+
+        val (outer_name, inner_name, rim_name) = (self.free_name("outer"), self.free_name("inner"), self.free_name("rim"))
+        val s = covering(self, cut, places, (outer_name, inner_name, rim_name))
+        val folded = if together then outer.folded else outer.folded + inner.folded
+
+        Ok(Cover(s, origins, outer_name, inner_name, rim_name, pulled, first, notes_on(cut, pulled, first, folded), self.corner_count()))
+    end cover
+
+    // A name no group has: this one, or else with the first number from 2 on that makes it new.
+    private free_name(&self, name: string) -> string
+        var n = 1
+        var out = name
+
+        while self.index.get(out).is_some()
+            n += 1
+            out = s"${name}_${n}"
+
+        out
+    end free_name
+end Surface
+
+// The faces of a cover over a cutout: those of the outer side, those of the inner side in the same order, and the walls.
+private covering(s: &Surface, cut: &Cutout, places: Buf[real], names: (string, string, string)) -> &Surface
+    val many = u32(cut.places.len())
+    val faces = cut.faces.len()
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+    val named: Buf[&Group] = buf()
+
+    round.reserve(2 * cut.round.len())
+    starts.reserve(2 * faces + 1)
+    round.extend(cut.round.view())
+    starts.extend(cut.starts.view()[0..<faces])
+
+    for f in 0..<faces
+        val face = cut.face(f)
+
+        starts.push(u32(round.len()))
+
+        for i in 0..<face.len do round.push(many + face[face.len - 1 - i])
+
+    for f in 0..<faces
+        val from = usize(cut.starts[f])
+        val face = cut.face(f)
+
+        for i in 0..<face.len
+            if cut.rim[from + i] then
+                val a = face[i]
+                val b = face[if i + 1 == face.len then 0usize else i + 1]
+
+                starts.push(u32(round.len()))
+                round.extend([many + a, many + b, b, a])
+    end for
+
+    val walls = starts.len() - 2 * faces
+
+    starts.push(u32(round.len()))
+
+    // Where the parts of each face begin among those of the cutout, which are in the order of the faces.
+    val parts: []u32 = [0; s.face_count() + 1]
+
+    for f in cut.faces.view() do parts[usize(f) + 1] += 1
+    for f in 0..<s.face_count() do parts[f + 1] += parts[f]
+
+    for g in s.groups()
+        val members: Buf[u32] = buf()
+
+        for side in [0u32, u32(faces)] do for f in g.faces() do for i in parts[usize(f)]..<parts[usize(f) + 1] do members.push(side + i)
+
+        if members.len() > 0 then named.push(Group(g.name, members))
+
+    named.push(Group(names.0, numbers_from(0, faces)))
+    named.push(Group(names.1, numbers_from(faces, faces)))
+
+    if walls > 0 then named.push(Group(names.2, numbers_from(2 * faces, walls)))
+
+    surface_from(places, round, starts, named)
+end covering
+
+private numbers_from(first: usize, many: usize) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    out.reserve(many)
+
+    for i in first..<first + many do out.push(u32(i))
+
+    out
+end numbers_from
+
+private notes_on(cut: &Cutout, pulled: usize, first: Option[usize], folded: usize) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    first match
+        Some(i) ->
+            val p = cut.places[i]
+            val o = cut.origins[i]
+            val where = if o.a == o.b then s"at corner ${o.a}" else s"on the edge from corner ${o.a} to corner ${o.b}"
+
+            out.push(s"The layer is pulled in over ${counted(pulled, "corner", "corners")}, where the surface bends in more sharply than it can follow; the first is ${where}, near (${figure(p.x)}, ${figure(p.y)}, ${figure(p.z)}), and round there it may pass through itself")
+        None -> ()
+
+    if folded > 0 then out.push(s"The layer is folded over on ${counted(folded, "face", "faces")} all the same")
+
+    if cut.blunted > 0 then
+        out.push(s"The layer is thinner than asked over ${counted(cut.blunted, "corner", "corners")}, where an edge or a point is too sharp for it")
+
+    if cut.seams > 0 then
+        out.push(s"The cover ends in a wall along ${counted(cut.seams, "side of a face", "sides of faces")} where an edge has more than two faces, or two that face against each other")
+
+    out
+end notes_on

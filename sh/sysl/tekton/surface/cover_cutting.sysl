@@ -1,0 +1,564 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.NONE
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The part of a surface that a cover goes over, cut out of it, and the way out at each of its corners.
+
+// How many times its distance a corner may go out at most. An edge whose faces are less than 29 degrees apart, measured
+// through the inside, would need more, and there the cover is thinner than it ought to be.
+private[surface] const FARTHEST: real = 4.0
+
+// Of a side of a face, that no one face goes on from it: its edge has more than two faces, or its two faces go along it the
+// same way.
+private const SEAM: u32 = 0xfffffffe
+
+// A shape that is round enough to have no one corner that suits all its faces is solved for with this much held back, where
+// all its faces weigh 1, and then over again, which wins back what the faces do agree on.
+private const HELD_BACK: real = 1.0e-3
+private const TIMES_OVER: int = 12
+
+// How much of the room round a place on the cut its own way out may use up.
+private const OF_THE_ROOM: real = 0.25
+
+// Faces of any number of sides that go on into each other, or end in a rim. At every corner there is one way round the faces,
+// so an edge has two faces or one, whatever the surface had.
+private[surface] struct Cutout
+    round: Buf[u32]
+    starts: Buf[u32]
+
+    // The face of the surface each is of, or is a part of.
+    faces: Buf[u32]
+
+    // Of each side, whether it is on a rim.
+    rim: Buf[bool]
+
+    // Where each corner came from, where that is, and how far it goes for each millimetre outwards.
+    origins: Buf[Crossing]
+    places: Buf[Vec3]
+    ways: Buf[Vec3]
+
+    // The way out from every face of the surface, one long, or 0 for a face with no area.
+    normals: []Vec3
+
+    // How many corners would go out farther than `FARTHEST`.
+    blunted: usize
+
+    // How many sides of faces are on a rim though other faces share their edge.
+    seams: usize
+
+    face(&self, i: usize) -> []const u32 = self.round.view()[usize(self.starts[i])..<usize(self.starts[i + 1])]
+end Cutout
+
+// The part of a surface where an area has one half or more, for a layer that goes no farther than `reach` from it. It has no
+// faces where nothing is covered.
+private[surface] cut_out(s: &Surface, area: &Area, reach: real) -> &Cutout
+    val round = s.round.view()
+    val sides: &Sides = Sides(round, s.starts.view(), [0; round.len], [NONE; round.len])
+    val normals: []Vec3 = [Vec3(0.0, 0.0, 0.0); s.face_count()]
+
+    for f in 0..<s.face_count() do for h in s.starts[f]..<s.starts[f + 1] do sides.owner[usize(h)] = u32(f)
+
+    join_sides(sides, s.corner_count())
+
+    val out: &Cutout = Cutout(buf(), buf(), buf(), buf(), buf(), buf(), buf(), normals, 0, 0)
+    val c: &Cutter =
+        Cutter(s, area.amounts(), sides, [false; round.len], [false; s.face_count()], [NONE; round.len], buf(), buf(), [NONE; round.len], buf(), out)
+
+    c.mark()
+
+    for f in 0..<s.face_count() do if c.any[f] then c.each_run(f, (first, many) -> c.part(f, first, many))
+
+    for f in 0..<s.face_count() do if c.any[f] then normals[f] = across(s, f)
+
+    c.cut()
+    c.point_cuts(reach)
+    out
+end cut_out
+
+// Tell every side its one partner that goes along the same edge the other way, or that it has none.
+private join_sides(sides: &Sides, corners: usize)
+    val (entries, buckets) = gathered(sides, corners)
+
+    for low in 0..<corners
+        val end = usize(buckets[low + 1])
+        var at = usize(buckets[low])
+
+        while at < end
+            var past = at + 1
+
+            while past < end && entries[past] >> 32 == entries[at] >> 32 do past += 1
+
+            if past - at > 1 then
+                val a = side_of(entries[at])
+                val b = side_of(entries[at + 1])
+                val pair = past - at == 2 && sides.round[a] != sides.round[b]
+
+                for e in entries[at..<past] do sides.twin[side_of(e)] = SEAM
+
+                if pair then
+                    sides.twin[a] = u32(b)
+                    sides.twin[b] = u32(a)
+
+            at = past
+        end while
+end join_sides
+
+// The way out from a face, one long, or 0 where it has no area. A face that is not flat has the mean of its ways.
+private across(s: &Surface, f: usize) -> Vec3
+    val face = s.face(f)
+    val from = s.corner(usize(face[0]))
+    var sum = Vec3(0.0, 0.0, 0.0)
+    var before = s.corner(usize(face[1])) - from
+
+    for i in 2..<face.len
+        val now = s.corner(usize(face[i])) - from
+
+        sum = sum + before.cross(now)
+        before = now
+
+    one_long(sum)
+end across
+
+// A vector one long the same way, or 0 where it has no length to speak of.
+private one_long(v: Vec3) -> Vec3
+    val most = v.x.abs().max(v.y.abs()).max(v.z.abs())
+
+    if !(most > 0.0) then return Vec3(0.0, 0.0, 0.0)
+
+    val w = v * (1.0 / most)
+
+    if !w.is_finite() then return Vec3(0.0, 0.0, 0.0)
+
+    w * (1.0 / w.length())
+end one_long
+
+// What is needed while cutting. A **slot** is a corner of a face, by the number of the side that begins there.
+private struct Cutter
+    s: &Surface
+    held: []const real
+    sides: &Sides
+
+    // The slots whose corner is in and is a corner of what is cut out of their face.
+    kept: []bool
+
+    // The faces something is cut out of.
+    any: []bool
+
+    // The fan each slot is of, where it is known: the faces at one corner that go on into each other.
+    fan: []u32
+
+    // The way out at each fan, and its corner in the cutout where it has one.
+    fan_ways: Buf[Vec3]
+    fan_corners: Buf[u32]
+
+    // The corner in the cutout at which each side is cut.
+    cuts: []u32
+
+    // The side each corner of the cutout is a cut of, or `NONE`.
+    cut_sides: Buf[u32]
+    out: &Cutout
+
+    inside(&self, slot: usize) -> bool = self.held[usize(self.sides.round[slot])] >= HALF_IN
+
+    // Whether a corner is in by more than the half at which the surface is cut.
+    well_inside(&self, slot: usize) -> bool = self.held[usize(self.sides.round[slot])] > HALF_IN
+
+    // The runs of corners that are in, each with its first slot and how many there are; the whole face is one run from its
+    // first slot. A run that leaves fewer than three corners after the cut has no area and is passed over.
+    each_run(&self, f: usize, take: (usize, usize) -> unit)
+        val from = usize(self.sides.starts[f])
+        val to = usize(self.sides.starts[f + 1])
+        var many = 0usize
+
+        for h in from..<to do if self.inside(h) then many += 1
+
+        if many == 0 then return ()
+
+        if many == to - from then
+            take(from, many)
+            return ()
+
+        for h in from..<to
+            if self.inside(h) && !self.inside(self.sides.before(h)) then
+                var n = 1usize
+                var last = h
+
+                while self.inside(self.sides.next(last))
+                    last = self.sides.next(last)
+                    n += 1
+
+                val corners = n + (if self.well_inside(h) then 1usize else 0) + (if self.well_inside(last) then 1usize else 0)
+
+                if corners >= 3 then take(h, n)
+    end each_run
+
+    mark(&self)
+        for f in 0..<self.s.face_count()
+            self.each_run(f, (first, many) ->
+                var h = first
+
+                self.any[f] = true
+
+                for _ in 0..<many
+                    self.kept[h] = true
+                    h = self.sides.next(h))
+    end mark
+
+    // Where two faces are cut between the same two places, as they are round a corner that has those two only, take them apart
+    // along one of the edges they share. Otherwise the two cuts would be one edge with four faces.
+    part(&self, f: usize, first: usize, many: usize)
+        if many == usize(self.sides.starts[f + 1] - self.sides.starts[f]) then return ()
+
+        var last = first
+
+        for _ in 1..<many do last = self.sides.next(last)
+
+        val one = if self.well_inside(first) then self.sides.before(first) else first
+        val two = if self.well_inside(last) then last else self.sides.before(last)
+        val (a, b) = (self.sides.twin[one], self.sides.twin[two])
+
+        if a >= SEAM || b >= SEAM then return ()
+
+        val other = self.sides.owner[usize(a)]
+
+        if other != self.sides.owner[usize(b)] || usize(other) == f then return ()
+
+        // The run the other face has there, which goes the other way.
+        var from = if self.inside(usize(a)) then usize(a) else self.sides.next(usize(a))
+        var to = from
+        var left = usize(self.sides.starts[usize(other) + 1] - self.sides.starts[usize(other)])
+
+        while left > 0 && self.inside(self.sides.before(from))
+            from = self.sides.before(from)
+            left -= 1
+
+        while left > 0 && self.inside(self.sides.next(to))
+            to = self.sides.next(to)
+            left -= 1
+
+        if left > 0 && self.ending(from, true) == self.ending(last, false) && self.ending(to, false) == self.ending(first, true) then
+            self.sides.twin[one] = NONE
+            self.sides.twin[usize(a)] = NONE
+    end part
+
+    // What the cut passes through at an end of a run, the same for every face that has it: an edge or a corner.
+    private ending(&self, slot: usize, at_first: bool) -> u64
+        if !self.well_inside(slot) then return u64(1) << 32 | u64(self.sides.round[slot])
+
+        val side = if at_first then self.sides.before(slot) else slot
+
+        u64(u32(side).min(self.sides.twin[side]))
+    end ending
+
+    // The side of another face that what is cut out goes on over, or `NONE` where it ends.
+    partner(&self, side: usize) -> u32
+        val t = self.sides.twin[side]
+
+        if t >= SEAM then return NONE
+
+        val end = self.sides.next(side)
+        val goes_on = (self.inside(side), self.inside(end)) match
+            (true, true) -> self.kept[side] && self.kept[usize(t)]
+            (true, false) -> self.well_inside(side)
+            (false, true) -> self.well_inside(end)
+            (false, false) -> self.any[usize(self.sides.owner[side])] && self.any[usize(self.sides.owner[usize(t)])]
+
+        if goes_on then t else NONE
+    end partner
+
+    // The fan a slot is of. Its way out is found when the first of its slots is asked for.
+    fan_at(&self, slot: usize) -> usize
+        if self.fan[slot] != NONE then return usize(self.fan[slot])
+
+        val id = self.fan_ways.len()
+        val sums: &Sums = Sums(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0), 0)
+        var at = slot
+        var round_again = false
+
+        loop
+            self.take_slot(at, id, sums)
+
+            val t = self.partner(at)
+
+            if t == NONE then break
+
+            self.take_fold(at, usize(t), sums)
+            at = self.sides.next(usize(t))
+
+            if self.fan[at] != NONE then
+                round_again = true
+                break
+        end loop
+
+        if !round_again then
+            at = slot
+
+            loop
+                val t = self.partner(self.sides.before(at))
+
+                if t == NONE || self.fan[usize(t)] != NONE then break
+
+                self.take_fold(self.sides.before(at), usize(t), sums)
+                at = usize(t)
+                self.take_slot(at, id, sums)
+
+        val (way, blunted) = sums.way()
+
+        // Only what is a corner of the cover is counted.
+        if blunted && self.inside(slot) then self.out.blunted += 1
+
+        self.fan_ways.push(way)
+        self.fan_corners.push(NONE)
+        id
+    end fan_at
+
+    private take_slot(&self, slot: usize, id: usize, sums: &Sums)
+        val round = self.sides.round
+        val here = self.s.corner(usize(round[slot]))
+        val onward = one_long(self.s.corner(usize(round[self.sides.next(slot)])) - here)
+        val back = one_long(self.s.corner(usize(round[self.sides.before(slot)])) - here)
+
+        self.fan[slot] = u32(id)
+        sums.add(self.out.normals[usize(self.sides.owner[slot])], onward.cross(back).length().atan2(onward.dot(back)), onward + back)
+    end take_slot
+
+    // Say so where two faces are folded flat onto each other.
+    private take_fold(&self, side: usize, other: usize, sums: &Sums)
+        val normals = self.out.normals
+
+        if normals[usize(self.sides.owner[side])].dot(normals[usize(self.sides.owner[other])]) < -1.0 + 1.0e-12 then
+            val round = self.sides.round
+
+            sums.fold = one_long(self.s.corner(usize(round[self.sides.next(side)])) - self.s.corner(usize(round[side])))
+            sums.folds += 1
+    end take_fold
+
+    // The corner of the cutout at a slot that is in.
+    private corner_at(&self, slot: usize) -> u32
+        val fan = self.fan_at(slot)
+
+        if self.fan_corners[fan] == NONE then
+            val c = self.sides.round[slot]
+
+            self.fan_corners[fan] = self.corner(Crossing(c, c, 0.0), self.fan_ways[fan], NONE)
+
+        self.fan_corners[fan]
+    end corner_at
+
+    // The corner of the cutout where a side is cut.
+    private cut_at(&self, side: usize) -> u32
+        if self.cuts[side] == NONE then
+            val t = self.partner(side)
+            val (a, b) = (self.sides.round[side], self.sides.round[self.sides.next(side)])
+            val from = if self.inside(side) then a else b
+            val to = if self.inside(side) then b else a
+            val (high, low) = (self.held[usize(from)], self.held[usize(to)])
+            val made = self.corner(Crossing(from, to, (high - HALF_IN) / (high - low)), Vec3(0.0, 0.0, 0.0), u32(side))
+
+            self.cuts[side] = made
+
+            if t != NONE then self.cuts[usize(t)] = made
+        end if
+
+        self.cuts[side]
+    end cut_at
+
+    private corner(&self, origin: Crossing, way: Vec3, side: u32) -> u32
+        self.out.origins.push(origin)
+        self.out.places.push(origin.place(self.s))
+        self.out.ways.push(way)
+        self.cut_sides.push(side)
+        u32(self.out.origins.len() - 1)
+    end corner
+
+    cut(&self)
+        for f in 0..<self.s.face_count()
+            if self.any[f] then self.each_run(f, (first, many) -> self.cut_run(f, first, many))
+
+        self.out.starts.push(u32(self.out.round.len()))
+    end cut
+
+    private cut_run(&self, f: usize, first: usize, many: usize)
+        val whole = many == usize(self.sides.starts[f + 1] - self.sides.starts[f])
+        var h = first
+
+        self.out.starts.push(u32(self.out.round.len()))
+        self.out.faces.push(u32(f))
+
+        if !whole && self.well_inside(first) then
+            val side = self.sides.before(first)
+
+            self.side_from(self.cut_at(side), side)
+
+        for i in 0..<many
+            if whole || i + 1 < many || self.well_inside(h) then
+                self.side_from(self.corner_at(h), h)
+            else
+                self.across_from(self.corner_at(h))
+
+            if !whole && i + 1 == many && self.well_inside(h) then self.across_from(self.cut_at(h))
+
+            h = self.sides.next(h)
+    end cut_run
+
+    // A side that goes along a side of the surface.
+    private side_from(&self, corner: u32, side: usize)
+        val ends = self.partner(side) == NONE
+
+        self.out.round.push(corner)
+        self.out.rim.push(ends)
+
+        if ends && self.sides.twin[side] == SEAM then self.out.seams += 1
+    end side_from
+
+    // A side that goes over a face, where it is cut.
+    private across_from(&self, corner: u32)
+        self.out.round.push(corner)
+        self.out.rim.push(true)
+    end across_from
+
+    // Find the way out where sides are cut: square to the faces on both sides of the edge, and along it neither way.
+    //
+    // **Near a corner that gives way to what the corner does.** Between the ways out at the two ends of the edge, as far along
+    // as the cut, lies one that keeps the same distance from both faces and never crosses what is beside it, since it is
+    // what the whole edge does there. A cut with little room takes that one, so a sliver of a face is not folded over.
+    point_cuts(&self, reach: real)
+        val out = self.out
+        val room: []real = [real.infinity; out.origins.len()]
+
+        for f in 0..<out.faces.len()
+            val face = out.face(f)
+
+            for i in 0..<face.len
+                val c = usize(face[i])
+
+                if self.cut_sides[c] != NONE then
+                    val here = out.places[c]
+                    val onward = out.places[usize(face[if i + 1 == face.len then 0usize else i + 1])] - here
+                    val back = out.places[usize(face[if i == 0 then face.len - 1 else i - 1])] - here
+                    val (long, short) = (onward.length().max(back.length()), onward.length().min(back.length()))
+                    val high = if long > 0.0 then onward.cross(back).length() / long else 0.0
+
+                    room[c] = room[c].min(short).min(high)
+        end for
+
+        for c in 0..<room.len
+            if self.cut_sides[c] != NONE then
+                val side = usize(self.cut_sides[c])
+                val end = self.sides.next(side)
+                val along = out.origins[c].along
+                val (near, far) = if self.inside(side) then (side, end) else (end, side)
+                val from = self.fan_ways[self.fan_at(near)]
+                val between = from + (self.fan_ways[self.fan_at(far)] - from) * along
+                val turn = self.square_to(side, between) - between
+                val sweep = turn.length() * reach
+                val spare = OF_THE_ROOM * room[c]
+
+                out.ways[c] = between + turn * (if sweep <= spare then 1.0 else spare / sweep)
+    end point_cuts
+
+    // The way that is square to an edge and keeps its distance from the faces beside it, or another where there is none.
+    private square_to(&self, side: usize, otherwise: Vec3) -> Vec3
+        val t = self.partner(side)
+        val one = self.out.normals[usize(self.sides.owner[side])]
+        val two = if t == NONE then one else self.out.normals[usize(self.sides.owner[usize(t)])]
+        val nothing = Vec3(0.0, 0.0, 0.0)
+
+        if one == nothing && two == nothing then return otherwise
+        if one == nothing then return two
+        if two == nothing then return one
+
+        // Half the sum is as long as the cosine of half the angle between them, and ought to be one over that.
+        val half = (one + two) * 0.5
+        val square = half.dot(half)
+
+        if square * FARTHEST * FARTHEST < 1.0 then return otherwise
+
+        half * (1.0 / square)
+    end square_to
+end Cutter
+
+private const HALF_IN: real = 0.5
+
+// What the faces at a corner add up to, each by the angle it has there, so that cutting a flat face in parts changes nothing.
+private struct Sums
+    // The products of the parts of the ways out of the faces: x by x, x by y and so on.
+    xx: real
+    xy: real
+    xz: real
+    yy: real
+    yz: real
+    zz: real
+    weight: real
+
+    // The ways out, and the ways into the faces from the corner.
+    ways: Vec3
+    into: Vec3
+
+    // The way along the last edge here whose faces lie flat on each other, and how many there are.
+    fold: Vec3
+    folds: usize
+
+    add(&self, n: Vec3, angle: real, into: Vec3)
+        self.into = self.into + into
+
+        if n == Vec3(0.0, 0.0, 0.0) then return ()
+
+        self.xx += angle * n.x * n.x
+        self.xy += angle * n.x * n.y
+        self.xz += angle * n.x * n.z
+        self.yy += angle * n.y * n.y
+        self.yz += angle * n.y * n.z
+        self.zz += angle * n.z * n.z
+        self.weight += angle
+        self.ways = self.ways + n * angle
+    end add
+
+    // How far the corner goes for each millimetre that the faces go out, and whether it was held to `FARTHEST`.
+    //
+    // **Up to three faces that lie differently each go out by just a millimetre.** More than that cannot all, and then it is as near
+    // as can be, the squares of what is missing added up by the angles. What the faces leave open stays 0: along
+    // a straight edge the corner goes neither way.
+    //
+    // A face folded flat onto its neighbour leaves nothing but the way on beyond the fold, square to it, and it goes there as far as it may. A
+    // corner whose faces have no area goes up.
+    way(&self) -> (Vec3, bool)
+        if !(self.weight > 0.0) then return (Vec3(0.0, 0.0, 1.0), false)
+
+        val k = 1.0 / self.weight
+        val goal = self.ways * k
+
+        if goal.length() < 1.0e-9 then
+            val along = if self.folds == 1 then self.fold * self.into.dot(self.fold) else Vec3(0.0, 0.0, 0.0)
+            val beyond = one_long(along - self.into)
+
+            return (if beyond == Vec3(0.0, 0.0, 0.0) then Vec3(0.0, 0.0, 1.0) else beyond * FARTHEST, true)
+
+        val (a, b, c) = (self.xx * k + HELD_BACK, self.xy * k, self.xz * k)
+        val (d, e, f) = (self.yy * k + HELD_BACK, self.yz * k, self.zz * k + HELD_BACK)
+        val (aa, ab, ac) = (d * f - e * e, c * e - b * f, b * e - c * d)
+        val (bb, bc, cc) = (a * f - c * c, b * c - a * e, a * d - b * b)
+        val whole = 1.0 / (a * aa + b * ab + c * ac)
+        var x = one_long(goal)
+
+        for _ in 0..<TIMES_OVER
+            val missing = Vec3(goal.x - (a - HELD_BACK) * x.x - b * x.y - c * x.z,
+                               goal.y - b * x.x - (d - HELD_BACK) * x.y - e * x.z,
+                               goal.z - c * x.x - e * x.y - (f - HELD_BACK) * x.z)
+            val more = Vec3(aa * missing.x + ab * missing.y + ac * missing.z,
+                            ab * missing.x + bb * missing.y + bc * missing.z,
+                            ac * missing.x + bc * missing.y + cc * missing.z) * whole
+
+            x = x + more
+
+            if more.dot(more) < 1.0e-28 then break
+        end for
+
+        val long = x.length()
+
+        // Not blamed for a last place that is lost in reckoning.
+        if long > FARTHEST * (1.0 + 1.0e-9) then (x * (FARTHEST / long), true) else (x, false)
+    end way
+end Sums

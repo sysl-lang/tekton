@@ -888,6 +888,57 @@ matrix is taken apart exactly, with its unknowns in an order that keeps it small
 by 5, 20 and 50 times their size, and 200 thousand 0.8, 1.4 and 1.8 s, since a larger size takes more steps. Filling 3300 corners takes
 35 ms, 7800 190 ms, 50 thousand 1.8 s and 120 thousand 16 s.
 
+### A layer over a part of a surface
+
+`cover(area, gap, thickness)` lays a layer of even thickness over the part of a surface where an area has one half or more: a sleeve on a
+handle, a lining, a label, a shell round a casting. Its inner side lies `gap` millimetres out from the surface, or in where that is
+below 0, and its outer side `thickness` farther. The answer is a surface of its own, and what there is to warn of.
+
+**It is cut through the faces**, where `rims` has the edge of the area, so it ends in a clean line. A face that is cut more than
+once gives a part for each run of its corners that are in. The cut is one straight line over a face, so on a face that is not convex it
+may run outside it. What is covered holds only faces with some of their area in: a group's area times one half is
+just that group's faces, and its area at 1 goes on half way over the faces beside them.
+
+**It is always closed**, and no edge of it has more than two faces. A wall joins the two sides round every rim.
+
+| where | the cover |
+|---|---|
+| a closed piece wholly in | has no rim, and is two closed shells, the inner one facing inwards |
+| an open edge, or the edge of the area | ends in a wall |
+| an edge with more than two faces, or two that face against each other | ends in a wall on every face there, and says so; the layers of those faces overlap near it |
+| faces that share only a corner | is a piece for each, as far as they are not joined another way round |
+| two faces cut between the same two places | is taken apart along one of the edges they share, with two walls back to back |
+
+**Distance is measured square to the faces.** A corner goes out to where every face round it has gone out by just the distance, which is exact where
+they lie in up to three different planes, as at the corner of a box. Where there are more it is the nearest to that, each face counting
+by its angle there. A corner goes out four times the distance at most, which an edge reaches whose faces are 29 degrees
+apart through the inside; over a sharper one the layer is thinner than asked, and it says over how many corners. At a cut edge the wall
+stands square to the faces. Where the cut passes close to a corner, with too little room for that, the wall leans the way the
+corner goes. A face with no area has no say, and a corner with no other faces goes up along Z.
+
+**Where the surface bends in more sharply than the layer is thick** the layer is held back: every side of a face keeps a tenth of its length,
+measured along itself, and every face a hundredth of its area, seen square to it. Corners are pulled in until that is so, 30 times over at
+most, both sides of the layer together where they go the same way, so they never meet. It says how many corners were pulled in and where
+the first is, and how many faces are folded over in spite of it.
+
+**What remains** is what no one face can see. Two walls of a groove that is narrower than twice the layer come through each other, as does the
+layer over two leaves that face each other, or two parts of an area that are close. In a sharp inward fold whose faces are small beside the
+thickness only the corners in the fold itself are held back, and those beside it stand out at full distance through the other side.
+Nothing finds that out or says so, except that corners were pulled in. The cover is closed all the same.
+
+| it has | what |
+|---|---|
+| `surface` | the faces of the outer side, those of the inner side in the same order, and the walls; the corners of the outer side and then of the inner |
+| `origins` | for each of its corners the place it came from: an edge of the old surface and how far along, or twice the same corner |
+| `carried(numbers)` | what each of its corners has of something the old surface has one number of a corner |
+| `outer`, `inner`, `rim` | the names of the three groups that are added; where the surface has a group of that name, the new one has the first of `outer_2`, `outer_3` and on that is free |
+| `pulled`, `first_pulled`, `notes` | what there is to warn of |
+
+The faces of both sides keep the groups of the faces they came from, and walls are in `rim` alone; with no rim there is no such group.
+
+**Time.** 200 thousand four-sided faces wholly covered take 72 ms flat and 120 ms bent, and 154 ms where every corner is pulled in, in a release
+build on an Apple silicon Mac.
+
 ## The layers
 
 | layer | what |
