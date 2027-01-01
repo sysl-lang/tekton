@@ -13,11 +13,12 @@ import sysl.encoding.{get_u16_le, get_u32_le}
 // apart, which is how it was drawn. The skin is only what shows, and the clothes are layers over the skin that does not.
 //
 // The file is, in little-endian numbers, for the man and then the woman: 7 joints of the left side, 20 joints of its fingers (4 to a
-// finger, the thumb first and the tips last) and 7 turns, as `f32`. Then seven surfaces, the shirt, the shorts, the left arm, the
-// left leg, the head with the neck, and the hair of the man and of the woman. Each has the number of its corners and of its triangles as `u32`; every corner's place in the man and in the woman,
-// 6 `i16` in twentieths of a millimetre; for the shirt and the shorts how far each lies off the skin there, 6 more; the 4 bones each
-// goes with, as `u8`, numbered as `person_rig` has them; its shares of the first 3 in parts of 65535, the fourth having the
-// rest; and the triangles, 3 `u16` each. The right side is the left one's mirror image.
+// finger, the thumb first and the tips last) and 7 turns, as `f32`. Then the surfaces: what is worn above, what is worn below, the hair, and
+// the bare skin, which is the man's arms, legs and head, and the woman's head, arms and shoulders in one and her ankles. **Of every one there is
+// the left half**, and the right half is its mirror image: the two share the corners that lie in the middle, at x = 0. Each has the number of its corners
+// and of its triangles as `u32`; every corner's place, 3 `i16` in twentieths of a millimetre; for what is worn how far it lies off the skin
+// there, 3 more; the 4 bones each corner goes with, as `u8`, numbered as `person_rig` has them; its shares of the first 3 in parts of 65535, the
+// fourth having the rest; and the triangles, 3 `u16` each.
 
 private val PERSON: []const u8 = embed("person.bin")
 
@@ -56,43 +57,63 @@ private other_side(d: Drawn) -> Drawn
           t(d.forearm_low), t(d.hand), t(d.thigh), t(d.shin), t(d.foot))
 end other_side
 
-// A surface that is the left side's, with the right side's beside it.
+// A surface whose left half this is, with its right half joined to it where the two meet.
 private both(left: &Skin) -> &Skin
-    val n = left.at.len()
     val (at, bones, shares, triangles) = (left.at.copy(), left.bones.copy(), left.shares.copy(), left.triangles.copy())
 
-    for i in 0..<n
+    // Where each corner's mirror image is: one in the middle is its own.
+    val other: Buf[u32] = buf()
+
+    for i in 0..<left.at.len()
+        if left.at[i].x == 0.0
+            other.push(u32(i))
+            continue
+
         var b = left.bones[i]
 
         for k in 0..<4 do b[k] = u16(other_bone(int(b[k])))
 
+        other.push(u32(at.len()))
         at.push(Vec3(-left.at[i].x, left.at[i].y, left.at[i].z))
         bones.push(b)
         shares.push(left.shares[i])
+    end for
 
     for t in 0..<left.triangles.len() / 3
-        for k in [0, 2, 1] do triangles.push(left.triangles[3 * t + usize(k)] + u32(n))
+        for k in [0, 2, 1] do triangles.push(other[usize(left.triangles[3 * t + usize(k)])])
 
     new_skin(at, bones, shares, triangles)
 end both
+
+// The same for how far what is worn lies off each corner.
+private both_lifts(left: &Skin, lift: Buf[Vec3]) -> Buf[Vec3]
+    val out = lift.copy()
+
+    for i in 0..<lift.len() do if left.at[i].x != 0.0 then out.push(Vec3(-lift[i].x, lift[i].y, lift[i].z))
+
+    out
+end both_lifts
 
 // What a person is drawn from.
 private[figure] struct Pattern
     woman: bool
     sides: [2]Drawn
+
+    // What is worn above and below: a shirt and shorts, or a tank top and leggings.
     shirt: &Layer
     shorts: &Layer
-    arms: &Skin
-    legs: &Skin
-
-    // The head and the neck are one skin, and the hair lies over it.
-    head: &Skin
     hair: &Skin
+
+    // The skin that shows, the arms first.
+    bare: Buf[&Skin]
 end Pattern
 
-// The least the shirt and the shorts lie off the skin. The shirt goes over the shorts.
-private const SHIRT_OFF: real = 7.0
-private const SHORTS_OFF: real = 3.5
+// The least that what is worn above and below lies off the skin, for the man and the woman. What is above goes over what is below.
+private val SHIRT_OFF: [2]real = [7.0, 4.0]
+private val SHORTS_OFF: [2]real = [3.5, 1.8]
+
+// How many surfaces of bare skin each has.
+private val BARE: [2]int = [3, 2]
 
 private struct Reader
     at: usize
@@ -136,28 +157,33 @@ private struct Reader
               turns[5], turns[6])
     end drawn
 
-    // Three numbers for the man and three for the woman, for every corner.
-    points(*self, corners: usize, woman: bool) -> Buf[Vec3]
+    points(*self, corners: usize) -> Buf[Vec3]
         val out: Buf[Vec3] = buf()
 
         out.reserve(corners)
 
         for _ in 0..<corners
-            var n: [6]real = [0.0; 6]
+            val x = real(self.signed()) / 20.0
+            val y = real(self.signed()) / 20.0
 
-            for i in 0..<6 do n[i] = real(self.signed()) / 20.0
-
-            out.push(if woman then Vec3(n[3], n[4], n[5]) else Vec3(n[0], n[1], n[2]))
+            out.push(Vec3(x, y, real(self.signed()) / 20.0))
 
         out
     end points
 
-    // A surface, and how far a layer lies off it if it is under one.
-    surface(*self, woman: bool, layer: bool) -> (&Skin, Buf[Vec3])
+    // Past a surface and what belongs to it.
+    skip(*self, layer: bool)
         val corners = usize(self.word())
         val triangles = usize(self.word())
-        val at = self.points(corners, woman)
-        val lift = if layer then self.points(corners, woman) else buf()
+
+        self.at += corners * (if layer then 22 else 16) + 6 * triangles
+
+    // A surface, and how far a layer lies off it if it is under one.
+    surface(*self, layer: bool) -> (&Skin, Buf[Vec3])
+        val corners = usize(self.word())
+        val triangles = usize(self.word())
+        val at = self.points(corners)
+        val lift = if layer then self.points(corners) else buf()
         val bones: Buf[[4]u16] = buf()
         val shares: Buf[[4]real] = buf()
         val sides: Buf[u32] = buf()
@@ -195,17 +221,21 @@ end Reader
 
 private[figure] pattern(woman: bool) -> &Pattern
     var file = Reader(0)
-    val man = file.drawn()
-    val other = file.drawn()
-    val left = if woman then other else man
-    val (shirt, off_shirt) = file.surface(woman, true)
-    val (shorts, off_shorts) = file.surface(woman, true)
-    val (arm, _) = file.surface(woman, false)
-    val (leg, _) = file.surface(woman, false)
-    val (head, _) = file.surface(woman, false)
-    val (short, _) = file.surface(woman, false)
-    val (tied, _) = file.surface(woman, false)
+    var left = file.drawn()
+    val who = if woman then 1 else 0
 
-    Pattern(woman, [left, other_side(left)], new_layer(shirt, off_shirt, SHIRT_OFF), new_layer(shorts, off_shorts, SHORTS_OFF), both(arm), both(leg), head,
-            if woman then tied else short)
+    if woman
+        for k in 0..<3 + BARE[0] do file.skip(k < 2)
+
+        left = file.drawn()
+
+    val (shirt, off_shirt) = file.surface(true)
+    val (shorts, off_shorts) = file.surface(true)
+    val (hair, _) = file.surface(false)
+    val bare: Buf[&Skin] = buf()
+
+    for _ in 0..<BARE[who] do bare.push(both(file.surface(false).0))
+
+    Pattern(woman, [left, other_side(left)], new_layer(both(shirt), both_lifts(shirt, off_shirt), SHIRT_OFF[who]),
+            new_layer(both(shorts), both_lifts(shorts, off_shorts), SHORTS_OFF[who]), both(hair), bare)
 end pattern

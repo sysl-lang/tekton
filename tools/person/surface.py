@@ -148,3 +148,28 @@ def doubled(D,F,sides):
     """A left half with its mirror image, as one surface. Its first six columns are two places, and `sides` says which of the others change over"""
     n=len(D); seam=np.abs(D[:,0])<1e-6; to=np.where(seam,np.arange(n),np.cumsum(~seam)-1+n); R=D[~seam].copy(); R[:,[0,3]]*=-1; R[:,6:]=R[:,6:][:,sides]
     return np.concatenate([D,R]),np.concatenate([F,to[F][:,::-1]])
+def hulls(p,on,low,step,rows,turns=96):
+    """At each height from `low` up, how far from the middle line the hull of these points is in every direction"""
+    th=np.arctan2(p[:,0],-p[:,1]); r=np.hypot(p[:,0],p[:,1]); an=(np.arange(turns)+.5)*2*np.pi/turns-np.pi; R=np.full((rows,turns),np.nan); full=[]
+    it=((th+np.pi)/(2*np.pi)*turns).astype(int)%turns; iz=((p[:,2]-low)/step).astype(int)
+    for a,b,c in zip(iz[on],it[on],r[on]): R[a,b]=np.nanmax([R[a,b],c])
+    for k in range(rows):
+        g=~np.isnan(R[k]); R[k]=np.interp(an,np.r_[an[g]-2*np.pi,an[g],an[g]+2*np.pi],np.tile(R[k][g],3)) if g.sum()>12 else R[k-1]
+        P2=np.stack([R[k]*np.cos(an),R[k]*np.sin(an)],1); full.append(np.array([min((max(P2@[np.cos(a+t),np.sin(a+t)]))/np.cos(t) for t in np.linspace(-1.2,1.2,49)) for a in an]))
+    return np.array(full)
+def read_hulls(D,p,low,step):
+    """How far out that is for each of these points"""
+    rows,turns=D.shape; th=np.arctan2(p[:,0],-p[:,1]); fz=np.clip((p[:,2]-low)/step-.5,0,rows-1.001); ft=((th+np.pi)/(2*np.pi)*turns-.5)%turns
+    a=fz.astype(int); u=fz-a; b=ft.astype(int)%turns; v=ft-ft.astype(int); c=(b+1)%turns; return (D[a,b]*(1-v)+D[a,c]*v)*(1-u)+(D[a+1,b]*(1-v)+D[a+1,c]*v)*u
+def spanned(p,which,low,high,amount,fall,step=8.):
+    """A surface that spans what is hollow: between two heights what of `which` is over half way out to their hull is drawn out to it, by `amount` at each
+    corner. Below its widest place it comes in by no more than `fall` of the height it hangs"""
+    on=which&(p[:,2]>low)&(p[:,2]<high); D=hulls(p,on,low,step,int((high-low)/step)+1)
+    for k in range(len(D)-2,-1,-1): D[k]=np.maximum(D[k],D[k+1]-fall*step)
+    r=np.maximum(np.hypot(p[:,0],p[:,1]),1); far=read_hulls(D,p,low,step)
+    k=np.maximum(far/r-1,0)*ease(.35,.75,r/far)*amount*on; q=p.copy(); q[:,:2]*=(1+k)[:,None]; return q
+def clear_of(p,under,F,E,gap,on):
+    """A sheet brought out to where it lies no nearer than `gap` to what is under it, in the places `on`"""
+    for _ in range(3):
+        n=normals(p,F); short=np.maximum(((under-p)*n).sum(1)+gap,0)*on; p=p+n*np.maximum(short,smooth(short[:,None],E,3,.5)[:,0])[:,None]
+    return p

@@ -70,7 +70,6 @@ def everything(source):
         p=laid(p,n0); low=np.where((np.abs(p[:,0])<3)&(p[:,2]<0),p[:,2],1e9).min(); c=np.array([0,p[(np.abs(p[:,0])<3)&(p[:,2]<low+70),1].min()+25,low+38])
         return laid(p,np.linalg.norm((p-c)/[1,1,1.15],axis=1)<74,False)
     P=[plain(p,r) for p,r in zip(P,(48,50))]; soft=[smooth(p,E,3,.5,np.clip(1-limb('hand')-sum(limb(f'f{a}{b}') for a,b in FING),0,1)) for p in P]
-    cloth=[smooth(p,E,30,.5,trunk) for p in P]
     # the clothes bridge what is hollow: they are smooth, and nowhere inside the skin
     out=[]
     long=lambda J,a,b: np.linalg.norm(J['l'+a]-J['l'+b])
@@ -80,26 +79,33 @@ def everything(source):
     # the neckline is a slanted plane, higher behind; both in millimetres from the hips
     necks=[J['lsh'][2]+NECKLINE for J in Js]; neck=z-(sum(necks)/2+(y-10)*NECKSLOPE); neck=np.where(ar,-100,neck)
     sheet=lambda N,g: N*g[:,None]
+    # cloth is smooth, but keeps close to the back of the neck that it goes round
+    cloth=[smooth(p,E,30,.5,trunk*(1-ease(-80,5,neck)*ease(-15,25,y))) for p in P]
     def cloth_of(gap):
         r=[]
         for p,s in zip(cloth,soft):
             n=normals(p,F); under=((s-p)*n).sum(1); r.append(p+n*(np.maximum(under,0)+gap)[:,None])
         return [even(plain(smooth(x,E,4,.5),a)) for x,a in zip(r,(48,50))]
-    def piece(name,under,cuts,over=None,one=False,corners=None):
-        """The part of a surface that is inside every cut, with how far a layer lies off it; `one` is the left side alone, and with `corners` its left half
-        is thinned to that distance between them, and the right one is its mirror image"""
+    def piece(whose,name,under,cuts,over=None,one=False,corners=None):
+        """The left half of the part of a surface that is inside every cut, with how far a layer lies off it. `whose` body it is for; `one`
+        is for what the left side has by itself; and with `corners` it is thinned to that distance between them"""
         lift=[o-u for o,u in zip(over,under)] if over else [0*under[0]]*2
         D=np.concatenate([under[0],under[1],X2,lift[0],lift[1]]+([corners[:,None]] if corners is not None else [])+[c[:,None] for c in cuts],1); G=F
         for k in range(len(cuts)): D,G=clip(D,G,D[:,D.shape[1]-len(cuts)+k])
         D=D[:,:D.shape[1]-len(cuts)]; lab=pieces(G,len(D)); keep=[l for l in np.unique(lab) if (lab==l).sum()>60 and not (one and D[lab==l,0].mean()<0)]
         m=np.isin(lab[G[:,0]],keep); G=G[m]; u,i=np.unique(G,return_inverse=True); D,G=D[u],i.reshape(G.shape)
+        if not one:
+            # cut where the two sides meet, every corner of that line exactly on it
+            side=np.where(np.abs(D[:,0])<.05,0,D[:,0]); D,G=clip(D,G[side[G].max(1)>0],side); D[D[:,0]<.05,0]=0; on=D[:,0]==0; D[on,3]=0
+            if over: L=D.shape[1]-6-(corners is not None); D[np.ix_(on,[L,L+3])]=0
         if corners is not None:
-            side=np.where(np.abs(D[:,0])<.05,0,D[:,0]); D,G=clip(D,G[side[G].max(1)>0],side); D[D[:,0]<.05,0]=0; D[D[:,0]==0,3]=0
-            D,G=thinned(D[:,:-1],G,D[:,-1]); D,G=doubled(D,G,SWAP+list(range(len(BONES),len(BONES)+6))); u,n=np.unique(np.sort(np.concatenate([G[:,[0,1]],G[:,[1,2]],G[:,[2,0]]]),1),axis=0,return_counts=True); inner=np.ones(len(D)); inner[u[n==1].ravel()]=0
-            D[:,:6]=smooth(D[:,:6],u,EVENED,.5,inner)
-        print(name,len(D),'corners',len(G),'triangles'); out.append((name,D,G,over is not None))
+            D,G=thinned(D[:,:-1],G,D[:,-1]); n,g=len(D),len(G)
+            if not one: D,G=doubled(D,G,SWAP+list(range(len(BONES),len(BONES)+6)))
+            u,c=np.unique(np.sort(np.concatenate([G[:,[0,1]],G[:,[1,2]],G[:,[2,0]]]),1),axis=0,return_counts=True); inner=np.ones(len(D)); inner[u[c==1].ravel()]=0
+            D[:,:6]=smooth(D[:,:6],u,EVENED,.5,inner); D,G=D[:n],G[:g]
+        print(name,len(D),'corners',len(G),'triangles'); out.append((whose,name,D,G,over is not None))
     big=1e3
-    shirt=cloth_of(6+5*ease(.15,.5,np.where(ar,ta,0))+3*ease(120,40,z)*(~ar)+4*ease(-60,-5,neck)*(~ar))
+    shirt=cloth_of(6+5*ease(.15,.5,np.where(ar,ta,0))+3*ease(120,40,z)*(~ar))
     flatter=(trunk>.6)*(~ar)*ease(215,265,z)*ease(455,405,z)*ease(20,-25,y)*np.clip((.5-arms)/.3,0,1)
     def level(p,f,own,axis,on):
         """Drawn along to where a cut is made, so that the edge it leaves is straight; `f` is how far a corner is from the cut"""
@@ -108,26 +114,17 @@ def everything(source):
     def straight(p,J,line):
         p=level(p,z-HEM,p[:,2]-HEM,np.array([0,0,1.]),~ar); p=level(p,neck,p[:,2]-(line+(p[:,1]-10)*NECKSLOPE),np.array([0,0,1.]),~ar); L=long(J,'sh','el')
         return even(level(p,(ta-SLEEVE)*L,(along(p,J,'sh','el','dua')-SLEEVE)*L,way(J,'dua'),ar))
-    def hung(p,fall):
+    def hung(p,fall,rounds):
         """Cloth that hangs: from every height it falls nearly straight down, and it spans what is hollow, as from one breast to the other"""
-        on=(trunk>.6)&(arms<.35)&(p[:,2]>HEM-60)&(p[:,2]<470); nt,nz=96,54; z0,dz=HEM-60,(530-HEM)/53.; th=np.arctan2(p[:,0],-p[:,1]); r=np.hypot(p[:,0],p[:,1]); an=(np.arange(nt)+.5)*2*np.pi/nt-np.pi
-        R=np.full((nz,nt),np.nan); it=((th+np.pi)/(2*np.pi)*nt).astype(int)%nt; iz=((p[:,2]-z0)/dz).astype(int)
-        for a,b,c in zip(iz[on],it[on],r[on]): R[a,b]=np.nanmax([R[a,b],c])
-        full=[]
-        for k in range(nz):
-            g=~np.isnan(R[k]); R[k]=np.interp(an,np.r_[an[g]-2*np.pi,an[g],an[g]+2*np.pi],np.tile(R[k][g],3)) if g.sum()>12 else R[k-1]
-            # the hull of this height, as the farthest line across each direction
-            P2=np.stack([R[k]*np.cos(an),R[k]*np.sin(an)],1); full.append(np.array([min((max(P2@[np.cos(a+t),np.sin(a+t)]))/np.cos(t) for t in np.linspace(-1.2,1.2,49)) for a in an]))
-        H0=np.array(full); D=H0.copy()
+        on=(trunk>.6)&(arms<.35)&(p[:,2]>HEM-60)&(p[:,2]<470); nz=54; z0,dz=HEM-60,(530-HEM)/53.; r=np.hypot(p[:,0],p[:,1]); D=hulls(p,on,z0,dz,nz)
         for k in range(nz-2,-1,-1): D[k]=np.maximum(D[k],D[k+1]-fall*dz)
         for _ in range(6): D=(np.roll(D,1,1)+np.roll(D,-1,1)+2*D)/4; e=np.vstack([D[:1],D,D[-1:]]); D=(e[:-2]+e[2:]+2*D)/4
         soft_D=D.copy()
-        for _ in range(26): soft_D=(np.roll(soft_D,1,1)+np.roll(soft_D,-1,1)+2*soft_D)/4; e=np.vstack([soft_D[:1],soft_D,soft_D[-1:]]); soft_D=(e[:-2]+e[2:]+2*soft_D)/4
+        for _ in range(rounds): soft_D=(np.roll(soft_D,1,1)+np.roll(soft_D,-1,1)+2*soft_D)/4; e=np.vstack([soft_D[:1],soft_D,soft_D[-1:]]); soft_D=(e[:-2]+e[2:]+2*soft_D)/4
         up=z0+(np.arange(nz)+.5)*dz; b=(ease(150,215,up)*ease(500,440,up))[:,None]; D=D*(1-b)+(soft_D+2)*b
-        fz=np.clip((p[:,2]-z0)/dz-.5,0,nz-1.001); ft=((th+np.pi)/(2*np.pi)*nt-.5)%nt; a=fz.astype(int); u=fz-a; b=ft.astype(int)%nt; v=ft-ft.astype(int); c=(b+1)%nt
-        want=(D[a,b]*(1-v)+D[a,c]*v)*(1-u)+(D[a+1,b]*(1-v)+D[a+1,c]*v)*u; much=np.clip((.35-arms)/.3,0,1)*ease(460,370,p[:,2])*(trunk>.6)
+        want=read_hulls(D,p,z0,dz); much=np.clip((.35-arms)/.3,0,1)*ease(460,370,p[:,2])*(trunk>.6)
         k=1+np.where(want>r,(want-r)*np.maximum(much,flatter),(want-r)*flatter)/np.maximum(r,1); out=p.copy(); out[:,:2]*=k[:,None]; return even(smooth(out,E,5,.5,trunk*(1-flatter)))
-    shirt=[straight(hung(p,fall),J,line) for p,J,line,fall in zip(shirt,Js,necks,FALL)]
+    shirt=[straight(clear_of(hung(p,fall,rounds),q,F,E,CLEAR,trunk*(~ar)*ease(HEM,HEM+30,z)),J,line) for p,q,J,line,fall,rounds in zip(shirt,soft,Js,necks,FALL,DRAPE)]
     def beneath(p,c):
         """The skin drawn in to where the cloth lies well clear of it. It is never seen there: only the cloth is laid on it"""
         q=p
@@ -136,7 +133,7 @@ def everything(source):
             for _ in range(6): wide=np.maximum(near,smooth(wide[:,None],E,2,.5)[:,0])
             q=q-n*smooth(wide[:,None],E,3,.5)
         return even(q)
-    piece('shirt',[beneath(p,c) for p,c in zip(soft,shirt)],[np.where(ar,(SLEEVE-ta)*100,big),np.where(ar,big,z-HEM),-neck],shirt)
+    piece(0,'shirt',[beneath(p,c) for p,c in zip(soft,shirt)],[np.where(ar,(SLEEVE-ta)*100,big),np.where(ar,big,z-HEM),-neck],shirt)
     # the legs of the shorts are full on the inside, and the seat hangs a little
     short=cloth_of(4+7*ease(.2,.55,np.where(lg,tl,0)))
     def fuller(p):
@@ -146,9 +143,10 @@ def everything(source):
         for _ in range(4):
             n=normals(q,F); inner=np.clip(-n[:,0]*np.sign(q[:,0]),0,1)*lg; wide=[np.abs(q[(inner>.6)&(np.abs(q[:,2]-v)<14),0]).min(initial=60) for v in zs]
             left=np.interp(q[:,2],zs,np.convolve(np.pad(wide,2,'edge'),np.ones(5)/5,'valid'))-2.5; q[:,0]-=np.sign(q[:,0])*inner*np.maximum(left,0)*ease(-62,-92,q[:,2]); q=smooth(q,E,3,.5,lg*np.exp(-(q[:,0]/40)**2))
-        return even(q)
+        q=spanned(q,arms<.1,*SEAT,SEAT_SPAN*ease(SEAT[0],SEAT[0]+SEAT_FADE,q[:,2])*ease(SEAT[1],SEAT[1]-20,q[:,2]),SEAT_FALL)
+        return even(smooth(q,E,SEAT_EVEN,.5,ease(SEAT[0]-20,SEAT[0]+40,q[:,2])*np.exp(-(q[:,0]/70)**2)))
     short=[even(level(p,(tl-SHORTS)*long(J,'hi','kn'),(along(p,J,'hi','kn','dth')-SHORTS)*long(J,'hi','kn'),way(J,'dth'),lg)) for p,J in zip([fuller(p) for p in short],Js)]
-    piece('shorts',soft,[np.where(ar,-big,HEM+22-z),np.where(lg,(SHORTS-tl)*100,big)],short)
+    piece(0,'shorts',soft,[np.where(ar,-big,HEM+22-z),np.where(lg,(SHORTS-tl)*100,big)],short)
     def tapered(p,J):
         """Shins that narrow into the shoes"""
         q=p.copy()
@@ -167,35 +165,43 @@ def everything(source):
                 scale=np.where(size>1e-6,1/np.maximum(size,1e-6),1); new=c+mid+(np.where(x>k,k+(x-k)*scale,x))[:,None]*d+sum((a*b)[None]*(n*scale)[:,None] for a,b,n in zip(ax,h,u)); q+=(new-p)*w[:,None]
         on=sum(np.where(X2[:,BI[f'{s}_f{f}3']]>.4,1.,0) for s in 'lr' for f in range(1,6)); return even(smooth(q,E,2,.5,on))
     soft=[rounded(p,J) for p,J in zip(soft,Js)]
-    piece('arms',soft,[np.where(ar,(ta-SLEEVE+.20)*100,-big)],one=True)
-    piece('legs',soft,[np.where(lg,(tl-SHORTS+.09)*100,-big),np.where(lg,(1.045-ts)*100,-big)],one=True)
+    piece(0,'arms',soft,[np.where(ar,(ta-SLEEVE+.20)*100,-big)],one=True)
+    piece(0,'legs',soft,[np.where(lg,(tl-SHORTS+.09)*100,-big),np.where(lg,(1.045-ts)*100,-big)],one=True)
     # the head with its neck, which reaches into the shirt; then the hair, which is the head's own skin lifted and cut out
     high=z>(necks[0]+necks[1])/2+70; head=[np.where(high,big,np.minimum(neck+62,92-np.abs(mid[:,0])))]
     hair=[within(rounded_line(k['line']),p[:,1]-J['eye'][1],p[:,2]-J['eye'][2]) for k,p,J in zip(HAIR,soft,Js)]
     def grown(p,k,f):
         """Skin lifted into hair: full a little way from its edge, and thinner at the sides than on top"""
-        n=normals(smooth(p,E,12,.5,ease(0,12,f)),F); u=1-np.clip(f/k['edge'],0,1); return even(p+n*((1+(k['sides']+(k['top']-k['sides'])*ease(.1,.8,n[:,2]))*np.sqrt(1-u*u))[:,None]))
+        n=normals(smooth(p,E,12,.5,ease(0,12,f)),F); return even(p+n*(1+(k['sides']+(k['top']-k['sides'])*ease(.1,.8,n[:,2]))*ease(-.25*k['edge'],k['edge'],f))[:,None])
     gaps=np.where(np.minimum(*hair)>25,HEAD_CORNERS['under_hair'],HEAD_CORNERS['face']); ear=(np.abs(mid[:,0])>70)&(np.abs(mid[:,2]-(Js[0]['eye'][2]+Js[1]['eye'][2])/2+15)<45)&high; gaps=np.where(ear,HEAD_CORNERS['ear'],gaps)
-    piece('head',soft,head,corners=gaps)
-    for w in(0,1): piece(('hair of the man','hair of the woman')[w],[grown(p,HAIR[w],hair[w]) for p in soft],[np.where(high,hair[w],-big)],corners=np.full(len(z),HEAD_CORNERS['face']))
+    piece(0,'head',soft,head,corners=gaps)
+    for w in(0,1): piece(w,'hair',[grown(p,HAIR[w],hair[w]) for p in soft],[np.where(high,hair[w],-big)],corners=np.full(len(z),HEAD_CORNERS['face']))
+    # her clothes are her own skin, drawn even where cloth spans what is hollow, moved out by their thickness, and cut
+    def stretched(p,thick):
+        """Cloth that is stretched over a body"""
+        q=smooth(p,E,STRETCH['even'],.5,trunk*(~ar)*ease(-.2,.1,-tl+.5))
+        for low,high,fade,amount,fall in STRETCH['spans']: q=spanned(q,arms<.1,low,high,amount*ease(low,low+fade,q[:,2])*ease(high,high-fade,q[:,2]),fall)
+        q=smooth(smooth(q,E,STRETCH['seat'],.5,np.exp(-(q[:,0]/70)**2)*ease(-150,-90,q[:,2])*ease(160,90,q[:,2])),E,STRETCH['after'],.5,trunk*(~ar)); return even(clear_of(q+normals(q,F)*thick,p,F,E,thick,np.ones(len(p))))
+    tops,tights=[[stretched(p,k['thick']) for p in soft] for k in(TANK,LEGGINGS)]; her=tops[1]; x,y,z=np.abs(her[:,0]),her[:,1],her[:,2]; before=y<Js[1]['lsh'][1]; hers=along(her,Js[1],'kn','an','dsh')
+    top=np.where(before,within(rounded_line(TANK['front']),x,z),within(rounded_line(TANK['back']),x,z)); top=np.where(arms>.75,-50,top)
+    waist=np.where(ar,-big,TANK['under']-z); coarse=np.full(len(z),STRETCH['corners'])
+    piece(1,'top',soft,[top],tops,corners=coarse)
+    piece(1,'leggings',soft,[waist,np.where(lg,(LEGGINGS['end']-hers)*100,big)],tights,corners=coarse)
+    piece(1,'upper',soft,[TANK['hidden']-top,np.where(ar,big,z-TANK['low'])],corners=np.where(high,gaps,np.where(arms>.5,0,STRETCH['corners'])))
+    piece(1,'legs',soft,[np.where(lg,(hers-LEGGINGS['end']+.035)*100,-big),np.where(lg,(1.045-hers)*100,-big)],one=True)
     return out,Js,Bs
-def mirrored(Y,D):
-    """the shares made the same on the left and on the right, whatever the order in which they were worked out"""
-    P=D[:,:6]; key={}
-    for i,p in enumerate(P): key.setdefault(tuple((p*1000).round().astype(int)+0),i)
-    tw=[key.get(tuple((p*[-1,1,1,-1,1,1]*1000).round().astype(int)+0),i) for i,p in enumerate(P)]; sw=[VI[('r_' if n[0]=='l' else 'l_')+n[2:]] if n[1]=='_' else k for k,n in enumerate(VB)]
-    ok=np.array(tw)!=np.arange(len(P)); ok|=np.abs(P[:,0])<1e-3; return np.where(ok[:,None],(Y+Y[tw][:,sw])/2,Y)
 def written(path,out,Js,Bs):
-    b=bytearray(); f=lambda a:b.extend(np.asarray(a,'<f4').tobytes()); s='l'
-    # the left side alone: the right one is its mirror image
-    for J,B in zip(Js,Bs):
+    """Every body by itself: where its joints are, and its surfaces in this order"""
+    b=bytearray(); f=lambda a:b.extend(np.asarray(a,'<f4').tobytes()); s='l'; order=[['shirt','shorts','hair','arms','legs','head'],['top','leggings','hair','upper','legs']]
+    swap=[VI[('r_' if n[0]=='l' else 'l_')+n[2:]] if n[1]=='_' else k for k,n in enumerate(VB)]
+    for who,(J,B) in enumerate(zip(Js,Bs)):
         f([J[s+n] for n in('sh','el','wr','hi','kn','an','c0')]); f([J[f'{s}f{i}{k}'] for i in range(1,6) for k in range(1,5)]); f([qm(B[s+n]) for n in('ua','fa0','fa1','ha','th','sn','fo')])
-    for name,D,G,layer in out:
-        # one set of shares for both builds, each worked out on its own shape
-        X=D[:,6:-6]; Y=mirrored(sum(shares(X,D[:,3*w:3*w+3],Js[w]) for w in(0,1))/2,D); i,w=top(Y); q=np.round(w*65535).astype(int); q[:,0]=65535-q[:,1:].sum(1)
-        b.extend(np.array([len(D),len(G)],'<u4').tobytes()); b.extend(np.round(D[:,:6]*20).astype('<i2').tobytes())
-        if layer: b.extend(np.round(D[:,-6:]*20).astype('<i2').tobytes())
-        b.extend(i.astype('u1').tobytes()); b.extend(q[:,:3].astype('<u2').tobytes()); b.extend(G.astype('<u2').tobytes())
+        for name in order[who]:
+            D,G,layer=next(o[2:] for o in out if o[:2]==(who,name)); P=D[:,3*who:3*who+3]; Y=shares(D[:,6:-6],P,J); on=P[:,0]==0; Y[on]=(Y[on]+Y[on][:,swap])/2
+            i,w=top(Y); q=np.round(w*65535).astype(int); q[:,0]=65535-q[:,1:].sum(1)
+            b.extend(np.array([len(D),len(G)],'<u4').tobytes()); b.extend(np.round(P*20).astype('<i2').tobytes())
+            if layer: b.extend(np.round(D[:,-6+3*who:][:,:3]*20).astype('<i2').tobytes())
+            b.extend(i.astype('u1').tobytes()); b.extend(q[:,:3].astype('<u2').tobytes()); b.extend(G.astype('<u2').tobytes())
     open(path,'wb').write(b); print('written',len(b),'bytes')
 
 if __name__=='__main__': written(sys.argv[2],*everything(sys.argv[1]))

@@ -22,6 +22,7 @@ def person(source,woman,muscle):
     v,f=load(source); s='female' if woman else 'male'; n=len(v)
     v=v+sum(target(source,f'{e}-{s}-young',n) for e in PEOPLES)/len(PEOPLES)
     v=v+(1-muscle)*target(source,f'universal-{s}-young-averagemuscle-averageweight',n)+muscle*target(source,f'universal-{s}-young-maxmuscle-averageweight',n)
+    if woman: v=v+BUST*target(source,BUST_FULL,n)
     v=np.stack([v[:,0],-v[:,2],v[:,1]],1)*100
     used=np.unique(np.concatenate([np.array(q) for q in f['body']]))
     lo,hi=v[used,2].min(),v[used,2].max()
@@ -68,15 +69,14 @@ def paired(source,used):
     base,_=load(source); b=np.stack([base[used,0],-base[used,2],base[used,1]],1)*100; mir=np.empty(len(used),int)
     for i in range(0,len(b),300): mir[i:i+300]=((b[i:i+300,None]*[-1,1,1]-b[None])**2).sum(2).argmin(1)
     return mir
-def faced(V,j,f,v,tri,E,keep):
-    """A head whose face is laid smooth, with `keep` of its softened relief put back"""
+def faced(V,j,f,v,tri,E):
+    """A head whose face is laid smooth, with its relief put back softened"""
     eye=(j['l-eye']+j['r-eye'])/2; top,low=eye[2]+FACE['up'],eye[2]-FACE['down']
     oval=lambda P: (np.abs(P[:,0]/FACE['wide'])**FACE['square']+np.abs((P[:,2]-(top+low)/2)/((top-low)/2))**FACE['square'])**(1/FACE['square'])
     on=enclosed((oval(V)<1)&(V[:,1]<eye[1]+FACE['deep']),E)
     plain=filled(V,tri,E,on,TIGHT)
-    if keep==0: return plain
     eyes=np.concatenate([np.array(f[g]) for g in('helper-l-eye','helper-r-eye')]); eyes=np.concatenate([eyes[:,[0,1,2]],eyes[:,[0,2,3]]])
-    was=relief([(V,tri),(v,eyes)],plain[on],BLUR); now=relief([(plain,tri)],plain[on],BLUR); out=plain.copy(); out[on,1]+=keep*(was-now)*ease(1.,.7,oval(plain[on])); return out
+    was=relief([(V,tri),(v,eyes)],plain[on],BLUR); now=relief([(plain,tri)],plain[on],BLUR); out=plain.copy(); out[on,1]+=RELIEF*(was-now)*ease(1.,.7,oval(plain[on])); return out
 def weighed(source):
     """Both builds with every corner's shares of the main bones, the same on the left and on the right"""
     out=[person(source,w,MUSCLE[w]) for w in(0,1)]; f=out[0][1]
@@ -106,7 +106,7 @@ def weighed(source):
     for _ in range(SMOOTH):
         s=np.zeros_like(X); np.add.at(s,E[:,0],X[E[:,1]]); np.add.at(s,E[:,1],X[E[:,0]]); X+=(s/n-X)*.5*body[:,None]
     X=(X+X[mir][:,swap])/2; X/=X.sum(1,keepdims=True); full=np.zeros((len(every),X.shape[1])); full[:,BI['neck']]=1; full[used]=X
-    return [(faced(V,j,f,v,all_tri,all_E,RELIEF[FACES]),j) for V,j,v in whole],all_q,full
+    return [(faced(V,j,f,v,all_tri,all_E),j) for V,j,v in whole],all_q,full
 # ---------- the body made as long as our bones are, in a space whose origin is the pelvis
 def fitted(V,j,X,w):
     m=measures(w); hip=(j['l-upper-leg']+j['r-upper-leg'])/2; sh=(j['l-shoulder']+j['r-shoulder'])/2
