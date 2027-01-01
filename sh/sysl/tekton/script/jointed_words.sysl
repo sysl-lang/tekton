@@ -15,15 +15,15 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
         val c = call(session, "`jointed`", args, 0, 0, 1, "the solid the rest stands on, or nothing", [])?
         val base = if c.count == 0 then None else part_solid(c, 0)?
 
-        session.kept_jointed(Jointed(Thing.Machine(Machine(new_tree(), new_tree().start(), buf(), base)), HERE)))?
+        session.kept_jointed(Jointed(Thing.Machine(Machine(new_tree(), new_tree().start(), buf(), base, None)), HERE)))?
 
     define(s, session, "jointed_fixed", args ->
-        val c = call(session, "`.fixed`", args, 1, 2, 2, "a name and a solid", ["on", "at", "turned"])?
+        val c = joint_call(session, "`.fixed`", args, ["on", "at", "turned"])?
 
         with_joint(c, (name, on, rest) -> Ok(fixed(name, on, rest))))?
 
     define(s, session, "jointed_hinge", args ->
-        val c = call(session, "`.hinge`", args, 1, 2, 2, "a name and a solid", ["on", "at", "turned", "axis", "from", "to", "start"])?
+        val c = joint_call(session, "`.hinge`", args, ["on", "at", "turned", "axis", "from", "to", "start"])?
 
         with_joint(c, (name, on, rest) ->
             val (low, high, start) = range_of(c, "degrees")?
@@ -31,7 +31,7 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
             Ok(hinge(name, on, rest, axis_of(c)?, low, high, start))))?
 
     define(s, session, "jointed_slider", args ->
-        val c = call(session, "`.slider`", args, 1, 2, 2, "a name and a solid", ["on", "at", "turned", "axis", "from", "to", "start"])?
+        val c = joint_call(session, "`.slider`", args, ["on", "at", "turned", "axis", "from", "to", "start"])?
 
         with_joint(c, (name, on, rest) ->
             val (low, high, start) = range_of(c, "mm")?
@@ -39,7 +39,7 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
             Ok(slider(name, on, rest, axis_of(c)?, low, high, start))))?
 
     define(s, session, "jointed_ball", args ->
-        val c = call(session, "`.ball`", args, 1, 2, 2, "a name and a solid", ["on", "at", "turned", "axis", "cone", "twist"])?
+        val c = joint_call(session, "`.ball`", args, ["on", "at", "turned", "axis", "cone", "twist"])?
 
         with_joint(c, (name, on, rest) ->
             Ok(ball(name, on, rest, axis_of(c)?, angle_within(c, "cone", 180.0)?, angle_within(c, "twist", 180.0)?))))?
@@ -126,7 +126,7 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
             (Machine(m), Machine(n)) ->
                 if !(m.tree === n.tree) then return Err("`blend` goes between two settings of one machine, and these are two machines")
 
-                Thing.Machine(Machine(m.tree, m.tree.blend(m.pose, n.pose, t), m.solids, m.base))
+                Thing.Machine(m.posed(m.tree.blend(m.pose, n.pose, t)))
             _ -> return Err("`blend` goes between two figures or two settings of one machine, and these are one of each")
 
         session.charge(4, 0)?
@@ -136,7 +136,7 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
         Ok(Text(session.jointed_of(args.at(0)) match
             Some(j) -> j.thing match
                 Person(f, _) -> s"Figure ${plain(f.build.height)} mm high"
-                Machine(m) -> s"Machine of ${m.solids.len()} joints"
+                Machine(m) -> if m.skin.is_some() then s"Solid with ${m.solids.len()} joints in it" else s"Machine of ${m.solids.len()} joints"
             None -> "a figure or a machine")))?
 
     for word in ["in_row", "in_ring", "scaled", "colored", "rounded", "chamfered", "hollow", "turned_in_place"]
@@ -144,6 +144,7 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
             Err(s"`.${word}` is for a solid: a figure or a machine gives its solids as a list with `.parts()`"))?
 
     define(s, session, "jointed_joined", _ -> Err("a figure or a machine is no solid: it gives its solids as a list with `.parts()`"))?
+    define_skinned(s, session)?
     define_figure(s, session)
 end define_jointed
 
@@ -199,6 +200,34 @@ private part_solid(c: Call, i: usize) -> Result[Option[&Solid], string] =
         Null -> Ok(None)
         v -> Ok(Some(c.session.solid_of(v).ok_or(s"${c.spoken} takes a solid, or null for none, and this is ${c.given(i)}")?))
 
+// A call of a word that adds a joint: to a machine with the solid it carries, and to a solid without one.
+private joint_call(session: &Session, spoken: string, args: Args, options: []const string) -> Result[Call, string]
+    val in_skin = session.jointed_of(args.at(0)) match
+        Some(j) -> j.thing match
+            Machine(m) -> m.skin.is_some()
+            _ -> false
+        None -> false
+
+    if !in_skin then return call(session, spoken, args, 1, 2, 2, "a name and a solid", options)
+
+    val all: Buf[string] = buf()
+
+    all.extend(options)
+    all.push("end")
+    call(session, spoken, args, 1, 1, 1, "a name and options here, as all the joints share the one solid they are in", all.view())
+end joint_call
+
+// What the joints bend, with one more joint in it.
+private with_end(c: Call, skin: &Covering) -> Result[&Covering, string]
+    val ends = skin.ends.copy()
+
+    ends.push(c.option("end") match
+        Some(v) -> Some(vector(c.session, v, s"`end` of ${c.spoken}")?)
+        None -> None)
+
+    Ok(Covering(skin.solid, skin.soft, ends, None))
+end with_end
+
 private with_joint(c: Call, make: (string, int, Place) -> Result[Joint, string]) -> Result[HostValue, string]
     val j = jointed_subject(c)?
     val m = j.thing match
@@ -210,7 +239,7 @@ private with_joint(c: Call, make: (string, int, Place) -> Result[Joint, string])
     if m.tree.find(name).is_some() then return Err(s"there is already a joint called `${name}`")
     if m.tree.len() == MAX_JOINTS then return Err(s"a machine may have at most ${MAX_JOINTS} joints")
 
-    val solid = part_solid(c, 1)?
+    val solid = if m.skin.is_some() then None else part_solid(c, 1)?
     val on = c.option("on") match
         Some(Text(under)) -> part_named(m, under)?
         Some(v) -> return Err(s"`on` of ${c.spoken} must be the name of a joint, and this is ${said(c.session, v)}")
@@ -221,7 +250,14 @@ private with_joint(c: Call, make: (string, int, Place) -> Result[Joint, string])
     val turn = c.option("turned") match
         Some(v) -> turn_by(vector(c.session, v, s"`turned` of ${c.spoken}")?)
         None -> HERE.turn
-    val made = make(name, on, Place(at, turn))?
+
+    // A joint in a solid is put where it belongs in that, and not on the part that carries it.
+    val stands = Place(at, turn)
+    val rest = if m.skin.is_none() || on == GROUND then stands else as_made(m.tree)[usize(on)].undone().carrying(stands)
+    val made = make(name, on, rest)?
+    val skin = m.skin match
+        Some(s) -> Some(with_end(c, s)?)
+        None -> None
     val tree: &Tree = Tree(m.tree.joints.copy())
     var solids = m.solids.copy()
 
@@ -233,7 +269,7 @@ private with_joint(c: Call, make: (string, int, Place) -> Result[Joint, string])
     val pose = m.pose.values.copy()
 
     pose.extend(made.start[..])
-    c.session.kept_jointed(Jointed(Thing.Machine(Machine(tree, Pose(pose), solids, m.base)), j.place))
+    c.session.kept_jointed(Jointed(Thing.Machine(Machine(tree, Pose(pose), solids, m.base, skin)), j.place))
 end with_joint
 
 private axis_of(c: Call) -> Result[Vec3, string]
@@ -293,7 +329,7 @@ private set_machine(session: &Session, m: Machine, fields: Buf[Field]) -> Result
 
         pose = pose.with(i, joint_value(session, m.tree.joints[usize(i)], f.name, f.value, pose.of(i))?)
 
-    Ok(Machine(m.tree, pose, m.solids, m.base))
+    Ok(m.posed(pose))
 end set_machine
 
 private val ANGLES: [3]string = ["bend", "out", "turn"]
@@ -343,7 +379,7 @@ private reach_machine(c: Call, m: Machine, name: string, to: Vec3) -> Result[Mac
 
     if !r.arrived() then c.session.print(s"`${name}` cannot reach there: ${short_of(r.gap, r.turn_gap)}")
 
-    Ok(Machine(m.tree, r.pose, m.solids, m.base))
+    Ok(m.posed(r.pose))
 end reach_machine
 
 // How far something is from where it was sent, in words.

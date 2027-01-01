@@ -1,0 +1,274 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The triangles round a solid, kept so that a straight way can be asked what it goes through.
+//
+// The triangles are in boxes, each of which holds two smaller ones, so a question looks at some tens of triangles however many there
+// are.
+
+// A box of the tree. The triangles of a last one are `order[from..<to]`; of any other, `from` and `to` are the two boxes inside it.
+private struct Knot
+    low: Vec3
+    high: Vec3
+    from: u32
+    to: u32
+    last: bool
+end Knot
+
+// Which of the triangles it meets a way is asked about: those where it goes into the solid, those where it comes out, or both.
+enum Through
+    In
+    Out
+    Either
+
+// Where a way meets a triangle: how far along it, from 0 to 1, and the triangle's number.
+struct Meeting
+    t: real
+    triangle: usize
+
+struct Surface
+    at: Buf[Vec3]
+
+    // Three corners each, counterclockwise from outside.
+    triangles: Buf[u32]
+    low: Vec3
+    high: Vec3
+    private order: []u32
+    private knots: Buf[Knot]
+
+    // How long the line across its box is, by which everything else here is measured.
+    size(&self) -> real = (self.high - self.low).length()
+
+    count(&self) -> usize = self.triangles.len() / 3
+
+    // The three corners of a triangle.
+    corners(&self, t: usize) -> (Vec3, Vec3, Vec3) =
+        (self.at[usize(self.triangles[3 * t])], self.at[usize(self.triangles[3 * t + 1])], self.at[usize(self.triangles[3 * t + 2])])
+
+    // Whether the straight way from corner `v` to `to` ever goes into the solid again. The triangles at the corner itself do not count.
+    //
+    // A way that only leaves the solid, or goes through a hollow in it, is clear: the bone of a hose lies in no material. One that
+    // leaves a finger and goes into the next is not.
+    is_hidden(&self, v: u32, to: Vec3) -> bool = self.meeting(self.at[usize(v)], to, Through.In, v, v, 1.0e-9, 1.0 - 1.0e-6, true).is_some()
+
+    // Where the way from `from` to `to` first comes out of the solid, as a part of the way.
+    comes_out(&self, from: Vec3, to: Vec3) -> Option[real] = self.meeting(from, to, Through.Out, NOBODY, NOBODY, 0.0, 1.0, false).map(m -> m.t)
+
+    // A triangle that the side between two corners goes through, and not merely touches, other than those at its ends.
+    pierced(&self, a: u32, b: u32) -> Option[usize] =
+        self.meeting(self.at[usize(a)], self.at[usize(b)], Through.Either, a, b, 1.0e-9, 1.0 - 1.0e-9, true).map(m -> m.triangle)
+
+    // Whether the solid is round a point on most sides, in its material or in a hollow of it.
+    surrounds(&self, p: Vec3) -> bool
+        val far = self.size() + (p - self.low).length()
+        var n = 0
+
+        for way in AROUND_A_POINT do if self.meeting(p, p + way * far, Through.Either, NOBODY, NOBODY, 0.0, 1.0, true).is_some() then n += 1
+
+        2 * n > AROUND_A_POINT.len
+    end surrounds
+
+    // The first triangle a way meets between the parts `least` and `most` of it, or with `any` whichever is found first. Triangles that
+    // have `a` or `b` for a corner are passed over.
+    private meeting(&self, from: Vec3, to: Vec3, through: Through, a: u32, b: u32, least: real, most: real, any: bool) -> Option[Meeting]
+        val d = to - from
+        val back = Vec3(over(d.x), over(d.y), over(d.z))
+        var waiting: [WAITING]u32 = [0; WAITING]
+        var n = 1
+        var nearest = most
+        var found: Option[Meeting] = None
+
+        while n > 0
+            n -= 1
+
+            val knot = self.knots[usize(waiting[n])]
+
+            if !reaches(knot, from, back, nearest) then continue
+
+            if !knot.last
+                waiting[n] = knot.from
+                waiting[n + 1] = knot.to
+                n += 2
+                continue
+
+            for i in knot.from..<knot.to
+                val t = usize(self.order[usize(i)])
+                val (p, q, r) = (self.triangles[3 * t], self.triangles[3 * t + 1], self.triangles[3 * t + 2])
+
+                if p == a || q == a || r == a || p == b || q == b || r == b then continue
+
+                val hit = crossing(from, d, self.at[usize(p)], self.at[usize(q)], self.at[usize(r)], through)
+
+                if hit >= least && hit <= nearest
+                    nearest = hit
+                    found = Some(Meeting(hit, t))
+
+                    if any then return found
+            end for
+        end while
+
+        found
+    end meeting
+end Surface
+
+// The most boxes that wait to be looked into: one for each that is inside another.
+private const WAITING: int = 128
+private const DEEP: int = 80
+private const NOBODY: u32 = 0xffffffff
+
+// The most triangles in a last box.
+private const TOGETHER: usize = 4
+
+// Ways out from a point, evenly spread and none of them along an axis, where the sides of what people draw lie.
+private val AROUND_A_POINT: [14]Vec3 = [
+    Vec3(0.985, 0.132, 0.111), Vec3(-0.985, -0.132, -0.111), Vec3(-0.143, 0.982, 0.121), Vec3(0.143, -0.982, -0.121),
+    Vec3(-0.093, -0.135, 0.986), Vec3(0.093, 0.135, -0.986), Vec3(0.432, 0.567, 0.701), Vec3(-0.432, -0.567, -0.701),
+    Vec3(-0.706, 0.423, 0.568), Vec3(0.706, -0.423, -0.568), Vec3(0.571, -0.698, 0.432), Vec3(-0.571, 0.698, -0.432),
+    Vec3(0.563, 0.711, -0.421), Vec3(-0.563, -0.711, 0.421)
+]
+
+// One over a number, and very much where that is nothing.
+private over(x: real) -> real = if x.abs() < 1.0e-200 then 1.0e200 else 1.0 / x
+
+// Whether a way comes into a box before the part `most` of it.
+private reaches(k: Knot, from: Vec3, back: Vec3, most: real) -> bool
+    val (x0, x1) = ((k.low.x - from.x) * back.x, (k.high.x - from.x) * back.x)
+    val (y0, y1) = ((k.low.y - from.y) * back.y, (k.high.y - from.y) * back.y)
+    val (z0, z1) = ((k.low.z - from.z) * back.z, (k.high.z - from.z) * back.z)
+    val near = x0.min(x1).max(y0.min(y1)).max(z0.min(z1))
+    val far = x0.max(x1).min(y0.max(y1)).min(z0.max(z1))
+
+    near <= far && far >= 0.0 && near <= most
+end reaches
+
+// How far along `d` from `from` a triangle is met, or less than nothing where it is not (Möller and Trumbore). Asked about one way
+// through, the rim of the triangle belongs to it, so that nothing slips between two; asked about either, it does not, so that two
+// that only touch do not meet.
+private crossing(from: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3, through: Through) -> real
+    val (ab, ac) = (b - a, c - a)
+    val p = d.cross(ac)
+    val det = ab.dot(p)
+    val rim = if through == Through.Either then 1.0e-9 else -1.0e-9
+
+    if det * det <= 1.0e-24 * d.dot(d) * ab.dot(ab) * ac.dot(ac) then return -1.0
+    if through == Through.In && det < 0.0 || through == Through.Out && det > 0.0 then return -1.0
+
+    val s = from - a
+    val u = s.dot(p) / det
+
+    if u < rim || u > 1.0 - rim then return -1.0
+
+    val q = s.cross(ab)
+    val v = d.dot(q) / det
+
+    if v < rim || u + v > 1.0 - rim then -1.0 else ac.dot(q) / det
+end crossing
+
+// The triangles with these corners, ready to be asked.
+surface_of(at: Buf[Vec3], triangles: Buf[u32]) -> &Surface
+    val n = triangles.len() / 3
+    val order: []u32 = [u32(0); n]
+    val middles: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+    val knots: Buf[Knot] = buf()
+
+    for t in 0..<n
+        order[t] = u32(t)
+        middles[t] = (at[usize(triangles[3 * t])] + at[usize(triangles[3 * t + 1])] + at[usize(triangles[3 * t + 2])]) * (1.0 / 3.0)
+
+    var (low, high) = if n > 0 then (at[usize(triangles[0])], at[usize(triangles[0])]) else (Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
+
+    for c in triangles.view()
+        low = lower(low, at[usize(c)])
+        high = upper(high, at[usize(c)])
+
+    // Each box is a little larger than what is in it, so that a way along a face of it goes through it.
+    val room = (high - low).length() * 1.0e-9
+
+    if n > 0 then tied(at, triangles, order, middles, knots, 0, n, 0, Vec3(room, room, room))
+
+    Surface(at, triangles, low, high, order, knots)
+end surface_of
+
+// Make the box of `order[from..<to]` and those inside it, and answer its number.
+private tied(at: Buf[Vec3], triangles: Buf[u32], order: []u32, middles: []Vec3, knots: Buf[Knot], from: usize, to: usize, depth: int,
+             room: Vec3) -> u32
+    var (low, high) = (at[usize(triangles[3 * usize(order[from])])], at[usize(triangles[3 * usize(order[from])])])
+    var (least, most) = (middles[usize(order[from])], middles[usize(order[from])])
+
+    for i in from..<to
+        val t = usize(order[i])
+
+        for k in 0usize..<3
+            val p = at[usize(triangles[3 * t + k])]
+
+            low = lower(low, p)
+            high = upper(high, p)
+
+        least = lower(least, middles[t])
+        most = upper(most, middles[t])
+    end for
+
+    val number = knots.len()
+
+    knots.push(Knot(low - room, high + room, u32(from), u32(to), true))
+
+    if to - from <= TOGETHER then return u32(number)
+
+    // Half way along the longer side; or by number, where the middles are all in one place or so unevenly spread that the boxes would
+    // go deeper than a question can follow.
+    val side = most - least
+    val axis = if side.x >= side.y && side.x >= side.z then 0 elif side.y >= side.z then 1 else 2
+    val half = (least.axis(axis) + most.axis(axis)) / 2.0
+    var split = from
+
+    for i in from..<to
+        if middles[usize(order[i])].axis(axis) < half
+            val moved = order[i]
+
+            order[i] = order[split]
+            order[split] = moved
+            split += 1
+
+    if split == from || split == to || depth > DEEP then split = (from + to) / 2
+
+    val first = tied(at, triangles, order, middles, knots, from, split, depth + 1, room)
+    val second = tied(at, triangles, order, middles, knots, split, to, depth + 1, room)
+
+    knots[number] = Knot(low - room, high + room, first, second, false)
+    u32(number)
+end tied
+
+private[skinning] lower(a: Vec3, b: Vec3) -> Vec3 = Vec3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z))
+private[skinning] upper(a: Vec3, b: Vec3) -> Vec3 = Vec3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
+
+// The triangles round a solid of the kernel's.
+surface_of_solid(solid: &Manifold) -> &Surface
+    val mesh = solid.to_mesh64()
+    val stride = mesh.num_prop()
+    val props = mesh.vert_properties()
+    val (from, to) = (mesh.merge_from_vert(), mesh.merge_to_vert())
+    val sides = mesh.tri_verts()
+    val name: []u32 = [u32(0); mesh.num_vert()]
+
+    // A corner that has several sets of properties is one corner here, and those left over are not kept.
+    for i in 0..<name.len do name[i] = u32(i)
+    for i in 0..<from.len() do name[usize(from[i])] = u32(to[i])
+
+    val number: []u32 = [NOBODY; name.len]
+    val at: Buf[Vec3] = buf()
+    val triangles: Buf[u32] = buf()
+
+    for side in sides.view()
+        val i = usize(name[usize(side)])
+
+        if number[i] == NOBODY
+            number[i] = u32(at.len())
+            at.push(Vec3(props[i * stride], props[i * stride + 1], props[i * stride + 2]))
+
+        triangles.push(number[i])
+
+    surface_of(at, triangles)
+end surface_of_solid

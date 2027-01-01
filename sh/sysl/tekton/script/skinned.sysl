@@ -1,0 +1,213 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Field, HostValue, Slate, list}
+import sh.sysl.tekton.joints.{GROUND, HERE, Place, Pose, Tree, new_tree}
+import sh.sysl.tekton.skinning.{Bound, Crossed, MOST_BENDING, Stretch, Unbound, bound, solid_of as skin_solid, surface_of_solid}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// One solid with joints inside it, which bends as one skin: `skinned(solid)`.
+//
+// **It is a machine whose joints carry no solids of their own**, so every word of a machine is its own too. What differs is that the whole
+// of it is there before the joints are, so a joint is put where it belongs in the solid, in the solid's own space.
+//
+// Which part of the surface goes with which joint is worked out when it is first asked for, and kept for every position after.
+
+// The solid that a machine's joints bend.
+private[script] struct Covering
+    solid: &Solid
+
+    // How many times as long as usual the stretch is in which it bends.
+    soft: real
+
+    // Where the bone of each joint ends, for those that say so.
+    ends: Buf[Option[Vec3]]
+    made: Option[&Bound]
+end Covering
+
+// A covering that was worked out, and the joints it was worked out for.
+private[script] struct Worked
+    covering: &Covering
+    tree: &Tree
+    made: &Bound
+
+// The most that may be worked out in one run: the triangles of each solid, and some for each joint, where more are put, times its joints.
+private const MAX_WORK: real = 2.0e7
+private const FOR_A_JOINT: int = 1500
+
+private const LEAST_SOFT: real = 0.25
+private const MOST_SOFT: real = 4.0
+
+private[script] define_skinned(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "skinned", args ->
+        val c = call(session, "`skinned`", args, 0, 1, 1, "the solid that is to bend", ["soft"])?
+        val solid = session.solid_of(c.at(0)).ok_or(s"`skinned` takes the solid that is to bend, and this is ${c.given(0)}")?
+        val soft = number_option(c, "soft")?.unwrap_or(1.0)
+
+        if soft < LEAST_SOFT || soft > MOST_SOFT
+            return Err(s"`soft` of `skinned` must be from ${plain(LEAST_SOFT)} to ${plain(MOST_SOFT)} times as soft as usual, and this is ${plain(soft)}")
+
+        val skin: &Covering = Covering(solid, soft, buf(), None)
+
+        session.kept_jointed(Jointed(Thing.Machine(Machine(new_tree(), new_tree().start(), buf(), None, Some(skin))), HERE)))?
+
+    define(s, session, "jointed_facts", args ->
+        val c = call(session, "`.facts`", args, 1, 0, 0, "nothing", [])?
+        val j = jointed_subject(c)?
+
+        j.thing match
+            Machine(m) ->
+                if m.skin.is_none() then return Err("`.facts` is for a solid with joints in it, made with `skinned`, and the parts of this are solids of their own")
+
+                facts_of_skin(session, m, j.place)
+            _ -> Err("`.facts` is for a solid with joints in it, made with `skinned`, and this is a figure"))?
+
+    Ok(())
+end define_skinned
+
+// How the parts of a tree stand with every joint at nothing, which is how the solid was made.
+private[script] as_made(tree: &Tree) -> Buf[Place]
+    val values: Buf[real] = buf()
+
+    for _ in 0..<tree.len() * 3 do values.push(0.0)
+
+    tree.places(Pose(values))
+end as_made
+
+// The solid bent as the machine is set, where its own space is.
+private[script] bent_solid(session: &Session, m: Machine, place: Place) -> Result[&Solid, string]
+    val skin = m.skin.unwrap()
+
+    if m.tree.len() == 0 then return carried(skin.solid, place)
+
+    val made = worked_out(session, m)?
+
+    session.count_bent(made.skin.triangles.len() / 3)?
+
+    val corners = made.bent(m.places())
+
+    made.crossed(corners) match
+        Some(c) -> session.say_once(crossing_said(m.tree, c, place))
+        None -> ()
+
+    carried(from_surface("Bent solid", skin_solid(made.skin, corners)?, skin.solid.node.tint)?, place)
+end bent_solid
+
+// Which part of the solid goes with which joint, worked out once for the same solid and the same joints, however often a script puts them
+// together.
+private[script] worked_out(session: &Session, m: Machine) -> Result[&Bound, string]
+    val skin = m.skin.unwrap()
+
+    skin.made match
+        Some(b) -> return Ok(b)
+        None -> ()
+
+    for w in session.worked.view()
+        if w.covering.solid.node === skin.solid.node && w.covering.soft == skin.soft && w.covering.ends == skin.ends && have_same_bones(w.tree, m.tree)
+            skin.made = Some(w.made)
+            return Ok(w.made)
+
+    val surface = surface_of_solid(session.built(skin.solid).map_err(why -> s"the solid these joints are in cannot be made: ${why}")?)
+
+    if surface.count() == 0 then return Err("nothing is left of the solid these joints are in")
+
+    session.work += real(surface.count() + usize(FOR_A_JOINT * m.tree.len())) * real(m.tree.len() + 1)
+
+    if session.work > MAX_WORK then return Err("this script has too many joints put into solids of too many triangles")
+
+    val made = bound(surface, m.tree, as_made(m.tree), skin.ends, skin.soft) match
+        Ok(b) -> b
+        Err(TooMany(n)) -> return Err(s"this solid has ${n} triangles, and one that bends may have at most ${MOST_BENDING}: make it less fine")
+        Err(TooFine) -> return Err(s"this solid would come to more than ${MOST_BENDING} triangles once it was fine enough to bend at its joints: give it fewer joints, or a larger `soft`")
+        Err(NoWay(i)) ->
+            return Err(s"nothing says which way the part of `${m.tree.joints[usize(i)].name}` goes from its joint: give it an `end`, a point of the solid as in `{ end: [0, 0, 100] }`")
+
+    skin.made = Some(made)
+    session.worked.push(Worked(skin, m.tree, made))
+    for line in doubts(m.tree, made).view() do session.say_once(line)
+    Ok(made)
+end worked_out
+
+// Whether two trees put their bones in the same places. How far their joints go makes no difference.
+private have_same_bones(a: &Tree, b: &Tree) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.joints.len()
+        val (p, q) = (a.joints[i], b.joints[i])
+
+        if p.kind != q.kind || p.parent != q.parent || p.rest != q.rest || p.name != q.name then return false
+
+    true
+end have_same_bones
+
+// ## What is said of it
+
+private point_said(p: Vec3) -> string
+    val near = (x: real) -> plain((x * 10.0).round() / 10.0 + 0.0)
+
+    s"[${near(p.x)}, ${near(p.y)}, ${near(p.z)}]"
+end point_said
+
+// How much of a bone must be inside the solid, and how much of the surface must go with it, for nothing to be said.
+private const ENOUGH_INSIDE: real = 0.5
+private const ENOUGH_SKIN: real = 0.0005
+
+// What looks wrong about where the joints were put.
+private doubts(tree: &Tree, made: &Bound) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    for f in made.followers.view()
+        if f.part == GROUND then continue
+
+        val name = tree.joints[usize(f.part)].name
+        val b = f.bone[0]
+        val where = s"its bone goes from ${point_said(b.a)} to ${point_said(b.b)}"
+
+        if f.inside == 0.0 then out.push(s"`${name}` is outside the solid: ${where}")
+        elif f.inside < ENOUGH_INSIDE then out.push(s"`${name}` is more outside the solid than in it: ${where}")
+
+        if f.follows < ENOUGH_SKIN then out.push(s"nothing follows `${name}`: every part of the surface is nearer to another bone, and ${where}")
+    end for
+
+    out
+end doubts
+
+private crossing_said(tree: &Tree, c: Crossed, place: Place) -> string
+    val called = (part: int) -> if part == GROUND then "what stands still" else s"`${tree.joints[usize(part)].name}`"
+    val where = if c.a == c.b then s"at ${called(c.b)}" else s"where ${called(c.b)} meets ${called(c.a)}"
+
+    s"the surface goes through itself in this position, ${where}, near ${point_said(place.apply(c.at))}"
+end crossing_said
+
+// A record for what stands still and one for each joint: how much of the surface follows it, from 0 to 1, the box that part is in as it now
+// stands, and how much of its bone is inside the solid.
+private facts_of_skin(session: &Session, m: Machine, place: Place) -> Result[HostValue, string]
+    if m.tree.len() == 0 then return Err("there are no joints in this solid yet: put some in with `.hinge`, `.slider`, `.ball` or `.fixed`")
+
+    val made = worked_out(session, m)?
+    val corners = made.bent(m.places())
+    val out: Buf[HostValue] = buf()
+    val near = (x: real) -> HostValue.Real((x * 1.0e4).round() / 1.0e4 + 0.0)
+    val point = (p: Vec3) -> list([near(p.x), near(p.y), near(p.z)])
+
+    session.charge(4 * (m.tree.len() + 1), 0)?
+
+    for i in 0..<corners.len() do corners[i] = place.apply(corners[i])
+
+    for k in 0..<made.followers.len()
+        val f = made.followers[k]
+        val fields: Buf[Field] = buf()
+        val (low, high) = made.box_of(k, corners) match
+            Some((low, high)) -> (point(low), point(high))
+            None -> (HostValue.Null, HostValue.Null)
+
+        fields.push(Field("joint", if f.part == GROUND then HostValue.Null else Text(m.tree.joints[usize(f.part)].name)))
+        fields.push(Field("follows", near(f.follows)))
+        fields.push(Field("min", low))
+        fields.push(Field("max", high))
+        fields.push(Field("inside", near(f.inside)))
+        out.push(Record(fields))
+    end for
+
+    Ok(list(out.view()))
+end facts_of_skin

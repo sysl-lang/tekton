@@ -1,0 +1,511 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.manifold.{Manifold, batch, Op, cube, cylinder, sphere}
+import sh.sysl.tekton.joints.{GROUND, HERE, Place, Tree, ball, fixed, hinge, new_tree, slider}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Skins whose shares are worked out: what each joint moves, what it leaves alone, and the surfaces that are hard to do it for.
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+private val Y: Vec3 = Vec3(0.0, 1.0, 0.0)
+
+private no_ends(n: int) -> Buf[Option[Vec3]]
+    val out: Buf[Option[Vec3]] = buf()
+
+    for _ in 0..<n do out.push(None)
+
+    // One joint alone says of no way its bone could go, and here that is up.
+    if n == 1 then out[0] = Some(up(200.0))
+
+    out
+end no_ends
+
+private bind(solid: &Manifold, t: &Tree, ends: Buf[Option[Vec3]], soft: real = 1.0) -> &Bound =
+    bound(surface_of_solid(solid), t, t.places(t.start()), ends, soft) match
+        Ok(b) -> b
+        Err(TooMany(n)) -> panic(s"too many: ${n}")
+        Err(TooFine) -> panic("too fine")
+        Err(NoWay(i)) -> panic(s"no way for ${i}")
+
+// The parts with each joint set to the first of its values.
+private set(t: &Tree, values: []const real) -> Buf[Place]
+    var pose = t.start()
+
+    for i in 0..<values.len do pose = pose.with(int(i), [values[i], 0.0, 0.0])
+
+    t.places(pose)
+end set
+
+// A rod up from the ground, 20 across and 200 high, its `n` joints about y and evenly spread.
+private rod(n: int) -> (&Manifold, &Tree)
+    val t = new_tree()
+    val apart = 200.0 / real(n + 1)
+
+    for i in 0..<n do t.add(hinge(s"rod_${i}", i - 1, at(0.0, 0.0, apart), Y, -170.0, 170.0))
+
+    (cylinder(200.0, 10.0, 10.0, 32), t)
+end rod
+
+private volume(b: &Bound, corners: Buf[Vec3]) -> real = solid_of(b.skin, corners).unwrap().volume()
+
+private sound(b: &Bound, what: string)
+    for i in 0..<b.skin.at.len()
+        var sum = 0.0
+
+        for k in 0..<4
+            assert(b.skin.shares[i][k] >= 0.0 && b.skin.shares[i][k] <= 1.0 + 1.0e-12, s"${what}: a share is ${b.skin.shares[i][k]}")
+            sum += b.skin.shares[i][k]
+
+        assert((sum - 1.0).abs() < 1.0e-9, s"${what}: the shares of corner ${i} come to ${sum}")
+end sound
+
+@test("a rod bends at its joints and keeps its volume, its ends stiff")
+rod_bends()
+    val (solid, t) = rod(3)
+    val b = bind(solid, t, no_ends(3))
+
+    sound(b, "a rod")
+
+    val still = b.bent(set(t, [0.0, 0.0, 0.0]))
+
+    for i in 0..<still.len() do assert((still[i] - b.skin.at[i]).length() < 1.0e-9, "unbent it is as it was")
+
+    val now = set(t, [30.0, 30.0, 30.0])
+    val corners = b.bent(now)
+    val was = solid.volume()
+
+    assert((volume(b, corners) / was - 1.0).abs() < 0.02, s"volume ${volume(b, corners)} of ${was}")
+    assert(b.crossed(corners).is_none(), "it does not go through itself")
+    for i in 0..<corners.len()
+        val p = b.skin.at[i]
+
+        if p.z < 1.0 then assert((corners[i] - p).length() < 0.05, s"the foot stays: ${(corners[i] - p).length()}")
+        if p.z > 199.0
+            val stiff = now[2].apply(p - Vec3(0.0, 0.0, 150.0))
+
+            assert((corners[i] - stiff).length() < 0.05, s"the top goes with its bone: ${(corners[i] - stiff).length()}")
+    end for
+
+    var all = 0.0
+
+    for f in b.followers.view()
+        assert(f.follows > 0.15 && f.inside == 1.0, s"part ${f.part}: ${f.follows}, ${f.inside}")
+        all += f.follows
+
+    assert((all - 1.0).abs() < 1.0e-9, "and every bit goes with something")
+end rod_bends
+
+// How many triangles face the other way from how the bones of their first corner turn them.
+private turned_over(b: &Bound, now: Buf[Place], corners: Buf[Vec3]) -> int
+    val motion = b.rig.moved(now)
+    val t = b.skin.triangles
+    var n = 0
+
+    for i in 0..<t.len() / 3
+        val (p, q, r) = (usize(t[3 * i]), usize(t[3 * i + 1]), usize(t[3 * i + 2]))
+        val was = (b.skin.at[q] - b.skin.at[p]).cross(b.skin.at[r] - b.skin.at[p])
+        val is = (corners[q] - corners[p]).cross(corners[r] - corners[p])
+
+        if is.dot(b.skin.moved(motion, p, was, false)) <= 0.0 then n += 1
+
+    n
+end turned_over
+
+@test("no face is turned over in a moderate bend, of a round rod or a square one")
+none_turned_over()
+    val (round, t) = rod(3)
+
+    for solid in [round, cube(20.0, 20.0, 200.0).translate(-10.0, -10.0, 0.0)]
+        val b = bind(solid, t, no_ends(3))
+
+        for turn in [15.0, 45.0, 60.0]
+            val now = set(t, [turn, turn, -turn])
+            val corners = b.bent(now)
+
+            assert_eq(turned_over(b, now, corners), 0, s"at ${turn} degrees")
+            assert(b.crossed(corners).is_none(), s"it goes through itself at ${turn} degrees")
+            assert((volume(b, corners) / solid.volume() - 1.0).abs() < 0.04, s"volume ${volume(b, corners)} of ${solid.volume()} at ${turn} degrees")
+end none_turned_over
+
+// The shares by the same equations, each written out whole and solved by elimination, for a solid all of whose corners see every bone.
+private dense(s: &Surface, bones: Buf[Buf[Stretch]]) -> []real
+    val n = s.at.len()
+    val a: []real = [0.0; n * n]
+    val rhs: []real = [0.0; n * bones.len()]
+    val area: []real = [0.0; n]
+    val least = s.size() * 0.001
+
+    for t in 0..<s.count()
+        for k in 0usize..<3
+            val (i, j, o) = (usize(s.triangles[3 * t + k]), usize(s.triangles[3 * t + (k + 1) % 3]), usize(s.triangles[3 * t + (k + 2) % 3]))
+            val (u, v) = (s.at[i] - s.at[o], s.at[j] - s.at[o])
+            val w = (u.dot(v) / u.cross(v).length()).max(0.02).min(20.0) / 2.0
+
+            for (x, y, by) in [(i, j, -w), (j, i, -w), (i, i, w), (j, j, w)] do a[x * n + y] += by
+
+            area[i] += u.cross(v).length() / 6.0
+    end for
+
+    for v in 0..<n
+        var d = real.infinity()
+
+        for bone in bones.view() do for b in bone.view() do d = d.min(b.distance(s.at[v]))
+
+        var near = 0.0
+
+        for bone in bones.view() do if bone.view().any(b -> b.distance(s.at[v]) <= d * 1.0001) then near += 1.0
+
+        val warmth = 4.0 * area[v] / (d.max(least) * d.max(least))
+
+        a[v * n + v] += warmth
+
+        for k in 0..<bones.len()
+            if bones[k].view().any(b -> b.distance(s.at[v]) <= d * 1.0001) then rhs[k * n + v] = warmth / near
+    end for
+
+    for i in 0..<n
+        for r in i + 1..<n
+            val f = a[r * n + i] / a[i * n + i]
+
+            if f == 0.0 then continue
+
+            for c in i..<n do a[r * n + c] -= f * a[i * n + c]
+            for k in 0..<bones.len() do rhs[k * n + r] -= f * rhs[k * n + i]
+
+    for k in 0..<bones.len()
+        for j in 0..<n
+            val i = n - 1 - j
+
+            for c in i + 1..<n do rhs[k * n + i] -= a[i * n + c] * rhs[k * n + c]
+
+            rhs[k * n + i] /= a[i * n + i]
+
+    rhs
+end dense
+
+private bones(stretches: []const (Vec3, Vec3)) -> Buf[Buf[Stretch]]
+    val out: Buf[Buf[Stretch]] = buf()
+
+    for (a, b) in stretches
+        val bone: Buf[Stretch] = buf()
+
+        bone.push(Stretch(a, b))
+        out.push(bone)
+
+    out
+end bones
+
+private up(z: real) -> Vec3 = Vec3(0.0, 0.0, z)
+
+@test("the shares are those that solving the equations whole gives")
+as_solved_whole()
+    val s = surface_of_solid(cylinder(100.0, 12.0, 8.0, 12).refine(4))
+    val of = bones([(up(0.0), up(30.0)), (up(30.0), up(60.0)), (up(60.0), up(100.0))])
+    val (got, wanted) = (shares_of(s, of), dense(s, of))
+
+    for k in 0usize..<3 do for v in 0..<s.at.len()
+        assert((got.share(k, v) - wanted[k * s.at.len() + v]).abs() < 1.0e-5, s"bone ${k}, corner ${v}: ${got.share(k, v)}, not ${wanted[k * s.at.len() + v]}")
+
+    val again = shares_of(s, of)
+
+    for i in 0..<got.of.len do assert(got.of[i] == again.of[i], "and the same every time, to the last bit")
+end as_solved_whole
+
+@test("a longer bend takes in more of the skin")
+softness()
+    val (solid, t) = rod(1)
+    val mixed = (soft: real) ->
+        val b = bind(solid, t, no_ends(1), soft)
+        var n = 0.0
+
+        sound(b, s"${soft} times as soft")
+
+        // How far up the skin still goes in part with the foot.
+        for i in 0..<b.skin.at.len() do if b.skin.shares[i][0] < 0.99 then n = n.max((b.skin.at[i].z - 100.0).abs())
+
+        n
+    val (short, usual, long) = (mixed(0.5), mixed(1.0), mixed(2.0))
+
+    assert(short * 1.6 < usual && usual * 1.6 < long, s"${short}, ${usual}, ${long}")
+end softness
+
+@test("a solid that is the same on both sides is bent the same on both")
+both_sides()
+    val solid = sphere(20.0, 48).scale(4.0, 1.0, 1.0)
+    val t = new_tree()
+
+    t.add(fixed("body", GROUND, HERE))
+    t.add(hinge("left", 0, at(30.0, 0.0, 0.0), Y, -90.0, 90.0))
+    t.add(hinge("right", 0, at(-30.0, 0.0, 0.0), Y, -90.0, 90.0))
+
+    val ends = no_ends(3)
+
+    ends[1] = Some(Vec3(80.0, 0.0, 0.0))
+    ends[2] = Some(Vec3(-80.0, 0.0, 0.0))
+
+    val s = surface_of_solid(solid)
+    val of = shares_of(s, bones([(Vec3(-30.0, 0.0, 0.0), Vec3(30.0, 0.0, 0.0)), (Vec3(30.0, 0.0, 0.0), Vec3(80.0, 0.0, 0.0)), (Vec3(-30.0, 0.0, 0.0), Vec3(-80.0, 0.0, 0.0))]))
+    var pairs = 0
+
+    for v in 0..<s.at.len()
+        for w in 0..<s.at.len()
+            if (s.at[w] - s.at[v].times(Vec3(-1.0, 1.0, 1.0))).length() > 1.0e-6 then continue
+
+            pairs += 1
+            assert((of.share(1, v) - of.share(2, w)).abs() < 1.0e-6 && (of.share(0, v) - of.share(0, w)).abs() < 1.0e-6, s"corners ${v} and ${w}")
+
+    assert_eq(pairs, int(s.at.len()), "every corner has one on the other side")
+
+    val b = bind(solid, t, ends)
+
+    assert((b.followers[2].follows - b.followers[3].follows).abs() < 0.002, s"${b.followers[2].follows} and ${b.followers[3].follows}")
+end both_sides
+
+// A palm with a thin finger on the left and a thick one on the right, a millimetre apart.
+private hand() -> (&Manifold, &Tree, Buf[Option[Vec3]])
+    val t = new_tree()
+    val ends = no_ends(3)
+
+    t.add(fixed("palm", GROUND, at(0.0, 0.0, 10.0)))
+    t.add(hinge("thin", 0, at(-4.0, 0.0, 20.0), Y, -90.0, 90.0))
+    t.add(hinge("thick", 0, at(13.0, 0.0, 20.0), Y, -90.0, 90.0))
+    ends[1] = Some(Vec3(-4.0, 0.0, 120.0))
+    ends[2] = Some(Vec3(13.0, 0.0, 120.0))
+
+    val solid = batch([cube(40.0, 26.0, 20.0).translate(-12.0, -13.0, 0.0), cylinder(110.0, 4.0, 4.0, 32).translate(-4.0, 0.0, 10.0),
+                       cylinder(110.0, 12.0, 12.0, 48).translate(13.0, 0.0, 10.0)], Op.Add)
+
+    (solid, t, ends)
+end hand
+
+@test("a finger does not take the skin of the one beside it, though that is nearer to its bone than to the other's")
+fingers()
+    val (solid, t, ends) = hand()
+    val b = bind(solid, t, ends)
+    val corners = b.bent(set(t, [0.0, -40.0, 0.0]))
+
+    sound(b, "fingers")
+
+    for i in 0..<corners.len()
+        val p = b.skin.at[i]
+        val moved = (corners[i] - p).length()
+
+        if p.x > 0.5 && p.z > 45.0 then assert(moved < 0.1, s"the thick finger at (${p.x}, ${p.y}, ${p.z}) moved ${moved}")
+        if p.x < 0.5 && p.z > 119.0 then assert(moved > 60.0, s"the thin finger's tip moved ${moved}")
+end fingers
+
+@test("each limb of a fork goes by itself, and the stem stays")
+a_fork()
+    val t = new_tree()
+    val solid = batch([cylinder(60.0, 10.0, 10.0, 32), cube(80.0, 16.0, 16.0).translate(-40.0, -8.0, 50.0), cylinder(80.0, 7.0, 7.0, 32).translate(-32.0, 0.0, 55.0),
+                       cylinder(80.0, 7.0, 7.0, 32).translate(32.0, 0.0, 55.0)], Op.Add)
+
+    t.add(fixed("stem", GROUND, at(0.0, 0.0, 30.0)))
+
+    for (name, x) in [("left", 32.0), ("right", -32.0)]
+        t.add(hinge(s"${name}_low", 0, at(x, 0.0, 40.0), Y, -90.0, 90.0))
+        t.add(hinge(s"${name}_high", t.len() - 1, at(0.0, 0.0, 30.0), Y, -90.0, 90.0))
+
+    val b = bind(solid, t, no_ends(5))
+    val corners = b.bent(set(t, [0.0, 20.0, 20.0, 0.0, 0.0]))
+
+    sound(b, "a fork")
+
+    for i in 0..<corners.len()
+        val p = b.skin.at[i]
+
+        if p.x < -20.0 || p.z < 20.0 then assert((corners[i] - p).length() < 0.6, s"(${p.x}, ${p.y}, ${p.z}) moved ${(corners[i] - p).length()}")
+
+    assert(corners.view().any(p -> p.x > 55.0), "and the left limb leaned")
+    assert(b.crossed(corners).is_none(), "nothing goes through itself")
+end a_fork
+
+@test("a box of twelve triangles is divided where it bends and nowhere moved")
+a_coarse_box()
+    val solid = cube(20.0, 20.0, 200.0).translate(-10.0, -10.0, 0.0)
+    val t = new_tree()
+
+    t.add(hinge("bend", GROUND, at(0.0, 0.0, 100.0), Y, -90.0, 90.0))
+
+    val ends = no_ends(1)
+
+    ends[0] = Some(up(200.0))
+    assert_eq(solid.num_tri(), 12)
+
+    val b = bind(solid, t, ends)
+    val n = b.skin.triangles.len() / 3
+
+    assert(n > 300 && n < 5000, s"${n} triangles")
+    assert((solid_of(b.skin, b.skin.at).unwrap().volume() / solid.volume() - 1.0).abs() < 1.0e-9, "it is the same box")
+
+    for p in b.skin.at.view()
+        val out = (p.x.abs() - 10.0).max(p.y.abs() - 10.0).max(-p.z).max(p.z - 200.0)
+
+        assert(out.abs() < 1.0e-9, "each new corner is in a face")
+
+    // Where it bends its sides are short, and at its ends they need not be.
+    for i in 0..<b.skin.triangles.len()
+        val (p, q) = (b.skin.at[usize(b.skin.triangles[i])], b.skin.at[usize(b.skin.triangles[after(i)])])
+        val far = Stretch(p, q).distance(up(100.0))
+
+        assert((p - q).length() <= far * 0.35 + 1.0e-9, s"a side of ${(p - q).length()} is ${far} away")
+
+    val corners = b.bent(set(t, [60.0]))
+
+    assert(corners.view().any(p -> p.x > 80.0), "and it bends")
+end a_coarse_box
+
+@test("a mesh as fine as it need be is taken as it is")
+a_fine_mesh()
+    val (_, t) = rod(1)
+    val s = surface_of_solid(sphere(10.0, 200).scale(1.0, 1.0, 10.0).translate(0.0, 0.0, 100.0))
+    val points: Buf[Vec3] = buf()
+
+    points.push(up(100.0))
+
+    assert(refined(s, points, 1.0, MOST_BENDING).unwrap() === s)
+
+@test("needles and blunt triangles give shares like any others")
+needles()
+    // Three hundred and sixty strips from end to end, each of two triangles a thousand times as long as they are wide.
+    val s = surface_of_solid(cylinder(200.0, 10.0, 10.0, 360).difference(cube(3.0, 30.0, 0.01).translate(0.0, 0.0, 77.0)))
+    val of = shares_of(s, bones([(up(0.0), up(70.0)), (up(70.0), up(200.0))]))
+
+    for v in 0..<s.at.len()
+        val (a, b) = (of.share(0, v), of.share(1, v))
+
+        assert(a >= 0.0 && b >= 0.0 && (a + b - 1.0).abs() < 1.0e-12, s"${a} and ${b}")
+        if s.at[v].z < 1.0 then assert(a > 0.5, s"the foot: ${a}")
+        if s.at[v].z > 199.0 then assert(b > 0.5, s"the top: ${b}")
+
+    val (_, t) = rod(3)
+    val b = bind(cylinder(200.0, 10.0, 10.0, 360).difference(cube(3.0, 30.0, 0.01).translate(0.0, 0.0, 77.0)), t, no_ends(3))
+
+    sound(b, "needles")
+
+    // The walls of the slot are a hundredth of a millimetre high, and one triangle there may lie askew.
+    assert(turned_over(b, set(t, [20.0, 20.0, 20.0]), b.bent(set(t, [20.0, 20.0, 20.0]))) <= 1)
+end needles
+
+@test("pieces that no bone runs through go with the nearest")
+several_pieces()
+    val (solid, t) = rod(1)
+    val ring = cylinder(6.0, 14.0, 14.0, 32).difference(cylinder(8.0, 12.0, 12.0, 32).translate(0.0, 0.0, -1.0)).translate(0.0, 0.0, 180.0)
+    val bead = sphere(3.0, 16).translate(20.0, 0.0, 20.0)
+    val b = bind(batch([solid, ring, bead], Op.Add), t, no_ends(1))
+    val now = set(t, [70.0])
+    val corners = b.bent(now)
+
+    sound(b, "several pieces")
+
+    for i in 0..<corners.len()
+        val p = b.skin.at[i]
+        val wide = Vec3(p.x, p.y, 0.0).length()
+
+        if wide > 16.0 then assert((corners[i] - p).length() < 1.0e-6, "the bead stays")
+        elif wide > 11.0 then assert((corners[i] - now[0].apply(p - up(100.0))).length() < 0.2, s"the ring goes with the top: ${(corners[i] - now[0].apply(p - up(100.0))).length()}")
+end several_pieces
+
+@test("a hose bends by a bone in its hollow, inside and out")
+a_hose()
+    val (_, t) = rod(3)
+
+    for closed in [false, true]
+        val inner = if closed then cylinder(196.0, 8.0, 8.0, 32).translate(0.0, 0.0, 2.0) else cylinder(220.0, 8.0, 8.0, 32).translate(0.0, 0.0, -10.0)
+        val solid = cylinder(200.0, 10.0, 10.0, 32).difference(inner)
+        val b = bind(solid, t, no_ends(3))
+        val now = set(t, [30.0, 30.0, 30.0])
+        val corners = b.bent(now)
+
+        sound(b, "a hose")
+        for f in b.followers.view() do assert(f.inside > 0.85, s"its hollow is inside it: ${f.part} ${f.inside}")
+        assert((volume(b, corners) / solid.volume() - 1.0).abs() < 0.03, s"its wall is as thick: ${volume(b, corners)} of ${solid.volume()}")
+        assert(b.crossed(corners).is_none(), "and nowhere goes through itself")
+end a_hose
+
+@test("a bone outside the solid moves nothing that has a bone of its own, and is known for it")
+outside()
+    val (solid, t) = rod(1)
+    val ends = no_ends(3)
+
+    t.add(hinge("far", GROUND, at(150.0, 0.0, 0.0), Y, -90.0, 90.0))
+    t.add(hinge("half", 0, at(0.0, 0.0, 60.0), Y, -90.0, 90.0))
+    ends[1] = Some(Vec3(150.0, 0.0, 50.0))
+    ends[2] = Some(Vec3(0.0, 0.0, 240.0))
+
+    val b = bind(solid, t, ends)
+
+    sound(b, "a bone outside")
+    assert_eq(b.followers[2].inside, 0.0)
+    assert_eq(b.followers[2].follows, 0.0)
+    assert(b.followers[3].inside > 0.4 && b.followers[3].inside < 0.6, s"half of it is outside: ${b.followers[3].inside}")
+    assert(b.followers[3].follows > 0.1)
+
+    // Where every bone is outside, the solid still goes with them.
+    val alone = new_tree()
+    val end = no_ends(1)
+
+    alone.add(hinge("far", GROUND, at(150.0, 0.0, 0.0), Y, -90.0, 90.0))
+    end[0] = Some(Vec3(150.0, 0.0, 50.0))
+    sound(bind(solid, alone, end), "every bone outside")
+end outside
+
+@test("a slider draws the skin out, and a ball leans and twists it")
+sliders_and_balls()
+    val solid = cylinder(200.0, 10.0, 10.0, 32)
+    val t = new_tree()
+
+    t.add(slider("out", GROUND, at(0.0, 0.0, 70.0), up(1.0), 0.0, 50.0))
+    t.add(ball("neck", 0, at(0.0, 0.0, 70.0), up(1.0), 60.0, 90.0))
+
+    val b = bind(solid, t, no_ends(2))
+    val drawn = b.bent(t.places(t.start().with(0, [30.0, 0.0, 0.0])))
+
+    sound(b, "a slider and a ball")
+    assert((surface_of(drawn, b.skin.triangles).high.z - 230.0).abs() < 0.1, "drawn out")
+
+    val twisted = b.bent(t.places(t.start().with(1, [0.0, 0.0, 90.0])))
+
+    assert(volume(b, twisted) / solid.volume() > 0.9, s"a quarter twist keeps ${volume(b, twisted) / solid.volume()} of it")
+end sliders_and_balls
+
+@test("a bend that folds the skin through itself is seen, with the joint it is at")
+folded()
+    val (solid, t) = rod(1)
+    val b = bind(solid, t, no_ends(1))
+
+    b.crossed(b.bent(set(t, [170.0]))) match
+        Some(c) ->
+            assert((c.a, c.b) == (GROUND, 0), s"${c.a} and ${c.b}")
+            assert((c.at - up(100.0)).length() < 60.0, s"(${c.at.x}, ${c.at.y}, ${c.at.z})")
+        None -> panic("nothing was seen")
+
+    // A solid that was made so is not blamed on the joint.
+    val s = surface_of_solid(batch([solid, solid.translate(5.0, 0.0, 0.0).translate(100.0, 0.0, 0.0)], Op.Add))
+    val at_once: Buf[Vec3] = buf()
+
+    for p in s.at.view() do at_once.push(if p.x > 50.0 then p - Vec3(100.0, 0.0, 0.0) else p)
+
+    val crossed = bound(surface_of(at_once, s.triangles), t, t.places(t.start()), no_ends(1)) match
+        Ok(made) -> made
+        Err(_) -> panic("it was not bound")
+
+    assert(crossed.crossed(crossed.bent(set(t, [0.0]))).is_none())
+end folded
+
+@test("what cannot be bound is refused, with what is wrong")
+refused()
+    val (solid, t) = rod(2)
+    val alone = new_tree()
+
+    alone.add(hinge("only", GROUND, at(0.0, 0.0, 100.0), Y, -90.0, 90.0))
+
+    val unsaid: Buf[Option[Vec3]] = buf()
+
+    unsaid.push(None)
+    assert(bound(surface_of_solid(solid), alone, alone.places(alone.start()), unsaid) is Err(NoWay(0)), "one joint alone has no way to go")
+    assert(bound(surface_of_solid(solid), t, t.places(t.start()), no_ends(2), 0.01) is Err(TooFine), "so sharp a bend takes too many")
+    assert(bound(surface_of_solid(sphere(10.0, 1000)), t, t.places(t.start()), no_ends(2)) is Err(TooMany(_)), "a surface past the limit")
+end refused

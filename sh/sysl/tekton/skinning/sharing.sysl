@@ -1,0 +1,326 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Which part of a surface goes with which bone, worked out from the two alone.
+//
+// **Each bone is kept warm, and its heat spreads over the surface** (Baran and Popović, "Automatic Rigging and Animation of 3D
+// Characters", 2007). A corner is warmed by the bone nearest to it, the more the nearer it is, and shares what it has with the corners round
+// it. Where the heat comes to rest, a corner's share of a bone is how much of its warmth is that bone's. So the skin goes over from one
+// bone to the next in a stretch about as long as the limb is thick, with no step anywhere.
+//
+// For each bone that is one set of equations, (L + H) w = H p: L is the surface's Laplacian by cotangents, H how strongly each corner is
+// warmed, and p which corners are warmed by this bone. **Every weight in L is held above nothing**, whatever the triangles look like, and that is what
+// keeps every share between 0 and 1 and their sum at 1: no corner can be warmer than the warmest thing it touches.
+
+// A straight piece of a bone.
+struct Stretch
+    a: Vec3
+    b: Vec3
+
+    // The point of it nearest to `p`.
+    nearest(self, p: Vec3) -> Vec3
+        val d = self.b - self.a
+        val long = d.dot(d)
+
+        if long <= 0.0 then self.a else self.a + d * ((p - self.a).dot(d) / long).max(0.0).min(1.0)
+
+    distance(self, p: Vec3) -> real = (p - self.nearest(p)).length()
+
+    // The place to look at to see the point `q` of it: a little way in from there, as the end of a bone may lie in the skin itself.
+    seen_at(self, q: Vec3) -> Vec3 = q + ((self.a + self.b) * 0.5 - q) * 0.01
+end Stretch
+
+// How much of each corner goes with each bone: `of[bone * corners + corner]`.
+struct Sharing
+    bones: usize
+    corners: usize
+    of: []real
+
+    // The part of the surface round each corner.
+    area: []real
+
+    share(self, bone: usize, corner: usize) -> real = self.of[bone * self.corners + corner]
+end Sharing
+
+// How strongly a corner is warmed: this over the square of its distance, for each bit of the surface.
+private const WARMTH: real = 4.0
+
+// How far past the nearest bone another counts as just as near. The corners round a joint are as near to the one before it as to the one after.
+private const AS_NEAR: real = 1.0001
+
+// The least and the most the cotangent of a corner counts for. A blunt corner has one below nothing and a needle's has no end.
+private const LEAST_COT: real = 0.02
+private const MOST_COT: real = 20.0
+
+// The shares of every corner of a surface in these bones, each of one stretch or several. A bone of none has no share. `soft` is how many times as
+// long as usual the stretch is in which the skin goes over from one to the next.
+//
+// **A bone does not warm what it cannot see**: what lies beyond skin and air and skin again, as the next finger does. It is then
+// warmed by the nearest bone it can see, and what sees none by the skin round it. A piece of the surface that sees no bone anywhere, as a
+// ring round a finger does, goes with those nearest to it.
+shares_of(s: &Surface, bones: Buf[Buf[Stretch]], soft: real = 1.0) -> Sharing
+    val n = s.at.len()
+    val m = laplacian(s)
+    val least = s.size() * 1.0e-3
+    val nearest: Buf[Buf[u16]] = buf()
+    val heat: []real = [0.0; n]
+    val piece = pieces_of(s)
+    val seen: []bool = [false; n]
+
+    val warm = (v: usize, looking: bool) ->
+        val (near, d) = nearest_bones(s, bones, v, looking)
+
+        if near.len() > 0 then heat[v] = WARMTH * m.area[v] / (d.max(least) * d.max(least) * soft * soft)
+
+        near
+
+    for v in 0..<n
+        val near = warm(v, true)
+
+        if near.len() > 0 then seen[usize(piece[v])] = true
+
+        nearest.push(near)
+
+    for v in 0..<n do if !seen[usize(piece[v])] then nearest[v] = warm(v, false)
+
+    val out: []real = [0.0; n * bones.len()]
+    val work = Work([0.0; n], [0.0; n], [0.0; n], [0.0; n], [0.0; n])
+
+    for v in 0..<n do work.scale[v] = 1.0 / (m.own[v] + heat[v])
+
+    for k in 0..<bones.len()
+        val x = out[k * n..<(k + 1) * n]
+        var any = false
+
+        for v in 0..<n
+            if nearest[v].view().contains(u16(k))
+                x[v] = 1.0 / real(nearest[v].len())
+                any = true
+
+        if any then m.settle(heat, x, work)
+    end for
+
+    // The equations are solved nearly, and the shares are made to sum to one exactly.
+    for v in 0..<n
+        var sum = 0.0
+
+        for k in 0..<bones.len()
+            out[k * n + v] = out[k * n + v].max(0.0)
+            sum += out[k * n + v]
+
+        if sum > 0.0 then for k in 0..<bones.len() do out[k * n + v] /= sum
+    end for
+
+    Sharing(bones.len(), n, out, m.area)
+end shares_of
+
+// The bones nearest to a corner, more than one where they are as near, and how far away they are. `looking` passes over those it cannot
+// see.
+private nearest_bones(s: &Surface, bones: Buf[Buf[Stretch]], v: usize, looking: bool) -> (Buf[u16], real)
+    val p = s.at[v]
+    val far: Buf[real] = buf()
+    val out: Buf[u16] = buf()
+    val to: Buf[Vec3] = buf()
+
+    for bone in bones.view()
+        var best = real.infinity()
+        var point = p
+
+        for stretch in bone.view()
+            val q = stretch.nearest(p)
+            val d = (p - q).length()
+
+            if d < best
+                best = d
+                point = stretch.seen_at(q)
+
+        far.push(best)
+        to.push(point)
+    end for
+
+    var found = real.infinity()
+
+    loop
+        var k = 0usize
+
+        for i in 1..<far.len() do if far[i] < far[k] then k = i
+
+        if far.len() == 0 || !far[k].is_finite() || far[k] > found * AS_NEAR then break
+
+        if !looking || !s.is_hidden(u32(v), to[k])
+            found = found.min(far[k])
+            out.push(u16(k))
+
+        far[k] = real.infinity()
+    end loop
+
+    (out, found)
+end nearest_bones
+
+// Which piece of the surface each corner is in, as the number of one of its corners.
+private pieces_of(s: &Surface) -> []u32
+    val name: []u32 = [u32(0); s.at.len()]
+
+    for i in 0..<name.len do name[i] = u32(i)
+
+    val root = (v: u32) ->
+        var r = v
+
+        while name[usize(r)] != r
+            name[usize(r)] = name[usize(name[usize(r)])]
+            r = name[usize(r)]
+
+        r
+
+    for i in 0..<s.triangles.len()
+        val (a, b) = (root(s.triangles[i]), root(s.triangles[after(i)]))
+
+        if a != b then name[usize(a.max(b))] = a.min(b)
+
+    for i in 0..<name.len do name[i] = root(u32(i))
+
+    name
+end pieces_of
+
+// The Laplacian of a surface: for each corner those beside it, `start[v]..<start[v + 1]` of `beside`, with their weights.
+private struct Laplacian
+    start: []u32
+    beside: []u32
+    weight: []real
+
+    // The sum of each corner's weights, and the part of the surface round it.
+    own: []real
+    area: []real
+
+    // Find `x` with (L + H) x = H p, where H is `heat` and `x` begins as p.
+    //
+    // **By conjugate gradients, each corner scaled by its own.** The matrix is symmetric, positive and has seven numbers in a row, so a step
+    // costs one pass over the sides and needs no memory but the five lists in `work`, where taking it apart would fill it in. The steps
+    // it takes go as the number of corners across a limb, and not as the number there are. Begun at p, it has only the places where two
+    // bones meet to put right.
+    settle(self, heat: []real, x: []real, work: Work)
+        val (r, z, p, q, scale) = (work.r, work.z, work.p, work.q, work.scale)
+        val n = x.len
+
+        for v in 0..<n
+            var sum = 0.0
+
+            for i in self.start[v]..<self.start[v + 1] do sum += self.weight[i] * (x[self.beside[i]] - x[v])
+
+            r[v] = sum
+            z[v] = sum * scale[v]
+            p[v] = z[v]
+        end for
+
+        var rz = 0.0
+
+        for v in 0..<n do rz += r[v] * z[v]
+
+        for _ in 0..<MOST_STEPS
+            if rz <= 0.0 then return
+
+            var pq = 0.0
+
+            for v in 0..<n
+                var sum = (self.own[v] + heat[v]) * p[v]
+
+                for i in self.start[v]..<self.start[v + 1] do sum -= self.weight[i] * p[self.beside[i]]
+
+                q[v] = sum
+                pq += sum * p[v]
+            end for
+
+            if pq <= 0.0 then return
+
+            val a = rz / pq
+            var next = 0.0
+            var worst = 0.0
+
+            for v in 0..<n
+                x[v] += a * p[v]
+                r[v] -= a * q[v]
+                z[v] = r[v] * scale[v]
+                next += r[v] * z[v]
+                worst = worst.max(z[v].abs())
+
+            if worst < SETTLED then return
+
+            val b = next / rz
+
+            for v in 0..<n do p[v] = z[v] + b * p[v]
+
+            rz = next
+        end for
+    end settle
+end Laplacian
+
+private struct Work
+    r: []real
+    z: []real
+    p: []real
+    q: []real
+    scale: []real
+
+// How little any corner may still change for the heat to be at rest, and the steps after which it is taken as it is.
+private const SETTLED: real = 1.0e-8
+private const MOST_STEPS: int = 5000
+
+private laplacian(s: &Surface) -> Laplacian
+    val n = s.at.len()
+    val start: []u32 = [u32(0); n + 1]
+
+    // Every side is in two triangles, one each way, so the two sides at each corner of each triangle are every neighbour twice.
+    for v in s.triangles.view() do start[usize(v) + 1] += 2
+    for v in 0..<n do start[v + 1] += start[v]
+
+    val beside: []u32 = [u32(0); usize(start[n])]
+    val weight: []real = [0.0; beside.len]
+    val used: []u32 = [u32(0); n]
+    val own: []real = [0.0; n]
+    val area: []real = [0.0; n]
+
+    val joined = (a: u32, b: u32, w: real) ->
+        val from = usize(start[usize(a)])
+        var i = from
+
+        while i < from + usize(used[usize(a)]) && beside[i] != b do i += 1
+
+        if i == from + usize(used[usize(a)])
+            beside[i] = b
+            used[usize(a)] += 1
+
+        weight[i] += w
+        own[usize(a)] += w
+
+    for t in 0..<s.count()
+        val (p, q, r) = s.corners(t)
+        val twice = (q - p).cross(r - p).length()
+
+        for k in 0usize..<3
+            val (a, b, c) = (s.triangles[3 * t + k], s.triangles[3 * t + (k + 1) % 3], s.triangles[3 * t + (k + 2) % 3])
+            val (u, v) = (s.at[usize(a)] - s.at[usize(c)], s.at[usize(b)] - s.at[usize(c)])
+            val w = (if twice > 0.0 then u.dot(v) / twice else 0.0).max(LEAST_COT).min(MOST_COT) / 2.0
+
+            joined(a, b, w)
+            joined(b, a, w)
+            area[usize(a)] += twice / 6.0
+    end for
+
+    // Closed up, as each neighbour was given room twice and is there once.
+    var to = 0u32
+
+    for v in 0..<n
+        val from = start[v]
+
+        start[v] = to
+
+        for i in from..<from + used[v]
+            beside[to] = beside[i]
+            weight[to] = weight[i]
+            to += 1
+
+    start[n] = to
+    Laplacian(start, beside, weight, own, area)
+end laplacian
