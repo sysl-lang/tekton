@@ -1061,8 +1061,8 @@ on the same part, or stands elsewhere than where the part under it ends, is aske
 oneself, and to have several joints on it, begin with `.fixed("body", { at, end })`.
 
 **How far a bend reaches.** As usual, the skin of a limb goes over from one part to the next, from a twentieth to all but a twentieth, within half the limb's thickness on
-either side of the joint. A limb takes hold of what it stands on as far. In a crossbar 16 mm thick, with a limb on its left end leaning by 40 degrees,
-the near corner below moves 0.7 mm, the middle 0.1 mm and the far end 0.02 mm; with `soft: 0.25` they move 0.003 mm and nothing. **A stiff thing wants a small `soft`** and its joint at
+either side of the joint. A limb takes hold of what it stands on as far. So a joint close under the skin bends it sharply: 2 mm under it, the skin goes over within about that. In a crossbar 16 mm thick, with a limb on one end leaning by 40 degrees,
+the bar moves 0.6 mm beside the limb, 0.04 mm in the middle and nothing at the far end; with `soft: 0.25`, 0.2 mm beside the limb and nothing in the middle. **A stiff thing wants a small `soft`** and its joint at
 the face the limb stands on, and not in the middle of the bar, or the part of the bar above the joint goes with the limb.
 
 **What is said without being asked**, among what the script prints: a joint outside the solid, one that nothing follows, and a position in
