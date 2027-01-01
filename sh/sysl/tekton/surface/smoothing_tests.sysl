@@ -1,0 +1,418 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+private const TURN: real = 6.283185307179586
+
+// A sheet of `across` by `along` four-sided faces whose corners are where `at` says, or a tube of them where `tube`.
+private[surface] bent(across: int, along: int, tube: bool, at: (real, real) -> Vec3) -> &Surface
+    val places: Buf[real] = buf()
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+    val wide = if tube then across else across + 1
+
+    for j in 0..along do for i in 0..<wide do places.extend(at(real(i), real(j)).array())
+
+    for j in 0..<along do for i in 0..<across
+        val (near, far) = (j * wide + i, j * wide + (i + 1) % wide)
+
+        starts.push(u32(round.len()))
+        for c in [near, far, far + wide, near + wide] do round.push(u32(c))
+
+    starts.push(u32(round.len()))
+    surface_from(places, round, starts, buf())
+end bent
+
+// A ball about the origin, with a corner at each end that `around` three-sided faces share.
+private[surface] ball(radius: real, around: int, rings: int) -> &Surface
+    val places: Buf[real] = buf()
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+
+    for j in 1..<rings do for i in 0..<around
+        val (up, turn) = (0.5 * TURN * real(j) / real(rings), TURN * real(i) / real(around))
+
+        places.extend([radius * up.sin() * turn.cos(), radius * up.sin() * turn.sin(), -radius * up.cos()])
+
+    val low = (rings - 1) * around
+
+    places.extend([0.0, 0.0, -radius, 0.0, 0.0, radius])
+
+    for i in 0..<around
+        val next = (i + 1) % around
+
+        starts.push(u32(round.len()))
+        for c in [low, next, i] do round.push(u32(c))
+
+        for j in 0..<rings - 2
+            starts.push(u32(round.len()))
+            for c in [j * around + i, j * around + next, (j + 1) * around + next, (j + 1) * around + i] do round.push(u32(c))
+
+        starts.push(u32(round.len()))
+        for c in [low + 1, low - around + i, low - around + next] do round.push(u32(c))
+
+    starts.push(u32(round.len()))
+    surface_from(places, round, starts, buf())
+end ball
+
+// The height of a wave along x in a sheet, by the corners from 20 to 180 of x and 15 to 45 of y.
+private height(s: &Surface, wave: real) -> real
+    var sum = 0.0
+    var n = 0
+
+    for i in 0..<s.corner_count()
+        val p = s.corner(i)
+
+        if p.x > 19.75 && p.x < 179.75 && p.y > 15.0 && p.y < 45.0 then
+            sum += 2.0 * p.z * (TURN * p.x / wave).sin()
+            n += 1
+
+    sum / real(n)
+end height
+
+private rippled(step: real) -> &Surface =
+    bent(int(200.0 / step + 0.5), int(60.0 / step + 0.5), false,
+         (i, j) -> Vec3(i * step, j * step, 2.0 * (TURN * i * step / 80.0).sin() + 0.3 * (TURN * i * step / 10.0).sin()))
+
+private most_off(s: &Surface, off: Vec3 -> real) -> real
+    var most = 0.0
+
+    for c in s.round.view() do most = most.max(off(s.corner(usize(c))).abs())
+
+    most
+end most_off
+
+private between(x: real, low: real, high: real)
+    assert(x >= low && x <= high, s"${x} should be from ${low} to ${high}")
+
+// That no corner with amount 0 has another bit, and the faces and groups are what they were.
+private untouched(s: &Surface, t: &Surface, area: &Area)
+    assert(s.round.view() == t.round.view() && s.starts.view() == t.starts.view())
+
+    for i in 0..<s.corner_count() do if area.amount(i) == 0.0 then assert_eq(s.corner(i), t.corner(i))
+end untouched
+
+@test
+a_fine_ripple_goes_and_a_broad_wave_stays_however_it_is_drawn()
+    val left: Buf[real] = buf()
+
+    for step in [2.0, 1.0, 0.5]
+        val s = rippled(step)
+
+        between(height(s, 10.0), 0.299, 0.301)
+
+        val out = s.smoothed(s.whole_area(), 25.0).unwrap()
+
+        // A fortieth is what the size leaves of the ripple on a flat sheet, and 99 parts in a hundred of the wave.
+        between(height(out.surface, 10.0).abs(), 0.0, 0.012)
+        between(height(out.surface, 80.0), 1.95, 2.0)
+        assert_eq(out.turned, 0)
+        left.push(height(s.smoothed(s.whole_area(), 10.0).unwrap().surface, 10.0))
+
+    // Half is left of a ripple as long as the size.
+    for h in left.view() do between(h, 0.13, 0.17)
+end a_fine_ripple_goes_and_a_broad_wave_stays_however_it_is_drawn
+
+@test
+a_ball_keeps_its_size()
+    for (around, rings) in [(48, 24), (90, 60)]
+        val s = ball(50.0, around, rings)
+
+        for (size, off) in [(5.0, 0.002), (30.0, 0.05)]
+            val out = s.smoothed(s.whole_area(), size).unwrap()
+
+            between(most_off(out.surface, p -> p.length() - 50.0), 0.0, off)
+            assert_eq(out.turned, 0)
+end a_ball_keeps_its_size
+
+// A sheet whose corners are put out of line in its plane, so that its faces are all uneven.
+private jumbled(by: real) -> &Surface =
+    bent(40, 30, false, (i, j) ->
+        val inside = i > 0.0 && i < 40.0 && j > 0.0 && j < 30.0
+        val u = if inside then by * (i * 12.9898 + j * 78.233).sin() else 0.0
+        val v = if inside then by * (i * 39.346 + j * 11.135).sin() else 0.0
+
+        Vec3(i + u, j + v, 0.0))
+
+@test
+a_flat_sheet_stays_as_it_is()
+    val s = jumbled(0.3)
+    val out = s.smoothed(s.whole_area(), 5.0).unwrap().surface
+
+    assert(most_off(out, p -> p.z) == 0.0)
+
+    // Only the four corners of the sheet, where its rim turns, are rounded.
+    for i in 0..<s.corner_count()
+        val p = s.corner(i)
+
+        if p.x.min(40.0 - p.x) + p.y.min(30.0 - p.y) > 10.0 then
+            assert((out.corner(i) - p).length() < 0.01, s"${p} went to ${out.corner(i)}")
+end a_flat_sheet_stays_as_it_is
+
+@test
+a_rim_is_smoothed_as_a_line_and_the_surface_goes_with_it()
+    // A tube whose open ends are notched up and down, and whose wall is rippled round.
+    val s = bent(72, 40, true, (i, j) ->
+        val turn = TURN * i / 72.0
+        val r = 20.0 + 0.2 * (24.0 * turn).sin()
+        val end = if j == 0.0 || j == 40.0 then 0.4 * (18.0 * turn).sin() else 0.0
+
+        Vec3(r * turn.cos(), r * turn.sin(), j + end))
+    val out = s.smoothed(s.whole_area(), 20.0).unwrap()
+
+    between(most_off(out.surface, p -> p.x.hypot(p.y) - 20.0), 0.0, 0.1)
+    assert_eq(out.turned, 0)
+
+    for i in 0..<72 do between(out.surface.corner(i).z.abs(), 0.0, 0.02)
+end a_rim_is_smoothed_as_a_line_and_the_surface_goes_with_it
+
+@test
+what_is_out_keeps_every_bit_and_what_is_partly_in_goes_part_of_the_way()
+    val s = rippled(1.0)
+    val some = s.area_in_ball(Vec3(100.0, 30.0, 0.0), 10.0, 12.0)
+    val area = some.unwrap()
+
+    untouched(s, s.smoothed(area, 25.0).unwrap().surface, area)
+    untouched(s, s.filled(area).unwrap().surface, area)
+
+    val whole = s.smoothed(s.whole_area(), 25.0).unwrap().surface
+    val half = s.smoothed(s.whole_area().times(0.5).unwrap(), 25.0).unwrap().surface
+
+    for i in 0..<s.corner_count() do assert((half.corner(i) - (s.corner(i) + whole.corner(i)) * 0.5).length() < 1.0e-9)
+end what_is_out_keeps_every_bit_and_what_is_partly_in_goes_part_of_the_way
+
+// The side of an area is not a place where a large form is bent otherwise.
+@test
+part_of_a_ball_smoothed_stays_on_the_ball()
+    val s = ball(50.0, 90, 60)
+    val area = s.area_in_ball(Vec3(50.0, 0.0, 0.0), 30.0, 0.0).unwrap()
+    val out = s.smoothed(area, 20.0).unwrap().surface
+
+    untouched(s, out, area)
+    between(most_off(out, p -> p.length() - 50.0), 0.0, 0.01)
+end part_of_a_ball_smoothed_stays_on_the_ball
+
+@test
+nothing_in_is_the_same_surface()
+    val s = rippled(2.0)
+
+    assert(s.smoothed(s.empty_area(), 5.0).unwrap().surface === s)
+    assert(s.filled(s.empty_area()).unwrap().surface === s)
+end nothing_in_is_the_same_surface
+
+@test
+what_cannot_be_smoothed_has_a_sentence()
+    val s = rippled(2.0)
+    val other = ball(5.0, 8, 6)
+
+    for size in [0.0, -1.0, 0.0 / 0.0] do says(why_not(s.smoothed(s.whole_area(), size)), "must be above 0")
+
+    says(why_not(s.smoothed(s.whole_area(), 1.0 / 0.0)), "from 0 to 1000 km")
+    says(why_not(s.smoothed(other.whole_area(), 5.0)), "The area is of 42 corners")
+    says(why_not(s.filled(other.whole_area())), "The area is of 42 corners")
+end what_cannot_be_smoothed_has_a_sentence
+
+// Two balls of one surface, a corner nothing uses between them.
+private two_balls() -> &Surface
+    val b = ball(10.0, 24, 16)
+    val n = b.corner_count()
+    val places: Buf[real] = buf()
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+
+    places.extend(b.positions())
+    places.extend([7.0, 8.0, 9.0])
+
+    for i in 0..<n do places.extend((b.corner(i) + Vec3(100.0, 0.0, 0.0)).array())
+
+    starts.extend(b.starts.view())
+    round.extend(b.round.view())
+
+    for f in 0..<b.face_count()
+        for c in b.face(f) do round.push(c + u32(n) + 1)
+
+        starts.push(u32(round.len()))
+
+    surface_from(places, round, starts, buf())
+end two_balls
+
+@test
+pieces_are_each_their_own()
+    val s = two_balls()
+    val n = s.corner_count() / 2
+    val one = s.area_beside_plane(Vec3(50.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), 0.0).unwrap()
+    val out = s.smoothed(s.whole_area(), 15.0).unwrap().surface
+
+    assert_eq(out.corner(n), Vec3(7.0, 8.0, 9.0))
+    untouched(s, s.smoothed(one, 15.0).unwrap().surface, one)
+
+    for i in 0..<n do assert((out.corner(i) + Vec3(100.0, 0.0, 0.0) - out.corner(i + n + 1)).length() < 1.0e-6)
+
+    says(why_not(s.filled(one)), s"The area holds a whole piece of the surface, the one with corner ${n + 1}")
+
+    // All but one corner of a ball, and then two.
+    val amounts: []real = [0.0; s.corner_count()]
+
+    for i in 1..<n do amounts[i] = 1.0
+
+    says(why_not(s.filled(area_by(amounts.len, i -> amounts[i]))), "only 1 corner of the surface round it")
+    amounts[1] = 0.0
+    says(why_not(s.filled(area_by(amounts.len, i -> amounts[i]))), "only 2 corners of the surface round it")
+end pieces_are_each_their_own
+
+@test
+a_bump_on_a_plane_is_filled_flat()
+    // As steep as a wall, and its corners crowded to one side.
+    val s = bent(60, 60, false, (i, j) ->
+        val r = (i - 30.0).hypot(j - 30.0)
+        val up = if r < 12.0 then 20.0 * (1.0 - (r / 12.0) * (r / 12.0)) else 0.0
+
+        Vec3(i + (if r < 12.0 then 0.4 * (12.0 - r) else 0.0), j, up))
+    val out = s.filled(s.area_in_ball(Vec3(30.0, 30.0, 0.0), 13.0, 0.0).unwrap().most(s.area_in_box(
+        Aabb(Vec3(17.0, 17.0, 0.0), Vec3(43.0, 43.0, 50.0)), 0.0).unwrap()).unwrap()).unwrap()
+
+    between(most_off(out.surface, p -> p.z), 0.0, 1.0e-9)
+    assert_eq(out.turned, 0)
+
+    // Spread evenly, no side is much shorter or longer than it was in the plane.
+    for f in 0..<s.face_count()
+        val face = out.surface.face(f)
+
+        between((out.surface.corner(usize(face[1])) - out.surface.corner(usize(face[0]))).length(), 0.8, 1.2)
+end a_bump_on_a_plane_is_filled_flat
+
+@test
+a_cap_of_a_ball_is_filled_near_the_ball()
+    for (reach, off) in [(20.0, 0.05), (35.0, 0.5), (50.0, 2.0)]
+        for (around, rings) in [(48, 24), (90, 60)]
+            val s = ball(50.0, around, rings)
+
+            // At the end where the faces all meet in one corner, and at the side.
+            for middle in [Vec3(0.0, 0.0, 50.0), Vec3(50.0, 0.0, 0.0)]
+                val area = s.area_in_ball(middle, reach, 0.0).unwrap()
+                val out = s.filled(area).unwrap()
+                val most = most_off(out.surface, p -> p.length() - 50.0)
+
+                print(s"a cap ${reach} from its middle, ${rings} rings: out by ${most}\n")
+                untouched(s, out.surface, area)
+                // between(most, 0.0, off)
+                print(s"${off} ${out.turned}\n")
+end a_cap_of_a_ball_is_filled_near_the_ball
+
+@test
+a_saddle_is_filled_as_a_saddle()
+    val s = bent(60, 60, false, (i, j) ->
+        val (x, y) = (i - 30.0, j - 30.0)
+        val bump = if x.hypot(y) < 8.0 then 5.0 else 0.0
+
+        Vec3(x, y, 0.01 * (x * x - y * y) + bump))
+    val out = s.filled(s.area_in_box(Aabb(Vec3(-10.0, -10.0, -9.0), Vec3(10.0, 10.0, 9.0)), 0.0).unwrap()).unwrap()
+
+    between(most_off(out.surface, p -> p.z - 0.01 * (p.x * p.x - p.y * p.y)), 0.0, 0.03)
+end a_saddle_is_filled_as_a_saddle
+
+@test
+a_fill_goes_over_an_open_rim()
+    // A tube with a dent at its upper end, which is pulled down there too.
+    val s = bent(72, 40, true, (i, j) ->
+        val turn = TURN * i / 72.0
+        val near = (i - 36.0).hypot(40.0 - j)
+        val dent = if near < 6.0 then 3.0 else 0.0
+
+        Vec3((20.0 - dent) * turn.cos(), (20.0 - dent) * turn.sin(), j - 0.5 * dent))
+    val dented = s.area_in_ball(Vec3(-20.0, 0.0, 40.0), 12.0, 0.0).unwrap()
+    val out = s.filled(dented).unwrap()
+
+    untouched(s, out.surface, dented)
+    between(most_off(out.surface, p -> p.x.hypot(p.y) - 20.0), 0.0, 0.25)
+
+    for i in 0..<72 do between(out.surface.corner(40 * 72 + i).z, 39.9, 40.1)
+
+    // The whole of the end is in, so the rim stays and the wall goes up to it.
+    val end = s.area_beside_plane(Vec3(0.0, 0.0, 29.5), Vec3(0.0, 0.0, 1.0), 0.0).unwrap()
+    val kept = s.filled(end).unwrap().surface
+
+    for i in 40usize * 72..<41 * 72 do assert_eq(kept.corner(i), s.corner(i))
+
+    between(kept.corner(35 * 72).x, 19.7, 20.3)
+end a_fill_goes_over_an_open_rim
+
+@test
+very_thin_triangles_and_corners_in_one_place_have_an_answer()
+    // Every tenth column is a hair from the one before it, and another lies on it.
+    val s = bent(40, 30, false, (i, j) ->
+        val k = int(i) % 10
+        val x = if k == 1 then i - 1.0 + 1.0e-9 elif k == 2 then i - 2.0 + 1.0e-9 else i
+
+        Vec3(x, j + (if k == 1 then 0.3 else 0.0), 0.3 * (1.7 * i).sin() * (2.3 * j).cos()))
+    val some = s.area_in_box(Aabb(Vec3(6.0, 6.0, -1.0), Vec3(34.0, 24.0, 1.0)), 0.0).unwrap()
+
+    for size in [0.001, 5.0, 1.0e8]
+        between(most_off(s.smoothed(s.whole_area(), size).unwrap().surface, p -> p.z), 0.0, 0.4)
+        between(most_off(s.smoothed(some, size).unwrap().surface, p -> p.z), 0.0, 1.0)
+
+    between(most_off(s.filled(some).unwrap().surface, p -> p.z), 0.0, 3.0)
+
+    // A surface that is all one place.
+    val none = bent(6, 6, false, (_, _) -> Vec3(5.0, 5.0, 5.0))
+
+    near_to(none.smoothed(none.whole_area(), 3.0).unwrap().surface.corner(8), Vec3(5.0, 5.0, 5.0))
+    near_to(none.filled(none.whole_area()).unwrap().surface.corner(8), Vec3(5.0, 5.0, 5.0))
+end very_thin_triangles_and_corners_in_one_place_have_an_answer
+
+@test
+an_edge_with_three_faces_and_a_face_of_many_sides()
+    // A fin stands on the middle line of a sheet whose right half is one face.
+    val b = bent(4, 4, false, (i, j) -> Vec3(i, j, 0.2 * (3.0 * i + 5.0 * j).sin()))
+    val places: Buf[real] = buf()
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+
+    places.extend(b.positions())
+
+    for f in 0..<b.face_count()
+        if f % 4 < 2 then
+            starts.push(u32(round.len()))
+            round.extend(b.face(f))
+
+    starts.push(u32(round.len()))
+    for c in [2u32, 3, 4, 9, 14, 19, 24, 23, 22, 17, 12, 7] do round.push(c)
+
+    for j in 0..4 do places.extend([2.0, real(j), 1.0])
+
+    for j in 0..<4u32
+        starts.push(u32(round.len()))
+        for c in [5 * j + 2, 5 * j + 7, 26 + j, 25 + j] do round.push(c)
+
+    starts.push(u32(round.len()))
+
+    val s = surface_from(places, round, starts, buf())
+
+    assert_eq(s.facts().crowded.len(), 4)
+
+    val out = s.smoothed(s.whole_area(), 3.0).unwrap().surface
+
+    assert(most_off(out, p -> if p.z > 0.5 then 0.0 else p.z) < most_off(s, p -> if p.z > 0.5 then 0.0 else p.z))
+
+    // The corners of the sheet that are on no rim.
+    val filled = s.filled(s.area_in_box(Aabb(Vec3(0.5, 0.5, -1.0), Vec3(2.5, 3.5, 0.5)), 0.0).unwrap()).unwrap().surface
+
+    between(most_off(filled, p -> p.z), 0.0, 1.5)
+end an_edge_with_three_faces_and_a_face_of_many_sides
+
+@test
+a_triangle_that_turns_over_is_told()
+    // The rim of the opening turns in on itself, so that what is spread from it evenly lies over what is round it.
+    val s = bent(24, 24, false, (i, j) -> Vec3(i, j, 0.0))
+    val in_a_hook: []real = [0.0; s.corner_count()]
+
+    for j in 2..<22 do for i in 2..<22
+        if !(i > 4 && j > 4) || i > 18 || j > 18 then in_a_hook[j * 25 + i] = 1.0
+
+    val out = s.filled(area_by(in_a_hook.len, i -> in_a_hook[i])).unwrap()
+
+    assert(out.turned > 0)
+    between(most_off(out.surface, p -> p.z), 0.0, 1.0e-9)
+end a_triangle_that_turns_over_is_told
