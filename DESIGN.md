@@ -951,6 +951,7 @@ build on an Apple silicon Mac.
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
 | scripting | slate, embedded in the application (§ Scripting) |
+| playing | the steps of a played parameter, over `script` and `document`, for the window and for `--frames` (§ Playing a parameter) |
 
 SDL's `SDL_CreateGPURenderer` lets one GPU device drive both the 2D renderer syslui-sdl already uses
 and the 3D pass, so the interface and the viewport share a window.
@@ -1338,6 +1339,62 @@ File → Add Script… adds a script to the document as an item, and one that fa
 the status line. A `.sl` file named on the command line with no batch option, or chosen in File → Open, opens as a new
 document that holds it, selected. That document has no file, so saving asks where and never writes over the script.
 Dragging the item never rewrites source, and the window has no editor for it.
+
+### Playing a parameter
+
+A number with a `min` and a `max` may have **`play`**, the seconds it takes from the one to the other, more than 0 and at most 600:
+
+```slate
+val angle = param("angle", 30, { min: 0, max: 360, play: 3 })
+val lift = param("lift", 0, { min: 0, max: 40, play: { seconds: 2, back: true } })
+```
+
+The first goes round and round, its greatest value being its least again, so that is not shown twice. The second goes there and back.
+A script plays one parameter, and a second with `play` is refused at its line. To a run `play` is nothing: the parameter has its value as ever.
+
+**In the window** the parameter has a button under its slider, and Space does the same where nothing is being typed. It starts from the value
+it stands at, the slider and its number follow, and it goes on until it is stopped or its slider is taken hold of. Beside the button
+it says how many steps are ready, and then how many there are. While it plays, the outline, box, handles and sizes of the
+selection are not drawn over the item, which stays selected, and **a drag that begins on it turns the view**, as one beside it does,
+so that it is not moved by mistake. Opening the drawing board or Edit Mesh stops it.
+
+**The document knows nothing of it.** What is seen is drawn in the place of the item, so there is nothing to undo and nothing to save. Where
+it is stopped, the item and the controls stand at the value shown. The next parameter that is changed takes that value into the document
+with it, in the same undo step, and an export or a picture from the window has it. Save writes the document, whose value is the old one.
+
+**The steps are worked out ahead** (`playing`), since a run takes longer than a picture may. One step of an engine with a
+belt and gears, of 17 parts, took on the machine this was measured on:
+
+| | ms |
+|---|---|
+| running the script | 9 |
+| its parts, built and checked | 3 to 5 |
+| joining them into the item's solid | 60 to 80 |
+| the triangles of that, 250 KB | 1 |
+| their copy to the graphics device | UPLOAD |
+
+- **A pass is cut into 30 steps a second**, in eights, or into fewer: as many as there are whole values, for a parameter that is whole, or as
+  many as can be made in a minute, which the second step tells. The panel says so.
+- **They are made on threads of their own**, as many as half the processors and at most eight. A slate interpreter, a document and its
+  solids belong to one thread, so each thread reads the item from its text, as a file is read, and has all of its own. What crosses
+  is frozen: a `Step`, which is triangles and where they stand, and holds no solid.
+- **They are made from far apart to near**, every eighth and so on, so that it plays coarsely as soon as eight are there.
+- **Parts that stand clear of all others are kept each by itself**, so one that stands still is made, kept and sent to the device once. Those that touch or reach into each other are joined as they are in the item. Two faces in one plane would
+  otherwise each show through the other, and a step has to look as the item does at that value.
+- **What is kept comes to at most 1 GB**, the device's copy counted. Where the steps do not fit, every second or fourth of them is
+  kept, which the panel says too.
+- **Any other change throws them away**: another parameter, the script, the item's place or size, or anything else in the document. This is seen
+  by the document's root, once each frame.
+- **A step whose run fails stops it**, and the panel has the run's sentence, after the value it failed at.
+
+The engine's 120 steps are ready in about 3 seconds on a busy machine and hold HELD MB. They play at the display's 120 pictures a second, with
+the view being turned or not.
+
+**`--frames <directory>`** writes the steps as pictures with no window, `0000.png` and on, for a film. `--steps` says how many, and otherwise it is as
+many as the window would have were the script fast. They are all of one size and through one camera. Which way it looks is known beforehand, so of
+every step it is noted how far anything goes towards the four sides of the picture, and the camera stands as near as
+holds all of that (`Framing`). So every step is made before the first picture is drawn. They are drawn in turn, on the one device. A
+directory with something in it is refused, and so is `--set` of the parameter that is played. README.md has the line that joins them.
 
 ## Figures and machines
 
@@ -1846,6 +1903,9 @@ Everything runs without a window, so a test or an agent can use the application 
     never waits.
   - `POST /tekton/undo` and `/tekton/redo` go one step back and forward, and answer whether there is another and, in `editing`, the
     mesh being edited as above. With nothing to undo it is a 409.
+  - `POST /tekton/play` and `/tekton/pause` do what the button at a script's parameter does (§ Playing a parameter), and
+    answer `playing` as the state has it: `null`, or the `item`, the `parameter`, whether it is `playing`, the `value` shown, and how
+    many steps are `prepared`, `of` how many, and whether that is `done`. To play where there is nothing to play is a 409.
   - `POST /tekton/quit` quits at once, asking nothing about unsaved changes, so a session nobody can answer
     can be ended; the answer is sent, and the program exits on the next frame. A `GET` of it is refused.
     The window's own close still asks.
@@ -1854,7 +1914,7 @@ Everything runs without a window, so a test or an agent can use the application 
   `/shot` reads it back, and nothing appears on the screen. It still needs a desktop session (Aqua) to
   open at all; there is no headless mode below that.
 - **Work with no window at all** is `batch`: `--export`, `--views`, `--picture` and `--report` for a document, and those with
-  `--set`, `--parameters` and `--save` for a script (§ Modelling with an AI). **A model file is taken as a document is**:
+  `--set`, `--parameters`, `--frames` and `--save` for a script (§ Modelling with an AI). **A model file is taken as a document is**:
   `--picture part.png part.stl`. `--save part.tekton part.stl` writes a document that holds it, and `--import lid.3mf`, as
   often as wanted, brings a model into the document that is named, or into a new one. `--unit cm`, or `mm`, `inch` or `m`,
   says what the numbers of the STL and OBJ files named are in; without it they are millimetres, and a size that looks wrong
