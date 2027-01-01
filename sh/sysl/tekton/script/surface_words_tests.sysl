@@ -1,0 +1,337 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.read_data
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Script, Setting, new_document}
+import sh.sysl.tekton.models.read_model
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, from_utf8, repeat, str_builder}
+
+// The word `surface` and what a surface answers: what it says of itself, how it is changed, the solid of it, what is
+// refused and in what words, and how a scripted item holds the file.
+
+// Ten on a side from the origin, corners 0 to 3 below and 4 to 7 above.
+private const CORNERS: string = "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n"
+private const WALLS: string = "g floor\nf 4 3 2 1\ng wall front\nf 1 2 6 5\ng wall\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+private const LID: string = "g lid\nf 5 6 7 8\n"
+
+// Every file these tests name.
+private file(name: string) -> Option[string] =
+    name match
+        "box.obj" -> Some(CORNERS + WALLS + LID)
+        "open.obj" -> Some(CORNERS + WALLS)
+        "chimney.obj" -> Some("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 900\nv 1 0 900\nv 1 1 900\nv 0 1 900\n" + WALLS)
+        "parts/noted.obj" -> Some("usemtl red\n" + CORNERS + WALLS + LID)
+        "flat.obj" -> Some("v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nf 1 2 3 4\n")
+        "small.obj" -> Some("v 0 0 0\nv 0.01 0 0\nv 0 0.01 0\nv 0 0 0.01\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n")
+        "tiny.obj" -> Some("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n")
+        "many.obj" -> Some(many_groups())
+        "sheet.obj" -> Some(sheet())
+        "bad.obj" -> Some("v 0 0 0\nv 1 0\n")
+        "empty.obj" -> Some("")
+        "up.txt" -> Some("# the lid\n4 0 0 2\n5 0 0 2\n6 0 0 2\n7 0 0 2\n")
+        "up1.txt" -> Some("5,0,0,2\n6,0,0,2\n7,0,0,2\n8,0,0,2\n")
+        "twice.txt" -> Some("4 1 0 0\n4 0 1 0\n4 1 0 0\n")
+        "named.txt" -> Some("corner x y z\n7 0 0 1\n")
+        "none.txt" -> Some("# nothing\n")
+        "short.txt" -> Some("4 0 0 1\n4 0 1\n")
+        "long.txt" -> Some("4 0 0 1 9\n")
+        "half.txt" -> Some("4 0 0 1\n4.5 0 0 1\n")
+        "past.txt" -> Some("8 0 0 1\n")
+        "below.txt" -> Some("-1 0 0 1\n")
+        "huge.txt" -> Some("0 1e300 0 0\n")
+        "hugest.txt" -> Some("0 1e308 0 0\n")
+        _ -> None
+
+private many_groups() -> string
+    val b: &StrBuilder = str_builder()
+
+    b.push("v 0 0 0\nv 1 0 0\nv 0 1 0\n")
+
+    for i in 0..<12 do b.push(s"g part${i}\nf 1 2 3\n")
+
+    b.finish()
+end many_groups
+
+// 150 corners along each side.
+private sheet() -> string
+    val b: &StrBuilder = str_builder()
+
+    for j in 0..<150 do for i in 0..<150 do b.push(s"v ${i} ${j} 0\n")
+    for j in 0..<149 do for i in 1..<150 do b.push(s"f ${150 * j + i} ${150 * j + i + 1} ${150 * j + i + 151} ${150 * j + i + 150}\n")
+
+    b.finish()
+end sheet
+
+private find(kind: FileKind, name: string) -> Result[Contents, string]
+    val text = file(name).ok_or(s"there is no \"${name}\" in the script's folder")?
+
+    kind match
+        AsModel -> read_model(name, text.bytes).map(m -> Contents.OfModel(m))
+        AsData -> read_data(text.bytes).map(d -> Contents.OfData(d))
+end find
+
+private ran(source: string) -> &Run = run_script(source, "test.sl", find = find).map_err(why -> s"${source}: ${why}").unwrap()
+
+private printed(source: string) -> string = ran(source + "\nshow(box(1, 1, 1))").printed
+
+private made(source: string) -> &Document = script_document(ran(source)).unwrap()
+
+private refusal(source: string) -> string =
+    run_script("\n" + source + "\nshow(box(1, 1, 1))", "test.sl", find = find) match
+        Ok(_) -> panic(s"expected a refusal of ${source}")
+        Err(why) -> s"${why}"
+
+private const S: string = "val s = surface(\"box.obj\")\n"
+
+@test
+a_surface_says_its_corners_faces_and_groups()
+    assert_eq(printed(S + "print(s.corners, s.faces, s.groups)"), "8 6 [\"floor\", \"wall\", \"front\", \"lid\"]\n")
+    assert_eq(printed("print(surface(\"flat.obj\").groups)"), "[]\n")
+    assert_eq(printed(S + "print(s)"), "Surface \"box.obj\": 8 corners, 6 faces\n“floor”: 1 face\n“wall”: 4 faces\n“front”: 1 face\n“lid”: 1 face\n")
+    assert_eq(printed("print(surface(\"flat.obj\"))"), "Surface \"flat.obj\": 4 corners, 1 face, no groups\n")
+
+    val many = printed("print(surface(\"many.obj\"))")
+
+    assert(many.contains("“part7”: 1 face\nand 4 more groups\n") && !many.contains("part8"), many)
+end a_surface_says_its_corners_faces_and_groups
+
+@test
+some_groups_are_kept_or_left_out_and_corners_keep_their_numbers()
+    assert_eq(printed(S + "val t = s.only(\"lid\")\nprint(t.corners, t.faces, t.groups, t.corner(6).x)"), "8 1 [\"lid\"] 10\n")
+    assert_eq(printed(S + "val t = s.only([\"lid\", \"front\"])\nprint(t.faces, t.groups)"), "2 [\"wall\", \"front\", \"lid\"]\n")
+    assert_eq(printed(S + "val t = s.without(\"wall\")\nprint(t.faces, t.groups)"), "2 [\"floor\", \"lid\"]\n")
+    assert_eq(printed(S + "val t = s.without([\"wall\", \"lid\"])\nprint(t.faces, t.groups, s.faces)"), "1 [\"floor\"] 6\n", "and the first is as it was")
+    assert_eq(printed(S + "print(s.without([]).faces)"), "6\n")
+
+    assert(refusal(S + "s.only(\"lidd\")").starts_with("test.sl:3: There is no group “lidd”. The surface has “floor”, “wall”"), refusal(S + "s.only(\"lidd\")"))
+    assert_eq(refusal(S + "s.only([])"), "test.sl:3: Name at least one group to keep")
+    assert_eq(refusal(S + "s.without(s.groups)"), "test.sl:3: Without those groups there would be no faces left")
+    assert_eq(refusal(S + "s.only(3)"), "test.sl:3: `.only` takes the name of a group in quotes, or a list of them, and this is 3")
+    assert_eq(refusal(S + "s.without([\"lid\", s])"), "test.sl:3: `.without` takes names of groups in quotes, and one of these is a surface")
+    assert_eq(refusal(S + "s.only()"), "test.sl:3: `.only` takes the name of a group, or a list of names, and this gives it nothing")
+end some_groups_are_kept_or_left_out_and_corners_keep_their_numbers
+
+@test
+middles_boxes_and_corners_are_places()
+    assert_eq(printed(S + "val m = s.middle()\nprint(m.x, m.y, m.z, m.turn)"), "5 5 5 [0, 0, 0]\n")
+    assert_eq(printed(S + "val m = s.middle(\"lid\")\nprint(m.x, m.y, m.z)"), "5 5 10\n")
+    assert_eq(printed(S + "val b = s.box(\"lid\")\nprint(b.min.x, b.min.z, b.max.y, b.max.z, b.size.x, b.size.z)"), "0 10 10 10 10 0\n")
+    assert_eq(printed(S + "val b = s.box()\nprint(b.min.z, b.max.z, b.size.z)"), "0 10 10\n")
+    assert_eq(printed(S + "val p = s.corner(6)\nprint(p.x, p.y, p.z, p.turn)"), "10 10 10 [0, 0, 0]\n")
+
+    assert_eq(refusal(S + "s.corner(8)"), "test.sl:3: the number of `.corner` must be a whole number from 0 to 7, and this is 8")
+    assert_eq(refusal(S + "s.corner(-1)"), "test.sl:3: the number of `.corner` must be a whole number from 0 to 7, and this is -1")
+    assert_eq(refusal(S + "s.corner(0.5)"), "test.sl:3: the number of `.corner` must be a whole number from 0 to 7, and this is 0.5")
+    assert(refusal(S + "s.middle(\"roof\")").contains("There is no group “roof”"), "a middle")
+    assert(refusal(S + "s.box(\"roof\")").contains("There is no group “roof”"), "a box")
+    assert_eq(refusal(S + "s.box(1)"), "test.sl:3: `.box` takes the name of a group in quotes, and this is 1")
+end middles_boxes_and_corners_are_places
+
+// A solid of it stands where a solid changed by the same words does.
+@test
+it_is_moved_turned_and_scaled_as_a_solid_is()
+    for words in ["at(1, 2)", "at(1, 2, 3)", "turned(0, 0, 90)", "turned(20, 30, 40)", "scaled(2)", "scaled(1, 2, 3)", "at(5, 0, 0).turned(10, 20, 30).scaled(0.5).at(0, 0, 1)"]
+        val got = made(S + s"show(s.${words}.solid())").solid_bounds().unwrap()
+        val wanted = made(s"show(box(10, 10, 10).at(5, 5, 0).${words})").solid_bounds().unwrap()
+
+        assert_box(got, wanted.min, wanted.max, words)
+    end for
+
+    assert_eq(printed(S + "s.at(0, 0, 50)\nprint(s.middle().z, s.at(0, 0, 50).groups)"), "5 [\"floor\", \"wall\", \"front\", \"lid\"]\n", "what it was made of stays")
+
+    for (words, why) in [
+        ("at(1)", "`.at` takes how far to move along x, y and z, and this gives it 1 value"),
+        ("at(0 / 0, 0)", "the x of `.at` must be a finite number, and this is not a number"),
+        ("at(1e12, 0)", "`.at` cannot be done. Corner 0 is more than 1000 km from the origin"),
+        ("turned(1)", "`.turned` takes the degrees to turn about x, y and z, and this gives it 1 value"),
+        ("scaled(0)", "the factor of `.scaled` must be more than 0, and this is 0"),
+        ("scaled(1, 2)", "`.scaled` takes one factor, or one each for x, y and z, and this gives it 2 values"),
+        ("scaled(1, -2, 1)", "the y of `.scaled` must be more than 0, and this is -2")]
+        assert_eq(refusal(S + "s." + words), "test.sl:3: " + why)
+end it_is_moved_turned_and_scaled_as_a_solid_is
+
+@test
+a_table_moves_the_corners_it_names()
+    val z = "print(s.corner(4).z, s.corner(7).z, s.corner(0).z)"
+
+    for (words, wanted) in [
+        ("table(\"up.txt\")", "12 12 0\n"),
+        ("table(\"up.txt\"), { amount: 0.5 }", "11 11 0\n"),
+        ("table(\"up.txt\"), { amount: -0.5 }", "9 9 0\n"),
+        ("table(\"up.txt\"), { amount: 0 }", "10 10 0\n"),
+        ("table(\"up.txt\"), { amount: 0.5, scale: 10 }", "20 20 0\n"),
+        ("table(\"up1.txt\"), { first: 1 }", "12 12 0\n"),
+        ("table(\"named.txt\")", "10 11 0\n"),
+        ("table(\"none.txt\")", "10 10 0\n"),
+        ("table(\"up.txt\"), { amount: 10 }", "30 30 0\n")]
+        assert_eq(printed(s"val s = surface(\"box.obj\").shifted(${words})\n${z}"), wanted, words)
+
+    assert_eq(printed(S + "val p = s.shifted(table(\"twice.txt\")).corner(4)\nprint(p.x, p.y, p.z)"), "2 1 10\n", "named three times, moved by all three")
+    assert_eq(printed(S + "val up = table(\"up.txt\")\nval t = s.shifted(up, { amount: 0.5 }).shifted(table(\"named.txt\"), { amount: 2 })\nprint(t.corner(4).z, t.corner(7).z)"),
+              "11 13\n", "one table after another")
+    assert_eq(printed(S + "print(s.turned(90, 0, 0).shifted(table(\"named.txt\")).corner(7).z)"), "11\n", "along the axes as they are, not as they were drawn")
+    assert_eq(printed(S + "print(s.only(\"lid\").shifted(table(\"up.txt\")).corner(4).z)"), "12\n", "corners have their numbers in what is left")
+end a_table_moves_the_corners_it_names
+
+@test
+a_table_that_is_not_for_the_surface_is_refused_with_its_row()
+    for (words, why) in [
+        ("table(\"short.txt\")", "`.shifted` cannot be done. Row 1 of \"short.txt\" has 3 numbers, and each should have 4: a corner, x, y and z"),
+        ("table(\"long.txt\")", "`.shifted` cannot be done. Row 0 of \"long.txt\" has 5 numbers, and each should have 4: a corner, x, y and z"),
+        ("table(\"half.txt\")", "`.shifted` cannot be done. Row 1 of \"half.txt\" names corner 4.5, which is no whole number"),
+        ("table(\"past.txt\")", "`.shifted` cannot be done. Row 0 of \"past.txt\" names corner 8, and \"box.obj\" has corners 0 to 7"),
+        ("table(\"below.txt\")", "`.shifted` cannot be done. Row 0 of \"below.txt\" names corner -1, and \"box.obj\" has corners 0 to 7"),
+        ("table(\"twice.txt\"), { first: 1, amount: 11 }", "`amount` of `.shifted` must be from -10 to 10, and this is 11"),
+        ("table(\"up.txt\"), { amount: -10.5 }", "`amount` of `.shifted` must be from -10 to 10, and this is -10.5"),
+        ("table(\"up.txt\"), { amount: 0 / 0 }", "`amount` of `.shifted` must be a finite number, and this is not a number"),
+        ("table(\"up.txt\"), { scale: 1 / 0 }", "`scale` of `.shifted` must be a finite number, and this is infinite"),
+        ("table(\"up.txt\"), { first: 2 }", "`first` of `.shifted` is the number the table gives the first corner, 0 or 1, and this is 2"),
+        ("table(\"up.txt\"), { much: 2 }", "`.shifted` has no option `much`: it has `amount`, `scale` and `first`"),
+        ("table(\"huge.txt\")", "`.shifted` cannot be done. Corner 0 is more than 1000 km from the origin"),
+        ("table(\"hugest.txt\"), { amount: 10 }", "`.shifted` cannot be done. Corner 0 is not a number"),
+        ("\"up.txt\"", "`.shifted` takes a table whose rows are a corner, x, y and z, and this is the text \"up.txt\""),
+        ("s", "`.shifted` takes a table whose rows are a corner, x, y and z, and this is a surface"),
+        ("", "`.shifted` takes a table of corners and how far each moves, and this gives it nothing")]
+        assert_eq(refusal(S + s"s.shifted(${words})"), "test.sl:3: " + why)
+
+    // A table of numbers from 1 used as one from 0, and the other way about.
+    assert(refusal(S + "s.shifted(table(\"up1.txt\"))").contains("Row 3 of \"up1.txt\" names corner 8, and \"box.obj\" has corners 0 to 7"), "one from 1")
+    assert(refusal(S + "s.shifted(table(\"huge.txt\"), { first: 1 })").contains("names corner 0, and \"box.obj\" has corners 1 to 8"), "one from 0")
+end a_table_that_is_not_for_the_surface_is_refused_with_its_row
+
+@test
+the_facts_are_a_record()
+    assert_eq(printed(S + "val f = s.facts()\nprint(f.corners, f.faces, f.threes, f.fours, f.more, f.pieces, f.open_edges, f.rims, f.longest_rims, f.crowded_edges, f.against_edges)"),
+              "8 6 0 6 0 1 0 0 [] 0 0\n")
+    assert_eq(printed("val f = surface(\"open.obj\").facts()\nval r = f.longest_rims[0]\nprint(f.open_edges, f.rims, f.longest_rims.length, r.corners, r.length, r.closed)"),
+              "4 1 1 4 40 true\n")
+    assert_eq(printed("val f = surface(\"many.obj\").facts()\nprint(f.threes, f.crowded_edges)"), "12 3\n")
+    assert_eq(printed(S + "val f = s.only([\"lid\", \"floor\"]).scaled(1, 1, 2).facts()\nprint(f.pieces, f.rims, f.longest_rims[1].length)"), "2 2 40\n")
+end the_facts_are_a_record
+
+@test
+a_solid_of_it_is_a_solid_like_any_other()
+    val doc = made(S + "show(s.solid() - box(4, 4, 20).at(5, 5, -5))")
+
+    assert_near(doc.solid_of(doc.items()[0]).volume(), 1000.0 - 160.0, 1.0e-6, "with a hole through it")
+    assert_box(made(S + "show(s.solid())").solid_bounds().unwrap(), Vec3(0.0, 0.0, 0.0), Vec3(10.0, 10.0, 10.0), "where it was drawn")
+    assert_eq(printed("val n = surface(\"parts/noted.obj\")\nn.solid()\nsurface(\"./parts/noted.obj\").solid()"), "parts/noted.obj: Materials were ignored\n", "said once")
+
+    // A small opening is closed, and it is said; what cannot be closed is refused at the line.
+    assert(printed("surface(\"chimney.obj\").solid()").starts_with("chimney.obj: Closed 1 small hole"), printed("surface(\"chimney.obj\").solid()"))
+    assert(refusal("surface(\"open.obj\").solid()").starts_with("test.sl:2: \"open.obj\" cannot be made a solid. The surface is not closed"), "an opening as wide as the box")
+    assert(refusal("surface(\"flat.obj\").solid()").starts_with("test.sl:2: \"flat.obj\" cannot be made a solid. "), refusal("surface(\"flat.obj\").solid()"))
+    assert(refusal("surface(\"small.obj\").solid()").contains("\"small.obj\" cannot be made a solid. The model is 0.01 x 0.01 x 0.01 mm"), refusal("surface(\"small.obj\").solid()"))
+end a_solid_of_it_is_a_solid_like_any_other
+
+@test
+a_solid_gives_its_own_surface()
+    assert_eq(printed("val s = surface(box(10, 20, 30).at(5, 0, 0))\nprint(s.corners, s.faces, s.groups, s.middle().x, s.middle().z, s.box().min.y)\nprint(s)"),
+              "8 6 [] 5 15 -10\nSurface: 8 corners, 6 faces, no groups\n")
+    assert_near(volume(made("show(surface(box(10, 20, 30) + box(5, 5, 40)).scaled(2).solid())")), 8.0 * (6000.0 + 250.0), 1.0e-6, "and back")
+    assert_eq(refusal("surface(box(1, 1, 1), { unit: \"cm\" })"), "test.sl:2: `unit` of `surface` is for a file: a solid is in millimetres")
+    assert(refusal("surface(box(1, 1, 1) - box(3, 3, 3).at(0, 0, -1))").contains("`surface` cannot use this solid. There is nothing solid"), "nothing is left of it")
+    assert_eq(refusal("surface(surface(box(1, 1, 1)))"), "test.sl:2: `surface` takes the name of an .obj file in quotes, or a solid, and this is a surface")
+end a_solid_gives_its_own_surface
+
+private volume(doc: &Document) -> real = doc.solid_of(doc.items()[0]).volume()
+
+@test
+a_file_is_read_in_the_unit_it_is_said_to_be_in()
+    assert_eq(printed("print(surface(\"box.obj\", { unit: \"cm\" }).box().size.x, surface(\"box.obj\").box().size.x, surface(\"box.obj\", { unit: \"mm\" }).box().size.x)"), "100 10 10\n")
+    assert_eq(printed("print(surface(\"tiny.obj\", { unit: \"inch\" }).box().size.x)"), "25.4\n", "and nothing is said of its size")
+    assert(printed("surface(\"tiny.obj\")").starts_with("tiny.obj: The model is 1 x 1 x 1 mm, which is very small."), printed("surface(\"tiny.obj\")"))
+    assert(printed("surface(\"small.obj\")").contains("If it was drawn in another unit, say which with `unit`: "), printed("surface(\"small.obj\")"))
+    assert_eq(printed("surface(\"flat.obj\")"), "", "a surface may be flat")
+    assert_eq(refusal("surface(\"box.obj\", { unit: \"ft\" })"), "test.sl:2: `unit` of `surface` must be \"mm\", \"cm\", \"inch\" or \"m\", and this is the text \"ft\"")
+end a_file_is_read_in_the_unit_it_is_said_to_be_in
+
+@test
+what_is_no_surface_is_refused()
+    for (words, why) in [
+        ("surface(\"part.stl\")", "`surface` reads .obj files, and \"part.stl\" has no numbering of its corners and faces to keep: read it as a solid with `model`"),
+        ("surface(\"part.3MF\")", "`surface` reads .obj files, and \"part.3MF\" has no numbering of its corners and faces to keep: read it as a solid with `model`"),
+        ("surface(\"part.txt\")", "`surface` reads .obj files, and \"part.txt\" is none"),
+        ("surface(\"gone.obj\")", "there is no \"gone.obj\" in the script's folder"),
+        ("surface(\"../box.obj\")", "`surface` reads files beside the script or in a folder there, and \"../box.obj\" leads out of it"),
+        ("surface(\"/box.obj\")", "`surface` reads files beside the script or in a folder there, so \"/box.obj\" must be named from the script's folder"),
+        ("surface(\"bad.obj\")", "\"bad.obj\" cannot be used. Line 2 should hold a corner's three numbers"),
+        ("surface(\"empty.obj\")", "\"empty.obj\" cannot be used. The file is empty"),
+        ("surface(3)", "`surface` takes the name of an .obj file in quotes, or a solid, and this is 3"),
+        ("surface()", "`surface` takes the name of an .obj file, or a solid, and this gives it nothing"),
+        ("show(surface(\"box.obj\"))", "`show` takes one solid, and this is a surface: make it a solid first, with `.solid()`"),
+        ("box(1, 1, surface(\"box.obj\"))", "the height of `box` must be a number, and this is a surface"),
+        ("surface(\"box.obj\") + box(1, 1, 1)", "only solids are joined and cut: make the surface one first, with `.solid()`"),
+        ("-surface(\"box.obj\")", "only solids are joined and cut: make the surface one first, with `.solid()`"),
+        ("surface(\"box.obj\").mirrored(\"x\")", "`.mirrored` is for a solid: make the surface one first, with `.solid()`"),
+        ("surface(\"box.obj\").hollow(1)", "`.hollow` is for a solid: make the surface one first, with `.solid()`")]
+        assert_eq(refusal(words), "test.sl:2: " + why)
+end what_is_no_surface_is_refused
+
+@test
+a_script_may_hold_and_go_through_only_so_many_corners()
+    val often = refusal(S + "var t = s\nwhile true\n    t = t.at(0, 0, 0)")
+
+    assert(often.ends_with("the surfaces of a script may come to at most 10000000 corners altogether, counting every one that was made"), often)
+
+    // Of 22500 corners, some 440 may be held.
+    val big = "val s = surface(\"sheet.obj\")\n"
+
+    assert(refusal(big + "val all = map(array(0..<450), i -> s.at(0, 0, i))").contains("at most 10000000 corners"), "moved")
+    assert_eq(printed(big + "val all = map(array(0..<400), i -> s.at(0, 0, i))\nprint(all[399].corner(0).z)"), "399\n", "so many are not too many")
+    assert(refusal(big + "while true\n    s.middle()").contains("asks about and changes too many corners"), "asked about")
+    assert(refusal(big + "while true\n    s.facts()").contains("asks about and changes too many corners"), "told of")
+    assert(refusal(S + "while true\n    surface(box(1, 1, 1))").contains("too many"), "of solids")
+    assert(refusal(S + "while true\n    s.solid()").contains("too many"), "made solids")
+end a_script_may_hold_and_go_through_only_so_many_corners
+
+// ## A scripted item
+
+private const PART: string =
+    raw"""
+    val lift = param("lift", 1, { min: 0, max: 2, step: 0.5 })
+
+    show(surface("box.obj").shifted(table("up.txt"), { amount: lift }).solid())
+    """
+
+@test
+an_item_holds_the_file_as_text_and_runs_without_the_disk()
+    val doc = new_document()
+    val id = add_script(doc, "part.sl", PART, find = find).map_err(why -> s"${why}").unwrap()
+    val files = doc.items()[0].script.unwrap().files
+
+    assert_eq(files.len(), 2usize)
+    assert_eq((files[0].name, files[0].kind, files[1].name), ("box.obj", FileKind.AsData, "up.txt"))
+    assert(files[0].data().unwrap().text == CORNERS + WALLS + LID, "byte for byte")
+    assert_near(doc.solid_bounds().unwrap().max.z, 12.0, 1.0e-6, "as it was made")
+    set_parameter(doc, id, "lift", Setting.Number(2.0)).map_err(why -> s"${why}").unwrap()
+    assert_near(doc.solid_bounds().unwrap().max.z, 14.0, 1.0e-6, "a parameter runs it on what it holds")
+end an_item_holds_the_file_as_text_and_runs_without_the_disk
+
+// ## The example, with the files that stand beside it
+
+@test
+the_bottle_is_a_bottle_and_a_stopper_at_every_setting()
+    val source = from_utf8(embed("bottle.sl")).unwrap()
+    val beside: Finder = (kind, name) ->
+        val bytes: []const u8 = name match
+            "bottle.obj" -> embed("bottle.obj")
+            "bottle_waist.txt" -> embed("bottle_waist.txt")
+            "bottle_square.txt" -> embed("bottle_square.txt")
+            _ -> return Err("it is not there")
+
+        read_data(bytes).map(d -> Contents.OfData(d))
+
+    for (waist, square, size) in [(0.0, 0.0, 1.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 2.0), (0.6, 0.3, 0.5)]
+        val run = run_script(source, "bottle.sl", [("waist", Setting.Number(waist)), ("square", Setting.Number(square)), ("size", Setting.Number(size))], find = beside)
+        val doc = script_document(run.map_err(why -> s"${why}").unwrap()).unwrap()
+        val bottle = doc.solid_of(doc.items()[0])
+
+        assert_eq(doc.items().len, 2usize)
+        assert_eq((bottle.decompose().len(), bottle.genus()), (1usize, 0), "one piece, open at the top only")
+        assert_near(doc.solid_bounds().unwrap().max.z, 110.0 * size, 1.0e-4, "as high as it was drawn")
+        assert(run.unwrap().printed == "", "and nothing needed mending")
+    end for
+end the_bottle_is_a_bottle_and_a_stopper_at_every_setting
