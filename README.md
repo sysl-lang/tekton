@@ -75,7 +75,8 @@ sysl build . && ./tekton
   pulled up, spun or lofted, rows and rings, [soft shapes](DESIGN.md#soft-shapes) that melt into each other, and [people and machines with joints](DESIGN.md#figures-and-machines) to pose:
   `./tekton --picture curl.png sh/sysl/tekton/script/biceps_curl.sl` draws an exercise. Any solid, a model from a file among them,
   [bends by joints put inside it](DESIGN.md#one-solid-with-joints-in-it): `script/lizard.sl` walks and curls its tail. Other solids go with it, soft ones that bend as it does and stiff ones that do not:
-  `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle.
+  `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle. A model that comes with how much each corner follows each joint, its skin weights, is bent by those: `script/lamp.sl` reads
+  a lamp's from a JSON file beside it.
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
   `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
   window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.

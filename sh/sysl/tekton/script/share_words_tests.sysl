@@ -1,0 +1,364 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.read_data
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Setting}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, from_utf8, str_builder}
+import sysl.time.monotonic
+
+// Shares that a script gives the corners of a surface: how they are written, how they go along, what `skinned` makes of them, and what is refused.
+
+// A bar 10 wide and deep and 40 high, open at both ends, with four corners at each of z = 0, 10, 20, 30 and 40, from corner 0 up.
+private bar() -> string
+    val b: &StrBuilder = str_builder()
+
+    for k in 0..4 do b.push(s"v -5 -5 ${10 * k}\nv 5 -5 ${10 * k}\nv 5 5 ${10 * k}\nv -5 5 ${10 * k}\n")
+
+    for k in 0..<4
+        b.push(s"g ring${k}\n")
+
+        for i in 0..<4 do b.push(s"f ${4 * k + i + 1} ${4 * k + (i + 1) % 4 + 1} ${4 * k + (i + 1) % 4 + 5} ${4 * k + i + 5}\n")
+
+    b.finish()
+end bar
+
+// Two bars, the second 100 along x, whose corners are 20 to 39.
+private two_bars() -> string
+    val b: &StrBuilder = str_builder()
+
+    b.push(bar())
+
+    for k in 0..4 do b.push(s"v 95 -5 ${10 * k}\nv 105 -5 ${10 * k}\nv 105 5 ${10 * k}\nv 95 5 ${10 * k}\n")
+    for k in 5..<9 do for i in 0..<4 do b.push(s"f ${4 * k + i + 1} ${4 * k + (i + 1) % 4 + 1} ${4 * k + (i + 1) % 4 + 5} ${4 * k + i + 5}\n")
+
+    b.finish()
+end two_bars
+
+private const RIG: string = "{ \"joints\": [{ \"name\": \"low\", \"at\": [0, 0, 0] }, { \"name\": \"top\", \"at\": [0, 0, 20] }],\n" +
+    "\"shares\": { \"low\": [[0,1],[1,1],[2,1],[3,1],[4,1],[5,1],[6,1],[7,1],[8,0.5],[9,0.5],[10,0.5],[11,0.5]],\n" +
+    "\"top\": [[8,0.5],[9,0.5],[10,0.5],[11,0.5],[12,1],[13,1],[14,1],[15,1],[16,1],[17,1],[18,1],[19,1]] } }"
+
+private find(kind: FileKind, name: string) -> Result[Contents, string]
+    val text = name match
+        "bar.obj" -> bar()
+        "two.obj" -> two_bars()
+        "rig.json" -> RIG
+        "lamp.obj" -> from_utf8(embed("lamp.obj")).unwrap()
+        "lamp.json" -> from_utf8(embed("lamp.json")).unwrap()
+        _ -> return Err("it is not there")
+
+    read_data(text.bytes).map(d -> Contents.OfData(d))
+end find
+
+private ran(source: string) -> &Run = run_script(source, "test.sl", find = find).map_err(why -> s"${source}: ${why}").unwrap()
+private printed(source: string) -> string = ran(source + "\nshow(box(1, 1, 1))").printed
+private shown(source: string) -> &Document = script_document(ran(source)).unwrap()
+
+private refusal(source: string) -> Failure =
+    run_script(source, "test.sl", find = find) match
+        Ok(_) -> panic(s"expected a refusal of ${source}")
+        Err(why) -> why
+
+// The bar, and a list of pairs of each corner on levels `from` to `to` with one share.
+private const S: string = "val s = surface(\"bar.obj\")\nval level = (from, to, share) -> [...(4 * from..<4 * (to + 1))].map(i -> [i, share])\n"
+private const JOINTS: string = "val stood = s -> skinned(s).fixed(\"low\", { at: [0, 0, 0] }).hinge(\"top\", { at: [0, 0, 20], axis: \"y\" })\n"
+
+// The corners of the one thing a script shows, in no order.
+private corners_of(source: string) -> Buf[Vec3]
+    val doc = shown(source)
+    val mesh = doc.solid_of(doc.items()[0]).to_mesh64()
+    val (p, wide) = (mesh.vert_properties(), mesh.num_prop())
+    val out: Buf[Vec3] = buf()
+
+    for i in 0..<mesh.num_vert() do out.push(Vec3(p[i * wide], p[i * wide + 1], p[i * wide + 2]))
+
+    out
+end corners_of
+
+private has_corner(all: Buf[Vec3], p: Vec3, what: string)
+    for q in all.view() do if (q - p).length() < 1.0e-9 then return
+
+    panic(s"${what}: no corner at ${p}")
+end has_corner
+
+@test
+two_halves_given_whole_are_each_stiff()
+    val all = corners_of(S + JOINTS + "show(stood(s.shared({ low: level(0, 1, 1), top: level(2, 4, 1) })).set({ top: 90 }))")
+
+    // A quarter turn about y at z = 20 takes (x, y, 20 + h) to (h, y, 20 - x).
+    for x in [-5.0, 5.0] do for y in [-5.0, 5.0]
+        for z in [0.0, 10.0] do has_corner(all, Vec3(x, y, z), "the half that stands still")
+        for h in [0.0, 10.0, 20.0] do has_corner(all, Vec3(h, y, 20.0 - x), "the half that turns")
+end two_halves_given_whole_are_each_stiff
+
+@test
+a_ramp_puts_each_corner_between_where_its_joints_take_it()
+    val all = corners_of(S + JOINTS + "val ramp = { low: [], top: [] }\nfor i in 0..<20 do\n    val t = floor(i / 4) / 4\n    ramp.low.push([i, 1 - t])\n    ramp.top.push([i, t])\n" +
+                         "show(stood(s.shared(ramp)).set({ top: 90 }))")
+
+    for x in [-5.0, 5.0] do for y in [-5.0, 5.0] do for k in 0..4
+        val t = real(k) / 4.0
+        val (still, turned) = (Vec3(x, y, 10.0 * real(k)), Vec3(10.0 * real(k) - 20.0, y, 20.0 - x))
+
+        has_corner(all, still * (1.0 - t) + turned * t, s"level ${k}")
+end a_ramp_puts_each_corner_between_where_its_joints_take_it
+
+// What a position of the bar comes to, every bit of it.
+private position(shares: string, more: string = "") -> string
+    val b: &StrBuilder = str_builder()
+
+    for p in corners_of(S + JOINTS + s"show(stood(s.shared(${shares})${more}).set({ top: 50 }))").view() do b.push(s"${p.x.bits()} ${p.y.bits()} ${p.z.bits()}\n")
+
+    b.finish()
+end position
+
+@test
+an_area_and_pairs_and_a_file_say_the_same()
+    val pairs = position("{ low: [...level(0, 1, 1), ...level(2, 2, 0.5)], top: [...level(2, 2, 0.5), ...level(3, 4, 1)] }")
+
+    assert_eq(position("{ low: s.area(\"ring0\") + s.area(\"ring1\") * 0.5, top: s.area(\"ring3\") + s.area(\"ring2\") * 0.5 }"), pairs, "areas")
+    assert_eq(position("parseJSON(text(\"rig.json\")).value.shares"), pairs, "a file")
+    assert_eq(position("{ top: level(0, 0, 9) }", ".shared({ low: [...level(0, 1, 1), ...level(2, 2, 0.5)], top: [...level(2, 2, 0.5), ...level(3, 4, 1)] })"), pairs, "given again")
+    assert(position("{ low: level(0, 2, 1), top: level(3, 4, 1) }") != pairs, "and others are not the same")
+end an_area_and_pairs_and_a_file_say_the_same
+
+@test
+only_how_shares_stand_to_each_other_counts()
+    val of = (by: string) -> position("{ low: level(0, 3, 0.25 * " + by + "), top: level(1, 4, 0.75 * " + by + ") }")
+
+    for by in ["0.5", "2", "1024"] do assert_eq(of(by), of("1"), by)
+
+    // The smallest and the largest numbers there are neither vanish nor run over when they are added.
+    val leaning = (share: string) -> shown(S + JOINTS + s"show(stood(s.shared({ low: level(0, 4, ${share}), top: level(0, 4, ${share}) })).set({ top: 90 }))").solid_bounds().unwrap()
+
+    for share in ["5e-324", "1.7e308"] do assert_box(leaning(share), leaning("1").min, leaning("1").max, share, 1.0e-9)
+end only_how_shares_stand_to_each_other_counts
+
+@test
+shares_go_along_with_the_surface()
+    val given = "val g = s.shared({ low: level(0, 1, 1), top: level(2, 4, 1) })\n"
+
+    assert_eq(printed(S + given + "print(s.shares, g.shares, g.shared({ x: [], low: level(0, 0, 1) }).shares)"), "[] [\"low\", \"top\"] [\"low\", \"top\", \"x\"]\n")
+
+    for words in ["at(0, 0, 0)", "turned(0, 0, 90)", "scaled(1)", "moved(g.area(), 0, 0, 0)", "pushed(g.area(), 0)", "smoothed(g.near([0, 0, 0], 1), 1)", "stretched(g.area(), 1, 1, 1)",
+                  "filled(g.near([0, 0, 0], 1))", "only([\"ring0\", \"ring1\"])", "without(\"ring0\")", "finer()", "cover(g.area(), { thick: 1 })"]
+        assert_eq(printed(S + given + s"print(g.${words}.shares)"), "[\"low\", \"top\"]\n", words)
+
+    assert_eq(printed(S + JOINTS + given + "print(surface(stood(g).parts()[0]).shares)"), "[]\n", "a solid has none")
+
+    // The corners left by `.only` are those with the same numbers: the lower half stays and the upper leans.
+    val doc = shown(S + JOINTS + given + "show(stood(g.only([\"ring2\", \"ring3\"])).set({ top: 90 }))")
+    val b = doc.solid_bounds().unwrap()
+
+    assert_near(b.min.z, 15.0, 1.0e-9, "on its side")
+    assert_near(b.max.x, 20.0, 1.0e-9, "as long as it is")
+end shares_go_along_with_the_surface
+
+@test
+a_cover_goes_by_the_shares_of_what_it_was_made_on()
+    val given = "val g = s.shared({ low: level(0, 1, 1), top: level(2, 4, 1) })\n"
+    val all = corners_of(S + JOINTS + given + "show(stood(g.cover(g.area(), { thick: 1, gap: 1 })).set({ top: 90 }))")
+
+    // Square to the faces at a corner of the bar is 1 and 2 out along x and y both.
+    for out in [6.0, 7.0]
+        has_corner(all, Vec3(out, out, 0.0), "the foot of it")
+        has_corner(all, Vec3(20.0, out, 20.0 - out), "and its top")
+end a_cover_goes_by_the_shares_of_what_it_was_made_on
+
+@test
+corners_with_none_go_by_the_nearest_that_have_some()
+    // Level 1 is nearest to level 0, and level 3 to level 4.
+    val few = corners_of(S + JOINTS + "show(stood(s.shared({ low: level(0, 0, 1), top: [...level(2, 2, 1), ...level(4, 4, 3)] })).set({ top: 90 }))")
+
+    assert_eq(few.len(), corners_of(S + JOINTS + "show(stood(s.shared({ low: level(0, 1, 1), top: level(2, 4, 1) })).set({ top: 90 }))").len())
+    has_corner(few, Vec3(10.0, 5.0, 15.0), "level 3")
+    has_corner(few, Vec3(5.0, 5.0, 0.0), "level 0")
+
+    // No corner of the second bar has any.
+    val two = "val t = surface(\"two.obj\")\n" + JOINTS + "val level = (from, to, share) -> [...(4 * from..<4 * (to + 1))].map(i -> [i, share])\n" +
+              "val m = stood(t.shared({ low: level(0, 1, 1), top: level(2, 4, 1) }))\nshow(m.set({ top: 90 }))\nm.facts()\nshow(m)"
+    val run = ran(two)
+
+    assert_eq(run.printed, "20 corners of \"two.obj\", the first of them corner 20, are in a piece where none has a share, and go with what stands still\n", "said once")
+    assert_near(script_document(run).unwrap().bounds_of(script_document(run).unwrap().items()[0]).max.x, 105.0, 1.0e-9, "it stays")
+end corners_with_none_go_by_the_nearest_that_have_some
+
+@test
+names_with_no_joint_are_refused_or_handed_to_one()
+    val three = S + "val g = s.shared({ low: level(0, 1, 1), top: level(2, 3, 1), tip: level(4, 4, 1) })\nval hang = m -> m.fixed(\"low\", {}).hinge(\"top\", { at: [0, 0, 20], axis: \"y\" })\n"
+    val why = refusal(three + "show(hang(skinned(g)))")
+
+    assert_eq(why.sentence, "the surface has shares for `tip`, and there is no joint of that name: add one, or hand them to a joint there is, as in `skinned(s, { others: \"arm\" })`")
+    assert_eq(why.line, Some(5))
+    assert(refusal(S + "show(skinned(s.shared({ a: [], b: [], c: [], d: [], e: [], f: [], g: [] })).fixed(\"c\", {}))").sentence
+               .starts_with("the surface has shares for `a`, `b`, `d`, `e`, `f` and 1 more, and there is no joint of those names"))
+    assert_eq(refusal(three + "show(hang(skinned(g, { others: \"tap\" })))").sentence, "`others` of `skinned` hands names to the joint `tap`, and there is none of that name")
+
+    val all = corners_of(three + "show(hang(skinned(g, { others: \"top\" })).set({ top: 90 }))")
+
+    has_corner(all, Vec3(20.0, 5.0, 15.0), "the tip goes with the joint named")
+
+    // And a joint without shares moves only what is on it, of which nothing is said.
+    assert_eq(printed(S + JOINTS + "val m = stood(s.shared({ top: level(0, 4, 1) })).hinge(\"more\", { at: [0, 0, 30] })\nprint(m.facts()[3].follows, m.facts()[3].min, m.facts()[2].follows)"), "0 null 1\n")
+end names_with_no_joint_are_refused_or_handed_to_one
+
+@test
+the_rest_of_a_machine_works_on_it()
+    val made = S + JOINTS + "val m = stood(s.shared({ low: level(0, 1, 1), top: level(2, 4, 1) }))\n"
+
+    assert_eq(printed(made + "val p = m.set({ top: 90 }).where(\"top\", { point: [0, 0, 20] })\nprint(round(p.x), round(p.z))"), "20 20\n")
+    assert_eq(printed(made + "val p = blend(m, m.set({ top: 90 }), 0.5).reach(\"top\", [0, 0, 40], { point: [0, 0, 20] }).where(\"top\", { point: [0, 0, 20] })\nprint(round(p.x), round(p.z))"), "0 40\n")
+    assert_eq(printed(made + "for f in m.set({ top: 90 }).at(0, 0, 3).facts() do print(f.joint, f.follows, f.min, f.max, f.inside)"),
+              "null 0 null null null\nlow 0.375 [-5, -5, 3] [5, 5, 13] null\ntop 0.625 [0, -5, 18] [20, 5, 28] null\n", "a level in the middle has the sides of two rings")
+
+    val doc = shown(made + "val k = m.carry(\"sleeve\", (box(14, 14, 36) - box(12, 12, 40).at(0, 0, -1)).at(0, 0, 2)).carry(\"cap\", box(4, 4, 4).at(0, 0, 40), { on: \"top\" }).set({ top: 90 })\n" +
+                    "show(k)\nshow(k.parts()[0].colored(\"#cc0000\") - box(50, 50, 10))\nshow(k.hold(\"top\", box(2, 2, 2)))")
+    val items = doc.items()
+
+    assert_eq(items.len, 5)
+    assert_near(doc.bounds_of(items[1]).max.x, 18.0, 1.0e-6, "the top of the sleeve, which stood at 38, leans with what it lies over")
+    assert_near(doc.bounds_of(items[1]).min.z, 2.0, 1.0e-6, "and its foot stays")
+    assert_near(doc.bounds_of(items[2]).max.x, 24.0, 1.0e-6, "the cap goes whole")
+    assert_near(doc.bounds_of(items[3]).min.z, 10.0, 1.0e-6, "cut and coloured as any solid")
+    assert(ran(made + "show(m.set({ top: 170 }))").printed.contains("the surface goes through itself in this position"))
+    assert_eq(ran(made + "for a in [0, 10, 20] do show(m.set({ top: a }))").worked_out, 1, "once for every position")
+end the_rest_of_a_machine_works_on_it
+
+@test
+with_no_joints_it_stands_as_drawn_and_without_shares_it_is_the_solid()
+    assert_near(shown(S + "show(skinned(s.shared({ low: [[0, 1]] })))").final_solid().unwrap().volume(), 4000.0, 1.0e-6, "closed at both ends")
+
+    val joint = ".hinge(\"top\", { at: [0, 0, 20], end: [0, 0, 40], axis: \"y\" }).set({ top: 30 }))"
+    val text = (source: string) -> corners_of("val s = surface(box(10, 10, 40))\n" + source).view().map(p -> s"${p.x.bits()} ${p.y.bits()} ${p.z.bits()}")
+
+    assert(text("show(skinned(s, { soft: 2, smooth: true })" + joint) == text("show(skinned(s.solid(), { soft: 2 })" + joint), "the same to the last bit")
+    assert(refusal("val s = surface(box(10, 10, 40))\nshow(skinned(s).hinge(\"top\", { at: [0, 0, 20], axis: \"y\" }))").sentence.contains("give it an `end`"), "and it asks for what that does")
+end with_no_joints_it_stands_as_drawn_and_without_shares_it_is_the_solid
+
+@test
+shares_that_are_wrong_are_refused_at_their_line()
+    for (source, wanted) in [
+        ("s.shared(4)", "`.shared` takes a record with an area or a list of `[corner, share]` for each name, as in `{ arm: a }`, and this is 4"),
+        ("s.shared()", "`.shared` takes a record with an area or a list of `[corner, share]` for each name, and this gives it nothing"),
+        ("s.shared({ a: 4 })", "`.shared` takes an area or a list of `[corner, share]` for each name, and for `a` this is 4"),
+        ("s.shared({ a: [[0, 1], [20, 1]] })", "`.shared` cannot be done. Pair 1 of `a` names corner 20, and the surface has corners 0 to 19"),
+        ("s.shared({ a: [[-1, 1]] })", "`.shared` cannot be done. Pair 0 of `a` names corner -1, and the surface has corners 0 to 19"),
+        ("s.shared({ a: [[0.5, 1]] })", "`.shared` cannot be done. Pair 0 of `a` names corner 0.5, which is no whole number"),
+        ("s.shared({ a: [[3, 1], [3, 1]] })", "`.shared` cannot be done. Pair 1 of `a` names corner 3 a second time"),
+        ("s.shared({ a: [[3, -0.5]] })", "`.shared` cannot be done. Pair 0 of `a` gives corner 3 a share of -0.5, and a share is a number from 0 up"),
+        ("s.shared({ a: [[3, 1 / 0.0]] })", "`.shared` cannot be done. Pair 0 of `a` gives corner 3 a share of inf, and a share is a number from 0 up"),
+        ("s.shared({ a: [[3, \"x\"]] })", "the share of pair 0 of `a` in `.shared` must be a number, and this is the text \"x\""),
+        ("s.shared({ a: [[null, 1]] })", "the corner of pair 0 of `a` in `.shared` must be a number, and this is null"),
+        ("s.shared({ a: [[3, 1, 2]] })", "pair 0 of `a` in `.shared` must be written `[corner, share]`, and this is a list"),
+        ("s.shared({ a: [3] })", "pair 0 of `a` in `.shared` must be written `[corner, share]`, and this is 3"),
+        ("s.shared({ a: surface(\"two.obj\").area() })", "what `.shared` is given for `a` is an area of 40 corners, and this surface has 20: it is of another surface"),
+        ("s.shared({ \"\": [] })", "a name `.shared` is given must have from 1 to 200 bytes"),
+        ("skinned(s, { others: \"a\" })", "`others` of `skinned` is for a surface with shares, and this has none: give it some with `.shared`"),
+        ("skinned(s.shared({ a: [] }), { others: 4 })", "`others` of `skinned` must be the name of a joint, and this is 4"),
+        ("skinned(s, { hard: 1 })", "`skinned` has no option `hard`: it has `smooth`, `soft` and `others`")]
+        val why = refusal(S + "\n" + source)
+
+        assert_eq(why.sentence, wanted, source)
+        assert_eq(why.line, Some(4), source)
+    end for
+end shares_that_are_wrong_are_refused_at_their_line
+
+@test
+the_lamp_bends_by_what_its_file_says()
+    val source = from_utf8(embed("lamp.sl")).unwrap()
+
+    for (arch, sway) in [(130.0, 70.0), (0.0, 0.0), (180.0, 90.0)]
+        val run = run_script(source, "lamp.sl", [("arch", Setting.Number(arch)), ("sway", Setting.Number(sway))], find = find).map_err(why -> s"${why}").unwrap()
+        val doc = script_document(run).unwrap()
+
+        assert_eq(run.printed, "4130 corners with shares for 14 joints\n", "and nothing is amiss")
+        assert_eq(doc.items().len, 4)
+        assert_eq(run.worked_out, 1)
+
+        for i in [0, 2]
+            assert_near(doc.bounds_of(doc.items()[i]).min.z, 0.0, 0.1, "it stands on its foot")
+            assert_eq(doc.solid_of(doc.items()[i]).decompose().len(), 1)
+            assert_near(doc.solid_of(doc.items()[i]).volume() / doc.solid_of(doc.items()[0]).volume(), 1.0, 0.03, "of one volume")
+end the_lamp_bends_by_what_its_file_says
+
+// A tube along z of `joints` joints, with two rings of corners to a joint and `sides` to a ring, and its shares going evenly from one joint to the next.
+private chain(joints: int, rings: int, sides: int) -> (string, string)
+    val (b, r): (&StrBuilder, &StrBuilder) = (str_builder(), str_builder())
+
+    for k in 0..<rings do for i in 0..<sides
+        val a = 6.283185307179586 * real(i) / real(sides)
+
+        b.push(s"v ${10.0 * a.cos()} ${10.0 * a.sin()} ${1000.0 * real(k) / real(rings - 1)}\n")
+
+    for k in 0..<rings - 1 do for i in 0..<sides
+        b.push(s"f ${k * sides + i + 1} ${k * sides + (i + 1) % sides + 1} ${(k + 1) * sides + (i + 1) % sides + 1} ${(k + 1) * sides + i + 1}\n")
+
+    r.push("{")
+    for j in 0..<joints
+        r.push(s"${if j == 0 then "" else ","}\"j${j}\":[")
+
+        var first = true
+
+        for k in 0..<rings
+            val part = 1.5 - (real(k) / real(rings - 1) * real(joints) - real(j) - 0.5).abs()
+
+            if part > 0.0 then for i in 0..<sides
+                r.push(s"${if first then "" else ","}[${k * sides + i},${part}]")
+                first = false
+
+        r.push("]")
+
+    r.push("}")
+    (b.finish(), r.finish())
+end chain
+
+private chain_script(joints: int) -> string =
+    s"val n = ${joints}\nvar m = skinned(surface(\"c.obj\").shared(parseJSON(text(\"c.json\")).value))\n" +
+    "for i in 0..<n do m = m.hinge(s\"j${i}\", { at: [0, 0, 1000 * i / n], axis: \"y\" })\nval to = {}\nfor i in 0..<n do to[s\"j${i}\"] = 90 / n\n"
+
+private chain_finder(joints: int, rings: int, sides: int) -> Finder
+    val (obj, json) = chain(joints, rings, sides)
+
+    (kind, name) -> read_data((if name == "c.obj" then obj else json).bytes).map(d -> Contents.OfData(d))
+end chain_finder
+
+@test
+two_hundred_joints_in_a_chain_bend_into_a_quarter_circle()
+    val find = chain_finder(200, 401, 16)
+    val began = monotonic()
+    val run = run_script(chain_script(200) + "show(m.set(to))\nprint(m.facts().length)", "chain.sl", find = find).map_err(why -> s"${why}").unwrap()
+    val b = script_document(run).unwrap().solid_bounds().unwrap()
+
+    print(s"200 joints: ${monotonic() - began}\n")
+    assert_eq(run.printed, "201\n", "nothing is amiss")
+
+    // Its end is where a quarter circle 1000 long ends, and 10 farther in and out.
+    val radius = 2000.0 / 3.141592653589793
+
+    assert_near(b.max.x, radius, 5.0, "as far along as up")
+    assert_near(b.max.z, radius + 10.0, 5.0, "its outside")
+    assert_near(b.min.z, 0.0, 0.1, "its foot")
+end two_hundred_joints_in_a_chain_bend_into_a_quarter_circle
+
+@test
+four_hundred_joints_and_no_more_may_be_put_in()
+    val add = (kind: string, n: int) -> s"var m = ${kind}\nfor i in 0..<${n} do m = m.fixed(s\"j$${i}\"${if kind == "jointed()" then ", null" else ""})\nprint(m.where(\"j399\").z)"
+
+    for kind in ["jointed()", "skinned(box(1, 1, 1))"]
+        assert_eq(printed(add(kind, 400)), "0\n", kind)
+        assert_eq(refusal(add(kind, 401)).sentence, "a machine may have at most 400 joints", kind)
+end four_hundred_joints_and_no_more_may_be_put_in
+
+@test
+what_shares_come_to_counts_against_the_run()
+    val many = "var s = surface(\"bar.obj\").finer(4)\nval all = s.area()\nval names = {}\n"
+
+    assert(refusal(many + "for i in 0..1000 do names[s\"n$${i}\"] = []\ns.shared(names)").sentence.contains("the most is 1000"), "names")
+    assert_eq(refusal(many + "while true do s.shared({ a: all, b: all, c: all, d: all })").sentence,
+              "the surfaces of a script and their areas may come to at most 10000000 corners altogether, counting every one that was made", "and what they hold")
+
+    // A name given after another is no dearer for those that are there already.
+    assert_eq(printed(many + "for i in 0..<400 do s = s.shared({ [s\"n$${i}\"]: all })\nprint(s.shares.length)"), "400\n")
+end what_shares_come_to_counts_against_the_run

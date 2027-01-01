@@ -32,11 +32,15 @@ private struct Cage
     // Of each side, whether its edge is a crease. Open edges and those with more than two faces need not be said to be.
     creased: []bool
 
+    // The shares of its corners, where they have any, and of how many names.
+    shares: Option[&ShareRows]
+    names: usize
+
     corner(&self, i: usize) -> Vec3 = Vec3(self.places[3 * i], self.places[3 * i + 1], self.places[3 * i + 2])
 end Cage
 
 // What is known of a corner when its new place is worked out.
-private struct Around
+private[surface] struct Around
     // How many times a face comes to it, and how many of those are one run of faces that go from edge to edge.
     faces: u32 = 0
     runs: u32 = 0
@@ -51,16 +55,25 @@ private struct Around
 
     // How far the corner moves. **It stays** where it is no corner of a curve: where three or more creases meet, where one
     // face has it to itself, and where runs of faces touch that share no edge there, which would each have it elsewhere.
-    shift(self) -> Vec3
-        val still = Vec3(0.0, 0.0, 0.0)
+    shift(self) -> Vec3 =
+        self.going() match
+            Stays -> Vec3(0.0, 0.0, 0.0)
+            Creased -> self.along * 0.125
+            Smooth -> self.all * (1.0 / (real(self.faces) * real(self.faces)))
 
-        if self.faces < 2 || self.runs > 1 || self.creases > 2 then return still
-        if self.creases == 2 then return self.along * 0.125
-        if self.crowded then return still
+    going(self) -> Going
+        if self.faces < 2 || self.runs > 1 || self.creases > 2 then return Going.Stays
+        if self.creases == 2 then return Going.Creased
 
-        self.all * (1.0 / (real(self.faces) * real(self.faces)))
-    end shift
+        if self.crowded then Going.Stays else Going.Smooth
+    end going
 end Around
+
+// What a corner goes by when it is moved: nothing, the far ends of its two creases, or those of all its edges and the middles of its faces.
+private[surface] enum Going
+    Stays
+    Creased
+    Smooth
 
 impl Surface
     // How many corners and faces `finer` makes, or why it will not make them. Where a face goes along one edge twice there may
@@ -123,11 +136,12 @@ impl Surface
             Some(a) -> if !(a >= 0.0 && a <= 180.0) then return Err("The angle that stays sharp must be from 0 to 180 degrees")
             None -> ()
 
-        var cage: &Cage = Cage(self.places, self.round, self.starts, [false; self.round.len()])
+        var cage: &Cage = Cage(self.places, self.round, self.starts, [false; self.round.len()], self.given.map(_ -> self.share_rows()),
+                               self.given.map(s -> s.columns.len()).unwrap_or(0))
         var each = 1usize
 
         for i in 0..<times
-            cage = divided(cage, if i == 0 then sharp else None)
+            cage = divided(cage, if i == 0 then sharp else None)?
             if i > 0 then each *= 4
 
         val named: Buf[&Group] = buf()
@@ -139,7 +153,11 @@ impl Surface
 
             named.push(Group(g.name, members))
 
-        Ok(surface_from(cage.places, cage.round, cage.starts, named))
+        val given = (self.given, cage.shares) match
+            (Some(was), Some(rows)) -> Some(shares_from(rows, was))
+            _ -> None
+
+        Ok(surface_from(cage.places, cage.round, cage.starts, named, given))
     end finer
 
 private sides_of(round: []const u32, starts: []const u32) -> &Sides
@@ -154,7 +172,7 @@ end sides_of
 // new one on the side, the one in the middle of the face, and the new one on the side before.
 //
 // Places are added up as ways from a corner near by, so that what is flat and level along an axis stays exactly so.
-private divided(cage: &Cage, sharp: Option[real]) -> &Cage
+private divided(cage: &Cage, sharp: Option[real]) -> Result[&Cage, string]
     val round = cage.round.view()
     val count = cage.places.len() / 3
     val faces = cage.starts.len() - 1
@@ -180,6 +198,9 @@ private divided(cage: &Cage, sharp: Option[real]) -> &Cage
     val places: Buf[real] = buf()
     val edge: []u32 = [0; round.len]
     val crease: Buf[bool] = buf()
+
+    // The edges, which only the shares ask for.
+    val seams: Buf[Seam] = buf()
 
     // Which sides begin at one corner in faces that go from edge to edge there.
     val run: []u32 = [0; round.len]
@@ -237,6 +258,12 @@ private divided(cage: &Cage, sharp: Option[real]) -> &Cage
                 around[high].crowded = true
 
             crease.push(hard)
+
+            if cage.shares.is_some()
+                val other = if past - at == 2 then side_of(entries[at + 1]) else first
+
+                seams.push(Seam(u32(low), u32(high), sides.owner[first], sides.owner[other], hard))
+
             places.extend(on_edge.array())
             at = past
         end while
@@ -272,7 +299,12 @@ private divided(cage: &Cage, sharp: Option[real]) -> &Cage
     end for
 
     starts.push(u32(4 * round.len))
-    Cage(places, out, starts, creased)
+
+    val shares = cage.shares match
+        Some(rows) -> Some(shares_divided(rows, cage.names, round, cage.starts.view(), seams.view(), around)?)
+        None -> None
+
+    Ok(Cage(places, out, starts, creased, shares, cage.names))
 end divided
 
 // Of a side with this corner at one end, the side of the same face that begins there.

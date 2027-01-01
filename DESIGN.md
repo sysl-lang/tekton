@@ -760,6 +760,16 @@ numbers and are moved to where the rule has them; after them are numbered those 
 
 13 thousand four-sided faces are made 208 thousand in 10 ms, in a release build on an Apple silicon Mac.
 
+**Shares** (`surface/shares.sysl`) say how much each corner follows each of some names, as somebody decided it; what the names are of is not known here. `shared(given)` answers
+the surface with shares for more names, or with others for those it has. Each is a number from 0 up, and they need not add up to one.
+
+- **They belong to the corners**, and go along unchanged through whatever only moves corners or takes some of the faces. A surface made of a solid has none.
+- **`finer` mixes them by the very parts it mixes places by** (`surface/finer_shares.sysl`), so shares that were the corners' own places would still be their places after. `cover` gives a corner those of the
+  corner it came from, or of the place on an edge where its rim cuts one.
+- **A corner is listed only for the names it has some of**, so 160 names over 20,000 corners take as much room as what is said of them, and not 160 numbers a corner.
+- `shares_everywhere()` gives each corner that has none those of the nearest along the surface that has some.
+- At most 1000 names and 10 million shares.
+
 **What is refused.** An STL and a 3MF, which have no such numbering, and whatever `models` refuses in an OBJ, with the
 same limits; also more than 100 thousand names, and more than 20 million places of faces in groups. A face the file gives with
 fewer than three different corners in a row is left out with a note, and the faces after it are then numbered as if it was not there.
@@ -976,7 +986,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, two are soft
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1053,13 +1063,15 @@ measure.
 | `s.smoothed(a, mm)` | without detail smaller than that, from crest to crest, where the area is |
 | `s.filled(a)` | with what is in the area rubbed out and filled smoothly from what is round it |
 | `s.cover(a, { thick: 2, gap: 0 })` | a closed layer of even thickness over the area, a surface of its own (Covers in a script, below) |
+| `s.shared({ arm: a, hand: [[12, 0.5], [13, 1]] })` | the surface with how much each corner follows each name, by an area of it or a list of `[corner, share]` (Shares that are given, in § One solid with joints in it) |
+| `s.shares` of a surface | the names it has shares for, a list |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
 | `param(name, default, options)` | a parameter's value |
 | `figure(options)` | a person who can be posed (§ Figures and machines) |
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Figures and machines) |
-| `skinned(solid)` | one solid with joints put inside it, which bends as one skin (§ One solid with joints in it) |
+| `skinned(solid)`, `skinned(surface)` | one solid with joints put inside it, which bends as one skin (§ One solid with joints in it) |
 | `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
 | `show(solid)` | hand over a part; a script calls it at least once. A figure or a machine is as many parts as it has solids |
 
@@ -1452,13 +1464,14 @@ show(rod.set({ low: 30, high: 40 }))
 for f in rod.facts() do print(f)
 ```
 
-- **A joint has no solid of its own**, only a name and its options.
+- **A joint has no solid of its own**, only a name and its options. There may be 400 of them, as in any machine.
 - **`at` is where the joint is in the solid as it stands**, whatever it is on, as the solid is there before its joints are. `axis` is along the
   solid's own axes too, unless the joint is `turned`.
 
 | word | what it does |
 |---|---|
 | `skinned(solid, { soft })` | the solid, with no joints yet. `soft` is how many times as long as usual the stretch is in which it bends, from 0.25 to 4 |
+| `skinned(surface, { smooth, soft, others })` | the same of a surface (§ Surfaces as they were drawn). One that has shares is bent by those (Shares that are given, below), and `others` is the joint that takes the names with none of their own. Any other is made a solid first, as `.solid({ smooth })` does |
 | `.hinge`, `.slider`, `.ball`, `.fixed` `(name, { on, at, turned, axis, ..., end })` | a joint. Its part runs from `at` to the joints on it. `end` says where it runs to instead, and it then reaches out from there to each joint on it that stands aside |
 | `.set`, `.reach`, `.where`, `.hold`, `.at`, `.turned`, `.parts()`, `blend` | as a machine's. `.parts()[0]` is the bent solid, to cut, colour or join |
 | `.carry(name, solid)` | another solid that lies on it and bends with it, a layer (What goes with the joints, below) |
@@ -1480,6 +1493,38 @@ bend: a straight rod has one from about 75 degrees. Its faces cross there and th
 
 Which of the surface follows which joint is worked out when it is first needed, once in a run for a solid and its joints, and not
 again for another position. `script/lizard.sl` is the example: a soft shape with 17 joints, in three positions.
+
+**Shares that are given.** How much of the surface follows each joint is worked out for a solid. Models often come with that already decided, corner by corner, which other programs call
+skin weights or vertex groups, and a script may want to decide it itself. Then the surface is given its shares, and `skinned` takes the surface:
+
+```slate
+val file = parseJSON(text("lamp.json")).value
+var lamp = skinned(surface("lamp.obj").shared(file.shares))
+
+for j in file.joints do
+    lamp = if j.parent == null then lamp.fixed(j.name, { at: j.at }) else lamp.ball(j.name, { on: j.parent, at: j.at })
+```
+
+| | worked out | given |
+|---|---|---|
+| what it takes | any solid, and a joint's `at` and sometimes its `end` | a surface whose corners have shares for the joints' names |
+| good for | what has none, and where one does not want to think of it | a model that came with them, or a part that must stay stiff or go over in just one place |
+| how it bends | by the joints and a bone half way through each, with corners added where it bends | by the joints alone, each corner where they would take it, averaged by its shares; no corner is added |
+| what closes it | it is a solid already | each open edge gets a lid after the bending; nothing is mended |
+
+- **Given shares are made for that plain way of bending**, so nothing is added to it: a part that is turned far about itself is drawn in there, as in the program they were made in. Where more corners are wanted, `.finer` on the surface
+  makes them, and mixes the shares as it does the places.
+- **`.shared` takes a record**, with an area of that surface (§ Which part of a surface is meant) or a list of `[corner, share]` for each name, corners by their numbers from 0; those not listed have 0. Called again, it adds
+  names and replaces those given again. A corner listed twice under one name is refused, and so is a share below 0.
+- **Shares go along** with the surface through every word that answers one. Only what comes of a solid has none.
+- **Each corner's are divided by their sum**, so they need not add up to one. A corner that has none takes those of the nearest along the surface that has some. Where a whole piece has none, it goes with what stands still, and that is said.
+- **Names and joints.** A joint without shares of its name moves only what is on it. Shares for names with no joint are refused, as most likely a joint was forgotten, unless the script says who takes them: `skinned(s, { others: "arm" })`.
+- **Bones are not asked about**, so no `end` is ever needed, nothing is said of joints outside the solid, and `inside` in `.facts()` is null.
+- **The surface is bent as it was drawn**, so every corner it had is there by its number. It must therefore be sound as it is: no edge with more than two faces, no faces against each other, and no two openings that meet at a corner. Corners drawn
+  twice in one place, as some programs write them along a seam, make the surface fall into pieces there, each closed for itself.
+- **What bends is drawn smooth**, as any solid with joints in it, whatever `smooth` says. `soft` has only to do with how finely a layer carried on it is divided.
+
+`script/lamp.sl` is the example: a desk lamp with 14 joints, read in a loop from `lamp.json` with the shares of its 1026 corners, in two positions.
 
 **What goes with the joints.** A hose has a sleeve over it and a clamp on it, an arm its soft boots, an animal a collar and a saddle cloth:
 
@@ -1559,6 +1604,8 @@ More joints, for a long solid with one after another, which takes the longest, a
 
 That is 3 billionths of a second for each joint and each triangle, times the square root of the triangles, and some less for the ball. **One run may come to 10 s by that count**, in which the triangles
 are those there are once the solid is divided at its joints; it is asked before the shares are worked out, so what is too much is refused at once.
+
+**Shares that were decided elsewhere are used as they are** (`bound_as_given`): each joint has one bone and no other, a corner's shares are divided by their sum, and no corner is added. The surface may be open, as a `Skin` may.
 
 **What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
 limb's thickness, and not along the whole limb. Skin has no weight and no muscle, so a limb does not bulge: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in

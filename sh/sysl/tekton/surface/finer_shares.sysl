@@ -1,0 +1,111 @@
+module sh.sysl.tekton.surface
+
+import sysl.buf.{Buf, buf}
+
+// The shares of the corners that dividing the faces makes (`finer.sysl`): **mixed from those of the corners before by the very parts their places
+// are**, so what goes evenly over the surface still does, and shares that added up to one still do.
+
+// An edge: its two corners, the faces beside it, and whether it is a crease. The two faces are one and the same where it has not two.
+private[surface] struct Seam
+    low: u32
+    high: u32
+    one: u32
+    two: u32
+    hard: bool
+end Seam
+
+// The shares of the corners there were, then of those on the edges and then of those in the faces, as the corners are numbered.
+private[surface] shares_divided(rows: &ShareRows, names: usize, round: []const u32, starts: []const u32, seams: []const Seam,
+                                around: []const Around) -> Result[&ShareRows, string]
+    val faces = starts.len - 1
+    val middles = new_mixing(names)
+    val out = new_mixing(names)
+    val corners = around.len
+
+    for f in 0..<faces
+        val own = round[usize(starts[f])..<usize(starts[f + 1])]
+
+        for c in own do middles.add(rows, usize(c), 1.0 / real(own.len))
+
+        middles.close()
+
+        if middles.rows.of.len() > MAX_SHARES then return Err(TOO_MANY_SHARES)
+
+    // The faces that come to each corner, one for each time they do, and the edges that end at it.
+    val face_at: []u32 = [0; corners + 1]
+    val seam_at: []u32 = [0; corners + 1]
+
+    for c in round do face_at[usize(c) + 1] += 1
+
+    for e in seams
+        seam_at[usize(e.low) + 1] += 1
+        seam_at[usize(e.high) + 1] += 1
+
+    for i in 0..<corners
+        face_at[i + 1] += face_at[i]
+        seam_at[i + 1] += seam_at[i]
+
+    val face_of: []u32 = [0; round.len]
+    val seam_of: []u32 = [0; 2 * seams.len]
+    val faces_in: []u32 = [0; corners]
+    val seams_in: []u32 = [0; corners]
+    val put = (c: usize, e: usize) ->
+        seam_of[usize(seam_at[c] + seams_in[c])] = u32(e)
+        seams_in[c] += 1
+
+    for f in 0..<faces
+        for c in round[usize(starts[f])..<usize(starts[f + 1])]
+            face_of[usize(face_at[usize(c)] + faces_in[usize(c)])] = u32(f)
+            faces_in[usize(c)] += 1
+
+    for e in 0..<seams.len
+        put(usize(seams[e].low), e)
+        put(usize(seams[e].high), e)
+
+    for c in 0..<corners
+        val ends = seam_of[usize(seam_at[c])..<usize(seam_at[c + 1])]
+        val beyond = (e: u32) -> usize(if usize(seams[usize(e)].low) == c then seams[usize(e)].high else seams[usize(e)].low)
+
+        around[c].going() match
+            Stays -> out.copy_row(rows, c)
+            Creased ->
+                out.add(rows, c, 0.75)
+
+                for e in ends do if seams[usize(e)].hard then out.add(rows, beyond(e), 0.125)
+
+                out.close()
+            Smooth ->
+                val n = real(around[c].faces)
+
+                out.add(rows, c, 1.0 - (n + real(ends.len)) / (n * n))
+
+                for f in face_of[usize(face_at[c])..<usize(face_at[c + 1])] do out.add(middles.rows, usize(f), 1.0 / (n * n))
+                for e in ends do out.add(rows, beyond(e), 1.0 / (n * n))
+
+                out.close()
+
+        if out.rows.of.len() > MAX_SHARES then return Err(TOO_MANY_SHARES)
+    end for
+
+    for e in seams
+        val part = if e.hard then 0.5 else 0.25
+
+        out.add(rows, usize(e.low), part)
+        out.add(rows, usize(e.high), part)
+
+        if !e.hard then
+            out.add(middles.rows, usize(e.one), part)
+            out.add(middles.rows, usize(e.two), part)
+
+        out.close()
+
+        if out.rows.of.len() > MAX_SHARES then return Err(TOO_MANY_SHARES)
+    end for
+
+    for f in 0..<faces
+        out.copy_row(middles.rows, f)
+
+        if out.rows.of.len() > MAX_SHARES then return Err(TOO_MANY_SHARES)
+
+    Ok(out.rows)
+end shares_divided

@@ -1,0 +1,311 @@
+module sh.sysl.tekton.surface
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// How much each corner of a surface follows each of some names, as it was decided by whoever drew it or wrote it down. What the names
+// are of is not known here.
+//
+// **Shares belong to the corners, by their numbers**, and go along with the surface: they stay as they are where corners are only moved or
+// some of the faces are taken, and are mixed as the places of the corners are where new corners are made. Each is a number from 0 up,
+// and those of a corner need not add up to one.
+//
+// A corner is listed for the names it has some of and no others, so what hundreds of names take is as much as is said and not
+// hundreds of numbers a corner.
+
+// The most names the shares of a surface may have, and the most shares above 0.
+const MAX_SHARE_NAMES: usize = 1000
+const MAX_SHARES: usize = 10000000
+
+// A name and the corners that follow it, each once, with how much, which is more than 0.
+private[surface] struct Column
+    name: string
+    corners: Buf[u32]
+    amounts: Buf[real]
+end Column
+
+// **Never changed once made.**
+struct Shares
+    private[surface] columns: Buf[&Column]
+
+    // How many are above 0.
+    count: usize
+
+    // The names, in the order they were first given.
+    names(&self) -> Buf[string]
+        val out: Buf[string] = buf()
+
+        for c in self.columns.view() do out.push(c.name)
+
+        out
+    end names
+end Shares
+
+// The same shares corner by corner: those of corner `i` are from `start[i]` to `start[i + 1]` in the other two, in the order of the names.
+struct ShareRows
+    start: Buf[u32]
+
+    // Which name, by its number among the names.
+    of: Buf[u16]
+    amounts: Buf[real]
+
+    corner_count(&self) -> usize = self.start.len() - 1
+    has_some(&self, corner: usize) -> bool = self.start[corner] != self.start[corner + 1]
+end ShareRows
+
+// What is given for one name: corners by their numbers, and as many shares.
+struct Given
+    name: string
+    corners: Buf[real]
+    amounts: Buf[real]
+end Given
+
+impl Surface
+    // The shares of its corners, where it was given any.
+    shares(&self) -> Option[&Shares] = self.given
+
+    // The surface with these shares besides those it has. A name it has already gets the new ones for all it had. Corners that are not
+    // named have none.
+    shared(&self, all: []const Given) -> Result[&Surface, string]
+        val columns: Buf[&Column] = buf()
+        var index: Map[string, usize] = map()
+
+        self.given match
+            Some(was) -> for c in was.columns.view()
+                index.put(c.name, columns.len())
+                columns.push(c)
+            None -> ()
+
+        // The last name that named each corner, counted from 1.
+        val named: []u32 = [0; self.corner_count()]
+        var turn = 0u32
+
+        for g in all
+            turn += 1
+
+            val column = self.column_of(g, named, turn)?
+
+            index.get(g.name) match
+                Some(i) -> columns[i] = column
+                None ->
+                    index.put(g.name, columns.len())
+                    columns.push(column)
+
+        if columns.len() > MAX_SHARE_NAMES then return Err(s"There would be shares for ${columns.len()} names, and the most is ${MAX_SHARE_NAMES}")
+
+        var count = 0usize
+
+        for c in columns.view() do count += c.corners.len()
+
+        if count > MAX_SHARES then return Err(TOO_MANY_SHARES)
+
+        Ok(if columns.len() == 0 then self else self.sharing(Some(Shares(columns, count))))
+    end shared
+
+    // The same surface with these shares and no others.
+    private[surface] sharing(&self, shares: Option[&Shares]) -> &Surface =
+        Surface(self.places, self.round, self.starts, self.named, self.index, shares)
+
+    private column_of(&self, g: Given, named: []u32, turn: u32) -> Result[&Column, string]
+        val corners: Buf[u32] = buf()
+        val amounts: Buf[real] = buf()
+        val many = real(self.corner_count())
+
+        for i in 0..<g.corners.len()
+            val (n, amount) = (g.corners[i], g.amounts[i])
+
+            if n != n.round() then return Err(s"Pair ${i} of `${g.name}` names corner ${n}, which is no whole number")
+
+            if !(n >= 0.0 && n < many) then
+                return Err(s"Pair ${i} of `${g.name}` names corner ${whole_told(n)}, and the surface has corners 0 to ${self.corner_count() - 1}")
+
+            if !(amount >= 0.0 && amount.is_finite()) then
+                return Err(s"Pair ${i} of `${g.name}` gives corner ${whole_told(n)} a share of ${amount}, and a share is a number from 0 up")
+
+            val corner = usize(n)
+
+            if named[corner] == turn then return Err(s"Pair ${i} of `${g.name}` names corner ${corner} a second time")
+
+            named[corner] = turn
+
+            if amount > 0.0 then
+                corners.push(u32(corner))
+                amounts.push(amount)
+        end for
+
+        Ok(Column(g.name, corners, amounts))
+    end column_of
+
+    // Its shares corner by corner; none for any corner where it was given none.
+    share_rows(&self) -> &ShareRows
+        val start: Buf[u32] = buf()
+        val of: Buf[u16] = buf()
+        val amounts: Buf[real] = buf()
+        val n = self.corner_count()
+
+        for _ in 0..n do start.push(0)
+
+        val shares = self.given match
+            Some(s) -> s
+            None -> return ShareRows(start, of, amounts)
+
+        for c in shares.columns.view() do for v in c.corners.view() do start[usize(v) + 1] += 1
+        for i in 0..<n do start[i + 1] += start[i]
+
+        val next = start.copy()
+
+        for _ in 0..<shares.count
+            of.push(0)
+            amounts.push(0.0)
+
+        for k in 0..<shares.columns.len()
+            val c = shares.columns[k]
+
+            for i in 0..<c.corners.len()
+                val v = usize(c.corners[i])
+                val at = usize(next[v])
+
+                of[at] = u16(k)
+                amounts[at] = c.amounts[i]
+                next[v] += 1
+        end for
+
+        ShareRows(start, of, amounts)
+    end share_rows
+
+    // Its shares corner by corner, with those of the nearest corner along the surface for each that has none and that a face uses. Of two as near it
+    // is the same one every time. Then how many corners that faces use are left without, as no corner of their pieces has any, and the first of them.
+    shares_everywhere(&self) -> (&ShareRows, usize, Option[usize])
+        val rows = self.share_rows()
+        val n = self.corner_count()
+        val used: []bool = [false; n]
+        var lacking = false
+
+        for c in self.round.view()
+            used[usize(c)] = true
+
+            if !rows.has_some(usize(c)) then lacking = true
+
+        if !lacking then return (rows, 0, None)
+
+        val from: []u32 = [0; n]
+        val spreading: &Spreading = spreading_over(steps_of(self), [real.infinity; n])
+
+        for i in 0..<n
+            from[i] = u32(i)
+
+            if rows.has_some(i) then spreading.away[i] = 0.0
+
+        val came = (a: usize, b: usize) -> from[b] = from[a]
+
+        for i in 0..<n do if rows.has_some(i) then spreading.go_on(i, real.infinity, came)
+
+        spreading.finish(real.infinity, came)
+
+        val out = new_mixing(0)
+        var left = 0usize
+        var first: Option[usize] = None
+
+        for i in 0..<n
+            if used[i] && !rows.has_some(usize(from[i])) then
+                if left == 0 then first = Some(i)
+
+                left += 1
+
+            out.copy_row(rows, usize(from[i]))
+
+        (out.rows, left, first)
+    end shares_everywhere
+end Surface
+
+private[surface] const TOO_MANY_SHARES: string = s"The shares of its corners would come to more than ${MAX_SHARES}, which is the most"
+
+// A whole number without a point.
+private whole_told(n: real) -> string = if n.abs() < 1.0e15 then s"${long(n)}" else s"${n}"
+
+// Rows of shares put together one after another, each a mixture of others.
+private[surface] struct Mixing
+    rows: &ShareRows
+
+    // What the row in the making has of each name, and which names it has any of.
+    own: []real
+    some: Buf[u16]
+
+    // Add so much of a row of some others.
+    add(&self, other: &ShareRows, row: usize, part: real)
+        if !(part > 0.0) then return
+
+        for i in usize(other.start[row])..<usize(other.start[row + 1])
+            val name = other.of[i]
+            val amount = other.amounts[i] * part
+
+            if amount > 0.0 then
+                if self.own[usize(name)] == 0.0 then self.some.push(name)
+
+                self.own[usize(name)] += amount
+    end add
+
+    // End the row, and begin the next.
+    close(&self)
+        for name in self.some.view()
+            self.rows.of.push(name)
+            self.rows.amounts.push(self.own[usize(name)])
+            self.own[usize(name)] = 0.0
+
+        self.some.clear()
+        self.rows.start.push(u32(self.rows.of.len()))
+    end close
+
+    // A row that is the same as another.
+    copy_row(&self, other: &ShareRows, row: usize)
+        for i in usize(other.start[row])..<usize(other.start[row + 1])
+            self.rows.of.push(other.of[i])
+            self.rows.amounts.push(other.amounts[i])
+
+        self.rows.start.push(u32(self.rows.of.len()))
+    end copy_row
+end Mixing
+
+// Nothing mixed yet, of so many names.
+private[surface] new_mixing(names: usize) -> &Mixing
+    val start: Buf[u32] = buf()
+
+    start.push(0)
+    Mixing(ShareRows(start, buf(), buf()), [0.0; names], buf())
+end new_mixing
+
+// Shares for the names of `like`, of the corners these rows are of.
+private[surface] shares_from(rows: &ShareRows, like: &Shares) -> &Shares
+    val columns: Buf[&Column] = buf()
+
+    for c in like.columns.view() do columns.push(Column(c.name, buf(), buf()))
+
+    for v in 0..<rows.corner_count()
+        for i in usize(rows.start[v])..<usize(rows.start[v + 1])
+            val c = columns[usize(rows.of[i])]
+
+            c.corners.push(u32(v))
+            c.amounts.push(rows.amounts[i])
+
+    Shares(columns, rows.of.len())
+end shares_from
+
+// What places on a surface have of its shares, going evenly along the edges they are on.
+private[surface] shares_at(s: &Surface, places: []const Crossing) -> Result[Option[&Shares], string]
+    val shares = s.given match
+        Some(g) -> g
+        None -> return Ok(None)
+    val rows = s.share_rows()
+    val out = new_mixing(shares.columns.len())
+
+    for p in places
+        if p.a == p.b then out.copy_row(rows, usize(p.a))
+        else
+            out.add(rows, usize(p.a), 1.0 - p.along)
+            out.add(rows, usize(p.b), p.along)
+            out.close()
+
+        if out.rows.of.len() > MAX_SHARES then return Err(TOO_MANY_SHARES)
+
+    Ok(Some(shares_from(out.rows, shares)))
+end shares_at
