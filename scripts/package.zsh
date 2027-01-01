@@ -18,7 +18,10 @@ mkdir -p $out $work/$name/bin $work/$name/share/tekton/examples $work/try
 ( cd $root && sysl build . -o $work/$name/bin/tekton )
 cp $root/README.md $root/LICENSE $work/$name/share/tekton/
 # The examples, with the files they read beside them.
-cp $root/sh/sysl/tekton/script/*.sl $root/sh/sysl/tekton/script/*.obj $root/sh/sysl/tekton/script/*.json $work/$name/share/tekton/examples/
+for file in $root/sh/sysl/tekton/script/*(.)
+do
+    [[ $file == *.sysl ]] || cp $file $work/$name/share/tekton/examples/
+done
 tar -czf $out/$name-darwin-arm64.tar.gz -C $work $name
 
 # The unpacked copy, away from the repository.
