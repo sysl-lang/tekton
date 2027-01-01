@@ -783,8 +783,10 @@ plane or a line takes under 1 ms, an outline of 200 points 2 ms, or 90 ms where 
 reached 10 ms. Growing or shrinking a sharp area takes 44 to 63 ms whatever the distance, and softening 44 to 80. Growing one that is
 all fade by 20 faces takes 90 ms, and by 100 faces 220, since amounts pass through each other all the way. The facts take 14 ms and the rims 2.
 
-**Growing is exact where the amounts are 0 and 1.** Amounts between are carried in 16 steps, and the answer is out by less than one of them;
-a fade that goes smoothly over many faces is out by less than 0.02. What a side becomes in softening
+**Growing is exact where the amounts are 0 and 1**, or differ by a sixteenth or more. Amounts between go out in 16 steps, greatest first. Of
+the amounts in one step a corner finds the nearest, and reckons from how steeply they rise there what is within reach
+behind it, never more than the greatest in the step; so the answer may be more or less than the true one, by less than a sixteenth. To find it to
+a sixty-fourth took over a second on 200 thousand faces that are all fade. What a side becomes in softening
 is measured from the corners on either side of it, so it is steepest between those two, more so the larger the faces are beside the distance.
 
 | told by | what |
