@@ -1105,14 +1105,14 @@ is then drawn with that diagonal too, its surface the same. Two forms that fold 
 So a list of moves by the corner numbers of an OBJ, such as a MakeHuman `.target`, is not read: nothing keeps those numbers. It would take the file's own number of each
 corner carried through the reading, the mending and a saved document, and a way for a script, and a document that holds it, to ask for a file that is no model.
 
-**What a blend can break is told.** One that encloses nothing, or is inside out, is refused at its line with the amounts. One that passes through itself, or is folded
+**What a blend can break is told.** One that encloses nothing, or is inside out, is refused at its line with the amounts. One that touches or passes through itself, or is folded
 over so that triangles look against those beside them, is made, and a line is printed saying so, as it is for a model file. `.facts` tells the same of any amounts without making anything,
 so that a script, or whoever writes it, can look before it chooses:
 
 - `f.facts()` has how many `corners` and `triangles` there are, and for each of `forms` its `name`, how many `corners` it moves, the `furthest` of them in
   millimetres, and the box of what moves as `min` and `max`, over the base and the form. `print(f)` says the same in lines.
 - `f.facts({ open: 2 })` has the `size`, the `volume`, which is below 0 for one inside out, how many triangles are `turned_over`, and a place where it `crosses`
-  itself, or null.
+  itself, or null. Where the base has pieces that touch already, only what passes right through is told.
 
 **The forms are matched once in a run**, and a blend is adding up. FORMS_TIMES
 The meshes of all the forms and blends of a run may come to 10 million triangles, and a mesh has at most 200 forms.
