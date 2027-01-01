@@ -2,6 +2,7 @@ module sh.sysl.tekton.document
 
 import sh.sysl.tekton.space.{Aabb, Vec3}
 import sysl.buf.{Buf, Frozen, buf}
+import sysl.container.{Map, map}
 
 // What a scripted item shows at one value of a parameter, as triangles that are never changed again.
 //
@@ -10,20 +11,25 @@ import sysl.buf.{Buf, Frozen, buf}
 //
 // **A piece that is the same in two steps is one mesh in both.**
 
-// The triangles of a piece, laid out as a `Mesh`'s are.
+// The triangles of a piece, laid out as a `Mesh`'s are, in the space of the item, and what they are drawn in, as `Colors` has it.
 struct KeptMesh
     vertices: &sync Frozen[f32]
     indices: &sync Frozen[u32]
     smooth: bool
+    runs: &sync Frozen[ColorRun]
+    covering: &sync Frozen[f32]
+    covers: &sync Frozen[ColorRun]
 
     // A number made of everything above: two that are equal have the same one.
     digest: u64
 
-    bytes -> usize = self.vertices.len() * sizeof(f32) + self.indices.len() * sizeof(u32)
+    bytes -> usize = (self.vertices.len() + self.covering.len()) * sizeof(f32) + self.indices.len() * sizeof(u32) +
+                     (self.runs.len() + self.covers.len()) * sizeof(ColorRun)
 
     same_as(&sync self, other: &sync KeptMesh) -> bool =
         self.digest == other.digest && self.smooth == other.smooth && self.indices.view() == other.indices.view() &&
-        same_floats(self.vertices.view(), other.vertices.view())
+        self.runs.view() == other.runs.view() && self.covers.view() == other.covers.view() &&
+        same_floats(self.vertices.view(), other.vertices.view()) && same_floats(self.covering.view(), other.covering.view())
 end KeptMesh
 
 // Whether these are the same numbers bit for bit.
@@ -35,26 +41,15 @@ private same_floats(a: []const f32, b: []const f32) -> bool
     true
 end same_floats
 
-// A piece of what an item shows, in the space of the item.
-struct KeptPart
-    mesh: &sync KeptMesh
-
-    // The colour the script gave it, as a node's.
-    tint: int
-end KeptPart
-
 // All an item shows at one value, and the box round it in the space the item stands in.
 struct Step
-    parts: &sync Frozen[KeptPart]
+    pieces: &sync Frozen[&sync KeptMesh]
     bounds: Aabb
 
     same_as(&sync self, other: &sync Step) -> bool
-        if self.parts.len() != other.parts.len() || self.bounds != other.bounds then return false
+        if self.pieces.len() != other.pieces.len() || self.bounds != other.bounds then return false
 
-        for i in 0..<self.parts.len()
-            val (a, b) = (self.parts[i], other.parts[i])
-
-            if a.tint != b.tint || !a.mesh.same_as(b.mesh) then return false
+        for i in 0..<self.pieces.len() do if !self.pieces[i].same_as(other.pieces[i]) then return false
 
         true
     end same_as
@@ -63,44 +58,82 @@ end Step
 // The most pieces an item is taken apart into. One with more is kept as it is, since each is drawn by itself.
 private const MOST_PIECES: int = 64
 
-// What this item of a document shows: **its own triangles**, so a step looks as the item does to the last pixel.
+// What this item of a document shows: **its own triangles in its own colours**, so a step looks as the item does to the last pixel.
 //
-// They are taken apart into the pieces that hang together, in the order the item has them. What does not move and touches nothing that
+// They are taken apart into the pieces that hang together. What does not move and touches nothing that
 // does is then the same piece in every step, and is kept once.
 step_of(doc: &Document, item: &Node) -> &sync Step
     val mesh = doc.mesh_of(item)
-    val parts: Buf[KeptPart] = buf()
+    val pieces: Buf[&sync KeptMesh] = buf()
 
-    if mesh.indices.len() == 0 then return Step(parts.freeze(), Aabb(item.transform.translation, item.transform.translation))
+    if mesh.indices.len() == 0 then return Step(pieces.freeze(), Aabb(item.transform.translation, item.transform.translation))
 
+    val colors = colors_of(doc, item)
     val (piece_of, count) = pieces_of(mesh)
 
     if count == 1 || count > MOST_PIECES
-        parts.push(KeptPart(kept_mesh(mesh.vertices.copy(), mesh.indices.copy(), mesh.smooth), item.tint))
-        return Step(parts.freeze(), doc.bounds_of(item))
+        pieces.push(kept_mesh(mesh.vertices.copy(), mesh.indices.copy(), mesh.smooth, colors.runs.copy(), colors.covering.copy(), colors.covers.copy()))
+        return Step(pieces.freeze(), doc.bounds_of(item))
 
-    val vertices: Buf[Buf[f32]] = buf()
-    val indices: Buf[Buf[u32]] = buf()
-    val moved: Buf[u32] = buf()
+    val triangles: Buf[Buf[Triangle]] = buf()
 
-    for _ in 0..<count
-        vertices.push(buf())
-        indices.push(buf())
+    for _ in 0..<count do triangles.push(buf())
 
-    for v in 0..<piece_of.len()
-        val to = vertices[piece_of[v]]
+    for run in colors.runs.view()
+        var at = run.first
 
-        moved.push(u32(to.len() / usize(FLOATS_PER_VERTEX)))
+        while at < run.first + run.count
+            val (a, b, c) = (mesh.indices[at], mesh.indices[at + 1], mesh.indices[at + 2])
 
-        for k in 0..<usize(FLOATS_PER_VERTEX) do to.push(mesh.vertices[v * usize(FLOATS_PER_VERTEX) + k])
+            triangles[piece_of[a]].push(Triangle(run.tint, a, b, c))
+            at += 3
     end for
 
-    for corner in mesh.indices.view() do indices[piece_of[corner]].push(moved[corner])
+    // The faces that cover others are drawn after all there is, so they are with the last.
+    for k in 0..<usize(count)
+        val last = k + 1 == usize(count)
 
-    for k in 0..<usize(count) do parts.push(KeptPart(kept_mesh(vertices[k], indices[k], mesh.smooth), item.tint))
+        pieces.push(piece_from(mesh, triangles[k], if last then colors.covering.copy() else buf(), if last then colors.covers.copy() else buf()))
 
-    Step(parts.freeze(), doc.bounds_of(item))
+    Step(pieces.freeze(), doc.bounds_of(item))
 end step_of
+
+// A triangle by its corners, and the tint it is drawn in.
+private struct Triangle
+    tint: int
+    a: u32
+    b: u32
+    c: u32
+
+// A piece with these triangles of a mesh, **in the order the mesh has them**, since that shows where two of them are as near as each
+// other, at an edge seen from its end. The vertices are counted anew, so the number of those in other pieces makes no difference.
+private piece_from(mesh: &Mesh, triangles: Buf[Triangle], covering: Buf[f32], covers: Buf[ColorRun]) -> &sync KeptMesh
+    val wide = usize(FLOATS_PER_VERTEX)
+    val vertices: Buf[f32] = buf()
+    val indices: Buf[u32] = buf()
+    val runs: Buf[ColorRun] = buf()
+    var moved: Map[u32, u32] = map()
+
+    for t in triangles.view()
+        if runs.len() > 0 && runs[runs.len() - 1].tint == t.tint
+            runs[runs.len() - 1].count += 3
+        else
+            runs.push(ColorRun(u32(indices.len()), 3, t.tint))
+
+        for v in [t.a, t.b, t.c]
+            if moved.get(v) is Some(known)
+                indices.push(known)
+            else
+                val next = u32(vertices.len() / wide)
+
+                moved.put(v, next)
+                indices.push(next)
+
+                for k in 0..<wide do vertices.push(mesh.vertices[usize(v) * wide + k])
+    end for
+
+    kept_mesh(vertices, indices, mesh.smooth, runs, covering, covers)
+end piece_from
 
 // Which piece each vertex of a mesh is in, and how many pieces there are: two that are corners of one triangle are in one. They
 // are counted in the order of their first vertices.
@@ -145,11 +178,19 @@ private pieces_of(mesh: &Mesh) -> (Buf[int], int)
     (out, pieces)
 end pieces_of
 
-private kept_mesh(vertices: Buf[f32], indices: Buf[u32], smooth: bool) -> &sync KeptMesh
+private kept_mesh(vertices: Buf[f32], indices: Buf[u32], smooth: bool, runs: Buf[ColorRun], covering: Buf[f32], covers: Buf[ColorRun]) -> &sync KeptMesh
     var digest = u64(vertices.len()) *% 0x9e3779b97f4a7c15
+    val mix = (n: u64) -> digest = (digest ^ (digest >> 32) ^ n) *% 0xd6e8feb86659fd93
 
-    for v in vertices.view() do digest = (digest ^ (digest >> 32) ^ u64(v.bits())) *% 0xd6e8feb86659fd93
-    for i in indices.view() do digest = (digest ^ (digest >> 32) ^ u64(i)) *% 0xd6e8feb86659fd93
+    for v in vertices.view() do mix(u64(v.bits()))
+    for i in indices.view() do mix(u64(i))
+    for v in covering.view() do mix(u64(v.bits()))
 
-    KeptMesh(vertices.freeze(), indices.freeze(), smooth, digest)
+    for some in [runs, covers]
+        for r in some.view()
+            mix(u64(r.first))
+            mix(u64(r.count))
+            mix(u64(r.tint))
+
+    KeptMesh(vertices.freeze(), indices.freeze(), smooth, runs.freeze(), covering.freeze(), covers.freeze(), digest)
 end kept_mesh
