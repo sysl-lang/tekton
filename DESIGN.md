@@ -89,8 +89,10 @@ drag is one between `begin_step` and `end_step`, as a drag of a shape is.
 - **Everything done to a group works on it.** A copy has its own values and its own source. Its parts are not edited one
   by one, because the next run would replace them: a command on one is refused with a sentence, and so is making the
   item a union or an intersection. **Ungroup gives the script up**, for that is asking for the parts.
-- **It is drawn in one colour, as every group is**: the colour of the script's first part, when it is added, and what the
-  person set after that. A script of several colours shows them once it is ungrouped.
+- **It is drawn in the colours its script gave its parts** (§ The colours of a group), the same as `--picture` shows. One
+  that somebody gives a colour in the panel has that one all over, through later runs too, until it is given its parts' back.
+  Its own colour, for where its parts' are not shown, is that of the script's first part when it is added. A script of one
+  part with no colour is drawn in the item's own.
 - **Rigid**: a number goes as far as it can before the item would press into a neighbour, as a resize does. A value with
   no way in between (a flag, a choice, a new source) is refused and names the neighbour.
 - A value outside its parameter's range is brought into it. One the parameter cannot take is refused. A new source keeps
@@ -102,7 +104,7 @@ takes what `read_model` answers and the file's name, as one undo step, and answe
 - **One part is one item, and several are a group** that keeps them where the file has them among themselves. The file's
   axes are kept, so z is up; its place is not: the whole stands on the ground, clear of what is there, as a new shape
   does. A part has the file's name and colour for it, or else the file's own name without its extension and the next
-  colour. A group is drawn in one colour, its first part's, and the others show once it is ungrouped.
+  colour. The group is drawn in one colour, its first part's, until it is told to show its parts' (§ The colours of a group).
 - **A mesh's own origin is the middle of the base of its box**, wherever it was drawn, so its position, its size and its
   handles mean what a shape's do. The shape keeps the file's numbers.
 - **Its corners and triangles are held once**, by every copy and by the whole history, and a file read twice is held once
@@ -262,12 +264,36 @@ the box round it and how many `edges` and `openings` it has; of an edge its `end
 of a corner how many `edges` meet there. The angle is measured inside the solid: 90 along the edges of a box, 270 along the inner
 edge of an L, 180 where two faces lie in one plane. Numbers are told to 0.0001.
 
+### The colours of a group
+
+A group is drawn in a colour of its own or in those of its parts (`Node.own_colors`, `document/colors.sysl`). One made by hand
+begins in its own, its first solid part's, and a scripted item in its parts'. **Either way it is one solid with one mesh**, so
+nothing else about it is different: selecting, moving, snapping, contact, measuring and export know nothing of it.
+
+- **In the panel** is a row of swatches: the renderer's six colours, and for a group whose parts have more than one colour
+  another, striped with them, **Each part's own**. A colour chosen for a group is for all of it and turns its parts' off. Both
+  are commands of the document (`set_color`, `show_part_colors`), each one undo step for everything selected.
+- **The kernel says what each triangle came from**: a number for every solid it was first given, where that solid stands, and
+  whether it was cut out. `color_runs` finds the part that has that solid there, and answers the mesh as runs of triangles, each
+  in one tint. The renderer keeps them with the mesh and asks again only for another mesh or other tints. Two parts cut open by
+  one box have faces of the same solid in the same place, and those are told apart by whose own faces they lie on.
+- **The faces a hole leaves are in the hole's colour**, since they are the hole's faces. Inside a script's part, which has one
+  colour, they are in the part's.
+- **A part that is a group** shows its one colour, or its parts' where it is told to itself.
+- **Where two parts take up the same room in one plane, the first part's colour is seen**, whatever a parameter is set to
+  (`covering.sysl`). Which of the two faces the kernel keeps changes with the shapes, so where it kept the later one the first's
+  is drawn over it, a hair nearer the eye. Drawn as things of their own, as `--picture` draws a script's parts, two such faces
+  are mixed pixel by pixel.
+- **One colour all over**, the group's own: where the group itself is hollowed, since the inside of its walls is no part's;
+  where it is a part of another group that does not show its parts'; where it is made an editable mesh; and where the
+  kernel names a solid that no part has. A hole is drawn as every hole is. In the slices of `--views` the whole is one solid.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh, `11` when a script holds a data file), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -628,7 +654,11 @@ lies on any page. The model is drawn over white and over black, and how far the 
 is, so soft edges and the shadow are exact. Loose holes are left out. `--picture`, with `--shadow`, does it with no window.
 
 An item's colour is a `tint`, a turn round the renderer's own six, or an exact `color = "9298a0"` in its place, which
-makes the file format 4. The panel does not set an exact colour yet; a script or a hand-written file does.
+makes the file format 4. The panel sets one of the six; an exact colour comes from a script, a model file or a hand-written
+file. A group drawn in its parts' colours says `own_colors = true`, and a scripted item that is not says `own_colors = false`.
+Either makes the file format 12, which a Tekton from before refuses as too new, and one that is as its kind begins says
+nothing and is written as it was. **A scripted item in an older file shows its script's colours**: its `tint` or `color` was put
+there when it was added, since no panel could set one, and one written in by hand cannot be told from that.
 
 
 **File > Export STL…** writes what a slicer is sent, in `sh.sysl.tekton.export`: the document's one final solid
@@ -1457,8 +1487,7 @@ meet at more than 40 degrees. Soft shapes, a solid bent by joints inside it and 
 - **Forces**, weight and balance. Nothing knows how heavy a part is. A script that puts the hips in the wrong place has a figure
   that would fall over.
 
-Two more limits: in the window a scripted item is drawn in one colour until it is ungrouped, as every script's is, and a
-document holds no figure of its own, only the script that makes it.
+One more limit: a document holds no figure of its own, only the script that makes it.
 
 ### One solid with joints in it
 

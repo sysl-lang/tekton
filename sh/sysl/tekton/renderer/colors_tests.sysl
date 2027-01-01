@@ -4,11 +4,11 @@ module sh.sysl.tekton.renderer
 import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GpuDevice, INIT_VIDEO, gpu_device, init}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.camera.{Camera, new_camera}
-import sh.sysl.tekton.document.{Document, Node, Setting, Transform, identity_transform, new_document}
+import sh.sysl.tekton.document.{Document, Node, Primitive, Setting, Transform, exact_tint, identity_transform, new_document}
 import sh.sysl.tekton.files.{document_from_text, document_text}
 import sh.sysl.tekton.script.{add_script, replace_source, run_script, script_document, set_parameter}
 import sh.sysl.tekton.space.Vec3
-import sysl.buf.Buf
+import sysl.buf.{Buf, buf}
 
 // A scripted item drawn in the colours its script gave its parts, on a real device and with no window.
 
@@ -61,7 +61,8 @@ private made(source: string) -> &Document
 end made
 
 // How many pixels of one frame have no like in the other, there or next to there: an outline may fall a pixel to either side.
-private unlike(a: Buf[u8], b: Buf[u8]) -> int
+// Each is added to `at`.
+private unlike(a: Buf[u8], b: Buf[u8], at: *string) -> int
     val side = int(SIZE)
     var wrong = 0
 
@@ -78,7 +79,11 @@ private unlike(a: Buf[u8], b: Buf[u8]) -> int
 
                     if far <= 6 then found = true
 
-            if !found then wrong += 1
+            if !found
+                val here = usize((y * side + x) * 4)
+
+                *at = s"${*at} ${x},${y}:${a[here]}/${a[here + 1]}/${a[here + 2]} not ${b[here]}/${b[here + 1]}/${b[here + 2]}"
+                wrong += 1
 
     wrong
 end unlike
@@ -162,9 +167,10 @@ an_item_is_the_same_picture_as_its_parts()
 
     for source in sources
         val (doc, parts) = both(source)
-        val wrong = unlike(frame(dev, new_renderer(), doc), frame(dev, new_renderer(), parts))
+        var at = ""
+        val wrong = unlike(frame(dev, new_renderer(), doc), frame(dev, new_renderer(), parts), &at)
 
-        assert(wrong <= 2, s"${wrong} pixels of another colour with ${source}")
+        assert(wrong <= 2, s"${wrong} pixels of another colour with ${source}:${at}")
 end an_item_is_the_same_picture_as_its_parts
 
 // A piston in a cylinder, its rings, and the gas over it, each cut open by one box so that their fronts lie in one plane.
@@ -193,23 +199,96 @@ fronts_in_one_plane_keep_their_colours_at_every_height()
         assert_eq(hue_at(p, camera, Vec3(0.0, 0.0, (h + 90.0) / 2.0)), BLUE, s"the gas over it at ${height}")
         assert_eq(hue_at(p, camera, Vec3(20.0, 0.0, 30.0)), -1, s"the cylinder at ${height}")
 
-        val wrong = unlike(p, frame(dev, new_renderer(), parts))
+        var at = ""
+        val wrong = unlike(p, frame(dev, new_renderer(), parts), &at)
 
-        assert(wrong <= 2, s"${wrong} pixels of another colour at ${height}")
+        assert(wrong <= 2, s"${wrong} pixels of another colour at ${height}:${at}")
     end for
 end fronts_in_one_plane_keep_their_colours_at_every_height
 
-// Where two parts take up the same room with one front, the front there is the first one's, whichever that is.
+// Where two parts take up the same room with one front, the front there is the first one's, whichever that is and
+// whether or not the kernel took both from one solid. A hole through both stays open.
 @test
 where_parts_overlap_in_one_plane_the_first_is_seen()
-    if !can_use_gpu("where_parts_overlap") then return
+    if !can_use_gpu("atparts_overlap") then return
 
     val dev = real_device()
-    val shared = "val a = (box(40, 40, 40) - box(200, 100, 200).at(0, -50, -50)).colored(\"#d03020\")\nval b = (box(20, 40, 20) - box(200, 100, 200).at(0, -50, -50)).colored(\"#2050d0\")\n"
     val camera = new_camera()
+    val front = " - box(200, 100, 200).at(0, -50, -50)).colored("
 
-    for (order, hue) in [("show(a)\nshow(b)", RED), ("show(b)\nshow(a)", BLUE)]
-        val (doc, _) = both(shared + order)
+    for small in [s"(box(20, 40, 20)${front}\"#2050d0\")", "box(20, 20, 20).at(0, 10, 0).colored(\"#2050d0\")",
+                  s"((box(20, 40, 20) - cylinder(4, 50).at(0, 12, -9))${front}\"#2050d0\")", s"(box(20, 40, 60)${front}\"#2050d0\")",
+                  "box(40, 20, 20).at(20, 10, 0).colored(\"#2050d0\")"]
+        val large = s"(box(40, 40, 40)${front}\"#d03020\")"
 
-        assert_eq(hue_at(frame(dev, new_renderer(), doc, camera = camera), camera, Vec3(0.0, 0.0, 10.0)), hue, order)
+        for (order, hue) in [(s"show(${large})\nshow(${small})", RED), (s"show(${small})\nshow(${large})", BLUE)]
+            val (doc, _) = both(order)
+
+            assert_eq(hue_at(frame(dev, new_renderer(), doc, camera = camera), camera, Vec3(0.0, 0.0, 10.0)), hue, order)
+    end for
 end where_parts_overlap_in_one_plane_the_first_is_seen
+
+// The thing on the ground with this id, selected.
+private chosen(doc: &Document, id: int) -> &Document
+    doc.select(Some(id))
+    doc
+
+// Three boxes made by hand in a row, each of the next colour, in one group.
+private grouped_row() -> &Document
+    val doc = new_document(rigid = false)
+    var ids: Buf[int] = buf()
+
+    for (x, tint) in [(-30.0, 0xd03020), (0.0, 0x20a040), (30.0, 0x2050d0)]
+        val id = doc.add_shape(Primitive.Box)
+
+        doc.set_transform(id, Transform(Vec3(x, 0.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+        chosen(doc, id).set_color(exact_tint(tint)).unwrap()
+        ids.push(id)
+
+    doc.select(None)
+
+    for id in ids.view() do doc.toggle_selected(id)
+
+    doc.group_selected().unwrap()
+    doc
+end grouped_row
+
+@test
+a_group_made_by_hand_shows_its_parts_when_it_is_told_to()
+    if !can_use_gpu("a_group_made_by_hand") then return
+
+    val dev = real_device()
+    val r = new_renderer()
+    val doc = grouped_row()
+
+    assert_eq(hues(dev, r, doc), [RED, RED, RED], "in one colour, its first part's")
+    doc.show_part_colors().unwrap()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "each part in its own")
+    doc.set_color(exact_tint(0x20a040)).unwrap()
+    assert_eq(hues(dev, r, doc), [GREEN, GREEN, GREEN], "one colour again")
+    doc.undo()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "undone")
+    assert_eq(hues(dev, new_renderer(), document_from_text(document_text(doc)).unwrap()), [RED, GREEN, BLUE], "saved and opened")
+    doc.undo()
+    assert_eq(hues(dev, r, doc), [RED, RED, RED], "and undone to the first")
+end a_group_made_by_hand_shows_its_parts_when_it_is_told_to
+
+@test
+a_colour_set_for_a_scripted_item_stays_until_it_is_given_back()
+    if !can_use_gpu("a_colour_set_for_a_scripted_item") then return
+
+    val dev = real_device()
+    val r = new_renderer()
+    val doc = made(ROW)
+    val id = doc.items()[0].id
+
+    chosen(doc, id).set_color(exact_tint(0x2050d0)).unwrap()
+    assert_eq(hues(dev, r, doc), [BLUE, BLUE, BLUE])
+    set_parameter(doc, id, "w", Setting.Number(28.0)).map_err(why -> s"${why}").unwrap()
+    assert_eq(hues(dev, r, doc), [BLUE, BLUE, BLUE], "through a run")
+    assert_eq(hues(dev, new_renderer(), document_from_text(document_text(doc)).unwrap()), [BLUE, BLUE, BLUE], "and a file")
+    doc.show_part_colors().unwrap()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "given back")
+    doc.undo()
+    assert_eq(hues(dev, r, doc), [BLUE, BLUE, BLUE], "and undone")
+end a_colour_set_for_a_scripted_item_stays_until_it_is_given_back

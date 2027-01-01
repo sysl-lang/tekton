@@ -39,7 +39,10 @@ struct Affine
     z: Vec3
     at: Vec3
 
-    private apply(self, p: Vec3) -> Vec3 = self.at + self.turned(p)
+    // Whether what is put here is a mirror image of itself.
+    private[document] reflects(self) -> bool = self.x.cross(self.y).dot(self.z) < 0.0
+
+    private[document] apply(self, p: Vec3) -> Vec3 = self.at + self.turned(p)
 
     private turned(self, v: Vec3) -> Vec3 = self.x * v.x + self.y * v.y + self.z * v.z
 
@@ -97,6 +100,22 @@ private shows_parts(node: &Node) -> bool
     node.script.is_none() || node.children.len() > 1 || exact_color(node.children[0].tint).is_some()
 end shows_parts
 
+// The colours the parts of a group would be drawn in, each once, in the order of the parts. A group that is hollowed has none,
+// since it is drawn in its own.
+part_colors(node: &Node) -> Buf[int]
+    var all: Buf[int] = buf()
+    var out: Buf[int] = buf()
+
+    if node.is_group && !node.is_hollow then for child in node.children.view() do gather_tints(child, &all)
+
+    for t in all.view() do if t >= 0 && !out.view().contains(t) then out.push(t)
+
+    out
+end part_colors
+
+// Whether a group may be drawn in the colours of its parts and look other than in its own.
+has_part_colors(node: &Node) -> bool = part_colors(node).len() > 1
+
 // The tints a node is drawn in, one for each of the parts that are told apart, with how the groups among them hold them. Two
 // equal answers about one mesh are the same picture.
 tints_of(node: &Node) -> Buf[int]
@@ -143,14 +162,13 @@ private struct Piece
     space: Affine
     run: usize
 
-    // How many pieces were met before it, going through the parts in their order.
-    order: int
+    // Which of the parts it is in, counted in their order.
+    part_of: int
 end Piece
 
-// All the pieces there are of one solid, in the order of their measures, and their one tint, where they have one.
+// All the pieces there are of one solid, in the order of their measures.
 private struct Pieces
     all: Buf[Piece]
-    tint: Option[int]
 
 // How far apart two places may be told to be that are one, by what the kernel's short numbers lose.
 private const SAME_PLACE: real = 0.01
@@ -187,7 +205,7 @@ private standing_at(pieces: []const Piece, place: Affine, cut: bool) -> Buf[Piec
 
         at += 1
 
-    sort_by(out.view_mut(), (a, b) -> a.order < b.order)
+    sort_by(out.view_mut(), (a, b) -> a.part_of < b.part_of)
     out
 end standing_at
 
@@ -207,19 +225,19 @@ end first_from
 // How many triangles of a run are looked up at most.
 private const SAMPLES: usize = 16
 
-// The tint of some triangles of a mesh that came from one of these pieces, which are all of one solid in one place: two parts
-// cut open by the same box. **It is the one whose own faces they lie on**, and the first of
-// those that take up the same room there. The triangles are given by their corners.
-private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usize, end: usize) -> int
+// The piece some triangles of a mesh came from, among these, which are all of one solid in one place: two parts cut open by the
+// same box. **It is the one whose own faces they lie on**, and the first of those that take up the same room there. The
+// triangles are given by their corners.
+private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usize, end: usize) -> Piece
     var one = true
 
-    for p in pieces do if p.tint != pieces[0].tint then one = false
+    for p in pieces do if p.part_of != pieces[0].part_of then one = false
 
-    if one then return pieces[0].tint
+    if one then return pieces[0]
 
     val count = (end - first) / 3
     val stride = max(1usize, count / SAMPLES)
-    var tint = pieces[0].tint
+    var best = pieces[0]
     var most = 0
 
     for p in pieces
@@ -237,10 +255,10 @@ private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usiz
 
         if found > most
             most = found
-            tint = p.tint
+            best = p
     end for
 
-    tint
+    best
 end lying_on
 
 // The corners of a piece's triangles, in the space of the mesh, three to a triangle.
@@ -277,61 +295,75 @@ private is_on(faces: []const Vec3, p: Vec3) -> bool
     false
 end is_on
 
-// The runs of a node's mesh that are each in one colour, in the order of its triangles: one run where the whole is, or where
-// the kernel does not say what some of it came from.
+// What a mesh is drawn in.
+struct Colors
+    // The runs of its triangles that are each in one colour, in their order.
+    runs: Buf[ColorRun]
+
+    // Faces to be drawn a little nearer the eye than the mesh, laid out as its vertices and three to a triangle, and the
+    // runs of them that are each in one colour, the nearest last (`covering.sysl`).
+    covering: Buf[f32]
+    covers: Buf[ColorRun]
+end Colors
+
+// The runs of a node's mesh that are each in one colour.
+color_runs(doc: &Document, node: &Node) -> Buf[ColorRun] = colors_of(doc, node).runs
+
+// What a node's mesh is drawn in: one colour where the whole is, or where the kernel does not say what some of it came from.
 //
 // **What a hole cuts is in the hole's colour**, since the faces there are the hole's own.
-color_runs(doc: &Document, node: &Node) -> Buf[ColorRun]
-    val out: Buf[ColorRun] = buf()
+colors_of(doc: &Document, node: &Node) -> &Colors
+    val runs: Buf[ColorRun] = buf()
     val mesh = doc.mesh_of(node)
     val corners = u32(mesh.indices.len())
 
-    only_tint(tints_of(node)) match
-        Some(tint) ->
-            out.push(ColorRun(0, corners, tint))
-            return out
-        None -> ()
+    if only_tint(tints_of(node)) is Some(tint) then return whole(corners, tint)
 
     var known: Map[u32, &Pieces] = map()
-    var count = 0
+    var parts: Buf[Shown] = buf()
 
-    gather_pieces(doc, node, UNMOVED, false, &known, &count)
+    gather_pieces(doc, node, UNMOVED, false, &known, &parts)
 
     for (_, p) in known do sort_by(p.all.view_mut(), (a, b) -> a.measure < b.measure)
 
     val of = sources_of(doc, node)
+    var owners: Buf[int] = buf()
 
     for r in 0..<of.ids.len()
         val (first, end) = (of.starts[r], of.starts[r + 1])
 
-        if first == end then continue
+        if first == end
+            owners.push(0)
+            continue
 
         val from = known.get(of.ids[r]) match
             Some(p) -> p
             None -> return whole(corners, node.tint)
-        val tint = from.tint match
-            Some(only) -> only
-            None ->
-                val near = standing_at(from.all.view(), of.places[r], of.cut[r])
+        val near = if from.all.len() == 1 then from.all else standing_at(from.all.view(), of.places[r], of.cut[r])
 
-                if near.len() == 0 then return whole(corners, node.tint)
+        if near.len() == 0 then return whole(corners, node.tint)
 
-                lying_on(doc, near.view(), mesh, usize(first), usize(end))
+        val piece = lying_on(doc, near.view(), mesh, usize(first), usize(end))
+        val tint = piece.tint
 
-        if out.len() > 0 && out[out.len() - 1].tint == tint
-            out[out.len() - 1].count += end - first
+        owners.push(piece.part_of)
+
+        if runs.len() > 0 && runs[runs.len() - 1].tint == tint
+            runs[runs.len() - 1].count += end - first
         else
-            out.push(ColorRun(first, end - first, tint))
+            runs.push(ColorRun(first, end - first, tint))
     end for
 
-    out
-end color_runs
+    val (covering, covers) = covering_faces(doc, mesh, of, owners, parts)
 
-private whole(corners: u32, tint: int) -> Buf[ColorRun]
+    Colors(runs, covering, covers)
+end colors_of
+
+private whole(corners: u32, tint: int) -> &Colors
     val out: Buf[ColorRun] = buf()
 
     out.push(ColorRun(0, corners, tint))
-    out
+    Colors(out, buf(), buf())
 end whole
 
 private sources_of(doc: &Document, node: &Node) -> &Sources
@@ -345,32 +377,36 @@ private sources_of(doc: &Document, node: &Node) -> &Sources
     made
 end sources_of
 
-// Take note of every solid under a node by what the kernel calls it. `place` is where the node's own space stands, and
-// `cut` whether the node is cut out there.
-private gather_pieces(doc: &Document, node: &Node, place: Affine, cut: bool, known: *Map[u32, &Pieces], count: *int)
+// A part that is in one colour of its own: where its space stands in the mesh's, and whether it is cut out there.
+private[document] struct Shown
+    part: &Node
+    space: Affine
+    cut: bool
+
+// Take note of every solid under a node by what the kernel calls it, and of the parts they are in. `place` is where the node's
+// own space stands, and `cut` whether the node is cut out there.
+private gather_pieces(doc: &Document, node: &Node, place: Affine, cut: bool, known: *Map[u32, &Pieces], parts: *Buf[Shown])
     if shows_parts(node)
         val inside = if node.mirror.any then place.after(reflection(node.mirror, doc.solid_box(node).map(b -> b.center()).unwrap_or(UNMOVED.at))) else place
 
         for child in node.children.view()
-            gather_pieces(doc, child, inside.after(affine_of(doc.cut_transform(child))), cut != child.hole, known, count)
+            gather_pieces(doc, child, inside.after(affine_of(doc.cut_transform(child))), cut != child.hole, known, parts)
 
         return
 
     val of = sources_of(doc, node)
+    val part_of = int(parts.len())
+
+    parts.push(Shown(node, place, cut))
 
     for r in 0..<of.ids.len()
         val stands = place.after(of.places[r])
-        val piece = Piece(stands, of.cut[r] != cut, node.tint, stands.measure(), node, place, r, *count)
-
-        *count += 1
+        val piece = Piece(stands, of.cut[r] != cut, node.tint, stands.measure(), node, place, r, part_of)
 
         known.get(of.ids[r]) match
-            Some(p) ->
-                p.all.push(piece)
-
-                if p.tint != Some(node.tint) then p.tint = None
+            Some(p) -> p.all.push(piece)
             None ->
-                val p: &Pieces = Pieces(buf(), Some(node.tint))
+                val p: &Pieces = Pieces(buf())
 
                 p.all.push(piece)
                 known.put(of.ids[r], p)

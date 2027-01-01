@@ -6,7 +6,7 @@ import sh.sysl.sdl3.{GpuBuffer, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPip
                      GPU_INDEXELEMENTSIZE_32BIT, GPU_PRIMITIVETYPE_LINELIST, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT,
                      GPU_SHADERSTAGE_VERTEX, GPU_TRANSFERBUFFERUSAGE_UPLOAD, GPU_VERTEXELEMENTFORMAT_FLOAT3}
 import sh.sysl.tekton.camera.Camera
-import sh.sysl.tekton.document.{ColorRun, Document, FLOATS_PER_VERTEX, Mesh, color_runs, exact_color, identity_transform, tints_of}
+import sh.sysl.tekton.document.{Colors, Document, FLOATS_PER_VERTEX, Mesh, Node, colors_of, exact_color, identity_transform, tints_of}
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
@@ -81,9 +81,10 @@ struct GpuMesh
     index_count: u32
     smooth: bool
 
-    // The runs of its triangles that are each in one colour, and the tints they were worked out for.
-    runs: Buf[ColorRun]
+    // What it is drawn in where its node shows the colours of its parts, and the tints that was worked out for.
+    colors: Option[&Colors]
     tints: Buf[int]
+    covering: Option[&GpuBuffer]
 
 struct Pipelines
     ground: &GpuPipeline
@@ -279,6 +280,19 @@ struct Renderer
                         kept.push(upload_mesh(device, pass, item.id, mesh))
                         self.uploads += 1
 
+        for m in kept.view()
+            if doc.find(m.id) is Some(node)
+                if node.own_colors && !node.hole && color(m, doc, node) && m.colors.unwrap().covering.len() > 0
+                    val pass = copy match
+                        Some(open) -> open
+                        None ->
+                            val opened = cmd.copy_pass().expect("a copy pass")
+
+                            copy = Some(opened)
+                            opened
+
+                    m.covering = Some(upload_slice(device, pass, GPU_BUFFERUSAGE_VERTEX, m.colors.unwrap().covering.view()))
+
         copy match
             Some(open) -> open.finish()
             None -> ()
@@ -354,25 +368,48 @@ private bind_mesh(pass: GpuRenderPass, m: &GpuMesh)
     pass.bind_vertex_buffer(0, m.vertices)
     pass.bind_index_buffer(m.indices, GPU_INDEXELEMENTSIZE_32BIT)
 
+// How much nearer the eye a face that covers another is drawn, as a part of how far away it is, and the most
+// that comes to where many cover one another.
+private const COVER_LIFT: f32 = 0.00005
+private const MOST_LIFT: f32 = 0.001
+
+// Have a mesh know what it is drawn in, and answer whether that is other than it was.
+private color(m: &GpuMesh, doc: &Document, node: &Node) -> bool
+    val tints = tints_of(node)
+
+    if m.colors.is_some() && tints.view() == m.tints.view() then return false
+
+    m.colors = Some(colors_of(doc, node))
+    m.tints = tints
+    m.covering = None
+    true
+end color
+
 // Draw a mesh in the colours of its node, or of the node's parts where it shows those, or of a hole, each made into what
 // reaches the shader by `toned`.
 private draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, m: &GpuMesh, palette: Palette,
                      toned: &Fn([3]f32) -> [4]f32)
-    val parted = doc.find(m.id).filter(node -> node.own_colors && !node.hole)
+    val parted = doc.find(m.id).map(node -> node.own_colors && !node.hole).unwrap_or(false)
 
-    if parted is Some(node)
-        val tints = tints_of(node)
-
-        if m.runs.len() == 0 || tints.view() != m.tints.view()
-            m.runs = color_runs(doc, node)
-            m.tints = tints
-
+    if (parted, m.colors) is (true, Some(colors))
         bind_mesh(pass, m)
 
-        for run in m.runs.view()
+        for run in colors.runs.view()
             u.color = toned(tint_color(run.tint))
             push(cmd, u)
             pass.draw_indexed(run.count, first_index = run.first)
+
+        if m.covering is Some(faces)
+            pass.bind_vertex_buffer(0, faces)
+
+            for run in colors.covers.view()
+                // Each a little nearer than the last, which it may cover too.
+                u.eye[3] = (u.eye[3] + COVER_LIFT).min(MOST_LIFT)
+                u.color = toned(tint_color(run.tint))
+                push(cmd, u)
+                pass.draw(run.count, first_vertex = run.first)
+
+            u.eye[3] = 0.0
     else
         u.color = toned(if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id))
         push(cmd, u)
@@ -429,7 +466,7 @@ private upload_mesh(device: &GpuDevice, pass: GpuCopyPass, id: int, mesh: &Mesh)
     val vertices = upload_slice(device, pass, GPU_BUFFERUSAGE_VERTEX, mesh.vertices.view())
     val indices = upload_slice(device, pass, GPU_BUFFERUSAGE_INDEX, mesh.indices.view())
 
-    GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()), mesh.smooth, buf(), buf())
+    GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()), mesh.smooth, None, buf(), None)
 
 private[renderer] upload_slice[T](device: &GpuDevice, pass: GpuCopyPass, usage: u32, data: []const T) -> &GpuBuffer
     val size = u32(data.len * sizeof(T))

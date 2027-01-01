@@ -112,10 +112,15 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // Format 11 added the data files of a script. Where there is one, the list of format 9 is called `files`, in the document and
 // in each script, and holds the models and the data files alike (`held.sysl`).
 
+// Format 12 added `own_colors`, whether a group is drawn in the colours of its parts and not all of it in its own. A group that
+// is says `own_colors = true`. A scripted item is unless it says otherwise, so one that somebody gave a colour says
+// `own_colors = false`, and one in a file from before shows the colours its script gives.
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 11
+const FORMAT_VERSION: long = 12
+const DATA_FORMAT: long = 11
 const EDITABLE_FORMAT: long = 10
 const HELD_FORMAT: long = 9
 const MESH_FORMAT: long = 8
@@ -170,6 +175,19 @@ private needs_format_7(node: &Node) -> bool
 
     false
 end needs_format_7
+
+// Whether this is a group that is drawn otherwise than one of its kind is unless it says so.
+private says_own_colors(node: &Node) -> bool = node.is_group && node.own_colors != node.script.is_some()
+
+// Whether this node or one under it says how a group is drawn, which only format 12 can.
+private needs_format_12(node: &Node) -> bool
+    if says_own_colors(node) then return true
+
+    // What a script made is not written.
+    if node.script.is_none() then for child in node.children.view() do if needs_format_12(child) then return true
+
+    false
+end needs_format_12
 
 // The largest id written under a node, none of them of a part a script made.
 private largest_id(node: &Node) -> int
@@ -236,6 +254,8 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
     exact_color(node.tint) match
         Some(rgb) -> b.push(s"${inner}color = \"${color_text(rgb)}\"\n")
         None -> b.push(s"${inner}tint = ${node.tint}\n")
+
+    if says_own_colors(node) then b.push(s"${inner}own_colors = ${node.own_colors}\n")
 
     b.push(s"${inner}hole = ${node.hole}\n")
     b.push(s"${inner}at = ${numbers_text([t.translation.x, t.translation.y, t.translation.z])}\n")
@@ -346,7 +366,8 @@ document_text(doc: &Document) -> string
     val shapes = shapes_under(doc.root)
     val files = files_under(doc.root)
     val skins = skins_under(doc.root)
-    val format = if files.any_data() then FORMAT_VERSION
+    val format = if needs_format_12(doc.root) then FORMAT_VERSION
+                 elif files.any_data() then DATA_FORMAT
                  elif skins.any() then EDITABLE_FORMAT
                  elif files.any() then HELD_FORMAT
                  elif shapes.any() then MESH_FORMAT
@@ -498,11 +519,18 @@ private struct Reading
 
         self.lines.push((id, self.line_of(v.span)))
 
-        if kind == SCRIPT_KIND then return self.scripted(v, id, t, tint, hole, mirror)
+        val own_colors = v.get("own_colors") match
+            Some(given) ->
+                if kind != "group" && kind != SCRIPT_KIND then return Err(self.refusal(given.span, s"${kind_phrase(kind)} has no `own_colors`"))
+
+                given.as_bool().ok_or(self.refusal(given.span, "`own_colors` must be true or false"))?
+            None -> kind == SCRIPT_KIND
+
+        if kind == SCRIPT_KIND then return self.scripted(v, id, t, tint, hole, mirror, own_colors)
         if kind == MESH_KIND then return self.mesh(v, id, t, tint, hole, mirror)
         if kind == EDITABLE_KIND then return self.editable(v, id, t, tint, hole)
 
-        self.none_of(v, if kind == "extrude" then "an extrude" else s"a ${kind}", ["name", "values", "source", "mesh", "models", "files", "skin"])?
+        self.none_of(v, kind_phrase(kind), ["name", "values", "source", "mesh", "models", "files", "skin"])?
 
         val parts = v.get("parts")
 
@@ -527,7 +555,7 @@ private struct Reading
 
             for item in listed.items().view() do children.push(self.node(item)?)
 
-            return Ok(restored_group(id, t, tint, hole, children, mirror, intersect, shell))
+            return Ok(restored_group(id, t, tint, hole, children, mirror, intersect, shell, own_colors))
 
         if kind == "extrude" || kind == "revolve" || kind == "loft" then return self.sketch(v, kind, id, t, tint, hole, mirror)
 
@@ -604,7 +632,7 @@ private struct Reading
     end segments
 
     // A scripted item, its script not run yet and so without parts.
-    private scripted(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror) -> Result[&Node, string]
+    private scripted(&self, v: Value, id: int, t: Transform, tint: int, hole: bool, mirror: Mirror, own_colors: bool) -> Result[&Node, string]
         self.none_of(v, "a script", ["parts", "mode", "segments", "sides", "tube_wall", "clearance", "edge_radius", "edge_style",
                                      "mesh", "skin", "outline", "top_outline", "height", "top", "angle"])?
 
@@ -619,7 +647,7 @@ private struct Reading
                 for f in given.fields().view() do values.push((f.key, self.setting(f.value)?))
             None -> ()
 
-        Ok(restored_script(id, new_script(name, source, values, self.files_of(v)?), t, tint, hole, buf(), mirror, self.shell(v)?))
+        Ok(restored_script(id, new_script(name, source, values, self.files_of(v)?), t, tint, hole, buf(), mirror, self.shell(v)?, own_colors))
     end scripted
 
     // The files a script holds, by the ids the document's own list gives them, no two alike by one name.
@@ -823,8 +851,10 @@ color_text(rgb: int) -> string
     out.finish()
 end color_text
 
+private kind_phrase(kind: string) -> string = if kind == "extrude" || kind == EDITABLE_KIND then s"an ${kind}" else s"a ${kind}"
+
 private is_node_key(key: string) -> bool
-    for k in ["id", "kind", "tint", "color", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
+    for k in ["id", "kind", "tint", "color", "own_colors", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
               "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models", "files", "skin"]
         if k == key then return true
 

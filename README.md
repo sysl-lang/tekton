@@ -27,6 +27,8 @@ sysl build . && ./tekton
   Escape puts the old one back, and a value it cannot take is marked and leaves the shape as it was.
 - **Shift-click** adds a shape to the selection or takes it away. Several selected show no handles and no numbers:
   dragging any of them moves them all.
+- The **swatches** in the panel give the selection a colour. A group has one colour all over, or its parts' with the striped
+  swatch, **Each part's own**, which is how what a script made begins.
 - **Solid** and **Hole** in the panel say which the selection is. A hole is drawn translucent, and faintly through
   whatever it stands inside, until it is grouped. **A hole cuts only what it is grouped with**: one standing loose
   on the ground cuts nothing, on screen or in an export, and ungrouping a hole frees it to cut nothing.

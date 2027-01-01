@@ -1,0 +1,191 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// Two parts that take up the same room and have a face in one plane there, as two things cut open by one plane do.
+//
+// **The kernel keeps one of the two faces, and which one changes with the shapes**, so a part that slides into another would
+// change its colour on the way. The one that is seen is the first part's, always: where the kernel kept a later one's, what the
+// first has of it is drawn over it. Only what is on the mesh is ever covered, so a hole stays open.
+
+// How big the cells are that planes are sorted into, by the direction they look and by how far they are from the origin.
+private const TURN_CELL: real = 0.002
+private const FAR_CELL: real = 0.05
+
+// How near the edge of its cell, as a part of it, a number may be in the next one as well.
+private const CELL_EDGE: real = 0.15
+
+// How far apart two faces in one plane may be told to be, in millimetres, and the least a face that covers another has, in
+// square millimetres.
+private const ONE_PLANE: real = 0.01
+private const LEAST_COVER: real = 0.001
+
+// The most pairs of triangles that are looked at, past which what is left stays as the kernel has it.
+private const MOST_PAIRS: int = 2000000
+
+// The triangles of a mesh in one plane: of which part each is, and its first corner. `last` is the last of the parts.
+private struct Plane
+    all: Buf[(int, usize)]
+    last: int
+
+private struct Face
+    a: Vec3
+    b: Vec3
+    c: Vec3
+    n: Vec3
+
+// A triangle with the direction it looks, unless it is too small to look anywhere.
+private face_of(a: Vec3, b: Vec3, c: Vec3) -> Option[Face]
+    val n = (b - a).cross(c - a)
+    val size = n.length()
+
+    if size < 2.0 * LEAST_COVER then None else Some(Face(a, b, c, n * (1.0 / size)))
+end face_of
+
+private cells(f: Face) -> [4]real = [f.n.x / TURN_CELL, f.n.y / TURN_CELL, f.n.z / TURN_CELL, f.n.dot(f.a) / FAR_CELL]
+
+private key_of(x: real, y: real, z: real, far: real) -> u64 =
+    u64(int(x) + 1000) << 53 | u64(int(y) + 1000) << 42 | u64(int(z) + 1000) << 31 | u64(int(far) + 1000000000)
+
+// What of the first parts' faces covers those of later ones in a mesh, as vertices, and the runs of it in one colour each, the
+// first part's last. `owners` has the part of each run of the mesh.
+private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owners: Buf[int], parts: Buf[Shown]) -> (Buf[f32], Buf[ColorRun])
+    var out: Buf[f32] = buf()
+    var runs: Buf[ColorRun] = buf()
+    var planes: Map[u64, &Plane] = map()
+
+    for r in 0..<owners.len()
+        // Nothing comes before the first part, and what a hole leaves is the hole's.
+        if owners[r] == 0 || parts[usize(owners[r])].cut then continue
+
+        var i = usize(of.starts[r])
+
+        while i < usize(of.starts[r + 1])
+            if face_at(mesh, i) is Some(f)
+                val k = cells(f)
+                val key = key_of(k[0].floor(), k[1].floor(), k[2].floor(), k[3].floor())
+
+                planes.get(key) match
+                    Some(p) ->
+                        p.all.push((owners[r], i))
+                        p.last = p.last.max(owners[r])
+                    None ->
+                        val p: &Plane = Plane(buf(), owners[r])
+
+                        p.all.push((owners[r], i))
+                        planes.put(key, p)
+
+            i += 3
+    end for
+
+    if planes.len() == 0 then return (out, runs)
+
+    var pairs = 0
+
+    for back in 1..<parts.len()
+        val q = parts.len() - 1 - back
+        val shown = parts[q]
+
+        if shown.cut || pairs > MOST_PAIRS then continue
+
+        val from = doc.local_of(shown.part).to_mesh()
+        val stride = from.num_prop()
+        val corners = from.vert_properties()
+        val indices = from.tri_verts()
+        val began = out.len()
+        val corner = (i: usize) ->
+            val at = usize(indices[i]) * stride
+
+            shown.space.apply(Vec3(real(corners[at]), real(corners[at + 1]), real(corners[at + 2])))
+        val turned = shown.space.reflects()
+        var t = 0usize
+
+        while t < indices.len()
+            // A reflection turns the corners of every triangle the other way round.
+            if face_of(corner(t), corner(if turned then t + 2 else t + 1), corner(if turned then t + 1 else t + 2)) is Some(f)
+                for p in planes_of(&planes, f).view()
+                    if p.last > int(q)
+                        for (owner, first) in p.all.view()
+                            if owner > int(q) && parts[usize(owner)].part.tint != shown.part.tint && pairs <= MOST_PAIRS
+                                pairs += 1
+
+                                if face_at(mesh, first) is Some(under) then cover(f, under, &out)
+
+            t += 3
+
+        if out.len() > began
+            val first = u32(began / FLOATS_PER_VERTEX)
+
+            runs.push(ColorRun(first, u32(out.len() / FLOATS_PER_VERTEX) - first, shown.part.tint))
+    end for
+
+    (out, runs)
+end covering_faces
+
+private face_at(mesh: &Mesh, i: usize) -> Option[Face] =
+    face_of(mesh.position(mesh.indices[i]), mesh.position(mesh.indices[i + 1]), mesh.position(mesh.indices[i + 2]))
+
+// The planes a face may be in, its own cell's and those of the cells it is at the edge of.
+private planes_of(planes: *Map[u64, &Plane], f: Face) -> Buf[&Plane]
+    val k = cells(f)
+    var out: Buf[&Plane] = buf()
+    val near = (v: real, step: int) ->
+        val part = v - v.floor()
+
+        if step == 0 then Some(v.floor())
+        elif part < CELL_EDGE then Some(v.floor() - 1.0)
+        elif part > 1.0 - CELL_EDGE then Some(v.floor() + 1.0)
+        else None
+
+    for a in 0..1
+        if near(k[0], a) is Some(x)
+            for b in 0..1
+                if near(k[1], b) is Some(y)
+                    for c in 0..1
+                        if near(k[2], c) is Some(z)
+                            for d in 0..1
+                                if near(k[3], d) is Some(far)
+                                    if planes.get(key_of(x, y, z, far)) is Some(p) then out.push(p)
+
+    out
+end planes_of
+
+// What two triangles that look one way from one plane share, as triangles.
+private cover(f: Face, under: Face, out: *Buf[f32])
+    if f.n.dot(under.n) < 0.9999 || (under.a - f.a).dot(f.n).abs() > ONE_PLANE then return
+
+    var shape: Buf[Vec3] = buf()
+
+    shape.extend([f.a, f.b, f.c])
+
+    for (p, q) in [(under.a, under.b), (under.b, under.c), (under.c, under.a)]
+        shape = on_side(shape, p, under.n.cross(q - p))
+
+        if shape.len() < 3 then return
+
+    var area = 0.0
+
+    for i in 1..<shape.len() - 1 do area += (shape[i] - shape[0]).cross(shape[i + 1] - shape[0]).dot(f.n) * 0.5
+
+    if area < LEAST_COVER then return
+
+    for i in 1..<shape.len() - 1
+        for p in [shape[0], shape[i], shape[i + 1]]
+            out.extend([f32(p.x), f32(p.y), f32(p.z), f32(f.n.x), f32(f.n.y), f32(f.n.z)])
+end cover
+
+// What of a shape is on the side of a line, through `p`, that `inward` points to.
+private on_side(shape: Buf[Vec3], p: Vec3, inward: Vec3) -> Buf[Vec3]
+    var out: Buf[Vec3] = buf()
+
+    for i in 0..<shape.len()
+        val (a, b) = (shape[i], shape[(i + 1) % shape.len()])
+        val (u, v) = ((a - p).dot(inward), (b - p).dot(inward))
+
+        if u >= 0.0 then out.push(a)
+        if (u > 0.0 && v < 0.0) || (u < 0.0 && v > 0.0) then out.push(a + (b - a) * (u / (u - v)))
+
+    out
+end on_side

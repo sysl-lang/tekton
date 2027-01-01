@@ -7,7 +7,8 @@ import sh.sysl.tekton.cube.view_cube
 import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
 import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, has_outline,
-                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name, top_outline_of, unit_hint}
+                                making_key, making_name, new_document, outline_of, primitive_key, primitive_name, top_outline_of, unit_hint,
+                                exact_color, part_colors}
 import sh.sysl.tekton.draft.Part
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, files_beside, open_answer, save_answer, save_file}
@@ -20,7 +21,7 @@ import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.profile.{Loop, MAX_REACH, Profile, read_profile}
 import sh.sysl.tekton.glyphs.*
-import sh.sysl.tekton.renderer.{Renderer, new_renderer, next_color, shape_color}
+import sh.sysl.tekton.renderer.{Renderer, SHAPE_COLORS, new_renderer, next_color, shape_color, tint_color}
 import sh.sysl.tekton.script.{add_script, run_script, script_item_document}
 import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJECTS_HEIGHT, MIN_INSPECTOR_WIDTH, MIN_LIBRARY_WIDTH,
                                 MIN_OBJECTS_HEIGHT, Scheme, Settings, default_settings, save_settings}
@@ -934,6 +935,12 @@ struct Workspace
     end answer
 
     set_hole(&self, hole: bool) = if !self.is_busy() then self.answer(self.doc.set_hole(hole))
+
+    // Gives what is selected a colour, a group all of it.
+    set_color(&self, tint: int) = if !self.is_busy() then self.answer(self.doc.set_color(tint))
+
+    // Has the selected groups drawn in the colours of their parts.
+    show_part_colors(&self) = if !self.is_busy() then self.answer(self.doc.show_part_colors())
 
     // Rounds or chamfers the selected box's or cylinder's edges.
     set_edge_chamfer(&self, chamfer: bool)
@@ -2469,6 +2476,40 @@ struct Workspace
                     if solids == 0 then Variant.Filled else Variant.Outline).named("panel.hole").flex()], 6)
     end solid_or_hole
 
+    // The colours a thing may have, one to a swatch, and after them, for a group whose parts have several, those: the one all
+    // of the selection has is ringed.
+    private swatches(&self) -> &View
+        var cells: Buf[&View] = buf()
+        var parts: Buf[int] = buf()
+        var tints: Buf[int] = buf()
+        var shown = 0
+
+        for id in self.doc.selection.view()
+            if self.doc.find(id) is Some(node)
+                val own = part_colors(node)
+
+                if own.len() > 1 && parts.len() == 0 then parts = own
+
+                if node.own_colors && own.len() > 1 then shown += 1
+                elif !tints.view().contains(node.tint) then tints.push(node.tint)
+
+        for i in 0..<int(SHAPE_COLORS.len)
+            val chosen = shown == 0 && tints.len() == 1 && exact_color(tints[0]).is_none() && tints[0] % int(SHAPE_COLORS.len) == i
+
+            cells.push(swatch([packed(SHAPE_COLORS[usize(i)])], chosen, () -> self.set_color(i)).tooltip("Color").named(s"panel.color.${i + 1}"))
+
+        if parts.len() > 0
+            var colors: Buf[u32] = buf()
+
+            for t in parts.view() do if colors.len() < SWATCH_STRIPES then colors.push(packed(tint_color(t)))
+
+            cells.push(swatch(colors.view(), shown > 0 && tints.len() == 0, () -> self.show_part_colors())
+                           .tooltip("Each part's own").named("panel.color.parts"))
+        end if
+
+        row(cells.view(), 2)
+    end swatches
+
     // Which finish a box's edges or a cylinder's rims take: filled, and the other quiet.
     private round_or_chamfer(&self, chamfer: bool) -> &View =
         row([button("Round", () -> self.set_edge_chamfer(false), Role.Primary,
@@ -2519,6 +2560,7 @@ struct Workspace
                     None -> parts.extend(note_parts(self, node).view())
 
                 parts.push(self.solid_or_hole())
+                parts.push(self.swatches())
 
                 for (i, label) in [(0, "Position, mm"), (3, "Size, mm"), (6, "Rotation, degrees")]
                     parts.push(text(label).font_size(11.0))
@@ -2615,6 +2657,7 @@ struct Workspace
             None ->
                 parts.push(text(s"${count} selected").font_size(16.0))
                 parts.push(self.solid_or_hole())
+                parts.push(self.swatches())
                 parts.push(row([self.small_button("Group", () -> self.group(), "panel.group", true).flex(),
                                 self.small_button("Delete", () -> self.delete(), "panel.delete", true).flex()], 6))
 
@@ -3165,6 +3208,26 @@ private wrapped(s: string, room: usize) -> string
 
     out
 end wrapped
+
+// How wide a swatch of the panel is, the room round it where its ring goes, and how many colours one shows at most.
+private const SWATCH: int = 16
+private const SWATCH_RING: int = 2
+private const SWATCH_STRIPES: usize = 4
+
+// A patch of these colours side by side, ringed where it is the one chosen.
+private swatch(colors: []const u32, chosen: bool, tap: &Fn() -> unit) -> &View
+    var stripes: Buf[&View] = buf()
+
+    for i in 0..<colors.len
+        // Widths that come to the whole, whatever the number of them.
+        val (from, to) = (SWATCH * int(i) / int(colors.len), SWATCH * int(i + 1) / int(colors.len))
+
+        stripes.push(spacer().frame(to - from, SWATCH).background(colors[i]))
+
+    val patch = row(stripes.view(), 0).padding(SWATCH_RING)
+
+    (if chosen then patch.outline(t -> CHOSEN, 2, 4) else patch).on_tap(tap)
+end swatch
 
 // One of the library's tiles: a glyph over a name, and what a tap adds while it is `live`.
 private tile(glyph: Buf[Path], label: string, tap: &Fn() -> unit, tip: string, key: string, live: bool) -> &View
