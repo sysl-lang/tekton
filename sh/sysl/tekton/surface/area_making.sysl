@@ -1,0 +1,426 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.{MAX_COORDINATE, counted, fill_face, usable}
+import sh.sysl.tekton.skin.nearest_on
+import sh.sysl.tekton.space.{Aabb, Vec2, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort
+
+// The ways an area is made.
+//
+// **A fade** is how far outside a shape the amount goes on: it is 1 in the shape and on its side, and falls smoothly to 0 at
+// that distance from it, level at both ends and one half half way. A fade of 0 has nothing between in and out.
+
+impl Surface
+    // Every corner, and none.
+    whole_area(&self) -> &Area = area_by(self.corner_count(), _ -> 1.0)
+
+    empty_area(&self) -> &Area = area_by(self.corner_count(), _ -> 0.0)
+
+    // The corners of every face of some named groups.
+    area_of(&self, names: []const string) -> Result[&Area, string]
+        if names.len == 0 then return Err("Name at least one group to take an area of")
+
+        val inside: []bool = [false; self.corner_count()]
+
+        for name in names do for f in self.group(name)?.faces() do for c in self.face(usize(f)) do inside[usize(c)] = true
+
+        Ok(area_where(inside))
+    end area_of
+
+    // Amounts given outright, one for every corner in the order of their numbers.
+    area_from(&self, amounts: []const real) -> Result[&Area, string]
+        if amounts.len != self.corner_count() then
+            return Err(s"There are ${counted(amounts.len, "amount", "amounts")}, and the surface has ${corners_told(self.corner_count())}, one each")
+
+        for i in 0..<amounts.len
+            if !(amounts[i] >= 0.0 && amounts[i] <= 1.0) then return Err(s"The amount of corner ${i} is not a number from 0 to 1")
+
+        Ok(area_by(amounts.len, i -> amounts[i]))
+    end area_from
+
+    // What is in a ball.
+    area_in_ball(&self, middle: Vec3, radius: real, fade: real) -> Result[&Area, string]
+        placed(middle, "The middle of the ball")?
+        sized(radius, "The radius of the ball")?
+        sized(fade, "The fade")?
+
+        Ok(area_by(self.corner_count(), i -> faded((self.corner(i) - middle).length() - radius, fade)))
+    end area_in_ball
+
+    // What is in a box that lies along the axes.
+    area_in_box(&self, box: Aabb, fade: real) -> Result[&Area, string]
+        placed(box.min, "The low corner of the box")?
+        placed(box.max, "The high corner of the box")?
+        sized(fade, "The fade")?
+
+        if box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z then
+            return Err("The low corner of the box is beyond its high corner")
+
+        val out = (at: real, low: real, high: real) -> (low - at).max(at - high).max(0.0)
+
+        Ok(area_by(self.corner_count(), i ->
+            val p = self.corner(i)
+            val beyond = Vec3(out(p.x, box.min.x, box.max.x), out(p.y, box.min.y, box.max.y), out(p.z, box.min.z, box.max.z))
+
+            faded(beyond.length(), fade)))
+    end area_in_box
+
+    // What is on the side of a plane that `towards` points to, and on the plane. The fade is on the other side.
+    area_beside_plane(&self, on: Vec3, towards: Vec3, fade: real) -> Result[&Area, string]
+        placed(on, "The place on the plane")?
+
+        val way = direction(towards, "The direction the plane faces")?
+
+        sized(fade, "The fade")?
+
+        Ok(area_by(self.corner_count(), i -> faded(-(self.corner(i) - on).dot(way), fade)))
+    end area_beside_plane
+
+    // What is near a line from one place to another. The radius goes evenly from that of the one to that of the other, and how
+    // far a corner is from the line is measured to the nearest place on it, so the ends are round. Where the two places
+    // are one it is a ball of the greater radius.
+    area_along(&self, a: Vec3, a_radius: real, b: Vec3, b_radius: real, fade: real) -> Result[&Area, string]
+        placed(a, "The beginning of the line")?
+        placed(b, "The end of the line")?
+        sized(a_radius, "The radius at the beginning")?
+        sized(b_radius, "The radius at the end")?
+        sized(fade, "The fade")?
+
+        val along = b - a
+        val square = along.dot(along)
+
+        if square == 0.0 then return self.area_in_ball(a, a_radius.max(b_radius), fade)
+
+        Ok(area_by(self.corner_count(), i ->
+            val p = self.corner(i) - a
+            val t = (p.dot(along) / square).clamp(0.0, 1.0)
+
+            faded((p - along * t).length() - (a_radius + (b_radius - a_radius) * t), fade)))
+    end area_along
+
+    // What an outline goes round as it is seen by someone who looks along `looking`: the corners whose shadows fall in it or
+    // on it, however near or far they are. The fade is measured in that view.
+    //
+    // The last point is joined to the first. **Where the outline crosses itself, what it goes round is in**: every place it
+    // winds about more often one way than the other, so the middle of a star drawn in one line is in, and so are both halves of
+    // a figure of eight.
+    //
+    // With `facing`, only the corners of faces whose front is towards the one who looks, by the way each face is wound. A face
+    // behind another is not left out for being hidden.
+    area_in_outline(&self, outline: []const Vec3, looking: Vec3, fade: real, facing: bool) -> Result[&Area, string]
+        if outline.len < 3 then return Err("An outline takes three points or more")
+
+        for i in 0..<outline.len do placed(outline[i], s"Point ${i} of the outline")?
+
+        val way = direction(looking, "The direction one looks in")?
+
+        sized(fade, "The fade")?
+
+        val view = view_along(way)
+        val seen = outline_in(view, outline, fade)?
+        val shown: []bool = [!facing; self.corner_count()]
+
+        if facing then
+            for f in 0..<self.face_count()
+                if self.normal_of(f).dot(way) < 0.0 then
+                    for c in self.face(f) do shown[usize(c)] = true
+
+        Ok(area_by(self.corner_count(), i -> if shown[i] then faded(seen.beyond(view.of(self.corner(i))), fade) else 0.0))
+    end area_in_outline
+
+    // All that can be reached over the surface from the corner nearest a place, without crossing any of some edges: the corners
+    // of the faces that are joined, each to the next, by an edge that is not one of those. With no edges it is the whole piece.
+    // The two corners of an edge may be in either order.
+    //
+    // It begins with the face, of those at that corner, that is nearest the place. So a place beside the edges is on the side
+    // it is on; one as near to both sides is refused. The corners of the edges that stop it are in.
+    area_reached(&self, from: Vec3, stops: []const Edge) -> Result[&Area, string]
+        placed(from, "The place to begin from")?
+
+        val (parent, missing) = self.parted_by(stops)
+
+        missing match
+            Some(e) -> return Err(s"There is no edge between corners ${e.a} and ${e.b} to stop at")
+            None -> ()
+
+        val begin = self.faces_nearest(from)
+        val part = root(parent, begin[0])
+
+        for f in begin.view()
+            if root(parent, f) != part then
+                return Err("The place to begin from is as near to one side of the edges, or to one piece, as to another; take one that is on the side that is meant")
+
+        val inside: []bool = [false; self.corner_count()]
+
+        for f in 0..<self.face_count()
+            if root(parent, u32(f)) == part then
+                for c in self.face(f) do inside[usize(c)] = true
+
+        Ok(area_where(inside))
+    end area_reached
+
+    // Which faces are together when none may be reached over the given edges, as `root` tells it, and a given edge that is not
+    // there.
+    private parted_by(&self, stops: []const Edge) -> ([]u32, Option[Edge])
+        val sides: &Sides = Sides(self.round.view(), self.starts.view(), [0; self.round.len()], [])
+        val parent: []u32 = [0; self.face_count()]
+
+        for f in 0..<self.face_count()
+            parent[f] = u32(f)
+            for h in usize(sides.starts[f])..<usize(sides.starts[f + 1]) do sides.owner[h] = u32(f)
+
+        var fence: Buf[u64] = buf()
+
+        for e in stops do fence.push(u64(e.a.min(e.b)) << 32 | u64(e.a.max(e.b)))
+
+        sort(fence.view_mut())
+
+        val (entries, buckets) = gathered(sides, self.corner_count())
+        var next = 0usize
+
+        for low in 0..<self.corner_count()
+            var at = usize(buckets[low])
+            val end = usize(buckets[low + 1])
+
+            while at < end
+                val high = entries[at] >> 32
+                val name = u64(low) << 32 | high
+                val first = sides.owner[side_of(entries[at])]
+                var stopped = false
+
+                // Both are in rising order, so an edge that is passed is not there.
+                while next < fence.len() && fence[next] <= name
+                    if fence[next] < name then return (parent, Some(edge_named(fence[next])))
+
+                    stopped = true
+                    next += 1
+
+                at += 1
+
+                while at < end && entries[at] >> 32 == high
+                    if !stopped then join(parent, first, sides.owner[side_of(entries[at])])
+
+                    at += 1
+            end while
+        end for
+
+        (parent, if next < fence.len() then Some(edge_named(fence[next])) else None)
+    end parted_by
+
+    // The faces at the corner nearest a place that are nearest to it themselves, more than one where they are as near. Of
+    // corners as near as each other it is the one with the lowest number.
+    private faces_nearest(&self, from: Vec3) -> Buf[u32]
+        var corner = self.round[0]
+        var least = real.infinity
+
+        for c in self.round.view()
+            val away = (self.corner(usize(c)) - from).length()
+
+            if away < least || away == least && c < corner then
+                corner = c
+                least = away
+
+        val out: Buf[u32] = buf()
+        val places: Buf[Vec3] = buf()
+        val close = 1.0e-9 * from.length().max(1.0)
+
+        least = real.infinity
+
+        for f in 0..<self.face_count()
+            if !holds(self.face(f), corner) then continue
+
+            places.clear()
+            for c in self.face(f) do places.push(self.corner(usize(c)))
+
+            val fill = fill_face(places.view())
+            var away = real.infinity
+
+            for t in 0..<fill.len() / 3
+                val on = nearest_on(places[usize(fill[3 * t])], places[usize(fill[3 * t + 1])], places[usize(fill[3 * t + 2])], from)
+
+                away = away.min((on - from).length())
+
+            if away < least - close then out.clear()
+            if away <= least + close then out.push(u32(f))
+
+            least = least.min(away)
+        end for
+
+        out
+    end faces_nearest
+
+    // Which way a face's front is, longer the larger it is.
+    private normal_of(&self, f: usize) -> Vec3
+        val face = self.face(f)
+        val first = self.corner(usize(face[0]))
+        var sum = Vec3(0.0, 0.0, 0.0)
+
+        for i in 1..<face.len - 1
+            sum = sum + (self.corner(usize(face[i])) - first).cross(self.corner(usize(face[i + 1])) - first)
+
+        sum
+    end normal_of
+end Surface
+
+private holds(face: []const u32, corner: u32) -> bool
+    for c in face do if c == corner then return true
+
+    false
+end holds
+
+private edge_named(name: u64) -> Edge = Edge(u32(name >> 32), u32(name & 0xffffffff))
+
+private area_where(inside: []const bool) -> &Area = area_by(inside.len, i -> if inside[i] then 1.0 else 0.0)
+
+// The amount a distance outside a shape.
+private faded(beyond: real, fade: real) -> real
+    if beyond <= 0.0 then return 1.0
+    if beyond >= fade then return 0.0
+
+    val t = beyond / fade
+
+    1.0 - t * t * (3.0 - 2.0 * t)
+end faded
+
+private placed(p: Vec3, what: string) -> Result[unit, string] =
+    usable(p.x, p.y, p.z) match
+        Some(why) -> Err(s"${what} ${why}")
+        None -> Ok(())
+
+// What a length given to an area must be.
+private[surface] sized(x: real, what: string) -> Result[unit, string] =
+    if x >= 0.0 && x <= MAX_COORDINATE then Ok(()) else Err(s"${what} must be from 0 to 1000 km")
+
+// A direction at length one, however long or short it was given.
+private direction(d: Vec3, what: string) -> Result[Vec3, string]
+    if !d.is_finite() then return Err(s"${what} is not a number")
+
+    val most = d.x.abs().max(d.y.abs()).max(d.z.abs())
+
+    if most == 0.0 then return Err(s"${what} has no length")
+
+    Ok(Vec3(d.x / most, d.y / most, d.z / most).unit())
+end direction
+
+// A flat view of space along a direction.
+private struct View
+    across: Vec3
+    up: Vec3
+
+    of(self, p: Vec3) -> Vec2 = Vec2(p.dot(self.across), p.dot(self.up))
+
+// The view along a direction of length one.
+private view_along(way: Vec3) -> View
+    val (x, y, z) = (way.x.abs(), way.y.abs(), way.z.abs())
+    val axis = if x <= y && x <= z then Vec3(1.0, 0.0, 0.0) elif y <= z then Vec3(0.0, 1.0, 0.0) else Vec3(0.0, 0.0, 1.0)
+    val across = axis.cross(way).unit()
+
+    View(across, way.cross(across))
+end view_along
+
+// How many bands an outline is cut into at most.
+private const BANDS: usize = 256
+
+// An outline in a view, and for each level band of it the sides that come within the fade of the band, so that a corner is
+// held against those alone.
+private struct Outline
+    points: []Vec2
+    low: Vec2
+    high: Vec2
+
+    // What is as near as this to the outline is on it.
+    close: real
+    starts: []u32
+    sides: []u32
+
+    // The band of a height, the nearest one where it is above or below them all.
+    band(&self, y: real) -> usize
+        val n = self.starts.len - 1
+
+        usize(((y - self.low.y) / (self.high.y - self.low.y) * real(n)).clamp(0.0, real(n - 1)))
+    end band
+
+    // How far outside the outline a place is, 0 in it and on it; infinite where that is more than the fade.
+    beyond(&self, p: Vec2) -> real
+        if p.x < self.low.x || p.x > self.high.x || p.y < self.low.y || p.y > self.high.y then return real.infinity
+
+        val b = self.band(p.y)
+        var turns = 0
+        var least = real.infinity
+
+        for s in self.sides[usize(self.starts[b])..<usize(self.starts[b + 1])]
+            val from = self.points[usize(s)]
+            val to = self.points[if usize(s) + 1 == self.points.len then 0usize else usize(s) + 1]
+            val along = to - from
+            val off = p - from
+            val square = along.dot(along)
+            val t = if square == 0.0 then 0.0 else (off.dot(along) / square).clamp(0.0, 1.0)
+            val apart = off - along * t
+
+            least = least.min(apart.dot(apart))
+
+            if from.y <= p.y && to.y > p.y && along.cross(off) > 0.0 then turns += 1
+            if from.y > p.y && to.y <= p.y && along.cross(off) < 0.0 then turns -= 1
+
+        val away = least.sqrt()
+
+        if turns != 0 || away <= self.close then 0.0 else away
+    end beyond
+end Outline
+
+private outline_in(view: View, outline: []const Vec3, fade: real) -> Result[&Outline, string]
+    val points: []Vec2 = [Vec2(0.0, 0.0); outline.len]
+
+    for i in 0..<outline.len do points[i] = view.of(outline[i])
+
+    var low = points[0]
+    var high = points[0]
+    var far = points[0]
+    var size = 1.0
+
+    for p in points
+        low = Vec2(low.x.min(p.x), low.y.min(p.y))
+        high = Vec2(high.x.max(p.x), high.y.max(p.y))
+        size = size.max(p.x.abs()).max(p.y.abs())
+
+        if (p - points[0]).length() > (far - points[0]).length() then far = p
+
+    val close = 1.0e-12 * size
+    val along = far - points[0]
+    var wide = 0.0
+
+    for p in points do wide = wide.max(along.cross(p - points[0]).abs())
+
+    if wide <= close * along.length() then return Err("Seen from there the points of the outline are on one line, so it goes round nothing")
+
+    val more = fade + close
+    val starts: []u32 = [0; outline.len.min(BANDS) + 1]
+    val made: &Outline = Outline(points, low - Vec2(more, more), high + Vec2(more, more), close, starts, [])
+    val reach = (i: usize) ->
+        val a = points[i].y
+        val b = points[if i + 1 == points.len then 0usize else i + 1].y
+
+        (made.band(a.min(b) - more), made.band(a.max(b) + more))
+
+    for i in 0..<points.len
+        val (first, last) = reach(i)
+
+        for b in first..last do starts[b + 1] += 1
+
+    for b in 0..<starts.len - 1 do starts[b + 1] += starts[b]
+
+    val sides: []u32 = [0; usize(starts[starts.len - 1])]
+    val next: []u32 = [0; starts.len]
+
+    for b in 0..<starts.len do next[b] = starts[b]
+
+    for i in 0..<points.len
+        val (first, last) = reach(i)
+
+        for b in first..last
+            sides[usize(next[b])] = u32(i)
+            next[b] += 1
+
+    Ok(Outline(points, made.low, made.high, close, starts, sides))
+end outline_in

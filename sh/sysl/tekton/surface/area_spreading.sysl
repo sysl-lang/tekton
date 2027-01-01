@@ -1,0 +1,430 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.NONE
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Distances along a surface, and what is done to an area by them.
+//
+// **Distance is measured over the surface and never through the air**, so what is near in space and far along the surface
+// is far. Faces that share an edge are joined; an open edge is the end of the surface, and faces that share only a corner
+// are joined there.
+//
+// The way from corner to corner goes along the edges, straight across the triangles and the convex faces, and straight from a
+// triangle over an edge into the one beside it, with the two laid flat. Each such step is as long as it is along the surface, so a distance is never
+// less than the true one. It is more where the true way runs between two steps: on a flat grid of squares by 8.24 in the
+// hundred at most, one over the cosine of an eighth of a half turn, where edges alone would make it 41.
+
+// The steps from every corner to others.
+private[surface] struct Steps
+    // Where the steps of each corner begin in `to` and `far`, and where the last of them end.
+    starts: []u32
+    to: []u32
+    far: []real
+end Steps
+
+private[surface] steps_of(s: &Surface) -> &Steps
+    val corners = s.triangles().corners
+    val round = corners.view()
+    val begins: []u32 = [0; round.len / 3 + 1]
+
+    for t in 0..round.len / 3 do begins[t] = u32(3 * t)
+
+    val sides: &Sides = Sides(round, begins, [0; round.len], [])
+
+    for h in 0..<round.len do sides.owner[h] = u32(h / 3)
+
+    val (entries, buckets) = gathered(sides, s.corner_count())
+    val from: Buf[u32] = buf()
+    val to: Buf[u32] = buf()
+    val far: Buf[real] = buf()
+
+    from.reserve(round.len)
+    to.reserve(round.len)
+    far.reserve(round.len)
+
+    for low in 0..<s.corner_count()
+        var at = usize(buckets[low])
+        val end = usize(buckets[low + 1])
+
+        while at < end
+            val high = entries[at] >> 32
+            val first = side_of(entries[at])
+            var past = at + 1
+
+            while past < end && entries[past] >> 32 == high do past += 1
+
+            from.push(u32(low))
+            to.push(u32(high))
+            far.push((s.corner(usize(high)) - s.corner(low)).length())
+
+            if past - at == 2 then
+                val c = round[sides.before(first)]
+                val d = round[sides.before(side_of(entries[at + 1]))]
+
+                across(s.corner(low), s.corner(usize(high)), s.corner(usize(c)), s.corner(usize(d))) match
+                    Some(length) ->
+                        from.push(c)
+                        to.push(d)
+                        far.push(length)
+                    None -> ()
+
+            at = past
+        end while
+    end for
+
+    // Across a convex face of more than four sides: of up to 64, from every corner to every other, and of more to those up to
+    // 32 places round it and then to others a sixteenth farther each time, or an eighth where there are more than 256. These
+    // are few enough to have, and a way made of them is not much longer than the straight one. A face of more than 4096 would have
+    // too many, and is crossed by its triangles alone.
+    for f in 0..<s.face_count()
+        val face = s.face(f)
+
+        if face.len < 5 || face.len > 4096 || !is_convex(s, face) then continue
+
+        var on = 2usize
+
+        while 2 * on <= face.len
+            for i in 0..<face.len
+                val other = face[(i + on) % face.len]
+
+                from.push(face[i])
+                to.push(other)
+                far.push((s.corner(usize(other)) - s.corner(usize(face[i]))).length())
+
+            on += (on / (if face.len > 256 then 8usize else 16usize)).max(1)
+    end for
+
+    val starts: []u32 = [0; s.corner_count() + 1]
+
+    for c in from.view() do starts[usize(c) + 1] += 1
+    for c in to.view() do starts[usize(c) + 1] += 1
+    for c in 0..<s.corner_count() do starts[c + 1] += starts[c]
+
+    val next: []u32 = [0; starts.len]
+    val out: &Steps = Steps(starts, [0; 2 * from.len()], [0.0; 2 * from.len()])
+
+    for c in 0..<starts.len do next[c] = starts[c]
+
+    for i in 0..<from.len()
+        for (a, b) in [(from[i], to[i]), (to[i], from[i])]
+            val at = usize(next[usize(a)])
+
+            out.to[at] = b
+            out.far[at] = far[i]
+            next[usize(a)] += 1
+
+    out
+end steps_of
+
+// Whether a face turns the same way at every corner, and goes round once.
+private is_convex(s: &Surface, face: []const u32) -> bool
+    val at = (i: usize) -> s.corner(usize(face[i % face.len]))
+    var normal = Vec3(0.0, 0.0, 0.0)
+
+    for i in 1..<face.len - 1 do normal = normal + (at(i) - at(0)).cross(at(i + 1) - at(0))
+
+    for i in 0..<face.len
+        if (at(i + 1) - at(i)).cross(at(i + 2) - at(i + 1)).dot(normal) < 0.0 then return false
+        if (at(i) - at(0)).cross(at(i + 1) - at(0)).dot(normal) < 0.0 then return false
+
+    true
+end is_convex
+
+// How far it is from `c` to `d`, the corners of two triangles on either side of the edge from `a` to `b`, when the two are laid
+// flat; nothing where the straight way does not pass over the edge.
+private across(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option[real]
+    val long = (b - a).length()
+
+    if long == 0.0 then return None
+
+    val way = (b - a) * (1.0 / long)
+    val (to_c, to_d) = (c - a, d - a)
+    val (c_along, d_along) = (to_c.dot(way), to_d.dot(way))
+    val c_off = (to_c - way * c_along).length()
+    val d_off = (to_d - way * d_along).length()
+
+    if c_off + d_off == 0.0 then return None
+
+    val over = c_along + (d_along - c_along) * (c_off / (c_off + d_off))
+
+    if over < 0.0 || over > long then None else Some((d_along - c_along).hypot(c_off + d_off))
+end across
+
+// Corners that wait to be gone on from, the nearer before the farther, but for those within one length of `width`, which go in
+// the order they came. A corner may then be gone on from twice, and it is still much less work than to have them all in order.
+private[surface] struct Waiting
+    width: real
+
+    // For each length of `width`, where its first and last entries are in `corners`, or `NONE`.
+    first: Buf[u32]
+    last: Buf[u32]
+    corners: Buf[u32]
+    following: Buf[u32]
+
+    // Which length each corner waits in, or `NONE`.
+    place: []u32
+
+    add(&self, corner: usize, away: real)
+        val at = usize(away / self.width)
+
+        if self.place[corner] == u32(at) then return
+
+        while self.first.len() <= at
+            self.first.push(NONE)
+            self.last.push(NONE)
+
+        val entry = u32(self.corners.len())
+
+        self.corners.push(u32(corner))
+        self.following.push(NONE)
+
+        if self.first[at] == NONE then self.first[at] = entry else self.following[usize(self.last[at])] = entry
+
+        self.last[at] = entry
+        self.place[corner] = u32(at)
+    end add
+
+    // Take every corner out in its turn, those added on the way among them, which are no nearer than the one that is out.
+    each(&self, go: usize -> unit)
+        var at = 0usize
+
+        while at < self.first.len()
+            val entry = self.first[at]
+
+            if entry == NONE then
+                at += 1
+                continue
+
+            val corner = usize(self.corners[usize(entry)])
+
+            self.first[at] = self.following[usize(entry)]
+
+            // One that has moved to a nearer length since is no longer here.
+            if self.place[corner] == u32(at) then
+                self.place[corner] = NONE
+                go(corner)
+        end while
+
+        self.corners.clear()
+        self.following.clear()
+    end each
+end Waiting
+
+// A spreading from corners outward, nearest first.
+private[surface] struct Spreading
+    steps: &Steps
+
+    // How far it is to each corner from where the spreading began, as far as is known.
+    away: []real
+    waiting: &Waiting
+
+    // Go on from one corner to those it has a step to, no farther than `limit`, and tell `came` of each one that is nearer
+    // so than it was known to be.
+    go_on(&self, corner: usize, limit: real, came: (usize, usize) -> unit)
+        val here = self.away[corner]
+
+        for i in usize(self.steps.starts[corner])..<usize(self.steps.starts[corner + 1])
+            val to = usize(self.steps.to[i])
+            val away = here + self.steps.far[i]
+
+            if away < self.away[to] && away <= limit then
+                self.away[to] = away
+                self.waiting.add(to, away)
+                came(corner, to)
+    end go_on
+
+    // Go on from every corner that is waiting, and those they come to, until none is.
+    finish(&self, limit: real, came: (usize, usize) -> unit) = self.waiting.each(c -> self.go_on(c, limit, came))
+end Spreading
+
+private[surface] spreading_over(steps: &Steps, away: []real) -> &Spreading
+    var sum = 0.0
+
+    for far in steps.far do sum += far
+
+    // The mean step. No way is longer than all the steps together, so there are no more lengths than steps.
+    val width = if sum > 0.0 then sum / real(steps.far.len) else 1.0
+
+    Spreading(steps, away, Waiting(width, buf(), buf(), buf(), buf(), [NONE; away.len]))
+end spreading_over
+
+// How many steps amounts are spread in.
+private const LEVELS: usize = 16
+
+// At each corner the greatest of the amounts that are no farther from it than `limit`.
+//
+// The amounts go out from the greatest to the least, in steps of one part in `LEVELS`. A corner that has been come to passes on
+// a later, lesser amount only where that comes from nearer, so whole stretches at one amount cost nothing.
+//
+// Of the amounts within one step a corner hears of the nearest. Where more distance is left than that one took, a greater
+// amount of the same step may be within reach behind it, and is reckoned from how steeply the amounts of that step rise there.
+// So an answer is out by less than one step; where amounts that differ are in different steps, as 0 and 1 are, it is exact.
+private greatest_within(steps: &Steps, amounts: []const real, limit: real) -> []real
+    val n = amounts.len
+    val best: []real = [0.0; n]
+    val carried: []real = [0.0; n]
+
+    // How steeply amounts of the same step rise from where the carried one is from.
+    val rise: []real = [0.0; n]
+    val spreading: &Spreading = spreading_over(steps, [real.infinity; n])
+    val begins: []u32 = [0; LEVELS + 2]
+    val order: []u32 = [0; n]
+    val level = (a: real) -> LEVELS - usize(a * real(LEVELS))
+
+    for i in 0..<n
+        best[i] = amounts[i]
+        begins[level(amounts[i]) + 1] += 1
+
+    for l in 0..LEVELS do begins[l + 1] += begins[l]
+
+    val next: []u32 = [0; LEVELS + 1]
+
+    for l in 0..LEVELS do next[l] = begins[l]
+
+    for i in 0..<n
+        val l = level(amounts[i])
+
+        order[usize(next[l])] = u32(i)
+        next[l] += 1
+
+    // Sums of steps that should come to the limit may pass it by their rounding.
+    val reach = limit * (1.0 + 1.0e-9)
+    var most = 1.0
+    val came = (from: usize, to: usize) ->
+        val amount = carried[from] + rise[from] * (limit - spreading.away[to]).max(0.0)
+
+        carried[to] = carried[from]
+        rise[to] = rise[from]
+        best[to] = best[to].max(amount.min(most))
+
+    for l in 0..LEVELS
+        val members = order[usize(begins[l])..<usize(begins[l + 1])]
+
+        if members.len == 0 then continue
+
+        most = 0.0
+        for c in members do most = most.max(amounts[usize(c)])
+
+        // No amount from here on is more than that, so where every corner has as much there is no more to do.
+        if l > 0 && least_of(steps, best) >= most then break
+
+        // A corner at 0 has nothing to send out, and lets through what comes to it.
+        for c in members
+            if amounts[usize(c)] == 0.0 then continue
+
+            spreading.away[usize(c)] = 0.0
+            carried[usize(c)] = amounts[usize(c)]
+            rise[usize(c)] = rise_at(steps, amounts, usize(c), most)
+            best[usize(c)] = best[usize(c)].max((amounts[usize(c)] + rise[usize(c)] * limit).min(most))
+
+        for c in members do if amounts[usize(c)] > 0.0 then spreading.go_on(usize(c), reach, came)
+
+        spreading.finish(reach, came)
+
+    best
+end greatest_within
+
+// How steeply amounts rise from a corner over its steps to others with no more than `most`, in parts of one a millimetre.
+private rise_at(steps: &Steps, amounts: []const real, corner: usize, most: real) -> real
+    var rise = 0.0
+
+    for i in usize(steps.starts[corner])..<usize(steps.starts[corner + 1])
+        val more = amounts[usize(steps.to[i])] - amounts[corner]
+
+        if more > 0.0 && amounts[usize(steps.to[i])] <= most && steps.far[i] > 0.0 then rise = rise.max(more / steps.far[i])
+
+    rise
+end rise_at
+
+// The least amount of the corners that have a step to another.
+private least_of(steps: &Steps, amounts: []const real) -> real
+    var least = 1.0
+
+    for i in 0..<amounts.len do if steps.starts[i + 1] > steps.starts[i] then least = least.min(amounts[i])
+
+    least
+end least_of
+
+// For each corner the most, over every other, of what `roots` has there less how far away it is in lengths of `by`, and no
+// less than it has itself.
+private sloped(steps: &Steps, roots: []const real, by: real) -> []real
+    val n = roots.len
+    val spreading: &Spreading = spreading_over(steps, [0.0; n])
+    val come_to: []bool = [false; n]
+    val came = (_: usize, to: usize) ->
+        come_to[to] = true
+
+    for i in 0..<n do spreading.away[i] = (1.0 - roots[i]) * by
+
+    // A corner that has been come to is waiting, and goes on from there in its turn.
+    for i in 0..<n do if roots[i] > 0.0 && !come_to[i] then spreading.go_on(i, by, came)
+
+    spreading.finish(by, came)
+
+    val out: []real = [0.0; n]
+
+    for i in 0..<n do out[i] = if come_to[i] then (1.0 - spreading.away[i] / by).max(roots[i]) else roots[i]
+
+    out
+end sloped
+
+impl Area
+    // Every amount carried outward by a distance along the surface: at each corner the greatest amount no farther away than
+    // that. Where the amounts are 0 and 1 it is exact; amounts between are spread in 16 steps, and the answer is out by less than
+    // one of them, and by far less where the amounts go smoothly.
+    grown(&self, s: &Surface, by: real) -> Result[&Area, string]
+        self.fits(s)?
+        sized(by, "The distance to grow by")?
+
+        if by == 0.0 then return Ok(self)
+
+        val out = greatest_within(steps_of(s), self.amounts(), by)
+
+        Ok(area_by(out.len, i -> out[i]))
+    end grown
+
+    // What is out carried inward by a distance along the surface: at each corner the least amount no farther away than that, as
+    // `grown` has the greatest. Nothing comes in from an open edge, where there is no surface to be out.
+    shrunk(&self, s: &Surface, by: real) -> Result[&Area, string]
+        self.fits(s)?
+        sized(by, "The distance to shrink by")?
+
+        if by == 0.0 then return Ok(self)
+
+        val missing = self.opposite()
+        val out = greatest_within(steps_of(s), missing.amounts(), by)
+
+        Ok(area_by(out.len, i -> if out[i] == missing.held[i] then self.held[i] else 1.0 - out[i]))
+    end shrunk
+
+    // The sides of the area made gradual: a sharp one becomes a slope from 1, this far inside it along the surface, through one
+    // half where it was, to 0 this far outside, level at both ends. A fade that is twice as wide as that stays as it is, and so
+    // does everything farther than that from any side.
+    softened(&self, s: &Surface, by: real) -> Result[&Area, string]
+        self.fits(s)?
+        sized(by, "The distance to soften by")?
+
+        if by == 0.0 then return Ok(self)
+
+        // Half of what comes of laying slopes outward from what is in, and half of laying them inward from what is out. The
+        // slopes are straight in the square roots of the amounts, and so curved, and level at the foot, in the amounts.
+        val steps = steps_of(s)
+        val n = self.corner_count()
+        val inner: []real = [0.0; n]
+        val outer: []real = [0.0; n]
+
+        for i in 0..<n
+            inner[i] = self.held[i].sqrt()
+            outer[i] = (1.0 - self.held[i]).sqrt()
+
+        val out = sloped(steps, inner, by)
+        val back = sloped(steps, outer, by)
+
+        Ok(area_by(n, i ->
+            if out[i] == inner[i] && back[i] == outer[i] then
+                self.held[i]
+            else
+                (0.5 * (out[i] * out[i] + 1.0 - back[i] * back[i])).clamp(0.0, 1.0)))
+    end softened
+end Area

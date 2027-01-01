@@ -1,0 +1,249 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+private val DOWN: Vec3 = Vec3(0.0, 0.0, -1.0)
+
+// A sheet of `n` squares on a side. Corner (i, j) is number `j * (n + 1) + i`.
+private flat(n: int) -> &Surface = read(sheet(n, n, false))
+
+// The numbers of the corners that are wholly in, and a failure where any is in part.
+private in_of(a: &Area) -> string
+    val out: Buf[u32] = buf()
+
+    for i in 0..<a.corner_count()
+        assert(a.amount(i) == 0.0 || a.amount(i) == 1.0, s"corner ${i} is ${a.amount(i)}")
+        if a.amount(i) == 1.0 then out.push(u32(i))
+
+    numbers(out.view())
+end in_of
+
+private about(a: real, b: real)
+    assert((a - b).abs() < 1.0e-9, s"${a} should be ${b}")
+
+@test
+whole_and_empty_and_named()
+    val s = read(OPEN_BOX)
+
+    assert_eq(in_of(s.whole_area()), "0 1 2 3 4 5 6 7")
+    assert_eq(in_of(s.empty_area()), "")
+    assert_eq(in_of(s.area_of(["front"]).unwrap()), "0 1 4 5")
+    assert_eq(in_of(s.area_of(["front", "floor"]).unwrap()), "0 1 2 3 4 5")
+    says(why_not(s.area_of(["roof"])), "no group “roof”")
+    says(why_not(s.area_of([])), "at least one group")
+end whole_and_empty_and_named
+
+@test
+amounts_given_outright_are_one_a_corner_from_0_to_1()
+    val s = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n")
+    val nan = real.infinity - real.infinity
+    val a = s.area_from([0.0, 0.25, 1.0]).unwrap()
+
+    assert_eq((a.amount(0), a.amount(1), a.amount(2)), (0.0, 0.25, 1.0))
+    assert_eq(why_not(s.area_from([0.0, 1.0])), "There are 2 amounts, and the surface has 3 corners, one each")
+
+    for bad in [-0.001, 1.001, nan, real.infinity]
+        assert_eq(why_not(s.area_from([0.0, bad, 1.0])), "The amount of corner 1 is not a number from 0 to 1")
+end amounts_given_outright_are_one_a_corner_from_0_to_1
+
+@test
+a_ball_fades_from_its_radius()
+    val s = flat(10)
+    val a = s.area_in_ball(Vec3(0.0, 0.0, 0.0), 2.0, 4.0).unwrap()
+
+    // Along the first row: in to 2, half at 4, out from 6, and the curve between is 1 - 3t² + 2t³.
+    assert_eq((a.amount(0), a.amount(2), a.amount(6), a.amount(7)), (1.0, 1.0, 0.0, 0.0))
+    about(a.amount(3), 1.0 - 0.0625 * 2.5)
+    about(a.amount(4), 0.5)
+    about(a.amount(5), 0.0625 * 2.5)
+
+    // Radius 0 is the corner at the middle, and nothing where no corner is there.
+    assert_eq(in_of(s.area_in_ball(Vec3(1.0, 0.0, 0.0), 0.0, 0.0).unwrap()), "1")
+    assert_eq(in_of(s.area_in_ball(Vec3(1.5, 0.0, 0.0), 0.0, 0.0).unwrap()), "")
+    about(s.area_in_ball(Vec3(0.0, 0.0, 0.0), 0.0, 2.0).unwrap().amount(1), 0.5)
+end a_ball_fades_from_its_radius
+
+@test
+a_box_and_a_plane_fade_outside()
+    val s = flat(4)
+    val box = Aabb(Vec3(1.0, 1.0, -1.0), Vec3(2.0, 2.0, 1.0))
+    val a = s.area_in_box(box, 2.0).unwrap()
+
+    assert_eq(in_of(s.area_in_box(box, 0.0).unwrap()), "6 7 11 12")
+    assert_eq(a.amount(6), 1.0)
+    about(a.amount(5), 0.5)
+
+    // A corner beyond two sides is as far as it is from the corner of the box.
+    val t = 2.0.sqrt() / 2.0
+
+    about(a.amount(0), 1.0 - t * t * (3.0 - 2.0 * t))
+
+    val p = s.area_beside_plane(Vec3(3.0, 9.0, 0.0), Vec3(1.0e-200, 0.0, 0.0), 2.0).unwrap()
+
+    assert_eq((p.amount(4), p.amount(3), p.amount(1), p.amount(0)), (1.0, 1.0, 0.0, 0.0))
+    about(p.amount(2), 0.5)
+    assert_eq(in_of(s.area_beside_plane(Vec3(3.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), 0.0).unwrap()), "3 4 8 9 13 14 18 19 23 24")
+    says(why_not(s.area_in_box(Aabb(box.max, box.min), 0.0)), "beyond its high corner")
+end a_box_and_a_plane_fade_outside
+
+@test
+along_a_line_the_radius_goes_evenly()
+    val s = flat(10)
+    val a = s.area_along(Vec3(0.0, 5.0, 0.0), 1.0, Vec3(10.0, 5.0, 0.0), 3.0, 0.0).unwrap()
+    val up = (i: usize) ->
+        var n = 0
+
+        for j in 0..<11usize do if a.amount(j * 11 + i) == 1.0 then n += 1
+
+        n
+
+    // The radius is 1 at the beginning, 2 in the middle and 3 at the end.
+    assert_eq((up(0), up(4), up(5), up(9), up(10)), (3, 3, 5, 5, 7))
+
+    val point = s.area_along(Vec3(5.0, 5.0, 0.0), 0.0, Vec3(5.0, 5.0, 0.0), 1.0, 0.0).unwrap()
+
+    assert_eq(in_of(point), "49 59 60 61 71")
+
+    // A line that ends over the sheet goes round its end.
+    val short = s.area_along(Vec3(0.0, 0.0, 0.0), 1.0, Vec3(4.0, 0.0, 0.0), 1.0, 0.0).unwrap()
+
+    assert_eq(in_of(short), "0 1 2 3 4 5 11 12 13 14 15")
+end along_a_line_the_radius_goes_evenly
+
+@test
+an_outline_takes_what_falls_in_it_at_any_depth()
+    val s = read(OPEN_BOX)
+    val round = [Vec3(-1.0, -1.0, 50.0), Vec3(11.0, -1.0, 70.0), Vec3(11.0, 1.0, 50.0), Vec3(-1.0, 1.0, 50.0)]
+
+    assert_eq(in_of(s.area_in_outline(round, DOWN, 0.0, false).unwrap()), "0 1 4 5")
+
+    // From below the floor is turned towards the one who looks; its front is down. The walls are edge on.
+    assert_eq(in_of(s.area_in_outline(round, Vec3(0.0, 0.0, 2.0), 0.0, true).unwrap()), "0 1")
+    assert_eq(in_of(s.area_in_outline(round, DOWN, 0.0, true).unwrap()), "")
+end an_outline_takes_what_falls_in_it_at_any_depth
+
+@test
+an_outline_fades_in_the_view_and_holds_what_lies_on_it()
+    val s = flat(10)
+    val square = [Vec3(2.0, 2.0, 0.0), Vec3(4.0, 2.0, 0.0), Vec3(4.0, 4.0, 0.0), Vec3(2.0, 4.0, 0.0)]
+    val a = s.area_in_outline(square, DOWN, 4.0, false).unwrap()
+
+    assert_eq((a.amount(24), a.amount(36), a.amount(48)), (1.0, 1.0, 1.0))
+    about(a.amount(2 * 11 + 6), 0.5)
+    assert_eq(a.amount(2 * 11 + 8), 0.0)
+    assert_eq(in_of(s.area_in_outline(square, DOWN, 0.0, false).unwrap()), "24 25 26 35 36 37 46 47 48")
+
+    // Seen at a slant a place is where its shadow along that direction is.
+    val slant = s.area_in_outline([Vec3(4.0, 1.5, 2.0), Vec3(6.0, 1.5, 2.0), Vec3(6.0, 2.5, 2.0), Vec3(4.0, 2.5, 2.0)],
+                                  Vec3(1.0, 0.0, -1.0), 0.0, false).unwrap()
+
+    assert_eq(in_of(slant), "28 29 30")
+end an_outline_fades_in_the_view_and_holds_what_lies_on_it
+
+@test
+an_outline_that_crosses_itself_holds_all_it_goes_round()
+    val s = flat(10)
+    val star: Buf[Vec3] = buf()
+
+    for i in 0..<5
+        val a = 6.283185307179586 * real(2 * i) / 5.0
+
+        star.push(Vec3(5.0 + 5.0 * a.cos(), 5.0 + 5.0 * a.sin(), 0.0))
+
+    assert_eq(s.area_in_outline(star.view(), DOWN, 0.0, false).unwrap().amount(60), 1.0)
+
+    val eight = [Vec3(0.5, 0.5, 0.0), Vec3(9.5, 2.5, 0.0), Vec3(9.5, 0.5, 0.0), Vec3(0.5, 2.5, 0.0)]
+
+    assert_eq(in_of(s.area_in_outline(eight, DOWN, 0.0, false).unwrap()), "12 13 19 20 23 24 30 31")
+end an_outline_that_crosses_itself_holds_all_it_goes_round
+
+// Bands only save work: an outline of very many points says of every corner what the circle it follows does.
+@test
+an_outline_of_many_points_is_the_circle_it_follows()
+    val s = flat(40)
+    val round: Buf[Vec3] = buf()
+    val middle = Vec3(20.0, 20.0, 0.0)
+
+    for i in 0..<2000
+        val a = 6.283185307179586 * real(i) / 2000.0
+
+        round.push(Vec3(20.0 + 10.3 * a.cos(), 20.0 + 10.3 * a.sin(), 0.0))
+
+    val a = s.area_in_outline(round.view(), DOWN, 5.0, false).unwrap()
+    val b = s.area_in_ball(middle, 10.3, 5.0).unwrap()
+
+    for i in 0..<a.corner_count() do assert((a.amount(i) - b.amount(i)).abs() < 1.0e-4, s"corner ${i}")
+end an_outline_of_many_points_is_the_circle_it_follows
+
+@test
+reaching_stops_at_edges_and_at_the_end_of_a_piece()
+    // Two rows of three squares, and a square that touches them at one corner and no more.
+    val s = read(sheet(3, 2, false) + "v 4 2 0\nv 4 3 0\nv 3 3 0\nf 12 13 14 15\n")
+    val fence = [Edge(1, 5), Edge(9, 5)]
+    val all = "0 1 2 3 4 5 6 7 8 9 10 11"
+
+    assert_eq(in_of(s.area_reached(Vec3(0.0, 0.0, 5.0), []).unwrap()), all)
+    assert_eq(in_of(s.area_reached(Vec3(4.0, 3.0, 0.0), []).unwrap()), "11 12 13 14")
+    assert_eq(in_of(s.area_reached(Vec3(0.0, 0.0, 0.0), fence).unwrap()), "0 1 4 5 8 9")
+    assert_eq(in_of(s.area_reached(Vec3(3.0, 0.0, 0.0), fence).unwrap()), "1 2 3 5 6 7 9 10 11")
+
+    // A fence with a way round it stops nothing.
+    assert_eq(in_of(s.area_reached(Vec3(0.0, 0.0, 0.0), [Edge(1, 5)]).unwrap()), all)
+
+    // Beside the fence it is the side the place is on, and on the fence there is none.
+    assert_eq(in_of(s.area_reached(Vec3(0.9, 1.1, 0.0), fence).unwrap()), "0 1 4 5 8 9")
+    assert_eq(in_of(s.area_reached(Vec3(1.1, 1.1, 0.0), fence).unwrap()), "1 2 3 5 6 7 9 10 11")
+    says(why_not(s.area_reached(Vec3(1.0, 1.1, 0.0), fence)), "as near to one side")
+    says(why_not(s.area_reached(Vec3(3.0, 2.0, 0.0), [])), "to one piece")
+    assert_eq(why_not(s.area_reached(Vec3(0.0, 0.0, 0.0), [Edge(5, 0)])), "There is no edge between corners 0 and 5 to stop at")
+    says(why_not(s.area_reached(Vec3(0.0, 0.0, 0.0), [Edge(4000000000, 4000000001)])), "no edge between corners 4000000000")
+end reaching_stops_at_edges_and_at_the_end_of_a_piece
+
+// The corner nearest the place is in no face, and is passed over.
+@test
+reaching_begins_at_a_corner_in_use()
+    val s = read("v 5 5 5\nv 0 0 0\nv 1 0 0\nv 1 1 0\nf 2 3 4\n")
+
+    assert_eq(in_of(s.area_reached(Vec3(5.0, 5.0, 5.0), []).unwrap()), "1 2 3")
+end reaching_begins_at_a_corner_in_use
+
+@test
+what_is_not_a_number_or_has_no_length_is_refused()
+    val s = flat(2)
+    val nan = real.infinity - real.infinity
+    val o = Vec3(0.0, 0.0, 0.0)
+    val x = Vec3(1.0, 0.0, 0.0)
+    val y = Vec3(0.0, 1.0, 0.0)
+
+    for bad in [nan, real.infinity, -1.0, 1.0e10]
+        says(why_not(s.area_in_ball(o, bad, 0.0)), "The radius of the ball must be from 0 to 1000 km")
+        says(why_not(s.area_in_ball(o, 1.0, bad)), "The fade must be")
+        says(why_not(s.area_in_box(Aabb(o, x), bad)), "The fade must be")
+        says(why_not(s.area_beside_plane(o, x, bad)), "The fade must be")
+        says(why_not(s.area_along(o, bad, x, 1.0, 0.0)), "The radius at the beginning must be")
+        says(why_not(s.area_along(o, 1.0, x, bad, 0.0)), "The radius at the end must be")
+        says(why_not(s.area_along(o, 1.0, x, 1.0, bad)), "The fade must be")
+        says(why_not(s.area_in_outline([o, x, y], DOWN, bad, false)), "The fade must be")
+
+    for bad in [nan, real.infinity]
+        val p = Vec3(0.0, bad, 0.0)
+
+        says(why_not(s.area_in_ball(p, 1.0, 0.0)), "The middle of the ball is not a number")
+        says(why_not(s.area_in_box(Aabb(p, x), 0.0)), "is not a number")
+        says(why_not(s.area_in_box(Aabb(o, p), 0.0)), "is not a number")
+        says(why_not(s.area_beside_plane(p, x, 0.0)), "is not a number")
+        says(why_not(s.area_beside_plane(o, p, 0.0)), "is not a number")
+        says(why_not(s.area_along(p, 1.0, x, 1.0, 0.0)), "is not a number")
+        says(why_not(s.area_along(x, 1.0, p, 1.0, 0.0)), "is not a number")
+        says(why_not(s.area_in_outline([o, x, p], DOWN, 0.0, false)), "Point 2 of the outline is not a number")
+        says(why_not(s.area_in_outline([o, x, y], p, 0.0, false)), "is not a number")
+        says(why_not(s.area_reached(p, [])), "is not a number")
+
+    says(why_not(s.area_beside_plane(o, o, 0.0)), "has no length")
+    says(why_not(s.area_in_outline([o, x, y], o, 0.0, false)), "has no length")
+    says(why_not(s.area_in_outline([o, x], DOWN, 0.0, false)), "three points")
+    says(why_not(s.area_in_outline([o, x, x * 3.0], DOWN, 0.0, false)), "on one line")
+    says(why_not(s.area_in_outline([o, x, y], x, 0.0, false)), "on one line")
+end what_is_not_a_number_or_has_no_length_is_refused

@@ -1,0 +1,457 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.text.{StrBuilder, str_builder}
+
+// A strip of `n` squares along x, one wide. Corner (i, j) is number `j * (n + 1) + i`.
+private strip(n: int) -> &Surface = read(sheet(n, 1, false))
+
+// The amounts of a strip's first row, to three places.
+private row(a: &Area) -> string
+    val b: &StrBuilder = str_builder()
+
+    for i in 0..<a.corner_count() / 2 do b.push(s"${(a.amount(i) * 1000.0).round() / 1000.0} ")
+
+    b.finish().trim()
+end row
+
+// The area of a strip with these amounts in both rows.
+private across_strip(s: &Surface, amounts: []const real) -> &Area =
+    area_by(s.corner_count(), i -> amounts[i % amounts.len])
+
+private up_to(s: &Surface, x: real) -> &Area = s.area_beside_plane(Vec3(x, 0.0, 0.0), Vec3(-1.0, 0.0, 0.0), 0.0).unwrap()
+
+private about(a: real, b: real)
+    assert((a - b).abs() < 1.0e-9, s"${a} should be ${b}")
+
+// A sheet bent back on itself: two leaves `n` squares long and one wide, one above the other and 1 apart, joined at x = n.
+// Corner (i, j) of the lower leaf is number `2 * i + j`, and the upper leaf goes on from the fold.
+private folded(n: int) -> &Surface
+    val b: &StrBuilder = str_builder()
+
+    for i in 0..n do b.push(s"v ${i} 0 0\nv ${i} 1 0\n")
+    for i in 0..n do b.push(s"v ${n - i} 0 1\nv ${n - i} 1 1\n")
+    for i in 0..2 * n do b.push(s"f ${2 * i + 1} ${2 * i + 3} ${2 * i + 4} ${2 * i + 2}\n")
+
+    read(b.finish())
+end folded
+
+@test
+areas_are_put_together_corner_by_corner()
+    val s = strip(3)
+    val a = across_strip(s, [0.0, 0.25, 0.75, 1.0])
+    val b = across_strip(s, [0.5, 0.5, 0.5, 0.5])
+
+    assert_eq(row(a.most(b).unwrap()), "0.5 0.5 0.75 1")
+    assert_eq(row(a.least(b).unwrap()), "0 0.25 0.5 0.5")
+    assert_eq(row(a.less(b).unwrap()), "0 0 0.25 0.5")
+    assert_eq(row(a.opposite()), "1 0.75 0.25 0")
+    assert_eq(row(a.times(2.0).unwrap()), "0 0.5 1 1")
+    assert_eq(row(a.times(0.0).unwrap()), "0 0 0 0")
+
+    // None of it changed what it was made from.
+    assert_eq(row(a), "0 0.25 0.75 1")
+
+    for bad in [-1.0, real.infinity, real.infinity - real.infinity] do says(why_not(a.times(bad)), "from 0 up")
+end areas_are_put_together_corner_by_corner
+
+@test
+an_area_of_other_corners_is_refused()
+    val s = strip(3)
+    val a = strip(2).whole_area()
+    val told = "The area is of 6 corners, and the surface has 8"
+
+    assert_eq(why_not(a.grown(s, 1.0)), told)
+    assert_eq(why_not(a.shrunk(s, 1.0)), told)
+    assert_eq(why_not(a.softened(s, 0.0)), told)
+    assert_eq(why_not(a.faces_within(s)), told)
+    assert_eq(why_not(a.faces_half_in(s)), told)
+    assert_eq(why_not(a.rims(s)), told)
+    assert_eq(why_not(a.facts(s)), told)
+    assert_eq(why_not(a.most(s.whole_area())), "One area is of 6 corners and the other of 8, so they are not of one surface")
+end an_area_of_other_corners_is_refused
+
+@test
+an_area_goes_on_fitting_a_surface_that_is_moved_or_cut()
+    val s = read(OPEN_BOX)
+    val a = s.area_of(["front"]).unwrap()
+
+    assert_eq(numbers(a.faces_within(s).unwrap().view()), "1")
+    assert_eq(numbers(a.faces_within(s.moved(Vec3(9.0, 9.0, 9.0)).unwrap()).unwrap().view()), "1")
+    assert_eq(numbers(a.faces_within(s.only(["front"]).unwrap()).unwrap().view()), "0")
+    assert_eq(numbers(a.faces_within(s.without(["front"]).unwrap()).unwrap().view()), "")
+end an_area_goes_on_fitting_a_surface_that_is_moved_or_cut
+
+@test
+growing_and_shrinking_go_by_distance()
+    val s = strip(10)
+    val a = up_to(s, 3.0)
+
+    assert_eq(row(a.grown(s, 3.0).unwrap()), "1 1 1 1 1 1 1 0 0 0 0")
+    assert_eq(row(a.grown(s, 2.9).unwrap()), "1 1 1 1 1 1 0 0 0 0 0")
+    assert_eq(row(a.shrunk(s, 2.0).unwrap()), "1 1 0 0 0 0 0 0 0 0 0")
+    assert_eq(row(a.shrunk(s, 9.0).unwrap()), "0 0 0 0 0 0 0 0 0 0 0")
+    assert_eq(row(a.grown(s, 0.0).unwrap()), row(a))
+    assert_eq(row(s.whole_area().shrunk(s, 5.0).unwrap()), row(s.whole_area()))
+    assert_eq(row(s.empty_area().grown(s, 5.0).unwrap()), row(s.empty_area()))
+
+    // The distance is in millimetres, whatever the size of the faces. Seven steps of 0.1 are taken to be 0.7.
+    val small = s.scaled(Vec3(0.1, 0.1, 0.1), Vec3(0.0, 0.0, 0.0)).unwrap()
+
+    assert_eq(row(up_to(s, 0.0).grown(small, 0.7).unwrap()), "1 1 1 1 1 1 1 1 0 0 0")
+
+    for bad in [-1.0, real.infinity, real.infinity - real.infinity]
+        says(why_not(a.grown(s, bad)), "must be from 0 to 1000 km")
+        says(why_not(a.shrunk(s, bad)), "must be from 0 to 1000 km")
+        says(why_not(a.softened(s, bad)), "must be from 0 to 1000 km")
+end growing_and_shrinking_go_by_distance
+
+// A fade is carried outward as it is, and a low amount passes a high one that does not reach as far.
+@test
+amounts_between_are_grown_too()
+    val s = strip(10)
+    val fade = across_strip(s, [1.0, 0.75, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    val two = across_strip(s, [0.0, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    assert_eq(row(fade.grown(s, 2.0).unwrap()), "1 1 1 0.75 0.5 0.25 0 0 0 0 0")
+    assert_eq(row(fade.shrunk(s, 2.0).unwrap()), "0.5 0.25 0 0 0 0 0 0 0 0 0")
+    assert_eq(row(two.grown(s, 3.0).unwrap()), "1 1 1 1 1 1 0.25 0 0 0 0")
+
+    // The least of amounts goes out past corners at 0 as the greatest does.
+    val low = across_strip(s, [0.03, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    assert_eq(row(low.grown(s, 3.0).unwrap()), "0.03 0.03 0.03 0.03 0 0 0 0 0 0 0")
+end amounts_between_are_grown_too
+
+// Every corner has the greatest amount within the distance, or one that is less than a sixteenth from it, as looking at every pair says.
+@test
+growing_is_what_looking_at_every_pair_says()
+    val s = read(sheet(12, 12, false))
+    val n = s.corner_count()
+    val steps = steps_of(s)
+    val rough = area_by(n, i -> real(i * 7919 % 1009) / 1009.0)
+    val fade = s.area_in_ball(Vec3(3.0, 3.0, 0.0), 1.0, 9.0).unwrap()
+
+    for (a, within) in [(rough, 1.0 / 16.0), (fade, 1.0 / 16.0), (fade.least(rough).unwrap(), 1.0 / 16.0)]
+        val g = a.grown(s, 2.5).unwrap()
+        val most: []real = [0.0; n]
+        var worst = 0.0
+
+        for from in 0..<n
+            val away = reach(steps, from)
+
+            for to in 0..<n do if away[to] <= 2.5 then most[to] = most[to].max(a.amount(from))
+
+        for i in 0..<n do worst = worst.max((g.amount(i) - most[i]).abs())
+
+        print(s"out by ${worst} at most\n")
+        assert(worst < within, s"out by ${worst}")
+end growing_is_what_looking_at_every_pair_says
+
+// How far it is from one corner to every other.
+private reach(steps: &Steps, from: usize) -> []real
+    val spreading: &Spreading = spreading_over(steps, [real.infinity; steps.starts.len - 1])
+
+    spreading.away[from] = 0.0
+    spreading.go_on(from, real.infinity, (_, _) -> ())
+    spreading.finish(real.infinity, (_, _) -> ())
+    spreading.away
+end reach
+
+// Growing finds the greatest amount within the distance. So a fade round a place becomes the fade as it was that much nearer
+// the place: no less than that one a spacing of the grid farther out, and farther by what a distance may be too long, and no
+// more than it by a step of the sixteen.
+@test
+a_fade_grown_is_the_greatest_amount_within_the_distance()
+    val s = read(sheet(60, 60, false))
+    val middle = Vec3(30.0, 30.0, 0.0)
+    val a = s.area_in_ball(middle, 4.0, 20.0).unwrap()
+    val too_long = 1.0 / (3.141592653589793 / 8.0).cos() - 1.0
+    var before = a
+
+    for by in [1.0, 2.5, 6.0, 15.0]
+        val g = a.grown(s, by).unwrap()
+        val least = s.area_in_ball(middle, 4.0 + (by - 1.0 - too_long * by).max(0.0), 20.0).unwrap()
+        val most = s.area_in_ball(middle, 4.0 + by, 20.0).unwrap()
+
+        for i in 0..<s.corner_count()
+            val x = g.amount(i)
+
+            assert(x >= least.amount(i) - 1.0e-12, s"grown by ${by}, corner ${i} is ${x}, less than ${least.amount(i)}")
+            assert(x < most.amount(i) + 1.0 / 16.0, s"grown by ${by}, corner ${i} is ${x}, and should be ${most.amount(i)}")
+            assert(x >= before.amount(i), s"grown by ${by}, corner ${i} is less than grown by less")
+
+        // Outward from the middle along a row no amount is greater than the one before.
+        for i in 30..<60usize do assert(g.amount(30 * 61 + i + 1) <= g.amount(30 * 61 + i), s"grown by ${by}, rises at ${i}")
+
+        before = g
+end a_fade_grown_is_the_greatest_amount_within_the_distance
+
+@test
+distance_on_a_flat_grid_is_over_by_8_24_in_the_hundred_at_most()
+    for text in [sheet(40, 40, false), in_threes(40)]
+        val s = read(text)
+
+        // From the corner of the sheet, and from the middle of it, where every direction is.
+        for from in [0, 20 * 41 + 20usize]
+            val away = reach(steps_of(s), from)
+            var worst = 1.0
+
+            for i in 0..<s.corner_count()
+                if i != from then
+                    val over = away[i] / (s.corner(i) - s.corner(from)).length()
+
+                    assert(over > 1.0 - 1.0e-12, s"corner ${i} is nearer than it is")
+                    worst = worst.max(over)
+
+            print(s"from ${from}: over by ${(worst - 1.0) * 100.0} in the hundred at most\n")
+            assert(worst <= 1.0 / (3.141592653589793 / 8.0).cos() + 1.0e-12, s"${worst}")
+
+            // From the middle there are directions that no step is near.
+            if from > 0 then assert(worst > 1.05, s"${worst}")
+end distance_on_a_flat_grid_is_over_by_8_24_in_the_hundred_at_most
+
+// The sheet with every square cut in two, all the same way.
+private in_threes(n: int) -> string
+    val b: &StrBuilder = str_builder()
+
+    for j in 0..n do for i in 0..n do b.push(s"v ${i} ${j} 0\n")
+
+    for j in 0..<n do for i in 0..<n
+        val at = j * (n + 1) + i + 1
+
+        b.push(s"f ${at} ${at + 1} ${at + n + 2}\nf ${at} ${at + n + 2} ${at + n + 1}\n")
+
+    b.finish()
+end in_threes
+
+@test
+growing_goes_along_a_fold_and_not_across_the_gap()
+    val s = folded(10)
+    val a = s.area_in_ball(Vec3(2.0, 0.5, 0.0), 0.6, 0.0).unwrap()
+    val g = a.grown(s, 7.0).unwrap()
+
+    // To 9 on the lower leaf. The upper leaf is 1 away through the air.
+    for i in 0..<s.corner_count() do assert_eq(g.amount(i), if i < 20 then 1.0 else 0.0)
+
+    // Eight to the fold, one over it and two back.
+    val over = a.grown(s, 11.0).unwrap()
+
+    for i in 0..<s.corner_count() do assert_eq(over.amount(i), if i < 28 then 1.0 else 0.0)
+
+    val soft = a.softened(s, 3.0).unwrap()
+
+    for i in 22..<s.corner_count() do assert_eq(soft.amount(i), 0.0)
+end growing_goes_along_a_fold_and_not_across_the_gap
+
+@test
+growing_stays_on_its_piece_and_goes_round_a_tube()
+    val two = read(sheet(2, 1, false) + "v 0 1.1 0\nv 1 1.1 0\nv 1 2 0\nv 0 2 0\nf 7 8 9 10\n")
+    val g = two.area_in_ball(Vec3(0.0, 0.0, 0.0), 0.1, 0.0).unwrap().grown(two, 100.0).unwrap()
+
+    assert_eq((g.amount(5), g.amount(6)), (1.0, 0.0))
+
+    // Sixteen round, each side 2 * 20 * sin(pi / 16): five steps each way, and the first again.
+    val tube = read(sheet(16, 2, true))
+    val side = 40.0 * (3.141592653589793 / 16.0).sin()
+    val round = tube.area_in_ball(Vec3(20.0, 0.0, 0.0), 0.1, 0.0).unwrap().grown(tube, 5.0 * side).unwrap()
+    var n = 0
+
+    for i in 0..<16usize do if round.amount(i) == 1.0 then n += 1
+
+    assert_eq(n, 11)
+end growing_stays_on_its_piece_and_goes_round_a_tube
+
+// A face of very many sides is crossed, and not gone round: straight where it has 64 sides or fewer.
+@test
+distance_goes_across_a_face_of_many_sides()
+    for (n, most) in [(5, 1.0), (64, 1.0), (200, 1.06), (1000, 1.15)]
+        val b: &StrBuilder = str_builder()
+
+        for i in 0..<n
+            val a = 6.283185307179586 * real(i) / real(n)
+
+            b.push(s"v ${10.0 * a.cos()} ${10.0 * a.sin()} 0\n")
+
+        b.push("f")
+        for i in 1..n do b.push(s" ${i}")
+
+        val away = reach(steps_of(read(b.finish())), 0)
+        var worst = 1.0
+
+        for i in 1..<n
+            assert(away[i] >= chord(i, n) - 1.0e-9, s"${away[i]} is less than ${chord(i, n)}")
+            worst = worst.max(away[i] / chord(i, n))
+
+        print(s"${n} sides: over by ${(worst - 1.0) * 100.0} in the hundred at most\n")
+        assert(worst <= most + 1.0e-9, s"${worst}")
+end distance_goes_across_a_face_of_many_sides
+
+// An amount below 1 is carried as it is, and nothing greater than was there comes of it.
+@test
+growing_makes_no_amount_greater_than_there_was()
+    val s = read(sheet(30, 30, false))
+
+    for (fade, by) in [(0.0, 0.9), (20.0, 0.9), (20.0, 0.33)]
+        val a = s.area_in_ball(Vec3(15.0, 15.0, 0.0), 0.0, fade).unwrap().times(by).unwrap()
+        val g = a.grown(s, 6.0).unwrap()
+        var most = 0.0
+
+        for x in g.amounts() do most = most.max(x)
+
+        assert_eq(most, a.amount(15 * 31 + 15))
+        for i in 0..<s.corner_count() do assert(g.amount(i) >= a.amount(i), s"corner ${i} is less")
+end growing_makes_no_amount_greater_than_there_was
+
+// The length of the chord from the first of `n` corners on a circle of radius 10 to the `i`th.
+private chord(i: int, n: int) -> real = 20.0 * (3.141592653589793 * real(i) / real(n)).sin()
+
+// Across the notch of a face that is not convex the way goes round it.
+@test
+distance_goes_round_a_notch_in_a_face()
+    val s = read("v 0 0 0\nv 10 0 0\nv 10 10 0\nv 5 1 0\nv 0 10 0\nf 1 2 3 4 5\n")
+    val away = reach(steps_of(s), 2)
+
+    about(away[4], 2.0 * 106.0.sqrt())
+end distance_goes_round_a_notch_in_a_face
+
+@test
+softening_lays_a_slope_on_both_sides_of_where_it_was()
+    val s = strip(10)
+    val a = up_to(s, 4.0)
+    val soft = a.softened(s, 4.0).unwrap()
+
+    // Outside half of (1 - d / 4)², with d from the last corner that is in, and inside one less the same.
+    assert_eq(row(soft), "1 1 0.969 0.875 0.719 0.281 0.125 0.031 0 0 0")
+
+    // What is that gradual already is left alone, and so are all of one amount.
+    val fade = s.area_in_ball(Vec3(1.0, 0.0, 0.0), 0.0, 8.0).unwrap()
+    val again = fade.softened(s, 4.0).unwrap()
+
+    for i in 0..<s.corner_count() do assert_eq(again.amount(i), fade.amount(i))
+
+    assert_eq(row(s.whole_area().softened(s, 4.0).unwrap()), row(s.whole_area()))
+
+    val even = across_strip(s, [0.3; 11])
+
+    assert_eq(even.softened(s, 4.0).unwrap().amount(5), 0.3)
+    assert_eq(row(a.softened(s, 0.5).unwrap()), row(a))
+end softening_lays_a_slope_on_both_sides_of_where_it_was
+
+@test
+facts_of_an_area()
+    // Ten by four, and a corner in no face, which is counted nowhere.
+    val s = read(sheet(10, 4, false) + "v 500 500 500\n")
+    val a = s.area_in_box(Aabb(Vec3(0.0, 0.0, 0.0), Vec3(4.0, 4.0, 0.0)), 2.0).unwrap()
+    val f = a.facts(s).unwrap()
+
+    assert_eq((f.within, f.partly, f.out), (25, 5, 25))
+
+    // Four whole, and then 1 to one half to 0.
+    about(f.square, 20.0)
+    assert_eq(f.box.unwrap(), Aabb(Vec3(0.0, 0.0, 0.0), Vec3(5.0, 4.0, 0.0)))
+
+    val none = s.empty_area().facts(s).unwrap()
+    val all = s.whole_area().facts(s).unwrap()
+
+    assert_eq((none.within, none.out, none.square, none.box.is_none()), (0, 55, 0.0, true))
+    assert_eq((all.within, all.out), (55, 0))
+    about(all.square, 40.0)
+    about(read(OPEN_BOX).whole_area().facts(read(OPEN_BOX)).unwrap().square, 500.0)
+end facts_of_an_area
+
+@test
+faces_within_and_half_in()
+    val s = strip(4)
+    val a = across_strip(s, [1.0, 1.0, 0.5, 0.25, 0.0])
+
+    assert_eq(numbers(a.faces_within(s).unwrap().view()), "0")
+    assert_eq(numbers(a.faces_half_in(s).unwrap().view()), "0 1")
+    assert_eq(numbers(up_to(s, 1.0).faces_half_in(s).unwrap().view()), "0 1")
+end faces_within_and_half_in
+
+private told(s: &Surface, rim: AreaRim) -> string
+    val b: &StrBuilder = str_builder()
+
+    for c in rim.places.view()
+        val p = c.place(s)
+
+        b.push(s"${p.x},${p.y} ")
+
+    b.finish().trim()
+end told
+
+@test
+a_rim_crosses_the_sides_between_in_and_out()
+    val s = read(sheet(4, 4, false))
+    val one = s.area_in_ball(Vec3(2.0, 2.0, 0.0), 0.0, 0.0).unwrap()
+    val rims = one.rims(s).unwrap()
+
+    // Round the one corner that is in, half way along each of its edges, and with it on the left.
+    assert_eq((rims.len(), rims[0].closed, rims[0].places.len()), (1, true, 4))
+
+    var twice = 0.0
+
+    for i in 0..<4usize
+        val a = rims[0].places[i].place(s)
+        val b = rims[0].places[(i + 1) % 4].place(s)
+
+        twice += a.x * b.y - a.y * b.x
+        about((a - Vec3(2.0, 2.0, 0.0)).length(), 0.5)
+
+    about(twice, 1.0)
+
+    assert_eq(s.whole_area().rims(s).unwrap().len(), 0)
+    assert_eq(s.empty_area().rims(s).unwrap().len(), 0)
+end a_rim_crosses_the_sides_between_in_and_out
+
+@test
+a_rim_that_ends_at_open_edges_runs_with_in_on_the_left()
+    val s = read(sheet(4, 2, false))
+    val rims = across_strip(s, [1.0, 0.75, 0.25, 0.0, 0.0]).rims(s).unwrap()
+
+    assert_eq((rims.len(), rims[0].closed), (1, false))
+    assert_eq(told(s, rims[0]), "1.5,0 1.5,1 1.5,2")
+
+    // Where the corners are at one half it goes through them.
+    val through = across_strip(s, [1.0, 0.75, 0.5, 0.0, 0.0]).rims(s).unwrap()
+
+    assert_eq(through.len(), 1)
+    assert_eq(told(s, through[0]), "2,0 2,1 2,2")
+    assert_eq(through[0].places[1], Crossing(7, 7, 0.0))
+
+    // One corner at one half among others that are out has no rim.
+    assert_eq(area_by(s.corner_count(), i -> if i == 7 then 0.5 else 0.0).rims(s).unwrap().len(), 0)
+end a_rim_that_ends_at_open_edges_runs_with_in_on_the_left
+
+@test
+rims_keep_apart_what_meets_at_a_corner_of_a_face()
+    val s = read(sheet(3, 3, false))
+
+    // Two corners in, across one face from each other.
+    val rims = area_by(s.corner_count(), i -> if i == 5 || i == 10 then 1.0 else 0.0).rims(s).unwrap()
+
+    assert_eq((rims.len(), rims[0].places.len(), rims[1].places.len()), (2, 4, 4))
+    assert(rims[0].closed && rims[1].closed, "both close")
+
+    // Round a tube there are two, and neither ends.
+    val tube = read(sheet(8, 5, true))
+    val band = tube.area_in_box(Aabb(Vec3(-30.0, -30.0, 2.0), Vec3(30.0, 30.0, 3.0)), 0.0).unwrap().rims(tube).unwrap()
+
+    assert_eq((band.len(), band[0].closed, band[1].closed, band[0].places.len()), (2, true, true, 8))
+end rims_keep_apart_what_meets_at_a_corner_of_a_face
+
+// Neighbours that face against each other and edges with three faces are walked or ended at, and every rim is whole.
+@test
+rims_of_faces_that_do_not_agree()
+    val against = read("v 0 0 0\nv 1 0 0\nv 2 0 0\nv 0 1 0\nv 1 1 0\nv 2 1 0\nf 1 2 5 4\nf 2 5 6 3\n")
+    val low = against.area_in_box(Aabb(Vec3(0.0, 0.0, 0.0), Vec3(2.0, 0.0, 0.0)), 0.0).unwrap().rims(against).unwrap()
+
+    assert_eq((low.len(), low[0].closed, low[0].places.len()), (1, false, 3))
+
+    val fan = read("v 0 0 0\nv 0 0 1\nv 1 0 0\nv 1 0 1\nv -1 1 0\nv -1 1 1\nv -1 -1 0\nv -1 -1 1\nf 1 3 4 2\nf 1 5 6 2\nf 1 7 8 2\n")
+    val three = fan.area_in_box(Aabb(Vec3(-1.0, -1.0, 0.0), Vec3(1.0, 1.0, 0.0)), 0.0).unwrap().rims(fan).unwrap()
+
+    assert_eq((three.len(), three[0].closed, three[0].places.len()), (3, false, 2))
+end rims_of_faces_that_do_not_agree
