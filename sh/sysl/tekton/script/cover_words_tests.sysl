@@ -1,0 +1,175 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.read_data
+import sh.sysl.tekton.document.{Contents, FileKind, Setting}
+import sysl.text.{StrBuilder, from_utf8, split, str_builder}
+
+// A cover over part of a surface in a script: what it answers, the words that go on working on it, the area it takes from a surface with
+// other places, what it warns of, what is refused and in what words, and how much of it one run may do.
+
+// Ten on a side from the origin, corners 0 to 3 below and 4 to 7 above.
+private const BOX: string = "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n" +
+    "g floor\nf 4 3 2 1\ng wall\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\ng lid\nf 5 6 7 8\n"
+
+private find(kind: FileKind, name: string) -> Result[Contents, string]
+    val text = name match
+        "box.obj" -> BOX
+        "two.obj" -> BOX + "v 50 0 0\nv 60 0 0\nv 50 10 0\ng far\nf 9 10 11\n"
+        "sheet.obj" -> sheet(21)
+        "large.obj" -> sheet(150)
+        _ -> return Err("it is not there")
+
+    read_data(text.bytes).map(d -> Contents.OfData(d))
+end find
+
+// `n` corners along each side, 1 mm apart, looking up. Corner (i, j) is number `n * j + i`.
+private sheet(n: int) -> string
+    val b: &StrBuilder = str_builder()
+
+    for j in 0..<n do for i in 0..<n do b.push(s"v ${i} ${j} 0\n")
+    for j in 0..<n - 1 do for i in 1..<n do b.push(s"f ${n * j + i} ${n * j + i + 1} ${n * j + i + n + 1} ${n * j + i + n}\n")
+
+    b.finish()
+end sheet
+
+private printed(source: string) -> string =
+    run_script(source + "\nshow(box(1, 1, 1))", "test.sl", find = find).map_err(why -> s"${source}: ${why}").unwrap().printed
+
+private refusal(source: string) -> string =
+    run_script("\n" + source + "\nshow(box(1, 1, 1))", "test.sl", find = find) match
+        Ok(_) -> panic(s"expected a refusal of ${source}")
+        Err(why) -> s"${why}"
+
+private const S: string = "val s = surface(\"box.obj\")\n"
+private const SHEET: string = "val s = surface(\"sheet.obj\")\n"
+
+@test
+a_cover_is_a_closed_layer_as_thick_as_asked_and_as_far_off()
+    for (options, inner, outer) in [("{ thick: 2 }", 10, 14), ("{ thick: 2, gap: 1 }", 12, 16), ("{ gap: -1, thick: 2 }", 8, 12), ("{ thick: 1, gap: 0 }", 10, 12)]
+        val got = printed(S + s"val c = s.cover(s.area(), ${options})\nprint(round(c.only(\"inner\").box().size.x * 1000) / 1000, round(c.box().size.z * 1000) / 1000, c.facts().open_edges)")
+
+        assert_eq(got, s"${inner} ${outer} 0\n", options)
+    end for
+end a_cover_is_a_closed_layer_as_thick_as_asked_and_as_far_off
+
+@test
+a_cover_ends_where_the_area_is_at_one_half()
+    val got = printed(SHEET + "val a = s.inside({ min: [5, 5, -1], max: [15, 15, 1] }, { fade: 3 })\nval b = s.cover(a, { thick: 2, gap: 1 }).box()\n" +
+                      "print(b.min.z, b.max.z, round(b.min.x * 100) / 100, round(b.max.y * 100) / 100)")
+
+    assert_eq(got, "1 3 3.5 16.5\n", "half of the fade outside the box, and between two rows of corners")
+end a_cover_ends_where_the_area_is_at_one_half
+
+@test
+a_cover_has_the_groups_of_its_surface_and_three_of_its_own()
+    assert_eq(printed(S + "print(s.cover(s.area(), { thick: 1 }).groups)"), "[\"floor\", \"wall\", \"lid\", \"outer\", \"inner\"]\n", "what is closed has no rim")
+    assert_eq(printed(S + "print(s.only(\"lid\").cover(s.area(), { thick: 1 }).groups)"), "[\"lid\", \"outer\", \"inner\", \"rim\"]\n")
+    assert_eq(printed(S + "val c = s.only(\"lid\").cover(s.area(), { thick: 1 })\nprint(c.cover(c.area(), { thick: 1 }).groups)"),
+              "[\"lid\", \"outer\", \"inner\", \"rim\", \"outer_2\", \"inner_2\"]\n", "a name that is taken gets a number")
+end a_cover_has_the_groups_of_its_surface_and_three_of_its_own
+
+@test
+every_word_of_a_surface_works_on_a_cover()
+    for (words, wanted) in [
+        ("c.only(\"rim\").faces", "4"), ("c.corners", "8"), ("c.at(0, 0, 5).box().max.z", "17"), ("c.area(\"outer\").facts().within", "4"),
+        ("c.moved(c.area(\"outer\"), 0, 0, 3).box().size.z", "5"), ("c.finer().faces", "24"), ("c.middle(\"inner\").z", "10"),
+        ("s.cover(s.area(\"lid\") * 0.5, { thick: 2 }).box().max.z", "12")]
+        assert_eq(printed(S + "val c = s.only(\"lid\").cover(s.area(), { thick: 2 })\nprint(" + words + ")"), wanted + "\n", words)
+
+    val run = run_script(S + "show(s.only(\"lid\").cover(s.area(), { thick: 2 }).solid())", "test.sl", find = find).map_err(why -> s"${why}").unwrap()
+    val doc = script_document(run).unwrap()
+
+    assert_near(doc.solid_of(doc.items()[0]).volume(), 200.0, 1.0e-3, "a plate of 10 by 10 by 2")
+    assert_eq(run.printed, "", "which needed no mending")
+end every_word_of_a_surface_works_on_a_cover
+
+// The area is round a bump that smoothing takes away nearly all of.
+@test
+an_area_chosen_on_a_surface_covers_a_smoothed_form_of_it()
+    val bump = SHEET + "val t = s.moved(s.near([10, 10, 0], 0, { fade: 2 }), 0, 0, 3)\nval a = t.near([10, 10, 3], 6)\nval soft = t.smoothed(t.area(), 20)\n"
+
+    assert_eq(printed(bump + "val c = soft.cover(a, { thick: 1 })\nprint(c.box().max.z < 2.5, c.facts().open_edges)"), "true 0\n", "it lies on the smoothed form, and is not pulled in there")
+
+    // The bump as it was is too sharp for the layer, which is said before what is printed.
+    val sharp = printed(bump + "val c = t.cover(a, { thick: 1 })\nprint(c.box().max.z > 3.5, c.corners == soft.cover(a, { thick: 1 }).corners)")
+
+    assert(sharp.starts_with("`.cover`: The layer is pulled in over ") && sharp.ends_with("\ntrue true\n"), s"over the same corners: ${sharp}")
+end an_area_chosen_on_a_surface_covers_a_smoothed_form_of_it
+
+@test
+what_a_cover_warns_of_is_printed_once()
+    val told = printed(S + "for i in 0..2 do s.cover(s.area(), { thick: 1, gap: -8 })")
+
+    assert(told.starts_with("`.cover`: The layer is pulled in over 8 corners, where the surface bends in more sharply than it can follow; the first is at corner "), told)
+    assert_eq(split(told.trim(), "\n").len, split(printed(S + "s.cover(s.area(), { thick: 1, gap: -8 })").trim(), "\n").len)
+    assert_eq(printed(S + "s.cover(s.area(), { thick: 1 })"), "", "nothing to warn of")
+end what_a_cover_warns_of_is_printed_once
+
+@test
+what_is_wrong_with_a_cover_is_said_at_its_line()
+    for (words, why) in [
+        ("s.cover()", "`.cover` takes an area, and how thick the cover is as `{ thick: 2 }`, and this gives it nothing"),
+        ("s.cover({ thick: 2 })", "`.cover` takes an area, and how thick the cover is as `{ thick: 2 }`, and this gives it nothing"),
+        ("s.cover(s.area(), 2)", "`.cover` takes an area, and how thick the cover is as `{ thick: 2 }`, and this gives it 2 values"),
+        ("s.cover(\"lid\", { thick: 2 })", "`.cover` takes an area of the surface first, as `s.area()` or `s.near(place, radius)` answers one, and this is the text \"lid\""),
+        ("s.cover(s.area())", "`.cover` has to be told how thick the cover is, in millimetres, as in `s.cover(a, { thick: 2 })`"),
+        ("s.cover(s.area(), { gap: 2 })", "`.cover` has to be told how thick the cover is, in millimetres, as in `s.cover(a, { thick: 2 })`"),
+        ("s.cover(s.area(), { thick: 2, rim: 1 })", "`.cover` has no option `rim`: it has `thick` and `gap`"),
+        ("s.cover(s.area(), { thick: 0 })", "`thick` of `.cover` must be more than 0, and this is 0"),
+        ("s.cover(s.area(), { thick: -1 })", "`thick` of `.cover` must be more than 0, and this is -1"),
+        ("s.cover(s.area(), { thick: \"2\" })", "`thick` of `.cover` must be a number, and this is the text \"2\""),
+        ("s.cover(s.area(), { thick: 1 / 0 })", "`thick` of `.cover` must be a finite number, and this is infinite"),
+        ("s.cover(s.area(), { thick: 1e12 })", "`.cover` cannot be done. The thickness of a cover must be a number of millimetres above 0 and within 1000 km"),
+        ("s.cover(s.area(), { thick: 1, gap: 0 / 0 })", "`gap` of `.cover` must be a finite number, and this is not a number"),
+        ("s.cover(s.area(), { thick: 1, gap: -1e12 })", "`.cover` cannot be done. The gap under a cover must be a number of millimetres within 1000 km"),
+        ("s.cover(s.area() * 0, { thick: 1 })", "`.cover` cannot be done. Nothing is covered: no face has any of its area where the amount is one half or more"),
+        ("s.cover(surface(\"two.obj\").area(), { thick: 1 })", "`.cover` cannot be done. The area is of 11 corners, and the surface has 8"),
+        ("show(s.cover(s.area(), { thick: 1 }))", "`show` takes one solid, and this is a surface: make it a solid first, with `.solid()`")]
+        assert_eq(refusal(S + words), "test.sl:3: " + why)
+end what_is_wrong_with_a_cover_is_said_at_its_line
+
+// 22500 corners and 88804 sides of faces.
+@test
+a_script_may_make_only_so_many_covers()
+    val big = "val s = surface(\"large.obj\")\nval a = s.near([70, 70, 0], 20)\n"
+
+    for area in ["a", "s.area()"]
+        run_after(MAX_SURFACE_WORK - 10000000, big + s"while true\n    s.cover(${area}, { thick: 1 })", "test.sl", [], None, find) match
+            Ok(_) -> panic(s"expected a refusal of covers over ${area}")
+            Err(stop) -> assert(s"${stop}".ends_with("this script asks about and changes too many corners of its surfaces"), s"${area}: ${stop}")
+    end for
+
+    assert_eq(printed(big + "for i in 0..<100 do s.cover(a, { thick: 1 })"), "", "a hundred are not too many")
+end a_script_may_make_only_so_many_covers
+
+// What is made is counted too: what three covers of 222 thousand corners and sides come to, made finer, is past the most.
+@test
+the_corners_of_a_cover_count_as_those_of_a_surface()
+    val big = "val s = surface(\"large.obj\")\nval c = s.cover(s.area(), { thick: 1 })\n"
+
+    assert(refusal(big + "while true\n    c.at(0, 0, 1)").ends_with("counting every one that was made"))
+    assert_eq(printed(big + "print(c.corners)"), "45000\n")
+
+// ## The example
+
+@test
+the_sleeve_fits_the_handle_at_every_setting()
+    val source = from_utf8(embed("grip_sleeve.sl")).unwrap()
+
+    for (thick, long, window) in [(2.0, 62.0, 26.0), (0.8, 30.0, 0.0), (4.0, 76.0, 40.0), (4.0, 30.0, 10.0), (0.8, 76.0, 1.0)]
+        val run = run_script(source, "grip_sleeve.sl", [("thick", Setting.Number(thick)), ("long", Setting.Number(long)), ("window", Setting.Number(window))]).map_err(why -> s"${why}").unwrap()
+        val doc = script_document(run).unwrap()
+        val what = s"${thick}, ${long}, ${window}"
+
+        assert_eq(doc.items().len, 2usize)
+
+        val tool = doc.solid_of(doc.items()[0])
+        val sleeve = doc.solid_of(doc.items()[1])
+
+        assert_eq((sleeve.decompose().len(), sleeve.genus()), (1usize, if window > 0.0 then 2 else 1), s"a tube, with a window in it or none: ${what}")
+        assert(sleeve.intersection(tool).volume() < 1.0e-3, s"it goes over the handle: ${what}")
+        assert(sleeve.volume() > 1000.0, what)
+        assert_eq(run.printed, "", what)
+    end for
+end the_sleeve_fits_the_handle_at_every_setting

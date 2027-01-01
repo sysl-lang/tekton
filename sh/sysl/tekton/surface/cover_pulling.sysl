@@ -1,0 +1,172 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.space.Vec3
+
+// Holding a layer back where it would fold over, which it does at the foot of a groove narrower than it is thick.
+//
+// **The rule is a plain one and looks at one face at a time.** A side of a face keeps a tenth of its length, measured along
+// itself, and a face a hundredth of its area, seen square to it. Where that fails, the corners that bring the ends of the side
+// together are pulled in, or all of the face's. So it cannot see two faces that are not neighbours coming through each other.
+
+private const LENGTH_KEPT: real = 0.1
+private const AREA_KEPT: real = 0.01
+
+// What is pulled in is pulled to a little more than it must keep, or it would be done over and over.
+private const A_LITTLE_MORE: real = 1.5
+
+// The least of its distance that a corner is left with, so that the two sides of the cover never meet.
+private const LEAST_LEFT: real = 0.001
+
+// How often the faces are gone over at most. What is pulled at one corner may be too little at the next.
+private const PASSES: int = 30
+
+// How much of its distance each corner goes, and how many faces or sides are folded over all the same.
+private[surface] struct Pulled
+    parts: []real
+    folded: usize
+end Pulled
+
+// Find how much of the way to a distance, above or below 0, each corner of a cutout may go.
+private[surface] pulled_in(c: &Cutout, distance: real) -> Pulled
+    val p: &Pulling = Pulling(c, distance, [1.0; c.places.len()], [1.0; c.places.len()], [true; c.places.len()], false)
+    var any = false
+
+    for _ in 0..<PASSES
+        p.moved = false
+
+        for f in 0..<c.faces.len() do if p.is_fresh(f) then p.hold(f)
+
+        if !p.moved then break
+
+        any = true
+
+        for i in 0..<p.fresh.len
+            p.fresh[i] = p.next[i] < p.parts[i]
+            p.parts[i] = p.next[i]
+    end for
+
+    var folded = 0usize
+
+    if any then for f in 0..<c.faces.len() do if p.is_folded(f) then folded += 1
+
+    Pulled(p.parts, folded)
+end pulled_in
+
+private struct Pulling
+    c: &Cutout
+    distance: real
+    parts: []real
+
+    // What the parts will be after this time over. All faces are asked about the same parts, so their order makes no difference.
+    next: []real
+
+    // The corners pulled in the last time over.
+    fresh: []bool
+
+    // Whether any is pulled in this time.
+    moved: bool
+
+    // Where a corner goes, from where it is.
+    step(&self, corner: usize) -> Vec3 = self.c.ways[corner] * (self.distance * self.parts[corner])
+
+    is_fresh(&self, f: usize) -> bool
+        for i in self.c.face(f) do if self.fresh[usize(i)] then return true
+
+        false
+    end is_fresh
+
+    private pull(&self, corner: usize, by: real)
+        val part = (self.parts[corner] * by).max(LEAST_LEFT)
+
+        if part < self.next[corner] then
+            self.next[corner] = part
+            self.moved = true
+    end pull
+
+    hold(&self, f: usize)
+        val face = self.c.face(f)
+        var before = usize(face[face.len - 1])
+
+        for i in face
+            self.hold_side(before, usize(i))
+            before = usize(i)
+
+        self.hold_area(f)
+    end hold
+
+    private hold_side(&self, a: usize, b: usize)
+        val side = self.c.places[b] - self.c.places[a]
+        val square = side.dot(side)
+
+        // How much each end takes off the length, both times the length.
+        val from_a = side.dot(self.step(a))
+        val from_b = -side.dot(self.step(b))
+
+        if from_a + from_b <= (1.0 - LENGTH_KEPT) * square then return ()
+
+        val taken = from_a.max(0.0) + from_b.max(0.0)
+        val given = -(from_a.min(0.0) + from_b.min(0.0))
+
+        if !(taken > 0.0) then return ()
+
+        val by = ((1.0 - A_LITTLE_MORE * LENGTH_KEPT) * square + given) / taken
+
+        if from_a > 0.0 then self.pull(a, by)
+        if from_b > 0.0 then self.pull(b, by)
+    end hold_side
+
+    // Twice the area of a face seen square to it, as it is, and what is added with a part `t` of the way gone: the first number, and
+    // `t` times the second, and `t` squared times the third.
+    private areas(&self, f: usize) -> (real, real, real)
+        val face = self.c.face(f)
+        val n = self.c.normals[usize(self.c.faces[f])]
+        val first = usize(face[0])
+        val (from, from_step) = (self.c.places[first], self.step(first))
+        var p = self.c.places[usize(face[1])] - from
+        var u = self.step(usize(face[1])) - from_step
+        var (now, once, twice) = (0.0, 0.0, 0.0)
+
+        for i in 2..<face.len
+            val q = self.c.places[usize(face[i])] - from
+            val v = self.step(usize(face[i])) - from_step
+
+            now += p.cross(q).dot(n)
+            once += (p.cross(v) + u.cross(q)).dot(n)
+            twice += u.cross(v).dot(n)
+            p = q
+            u = v
+
+        (now, once, twice)
+    end areas
+
+    private hold_area(&self, f: usize)
+        val (now, once, twice) = self.areas(f)
+
+        if !(now > 0.0) || now + once + twice >= AREA_KEPT * now then return ()
+
+        // The first place on the way at which too little is left. There is one before the end.
+        val spare = (1.0 - A_LITTLE_MORE * AREA_KEPT) * now
+        val under = (once * once - 4.0 * twice * spare).max(0.0).sqrt()
+        val by = if once - under < 0.0 then 2.0 * spare / (under - once) else 1.0
+
+        if by < 1.0 then for i in self.c.face(f) do self.pull(usize(i), by)
+    end hold_area
+
+    is_folded(&self, f: usize) -> bool
+        val face = self.c.face(f)
+        val (now, once, twice) = self.areas(f)
+        var before = usize(face[face.len - 1])
+
+        if now > 0.0 && now + once + twice <= 0.0 then return true
+
+        for i in face
+            val b = usize(i)
+            val side = self.c.places[b] - self.c.places[before]
+
+            if side.dot(side) > 0.0 && side.dot(side + self.step(b) - self.step(before)) <= 0.0 then return true
+
+            before = b
+
+        false
+    end is_folded
+end Pulling

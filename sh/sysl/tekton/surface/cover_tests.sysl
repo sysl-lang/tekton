@@ -1,0 +1,496 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+private const BOX: string = OPEN_BOX + "g lid\nf 5 6 7 8\n"
+
+// What a closed surface holds, less what one that faces inwards does.
+private volume(s: &Surface) -> real
+    val t = s.triangles().corners
+    val from = s.corner(usize(t[0]))
+    var sum = 0.0
+
+    for i in 0..<t.len() / 3
+        val (a, b, c) = (s.corner(usize(t[3 * i])) - from, s.corner(usize(t[3 * i + 1])) - from, s.corner(usize(t[3 * i + 2])) - from)
+
+        sum += a.dot(b.cross(c)) / 6.0
+
+    sum
+end volume
+
+private about(a: real, b: real)
+    assert((a - b).abs() < 1.0e-9 * b.abs().max(1.0), s"${a} should be ${b}")
+
+// A cover that is closed, as every one is, and how many pieces it is in.
+private closed(c: &Cover) -> usize
+    val f = c.surface.facts()
+
+    assert_eq((f.open_edges, f.crowded.len(), f.against.len()), (0, 0, 0))
+    assert_eq(c.origins.len(), c.surface.corner_count())
+
+    f.pieces
+end closed
+
+private amounts_by(s: &Surface, amount: Vec3 -> real) -> &Area = area_by(s.corner_count(), i -> amount(s.corner(i)).max(0.0).min(1.0))
+
+// A ball of a radius about the origin, of triangles at the poles and four-sided faces between.
+private globe(radius: real, around: int, rings: int) -> &Surface
+    val b: &StrBuilder = str_builder()
+
+    b.push(s"v 0 0 ${-radius}\n")
+
+    for j in 1..<rings do for i in 0..<around
+        val (up, a) = (real.pi() * real(j) / real(rings), 2.0 * real.pi() * real(i) / real(around))
+
+        b.push(s"v ${radius * up.sin() * a.cos()} ${radius * up.sin() * a.sin()} ${-radius * up.cos()}\n")
+
+    b.push(s"v 0 0 ${radius}\n")
+
+    val last = (rings - 1) * around + 2
+
+    for i in 0..<around
+        val on = (i + 1) % around
+
+        b.push(s"f 1 ${on + 2} ${i + 2}\nf ${last} ${last - around + i} ${last - around + on}\n")
+
+        for j in 0..<rings - 2
+            val low = j * around + 2
+
+            b.push(s"f ${low + i} ${low + on} ${low + around + on} ${low + around + i}\n")
+
+    read(b.finish())
+end globe
+
+// Strips 4 deep along y, one on each step of a line in the plane of x and z.
+private profile(line: []const (real, real)) -> &Surface
+    val b: &StrBuilder = str_builder()
+
+    for (x, z) in line do b.push(s"v ${x} 0 ${z}\nv ${x} 4 ${z}\n")
+    for i in 0..<line.len - 1 do b.push(s"f ${2 * i + 1} ${2 * i + 3} ${2 * i + 4} ${2 * i + 2}\n")
+
+    read(b.finish())
+end profile
+
+// Numbers from 0 to 1 that follow no rule, the same every time.
+private scattered(n: usize) -> Buf[real]
+    val out: Buf[real] = buf()
+    var x = 12345u64
+
+    for _ in 0..<n
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push(real(x) / 2147483648.0)
+
+    out
+end scattered
+
+@test
+a_flat_sheet_cut_on_a_slant_is_exactly_its_area_times_the_thickness()
+    val s = read(sheet(10, 10, false))
+
+    // In up to x = 4.2 + 0.37 y, which is 60.5 square millimetres, and the cut is one straight line.
+    val area = amounts_by(s, p -> 0.5 + (4.2 + 0.37 * p.y - p.x) / 20.0)
+    val c = s.cover(area, 0.3, 0.8).unwrap()
+
+    assert_eq((closed(c), c.pulled, c.notes.len()), (1, 0, 0))
+    about(volume(c.surface), 60.5 * 0.8)
+
+    for i in 0..<c.surface.corner_count()
+        val p = c.surface.corner(i)
+
+        about(p.z, if i < c.surface.corner_count() / 2 then 1.1 else 0.3)
+        assert(p.x <= 4.2 + 0.37 * p.y + 1.0e-9)
+
+    // The wall is upright all round, and as long as the edge of what is covered.
+    val wall = c.surface.only(["rim"]).unwrap()
+
+    about(wall.whole_area().facts(wall).unwrap().square, 0.8 * (4.2 + 10.0 + 7.9 + 10.0 * (1.0 + 0.37 * 0.37).sqrt()))
+end a_flat_sheet_cut_on_a_slant_is_exactly_its_area_times_the_thickness
+
+@test
+a_box_covered_whole_has_two_shells_and_keeps_its_corners()
+    val halves = "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n" +
+                 "f 4 3 2\nf 4 2 1\nf 1 2 6\nf 1 6 5\nf 2 3 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\nf 5 6 7\nf 5 7 8\n"
+
+    // Cutting its faces into triangles, more of them at one corner than at the next, changes nothing.
+    for text in [BOX, halves]
+        val s = read(text)
+        val c = s.cover(s.whole_area(), 0.5, 1.5).unwrap()
+
+        assert_eq((closed(c), c.pulled, c.notes.len()), (2, 0, 0))
+        about(volume(c.surface), 14.0 * 14.0 * 14.0 - 11.0 * 11.0 * 11.0)
+        about(volume(c.surface.only(["inner"]).unwrap()), -1331.0)
+        near_to(c.surface.box().min, Vec3(-2.0, -2.0, -2.0))
+        near_to(c.surface.box().max, Vec3(12.0, 12.0, 12.0))
+        says(why_not(c.surface.group(c.rim)), "no group")
+end a_box_covered_whole_has_two_shells_and_keeps_its_corners
+
+@test
+a_gap_below_nothing_sinks_in()
+    val s = read(BOX)
+    val lining = s.cover(s.whole_area(), -1.0, 1.0).unwrap()
+    val through = s.cover(s.whole_area(), -2.0, 3.0).unwrap()
+    val deep = s.cover(s.whole_area(), -3.0, 1.0).unwrap()
+
+    about(volume(lining.surface), 1000.0 - 512.0)
+    about(volume(through.surface), 1728.0 - 216.0)
+    about(volume(deep.surface), 216.0 - 64.0)
+    assert_eq((closed(lining), closed(through), closed(deep)), (2, 2, 2))
+    assert_eq(through.notes.len(), 0)
+
+    // Past the middle of the box there is no room, and the inner side stops before it is turned inside out.
+    val past = s.cover(s.whole_area(), -7.0, 8.0).unwrap()
+    val left = -volume(past.surface.only(["inner"]).unwrap())
+
+    assert_eq((closed(past), past.pulled), (2, 8))
+    assert(left > 0.0 && left < 8.0, s"${left}")
+    near_to(past.surface.box().max, Vec3(11.0, 11.0, 11.0))
+end a_gap_below_nothing_sinks_in
+
+@test
+a_ball_is_covered_as_a_ball_is()
+    val s = globe(10.0, 48, 24)
+    val c = s.cover(s.whole_area(), 0.0, 2.0).unwrap()
+    val true_volume = 4.0 / 3.0 * real.pi() * (1728.0 - 1000.0)
+
+    // The ball is drawn with flat faces, and is itself short of a true one by 0.9 in the hundred.
+    assert_eq((closed(c), c.pulled, c.notes.len()), (2, 0, 0))
+    assert((volume(c.surface) / true_volume - 1.0).abs() < 0.01, s"${volume(c.surface) / true_volume}")
+
+    for i in 0..<s.corner_count()
+        val out = (c.surface.corner(i) - c.surface.corner(i + s.corner_count())).length()
+
+        assert(out >= 2.0 - 1.0e-9 && out < 2.01, s"${out}")
+end a_ball_is_covered_as_a_ball_is
+
+@test
+a_tube_covered_between_two_planes_is_a_sleeve_with_level_ends()
+    val s = read(sheet(24, 10, true))
+    val up = s.area_beside_plane(Vec3(0.0, 0.0, 1.9), Vec3(0.0, 0.0, 1.0), 0.0).unwrap()
+    val down = s.area_beside_plane(Vec3(0.0, 0.0, 7.1), Vec3(0.0, 0.0, -1.0), 0.0).unwrap()
+    val c = s.cover(up.least(down).unwrap(), 0.25, 1.0).unwrap()
+    val wall = c.surface.only(["rim"]).unwrap()
+
+    assert_eq((closed(c), c.notes.len(), wall.face_count(), wall.facts().pieces), (1, 0, 48, 2))
+
+    // Corners from 2 to 7 are in, so it is cut half way to the next on either side.
+    for f in 0..<wall.face_count() do for i in wall.face(f)
+        val z = wall.corner(usize(i)).z
+
+        assert((z - 1.5).abs() < 1.0e-9 || (z - 7.5).abs() < 1.0e-9, s"${z}")
+
+    val half = real.pi() / 24.0
+    val flat = 20.0 * half.cos()
+
+    about(volume(c.surface), 6.0 * 24.0 * half.tan() * ((flat + 1.25) * (flat + 1.25) - (flat + 0.25) * (flat + 0.25)))
+    assert((c.surface.solid().unwrap().0.volume / volume(c.surface) - 1.0).abs() < 1.0e-9)
+end a_tube_covered_between_two_planes_is_a_sleeve_with_level_ends
+
+@test
+two_patches_are_two_pieces_and_a_hole_makes_a_ring()
+    val s = read(sheet(12, 12, false))
+    val near = s.area_in_ball(Vec3(2.0, 2.0, 0.0), 1.1, 0.0).unwrap()
+    val far = s.area_in_ball(Vec3(9.0, 9.0, 0.0), 1.1, 0.0).unwrap()
+    val two = s.cover(near.most(far).unwrap(), 0.0, 1.0).unwrap()
+
+    assert_eq(closed(two), 2)
+
+    val wide = s.area_in_ball(Vec3(6.0, 6.0, 0.0), 4.5, 0.0).unwrap()
+    val ring = s.cover(wide.less(s.area_in_ball(Vec3(6.0, 6.0, 0.0), 1.5, 0.0).unwrap()).unwrap(), 0.0, 1.0).unwrap()
+    val sides = ring.surface.round.len()
+
+    assert_eq((closed(ring), ring.surface.only(["rim"]).unwrap().facts().pieces), (1, 2))
+    // One hole goes through it: corners and faces are as many as edges.
+    assert_eq(ring.surface.corner_count() + ring.surface.face_count(), sides / 2)
+end two_patches_are_two_pieces_and_a_hole_makes_a_ring
+
+@test
+a_half_in_group_is_covered_to_its_own_corners()
+    val s = read(BOX)
+    val c = s.cover(s.area_of(["lid"]).unwrap().times(0.5).unwrap(), 0.0, 2.0).unwrap()
+
+    // None of the walls is covered, so the plate has upright sides.
+    assert_eq((closed(c), c.surface.face_count()), (1, 6))
+    about(volume(c.surface), 200.0)
+
+    // With the corners wholly in the cut goes half way down the walls, square to them, and the corners are mitred.
+    val cap = s.cover(s.area_of(["lid"]).unwrap(), 0.0, 1.0).unwrap()
+
+    assert_eq((closed(cap), cap.notes.len()), (1, 0))
+    about(volume(cap.surface), 12.0 * 12.0 * 6.0 - 500.0)
+    about(cap.surface.box().min.z, 5.0)
+end a_half_in_group_is_covered_to_its_own_corners
+
+@test
+a_groove_narrower_than_the_layer_holds_it_back()
+    val line = [(0.0, 0.0), (10.0, 0.0), (10.0, -5.0), (12.0, -5.0), (12.0, 0.0), (22.0, 0.0)]
+    val s = profile(line)
+    val thin = s.cover(s.whole_area(), 0.0, 0.5).unwrap()
+
+    // By hand, seen from the side: the two tops and what goes round their edges, the two walls, and the floor between those.
+    assert_eq((closed(thin), thin.pulled, thin.notes.len()), (1, 0, 0))
+    about(volume(thin.surface), 4.0 * (2.0 * (10.0 * 0.5 + 0.5 * 0.5 + 5.0 * 0.5) + 1.0 * 0.5))
+
+    val thick = s.cover(s.whole_area(), 0.0, 3.0).unwrap()
+
+    assert_eq((closed(thick), thick.pulled, thick.first_pulled.is_some(), thick.notes.len()), (1, 4, true, 1))
+    says(thick.notes[0], "over 4 corners")
+    says(thick.notes[0], "at corner 4, near (10, 0, -5)")
+
+    // The two ends of the floor have moved towards each other and not passed, and the top is as thick as it was to be.
+    val floor = thick.surface.face(2)
+    val (a, b) = (thick.surface.corner(usize(floor[0])), thick.surface.corner(usize(floor[1])))
+
+    assert(b.x - a.x >= 0.2 - 1.0e-9 && b.x - a.x < 0.4, s"${a} ${b}")
+    assert(a.z > -4.2 && a.z < -4.0, s"${a}")
+    about(thick.surface.corner(usize(thick.surface.face(0)[0])).z, 3.0)
+
+    // Both sides of one that begins above the surface are held back, and keep their order.
+    val above = s.cover(s.whole_area(), 2.0, 1.0).unwrap()
+    val many = above.surface.corner_count() / 2
+
+    for i in 0..<many
+        val here = s.corner(usize(above.origins[i].a))
+
+        assert((above.surface.corner(i) - here).length() > 1.4 * (above.surface.corner(i + many) - here).length())
+end a_groove_narrower_than_the_layer_holds_it_back
+
+@test
+numbers_are_carried_over_and_go_evenly_along_a_cut_edge()
+    val s = read(sheet(4, 1, false))
+    val area = s.area_from([1.0, 1.0, 0.75, 0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 0.0]).unwrap()
+    val c = s.cover(area, 0.0, 1.0).unwrap()
+    val tens = c.carried([0.0, 10.0, 20.0, 30.0, 40.0, 0.0, 10.0, 20.0, 30.0, 40.0]).unwrap()
+    val many = c.surface.corner_count()
+    var cuts = 0
+
+    assert_eq((closed(c), tens.len(), many), (1, many, 14))
+
+    for i in 0..<many
+        val p = c.surface.corner(i)
+
+        about(tens[i], p.x * 10.0)
+        about(p.x, c.origins[i].place(s).x)
+
+        if c.origins[i].a != c.origins[i].b then
+            cuts += 1
+            assert_eq(c.origins[i], Crossing(2, 3, 1.0 / 3.0))
+
+    // The one on the other row is at a corner that has one half itself.
+    assert_eq(cuts, 2)
+    says(why_not(c.carried([1.0, 2.0])), "2 numbers")
+    says(why_not(c.carried([1.0, 2.0])), "10 corners")
+end numbers_are_carried_over_and_go_evenly_along_a_cut_edge
+
+@test
+groups_are_kept_and_the_new_names_give_way()
+    val s = read(OPEN_BOX + "g outer outer_2\nf 5 6 7 8\n")
+    val c = s.cover(s.area_of(["front"]).unwrap(), 0.0, 1.0).unwrap()
+    val parts = s.cover(s.whole_area(), 0.0, 1.0).unwrap()
+
+    assert_eq((c.outer, c.inner, c.rim), ("outer_3", "inner", "rim"))
+    assert_eq(parts.surface.groups().len, 10)
+    assert_eq(numbers(parts.surface.group("outer").unwrap().faces()), "5 11")
+    assert_eq(numbers(parts.surface.group("outer_3").unwrap().faces()), "0 1 2 3 4 5")
+    assert_eq(numbers(parts.surface.group("inner").unwrap().faces()), "6 7 8 9 10 11")
+
+    // The back wall is not covered at all. What is covered is five faces on either side, the front whole and four in part.
+    says(why_not(c.surface.group("back")), "no group")
+    assert_eq(numbers(c.surface.group("front").unwrap().faces()), "1 6")
+    assert_eq(numbers(c.surface.group("rim").unwrap().faces()), "10 11 12 13")
+    about(c.surface.box_of("front").unwrap().min.y, -1.0)
+end groups_are_kept_and_the_new_names_give_way
+
+@test
+what_cannot_be_covered_is_refused()
+    val s = read(BOX)
+    val whole = s.whole_area()
+    val none = real.infinity - real.infinity
+
+    says(why_not(s.cover(s.empty_area(), 0.0, 1.0)), "Nothing is covered")
+    // One corner with just a half has no face.
+    says(why_not(s.cover(s.area_from([0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap(), 0.0, 1.0)), "Nothing is covered")
+    says(why_not(s.cover(read("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").whole_area(), 0.0, 1.0)), "3 corners")
+
+    for bad in [0.0, -1.0, none, real.infinity, 1.0e300] do says(why_not(s.cover(whole, 0.0, bad)), "thickness")
+    for bad in [none, real.infinity, -real.infinity, 1.0e300] do says(why_not(s.cover(whole, bad, 1.0)), "gap")
+
+    says(why_not(s.cover(whole, 1.0e9, 1.0)), "1000 km")
+end what_cannot_be_covered_is_refused
+
+@test
+edges_with_more_than_two_faces_end_in_walls()
+    // Three leaves on one edge, like a book.
+    val book = read("v 0 0 0\nv 0 1 0\nv 5 0 0\nv 5 1 0\nv -5 0 0\nv -5 1 0\nv 0 0 5\nv 0 1 5\nf 1 3 4 2\nf 1 2 6 5\nf 1 2 8 7\n")
+    val c = book.cover(book.whole_area(), 0.0, 0.5).unwrap()
+
+    assert_eq(closed(c), 3)
+    about(volume(c.surface), 7.5)
+    says(c.notes[0], "3 sides of faces")
+
+    // Two faces that go along their edge the same way have their fronts on different sides.
+    val turned = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 2 1 0\nf 1 2 3 4\nf 2 3 6 5\n")
+    val t = turned.cover(turned.whole_area(), 0.0, 0.5).unwrap()
+
+    assert_eq(closed(t), 2)
+    about(volume(t.surface), 1.0)
+    near_to(t.surface.box().size(), Vec3(2.0, 1.0, 1.0))
+    says(t.notes[0], "2 sides of faces")
+
+    // Two faces that share a corner only have each a layer of their own.
+    val pinched = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 1 0\nv 2 2 0\nv 1 2 0\nf 1 2 3 4\nf 3 5 6 7\n")
+
+    assert_eq(closed(pinched.cover(pinched.whole_area(), 0.0, 0.5).unwrap()), 2)
+end edges_with_more_than_two_faces_end_in_walls
+
+@test
+a_face_cut_in_several_places_and_one_with_many_sides()
+    // Six sides, and every other corner in: three corners cut off, each on its own.
+    val six = read("v 2 0 0\nv 1 2 0\nv -1 2 0\nv -2 0 0\nv -1 -2 0\nv 1 -2 0\nf 1 2 3 4 5 6\n")
+    val c = six.cover(six.area_from([1.0, 0.0, 1.0, 0.0, 1.0, 0.0]).unwrap(), 0.0, 1.0).unwrap()
+
+    assert_eq((closed(c), c.surface.face_count(), c.surface.corner_count()), (3, 15, 18))
+    // Each is a quarter of the triangle the corner makes with those beside it, which is 2 for all three.
+    about(volume(c.surface), 1.5)
+
+    // An L, covered whole, is concave and stays so.
+    val ell = read("v 0 0 0\nv 4 0 0\nv 4 1 0\nv 1 1 0\nv 1 4 0\nv 0 4 0\nf 1 2 3 4 5 6\n")
+
+    about(volume(ell.cover(ell.whole_area(), 1.0, 2.0).unwrap().surface), 14.0)
+end a_face_cut_in_several_places_and_one_with_many_sides
+
+@test
+two_corners_cut_off_over_the_same_two_edges_are_not_joined_along_the_cut()
+    // Two triangles back to back, with one corner in. Each is cut along the same line, and that is the rim of both.
+    val s = read("v 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\nf 3 2 1\n")
+
+    // Also where the cut goes through a corner, or through two.
+    for amounts in [[1.0, 0.0, 0.0], [1.0, 0.5, 0.0], [1.0, 0.0, 0.5], [1.0, 0.5, 0.5]]
+        val c = s.cover(s.area_from(amounts).unwrap(), 0.0, 0.1).unwrap()
+
+        assert(closed(c) == 1 || amounts[1] + amounts[2] == 1.0)
+        for n in c.notes.view() do assert(!n.contains("sides of faces"), n)
+
+    // A corner with two faces only, in the middle of a flat place, is covered as any is.
+    val two = read("v 0 0 0\nv 4 0 0\nv 4 4 0\nv 0 4 0\nv 2 2 0\nf 1 2 3 5\nf 1 5 3 4\n")
+    val c = two.cover(two.area_from([0.0, 0.0, 0.0, 0.0, 1.0]).unwrap(), 0.0, 1.0).unwrap()
+
+    closed(c)
+end two_corners_cut_off_over_the_same_two_edges_are_not_joined_along_the_cut
+
+@test
+a_very_sharp_edge_goes_out_only_so_far()
+    // A wedge whose two long faces are 2 apart at 20 from the edge.
+    val s = read("v 0 0 0\nv 0 9 0\nv 20 0 1\nv 20 9 1\nv 20 0 -1\nv 20 9 -1\nf 1 3 4 2\nf 2 6 5 1\n")
+    val c = s.cover(s.whole_area(), 0.0, 1.0).unwrap()
+
+    assert_eq((closed(c), c.pulled, c.notes.len()), (1, 0, 1))
+    says(c.notes[0], "over 2 corners")
+    about(c.surface.box().min.x, -FARTHEST)
+
+    // One folded flat goes on beyond the fold as far.
+    val fold = read("v 0 0 0\nv 0 9 0\nv 20 0 0\nv 20 9 0\nv 20 0 0\nv 20 9 0\nf 1 3 4 2\nf 2 6 5 1\n")
+    val over = fold.cover(fold.whole_area(), 0.0, 1.0).unwrap()
+
+    assert_eq(closed(over), 1)
+    about(over.surface.box().min.x, -FARTHEST)
+end a_very_sharp_edge_goes_out_only_so_far
+
+// Four faces meet at the top and cannot all be kept to. Drawing one of them as two makes no difference to where the top goes.
+@test
+what_a_face_counts_for_goes_by_its_angle()
+    val corners = "v 4 0 0\nv 0 3 0\nv -5 0 0\nv 0 -2 0\nv 0 0 3\nv 2 1.5 0\n"
+    val one = read(corners + "f 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\n")
+    val two = read(corners + "f 1 6 5\nf 6 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\n")
+    val tops = [one, two].map(s ->
+        val c = s.cover(s.whole_area(), 0.0, 1.0).unwrap()
+        var top = Vec3(0.0, 0.0, 0.0)
+
+        for i in 0..<c.surface.corner_count() / 2 do if c.origins[i].a == 4 then top = c.surface.corner(i)
+
+        top)
+
+    near_to(tops[0], tops[1])
+    assert(tops[0].z > 4.2 && tops[0].z < 5.0, s"${tops[0]}")
+end what_a_face_counts_for_goes_by_its_angle
+
+@test
+faces_with_no_area_say_nothing_of_the_way_out()
+    // The second face is a line along the side of the first, and the third has nothing beside it.
+    val s = read("v 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nv 1 0 0\nv 7 0 0\nv 8 0 0\nv 9 0 0\nf 1 2 3 4\nf 2 1 5\nf 6 7 8\n")
+    val c = s.cover(s.whole_area(), 0.0, 1.0).unwrap()
+
+    assert_eq(closed(c), 2)
+    about(volume(c.surface), 4.0)
+    about(c.surface.box().max.z, 1.0)
+end faces_with_no_area_say_nothing_of_the_way_out
+
+// Amounts that follow no rule cut every face somewhere, often very near a corner.
+@test
+a_cut_near_a_corner_folds_nothing()
+    val s = globe(10.0, 40, 20)
+    val amounts = scattered(s.corner_count())
+
+    for i in 0..<amounts.len() do if i % 3 == 0 then amounts[i] = 0.5 + (amounts[i] - 0.5) * 1.0e-9
+
+    val area = s.area_from(amounts.view()).unwrap()
+
+    for (gap, thickness) in [(0.0, 0.1), (0.0, 3.0), (-0.5, 1.0), (20.0, 20.0)]
+        val c = s.cover(area, gap, thickness).unwrap()
+
+        closed(c)
+        assert_eq((c.pulled, c.notes.len(), faces_turned(s, c)), (0, 0, 0))
+
+        val many = c.surface.corner_count() / 2
+
+        for i in 0..<many
+            val out = (c.surface.corner(i) - c.surface.corner(i + many)).length() / thickness
+
+            assert(out > 0.99 && out < 1.02, s"${i}: ${out}")
+    end for
+end a_cut_near_a_corner_folds_nothing
+
+// How many faces of the outer side look the other way from the surface beneath them, where they have any area to speak of.
+private faces_turned(s: &Surface, c: &Cover) -> int
+    var many = 0
+
+    for f in c.surface.group(c.outer).unwrap().faces()
+        val face = c.surface.face(usize(f))
+        var (now, then_) = (Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
+
+        for i in 1..<face.len - 1
+            val (p, q, r) = (usize(face[0]), usize(face[i]), usize(face[i + 1]))
+            val (a, b, d) = (c.origins[p].place(s), c.origins[q].place(s), c.origins[r].place(s))
+
+            now = now + (c.surface.corner(q) - c.surface.corner(p)).cross(c.surface.corner(r) - c.surface.corner(p))
+            then_ = then_ + (b - a).cross(d - a)
+
+        if then_.length() > 1.0e-7 && now.dot(then_) <= 0.0 then many += 1
+
+    many
+end faces_turned
+
+@test
+a_layer_over_rough_ground_turns_no_face_over()
+    val n = 30
+    val b: &StrBuilder = str_builder()
+    val rough = scattered(usize((n + 1) * (n + 1)))
+
+    for j in 0..n do for i in 0..n do b.push(s"v ${i} ${j} ${2.0 * rough[usize(j * (n + 1) + i)]}\n")
+
+    for j in 0..<n do for i in 0..<n
+        val a = j * (n + 1) + i + 1
+
+        b.push(s"f ${a} ${a + 1} ${a + n + 2}\nf ${a} ${a + n + 2} ${a + n + 1}\n")
+
+    val s = read(b.finish())
+
+    for thickness in [0.1, 1.0, 10.0]
+        val c = s.cover(s.whole_area(), 0.0, thickness).unwrap()
+
+        assert_eq(closed(c), 1)
+        assert_eq(faces_turned(s, c), 0)
+        assert(c.pulled > 0 || thickness < 0.5)
+end a_layer_over_rough_ground_turns_no_face_over
