@@ -1,0 +1,248 @@
+module sh.sysl.tekton.forms
+
+import sh.sysl.tekton.models.{NONE, gather_edges, pair_edges, passes_through, signed_volume}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// One closed mesh drawn in several forms, and the mesh between them for any amount of each: what other programs call shape
+// keys or morph targets.
+//
+// **A form is the base with corners in other places.** Corner 7 of a form is corner 7 of the base, and the same three
+// corners make a triangle in both. Nothing here ever works out which corner might be meant by another: meshes that are not
+// drawn alike are refused with what differs (`matching.sysl`).
+//
+// **A blend is the base and, for each form, its amount times the way each corner goes from the base to it.** So amounts add,
+// 0 is the base and 1 the form, each in every number, and the same amounts always give the same numbers. A corner goes along a
+// straight line, so halfway through a turn is not half the turn but the straight way across.
+//
+// Lengths are millimetres, in one space that all the forms of a mesh share.
+
+// The least and the most an amount may be: far past a form, and as far the other way.
+const MOST_AMOUNT: real = 10.0
+
+// The most forms a mesh may have.
+const MOST_FORMS: usize = 200
+
+// A corner that goes less far than this is not counted as moved, since that is no more than the rounding of a turn.
+private const NOTICED: real = 1.0e-6
+
+// A volume no more than this share of its area times its own size is no thickness at all.
+private const THIN: real = 1.0e-7
+
+// Triangles over shared corners: three numbers a corner, and three corners a triangle, counter-clockwise seen from outside.
+// **Never changed once handed over here.**
+struct Mesh
+    positions: Buf[real]
+    triangles: Buf[u32]
+
+    corner_count(self) -> usize = self.positions.len() / 3
+
+    triangle_count(self) -> usize = self.triangles.len() / 3
+
+    corner(self, i: usize) -> Vec3 = place_of(self.positions.view(), i)
+end Mesh
+
+// One form: the corners that are elsewhere than in the base, in rising order, and where they are.
+struct Form
+    name: string
+    corners: Buf[u32]
+    places: Buf[real]
+end Form
+
+// What a form does to the base.
+struct FormFacts
+    name: string
+
+    // How many corners it moves, how far the one that goes furthest does, and the box round those corners in the form and in
+    // the base, which is nothing where none moves.
+    corners: int
+    furthest: real
+    box: Option[Aabb]
+end FormFacts
+
+// What a blend comes to, whether or not it is a solid.
+struct BlendFacts
+    size: Vec3
+
+    // Below 0 where it is inside out.
+    volume: real
+
+    // How many triangles look against those beside them that did not in the base.
+    turned_over: int
+
+    // A place where the surface passes through itself.
+    crosses: Option[Vec3]
+end BlendFacts
+
+struct Forms
+    base: Mesh
+    forms: Buf[&Form]
+
+    // The half-edge beside each, and which triangles of the base look against those beside them as it is.
+    private twin: []u32
+    private against: []bool
+
+    // The number of the form with this name.
+    named(&self, name: string) -> Option[usize]
+        for i in 0..<self.forms.len() do if self.forms[i].name == name then return Some(i)
+
+        None
+    end named
+
+    // The corners for an amount of each form, in the order of the forms.
+    blended(&self, amounts: []const real) -> Mesh
+        val out = self.base.positions.copy()
+        val base = self.base.positions.view()
+
+        // Whether a corner has left the base yet: the first whole form to move one puts it where that form has it, and not
+        // where adding and taking away would, which may differ in the last digit.
+        val left: []bool = [false; self.base.corner_count()]
+
+        for f in 0..<self.forms.len()
+            val form = self.forms[f]
+            val amount = amounts[f]
+
+            if amount == 0.0 then continue
+
+            val places = form.places.view()
+
+            for i in 0..<form.corners.len()
+                val c = usize(form.corners[i])
+
+                for k in 0usize..<3
+                    if amount == 1.0 && !left[c] then out[3 * c + k] = places[3 * i + k]
+                    else out[3 * c + k] += amount * (places[3 * i + k] - base[3 * c + k])
+
+                left[c] = true
+        end for
+
+        Mesh(out, self.base.triangles)
+    end blended
+
+    // What each form does, in order.
+    facts(&self) -> Buf[FormFacts]
+        val out: Buf[FormFacts] = buf()
+
+        for form in self.forms.view()
+            var count = 0
+            var furthest = 0.0
+            var box: Option[Aabb] = None
+
+            for i in 0..<form.corners.len()
+                val from = self.base.corner(usize(form.corners[i]))
+                val to = place_of(form.places.view(), i)
+                val way = (to - from).length()
+
+                if way < NOTICED then continue
+
+                val both = Aabb(from, from).joined(Aabb(to, to))
+
+                count += 1
+                furthest = furthest.max(way)
+                box = Some(box.map(b -> b.joined(both)).unwrap_or(both))
+            end for
+
+            out.push(FormFacts(form.name, count, furthest, box))
+        end for
+
+        out
+    end facts
+
+    // What a mesh `blended` answered comes to.
+    facts_of(&self, mesh: Mesh) -> BlendFacts
+        val ps = mesh.positions.view()
+        val ts = mesh.triangles.view()
+        val now = looking_against(ps, ts, self.twin)
+        var over = 0
+
+        for t in 0..<now.len do if now[t] && !self.against[t] then over += 1
+
+        BlendFacts(box_round(ps).size(), signed_volume(ps, ts), over, passes_through(ps, ts))
+    end facts_of
+end Forms
+
+// Why a blend that comes to this is no solid, if it is none. One that passes through itself is one all the same.
+blend_problem(mesh: Mesh, facts: BlendFacts) -> Option[string]
+    if facts.volume.abs() <= THIN * area_of(mesh) * facts.size.length() then return Some("is flattened to nothing: it encloses no space")
+
+    if facts.volume < 0.0 then return Some(s"is turned inside out: what it encloses comes to ${facts.volume} mm³")
+
+    None
+end blend_problem
+
+// The forms of a mesh, each with its name, or why one of them is no form of it. Names are told apart by their letters, and
+// there is at least one form.
+//
+// The triangles of the base may come back filling its flat areas otherwise, where a form folds one: the surface is the same.
+forms_of(base: Mesh, others: []const (string, Mesh)) -> Result[&Forms, string]
+    if others.len == 0 then return Err("there is no form besides the base")
+    if others.len > MOST_FORMS then return Err(s"a mesh may have at most ${MOST_FORMS} forms, and here are ${others.len}")
+
+    val triangles = drawn_alike(base, others)?
+    val forms: Buf[&Form] = buf()
+    val from = base.positions.view()
+
+    for (name, mesh) in others
+        val corners: Buf[u32] = buf()
+        val places: Buf[real] = buf()
+        val to = mesh.positions.view()
+
+        for c in 0..<from.len / 3
+            if to[3 * c] != from[3 * c] || to[3 * c + 1] != from[3 * c + 1] || to[3 * c + 2] != from[3 * c + 2]
+                corners.push(u32(c))
+                places.extend(to[3 * c..<3 * c + 3])
+
+        forms.push(Form(name, corners, places))
+    end for
+
+    val twin = pair_edges(gather_edges(triangles.view(), base.corner_count()), triangles.view(), from)
+        .map_err(_ -> "the base touches itself along an edge")?
+
+    for h in twin do if h == NONE then return Err("the base is not closed")
+
+    Ok(Forms(Mesh(base.positions, triangles), forms, twin, looking_against(from, triangles.view(), twin)))
+end forms_of
+
+// Which triangles look away from the way the three beside them look together, each weighed by its area. One with no area
+// looks no way.
+private looking_against(ps: []const real, ts: []const u32, twin: []const u32) -> []bool
+    val out: []bool = [false; ts.len / 3]
+
+    for t in 0..<out.len
+        var beside = Vec3(0.0, 0.0, 0.0)
+
+        for k in 0usize..<3 do beside = beside + spread_of(ps, ts, usize(twin[3 * t + k]) / 3)
+
+        out[t] = spread_of(ps, ts, t).dot(beside) < 0.0
+
+    out
+end looking_against
+
+// Twice the area of a triangle, along the way it looks.
+private[forms] spread_of(ps: []const real, ts: []const u32, t: usize) -> Vec3
+    val a = place_of(ps, usize(ts[3 * t]))
+
+    (place_of(ps, usize(ts[3 * t + 1])) - a).cross(place_of(ps, usize(ts[3 * t + 2])) - a)
+
+private area_of(mesh: Mesh) -> real
+    var sum = 0.0
+
+    for t in 0..<mesh.triangle_count() do sum += spread_of(mesh.positions.view(), mesh.triangles.view(), t).length() / 2.0
+
+    sum
+end area_of
+
+private box_round(ps: []const real) -> Aabb
+    var low = place_of(ps, 0)
+    var high = low
+
+    for i in 1..<ps.len / 3
+        val p = place_of(ps, i)
+
+        low = Vec3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = Vec3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+
+    Aabb(low, high)
+end box_round
+
+private[forms] place_of(ps: []const real, i: usize) -> Vec3 = Vec3(ps[3 * i], ps[3 * i + 1], ps[3 * i + 2])

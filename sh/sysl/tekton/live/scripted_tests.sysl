@@ -1,12 +1,15 @@
 module sh.sysl.tekton.live
 @tests
 
+import sh.sysl.sdl3.control.{Request, Respond}
 import sh.sysl.tekton.camera.new_camera
 import sh.sysl.tekton.document.{Document, Primitive, Setting, new_document}
 import sh.sysl.tekton.files.{document_from_text, document_text}
+import sh.sysl.tekton.interface.new_workspace
 import sh.sysl.tekton.script.add_script
+import sysl.buf.{Buf, buf}
 import sysl.encoding.json.parse
-import sysl.text.replace_all
+import sysl.text.{from_utf8_lossy, replace_all}
 
 // What `/tekton/state` says of a scripted item: all it says of a group, and its script.
 
@@ -40,3 +43,39 @@ private a_scripted_item_is_reported_as_a_group_with_its_script()
     assert(!told.contains("inf") && !told.contains("nan"), "a thing of no size has numbers all the same")
     parse(told).unwrap()
 end a_scripted_item_is_reported_as_a_group_with_its_script
+
+// A script with a mesh in two forms, in a Tekton that answers over its socket: what it shows is reported, measured, found by asking and edited.
+@test
+private a_blend_a_script_shows_is_measured_and_edited_over_the_socket()
+    val w = new_workspace()
+    val ask = (method: string, path: string, query: string) ->
+        val body: Buf[u8] = buf()
+
+        if method == "POST" then body.extend(query.bytes)
+
+        routes(w, Request(method, path, if method == "GET" then query else "", buf(), body)) match
+            Respond(r) -> (r.status, from_utf8_lossy(r.body.view()))
+            _ -> panic(s"${path} is no route")
+    val source = "val open = param(\"open\", 0.5, { min: 0, max: 1 })\nval b = box(10, 10, 10)\nshow(forms(b, { open: b.moved(\"faces up\", 20) }).blend({ open }))"
+
+    add_script(w.doc, "forms.sl", source, [("open", Setting.Number(0.25))]).unwrap()
+
+    val (status, state) = ask("GET", "/tekton/state", "")
+
+    assert_eq(status, 200, state)
+    assert(state.contains("\"kind\":\"mesh\"") && state.contains("\"name\":\"Blend\",\"triangles\":12") && state.contains("\"values\":{\"open\":0.25}"), state)
+
+    val report = ask("GET", "/tekton/report", "").1
+
+    assert(report.contains("\"size\":[10,10,15]") && report.contains("\"volume\":1500"), report)
+
+    val (found, parts) = ask("GET", "/tekton/mesh", "id=1&find=faces+up")
+
+    assert(found == 200 && parts.contains("\"faces\":6") && parts.contains("\"found\":1"), parts)
+    assert_eq(ask("POST", "/tekton/mesh/edit", "id=1").0, 200, "begun")
+
+    val (moved, told) = ask("POST", "/tekton/mesh/move", "find=faces up&by=5")
+
+    assert(moved == 200 && told.contains("\"changed\":true"), told)
+    assert((w.doc.final_solid().unwrap().volume() - 2000.0).abs() < 1.0e-3, "20 high now")
+end a_blend_a_script_shows_is_measured_and_edited_over_the_socket

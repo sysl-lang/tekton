@@ -1,0 +1,213 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.manifold.sphere
+import sh.sysl.tekton.document.{Document, Setting, exact_color}
+import sh.sysl.tekton.models.{Format, Model, ORIGIN, Part, read_model}
+import sh.sysl.tekton.space.Vec3
+import sysl.text.{from_utf8, replace_all}
+
+// One mesh in several forms in a script: where forms come from, what a blend of them is, what is told and what is refused.
+
+private val VASE = from_utf8(embed("twist_vase.sl")).unwrap()
+
+// A block 10 mm each way with its faces of four sides, and the same with its top 20 wide, in other places of the file.
+private const BLOCK: string = "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n" +
+    "f 4 3 2 1\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+
+private files(name: string) -> Result[&Model, string] =
+    name match
+        "block.obj" -> read_model(name, BLOCK.bytes)
+        "wide.obj" -> read_model(name, replace_all(replace_all(BLOCK, "v 10 0 10", "v 20 0 10"), "v 10 10 10", "v 20 10 10").bytes)
+        "ball.stl" ->
+            val shape = shape_of_solid(sphere(10.0, 200))
+
+            Ok(model_with(Format.Stl, [Part("", None, shape, ORIGIN, 0)]))
+        _ -> Err(s"there is no \"${name}\" here")
+
+private run(source: string) -> &Run = run_script(source, "test.sl", find = files).map_err(why -> s"${why}").unwrap()
+
+private made(source: string) -> &Document = script_document(run(source)).unwrap()
+
+private refusal(source: string) -> string =
+    run_script("\n" + source, "test.sl", find = files) match
+        Ok(_) -> panic(s"this script ran: ${source}")
+        Err(why) ->
+            assert_eq(why.line, Some(2), source)
+            why.sentence
+
+private const BOX: string = "val b = box(10, 10, 10); val f = forms(b, { tall: b.moved(\"faces up\", 20), wide: b.stretched(\"faces right\", 1, 2, 1).moved(\"faces right\", 10) }); "
+
+// A solid of this volume in this box.
+private assert_made(source: string, volume: real, min: Vec3, max: Vec3)
+    val doc = made(source)
+
+    assert_near(doc.final_solid().unwrap().volume(), volume, volume * 1.0e-6, source)
+    assert_box(doc.solid_bounds().unwrap(), min, max, source)
+end assert_made
+
+@test
+forms_made_of_the_base_by_asking_are_blended()
+    assert_made(BOX + "show(f.blend({}))", 1000.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 10.0))
+    assert_made(BOX + "show(f.blend({ tall: 1 }))", 3000.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 30.0))
+    assert_made(BOX + "show(f.blend({ tall: 0.5 }))", 2000.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 20.0))
+    assert_made(BOX + "show(f.blend({ tall: 1.5 }))", 4000.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 40.0))
+    assert_made(BOX + "show(f.blend({ tall: -0.25 }))", 500.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 5.0))
+
+    // Both at once: 20 long, the right end twice as deep, and 20 high.
+    assert_made(BOX + "show(f.blend({ tall: 0.5, wide: 1 }))", 20.0 * 15.0 * 20.0, Vec3(-5.0, -10.0, 0.0), Vec3(15.0, 10.0, 20.0))
+end forms_made_of_the_base_by_asking_are_blended
+
+@test
+the_order_of_names_and_a_form_with_no_amount_change_nothing()
+    val digest = (blend: string) -> made(s"${BOX}show(f.blend(${blend}))").items()[0].shape.unwrap().digest
+
+    assert_eq(digest("{ tall: 0.3, wide: 0.7 }"), digest("{ wide: 0.7, tall: 0.3 }"), "the order")
+    assert_eq(digest("{ tall: 0.3, wide: 0 }"), digest("{ tall: 0.3 }"), "nothing of one")
+    assert_eq(digest("{ tall: 0.3 }"), digest("{ tall: 0.3 }"), "and the same again")
+    assert(digest("{ tall: 0.3 }") != digest("{ tall: 0.31 }"), "where another amount is another mesh")
+end the_order_of_names_and_a_form_with_no_amount_change_nothing
+
+@test
+two_files_written_of_one_mesh_are_blended()
+    val both = "val b = model(\"block.obj\"); val w = model(\"wide.obj\").at(5, 0); "
+
+    // Each file stands in the middle of its own box, so the wide one is put back over the other.
+    assert_made(both + "show(forms(b, { w }).blend({ w: 0 }))", 1000.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 10.0))
+    assert_made(both + "show(forms(b, { w }).blend({ w: 1 }))", 1500.0, Vec3(-5.0, -5.0, 0.0), Vec3(15.0, 5.0, 10.0))
+    assert_made(both + "show(forms(b, { w }).blend({ w: 0.5 }))", 1250.0, Vec3(-5.0, -5.0, 0.0), Vec3(10.0, 5.0, 10.0))
+
+    // A file and what was made of it by asking, which has its corners by other numbers.
+    assert_made("val b = model(\"block.obj\"); show(forms(b, { t: b.moved(\"faces up\", 10) }).blend({ t: 0.5 }))", 1500.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 15.0))
+
+    // In a mirror the triangles run the other way round, and the wide side is the other one.
+    assert_made("val m = (n) -> model(n).mirrored(\"x\"); show(forms(m(\"block.obj\"), { w: m(\"wide.obj\").at(-5, 0) }).blend({ w: 1 }))", 1500.0,
+                Vec3(-15.0, -5.0, 0.0), Vec3(5.0, 5.0, 10.0))
+end two_files_written_of_one_mesh_are_blended
+
+@test
+a_mesh_too_fine_to_edit_is_blended_as_it_was_read()
+    val run = run("val b = model(\"ball.stl\"); val f = forms(b, { long: b.scaled(2, 1, 1), up: b.at(0, 0, 50) }); print(b); show(f.blend({ long: 0.5, up: 0.1 }))")
+    val doc = script_document(run).unwrap()
+
+    assert(doc.items()[0].shape.unwrap().triangle_count() > 10000, "finer than an editable mesh may be")
+    assert_box(doc.solid_bounds().unwrap(), Vec3(-15.0, -10.0, 5.0), Vec3(15.0, 10.0, 25.0), "stretched and lifted", 0.01)
+end a_mesh_too_fine_to_edit_is_blended_as_it_was_read
+
+@test
+a_blend_is_a_solid_like_any_other()
+    val blend = BOX + "val s = f.blend({ tall: 0.5 }); "
+
+    assert_made(blend + "show(s - box(4, 4, 50).at(0, 0, -5))", 2000.0 - 320.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 20.0))
+    assert_made(blend + "show(s + box(10, 10, 10).at(10, 0))", 3000.0, Vec3(-5.0, -5.0, 0.0), Vec3(15.0, 5.0, 20.0))
+    assert_made(blend + "show(s.at(100, 0, 3).turned(0, 0, 90).scaled(1, 1, 2))", 4000.0, Vec3(-5.0, 95.0, 6.0), Vec3(5.0, 105.0, 46.0))
+    assert_made(blend + "show(s.hollow(1))", 2000.0 - 8.0 * 8.0 * 18.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 20.0))
+    assert_made(blend + "show(s.extruded(\"faces up\", 5).moved(\"faces right\", 10))", 20.0 * 10.0 * 20.0 + 1000.0, Vec3(-5.0, -5.0, 0.0), Vec3(15.0, 5.0, 25.0))
+    assert_eq(run(blend + "print(s, s.find(\"faces\").length); show(s)").printed, "Mesh 10 x 10 x 20 mm 6\n", "flat areas are one face still")
+
+    // And a blend may be the base or the form of another.
+    assert_made(blend + "show(forms(s, { more: f.blend({ tall: 1 }) }).blend({ more: 0.5 }))", 2500.0, Vec3(-5.0, -5.0, 0.0), Vec3(5.0, 5.0, 25.0))
+end a_blend_is_a_solid_like_any_other
+
+@test
+a_blend_has_the_colour_of_the_base_until_it_is_given_one()
+    val tint = (source: string) -> exact_color(run(source).parts[0].tint)
+    val red = "val b = box(10, 10, 10).colored(\"#ff0000\"); val f = forms(b, { t: b.moved(\"faces up\", 5).colored(\"#00ff00\") }); "
+
+    assert_eq(tint(red + "show(f.blend({ t: 1 }))"), Some(0xff0000), "the base's")
+    assert_eq(tint(red + "show(f.blend({ t: 1 }).colored(\"#0000ff\"))"), Some(0x0000ff), "its own")
+end a_blend_has_the_colour_of_the_base_until_it_is_given_one
+
+@test
+a_soft_shape_stays_smooth()
+    val doc = made("val b = soft([egg(20)], { fine: 2 }); show(forms(b, { long: b.scaled(2, 1, 1) }).blend({ long: 0.5 }))")
+
+    assert(doc.items()[0].shape.unwrap().smooth, "as the base is drawn")
+    assert(!made(BOX + "show(f.blend({ tall: 0.5 }))").items()[0].shape.unwrap().smooth, "and a box is not")
+end a_soft_shape_stays_smooth
+
+@test
+what_forms_and_blends_come_to_is_told()
+    assert_eq(run(BOX + "print(f); show(b)").printed,
+              "Forms of a mesh of 8 corners and 12 triangles\n" +
+              "tall: moves 4 corners, the furthest 20 mm, between (-5, -5, 10) and (5, 5, 30)\n" +
+              "wide: moves 4 corners, the furthest 11.18 mm, between (5, -10, 0) and (15, 10, 10)\n")
+
+    val asked = "val a = f.facts(); val so = [a.corners, a.triangles, a.forms.length, a.forms[0].name, a.forms[0].corners, a.forms[0].furthest, a.forms[0].min, a.forms[0].max]; print(so); show(b)"
+
+    assert_eq(run(BOX + asked).printed, "[8, 12, 2, tall, 4, 20.0, [-5.0, -5.0, 10.0], [5.0, 5.0, 30.0]]\n")
+
+    // A blend that could not be made is told of all the same.
+    assert_eq(run(BOX + "val a = f.facts({ tall: -1 }); print(a.size, a.volume, a.turned_over, a.crosses); show(b)").printed, "[10.0, 10.0, 10.0] -1000.0 0 null\n")
+    assert_eq(run("val b = box(10, 10, 10); print(forms(b, { same: b })); show(b)").printed, "Forms of a mesh of 8 corners and 12 triangles\nsame: moves nothing\n")
+end what_forms_and_blends_come_to_is_told
+
+@test
+solids_that_are_not_drawn_alike_are_refused_at_their_line()
+    val count = refusal("val b = box(10, 10, 10); forms(b, { more: b.extruded(\"faces up\", 5) })")
+
+    assert_eq(count, "`more` has 12 corners and the base has 8: a form is the base with its corners in other places, none added and none left out")
+
+    val peaks = refusal("val b = box(10, 10, 10); forms(b, { p: b.moved(\"corners at 5,5,10\", 0, 0, 5), q: b.moved(\"corners at -5,5,10\", 0, 0, 5) })")
+
+    assert(peaks.starts_with("`q` and `p` fold a flat face of the base along different lines, near ("), peaks)
+end solids_that_are_not_drawn_alike_are_refused_at_their_line
+
+@test
+a_blend_that_is_no_solid_is_refused_and_one_that_is_folded_is_told()
+    assert_eq(refusal(BOX + "f.blend({ tall: -0.5 })"), "the blend { tall: -0.5 } is flattened to nothing: it encloses no space")
+    assert_eq(refusal(BOX + "f.blend({ tall: -1 })"), "the blend { tall: -1 } is turned inside out: what it encloses comes to -1000 mm³")
+
+    // An L whose foot is pushed through its back.
+    val l = "val b = box(40, 20, 10).extruded(\"faces up\", 5).extruded(\"faces back\", 10).extruded(\"faces up furthest back\", 30); " +
+        "val f = forms(b, { in: b.moved(\"faces front\", 0, 20, 0) }); show(f.blend({ in: 3 }))"
+    val said = run(l).printed
+
+    assert(said.starts_with("The blend { in: 3 } passes through itself near (") && said.ends_with("so its volume may be wrong there\n"), said)
+end a_blend_that_is_no_solid_is_refused_and_one_that_is_folded_is_told
+
+@test
+what_forms_and_blend_are_given_is_checked()
+    for (call, wanted) in [
+        ("forms(b)", "`forms` takes a solid, and its other forms with their names, such as `{ open: other }`, and this gives it 1 value"),
+        ("forms({ a: b }, { b })", "`forms` takes the solid that is the base first, and this is a record"),
+        ("forms(b, b)", "`forms` takes the other forms with their names, such as `{ open: other }`, and this is a solid"),
+        ("forms(b, {})", "`forms` takes at least one form besides the base"),
+        ("forms(b, { a: 5 })", "`a` of `forms` must be a solid, and this is 5"),
+        ("f.blend()", "`.blend` takes how much of each form, such as `{ open: 0.5 }`, and this gives it nothing"),
+        ("f.blend(0.5)", "`.blend` takes how much of each form, such as `{ open: 0.5 }`, and this is 0.5"),
+        ("f.blend({ tal: 1 })", "there is no form `tal`: there are `tall` and `wide`"),
+        ("f.facts({ tal: 1 })", "there is no form `tal`: there are `tall` and `wide`"),
+        ("forms(b, { one: b }).blend({ two: 1 })", "there is no form `two`: there is `one`"),
+        ("f.blend({ tall: 0.0 / 0.0 })", "the amount of `tall` must be a finite number, and this is not a number"),
+        ("f.blend({ tall: 1.0 / 0.0 })", "the amount of `tall` must be a finite number, and this is infinite"),
+        ("f.blend({ tall: 10.5 })", "the amount of `tall` must be from -10 to 10, where 0 is the base and 1 the form, and this is 10.5"),
+        ("f.blend({ tall: -11 })", "the amount of `tall` must be from -10 to 10, where 0 is the base and 1 the form, and this is -11"),
+        ("f.blend({ tall: \"a\" })", "the amount of `tall` must be a number, and this is the text \"a\""),
+        ("f.at(1, 2)", "`.at` is for a solid: make one of the forms first, with `.blend({ ... })`"),
+        ("f.find(\"faces\")", "`.find` is for a solid: make one of the forms first, with `.blend({ ... })`"),
+        ("f - b", "only solids are joined and cut: make one of the forms first, with `.blend({ ... })`"),
+        ("show(f)", "`show` takes one solid, and this is a mesh in several forms")]
+        assert_eq(refusal(BOX + call), wanted, call)
+end what_forms_and_blend_are_given_is_checked
+
+@test
+the_forms_of_a_run_have_a_limit()
+    val why = refusal("val b = model(\"ball.stl\"); val f = forms(b, { long: b.scaled(2, 1, 1) }); for i in 0..2000 do f.facts({ long: 0 })")
+
+    assert_eq(why, "the forms of a script and the blends of them may come to at most 10000000 triangles")
+end the_forms_of_a_run_have_a_limit
+
+@test
+the_example_is_one_good_solid_at_every_slider()
+    for (belly, twist, lip) in [(0.7, 1.0, 0.6), (-0.5, -2.0, 0.0), (1.5, 2.0, 1.5), (0.0, 0.0, 0.0), (1.5, 0.0, 0.0), (-0.5, 2.0, 1.5)]
+        val made = run_script(VASE, "twist_vase.sl", [("belly", Setting.Number(belly)), ("twist", Setting.Number(twist)), ("lip", Setting.Number(lip))])
+            .map_err(why -> s"${why}").unwrap()
+        val doc = script_document(made).unwrap()
+        val solid = doc.final_solid().unwrap()
+
+        assert(made.printed.starts_with("Forms of a mesh of 208 corners and 412 triangles\nbelly: ") && !made.printed.contains("The blend"), made.printed)
+        assert_eq((doc.items().len, solid.decompose().len(), solid.genus()), (1usize, 1usize, 0), s"${belly}, ${twist}, ${lip}")
+        assert_near(doc.solid_bounds().unwrap().size().z, 144.0, 1.0e-3, "as high as it is")
+        assert(solid.volume() > 20000.0, "and there is a vase")
+end the_example_is_one_good_solid_at_every_slider

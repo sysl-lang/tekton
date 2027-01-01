@@ -1,0 +1,248 @@
+module sh.sysl.tekton.forms
+@tests
+
+import sh.sysl.manifold.sphere
+import sh.sysl.tekton.models.{kept_shape, read_model, smooth_shape}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.time.monotonic
+
+// One mesh in several forms: what is a form of what, what a blend comes to, and what is told of it.
+
+private const CUBE: [36]u32 = [0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5]
+
+private mesh(positions: []const real, triangles: []const u32) -> Mesh
+    val ps: Buf[real] = buf()
+    val ts: Buf[u32] = buf()
+
+    ps.extend(positions)
+    ts.extend(triangles)
+    Mesh(ps, ts)
+end mesh
+
+// A box from the origin: corner 7 is the far one, and 4 to 7 are on top.
+private block(x: real, y: real, z: real) -> Mesh =
+    mesh([0.0, 0.0, 0.0, x, 0.0, 0.0, 0.0, y, 0.0, x, y, 0.0, 0.0, 0.0, z, x, 0.0, z, 0.0, y, z, x, y, z], CUBE)
+
+// The same with one corner somewhere else.
+private with_corner(m: Mesh, i: usize, p: Vec3) -> Mesh
+    val ps = m.positions.copy()
+
+    for k in 0usize..<3 do ps[3 * i + k] = p.axis(int(k))
+
+    Mesh(ps, m.triangles)
+end with_corner
+
+private with_triangles(m: Mesh, ts: []const u32) -> Mesh = Mesh(m.positions, mesh([], ts).triangles)
+
+// The box with its top cut along its other diagonal.
+private crossed(m: Mesh) -> Mesh
+    val ts = m.triangles.copy()
+
+    for i in 0usize..<6 do ts[6 + i] = [4u32, 5, 6, 5, 7, 6][i]
+
+    Mesh(m.positions, ts)
+end crossed
+
+private refusal(base: Mesh, others: []const (string, Mesh)) -> string =
+    forms_of(base, others) match
+        Ok(_) -> panic("these were taken for forms of one mesh")
+        Err(why) -> why
+
+private near(a: real, b: real) -> bool = (a - b).abs() < 1.0e-9
+
+@test
+none_of_a_form_is_the_base_and_all_of_it_the_form_in_every_number()
+    // Numbers that adding and taking away do not give back.
+    val base = block(0.1, 0.7, 1.0e-3)
+    val form = block(0.3, 1234.567, 7.0)
+    val f = forms_of(base, [("large", form)]).unwrap()
+
+    assert(0.1 + (0.3 - 0.1) != 0.3 || 0.7 + (1234.567 - 0.7) != 1234.567, "which these are")
+    assert(f.blended([0.0]).positions == base.positions, "the base")
+    assert(f.blended([1.0]).positions == form.positions, "the form")
+    assert(f.blended([0.0]).triangles == base.triangles, "and its triangles")
+end none_of_a_form_is_the_base_and_all_of_it_the_form_in_every_number
+
+@test
+half_is_the_middle_and_an_amount_may_go_past_either_end()
+    val f = forms_of(block(10.0, 10.0, 10.0), [("wide", block(30.0, 10.0, 10.0))]).unwrap()
+
+    for (amount, x) in [(0.5, 20.0), (0.25, 15.0), (2.0, 50.0), (-0.5, 0.0 + 0.0)]
+        assert(near(f.blended([amount]).corner(7).x, x), s"${amount}")
+        assert(near(f.blended([amount]).corner(7).y, 10.0), s"${amount}, and nothing along y")
+end half_is_the_middle_and_an_amount_may_go_past_either_end
+
+@test
+forms_add_and_one_with_no_amount_changes_nothing()
+    val base = block(10.0, 10.0, 10.0)
+    val both = forms_of(base, [("wide", block(30.0, 10.0, 10.0)), ("tall", block(10.0, 10.0, 50.0))]).unwrap()
+    val alone = forms_of(base, [("tall", block(10.0, 10.0, 50.0))]).unwrap()
+    val p = both.blended([0.5, 0.25]).corner(7)
+
+    assert(near(p.x, 20.0) && near(p.y, 10.0) && near(p.z, 20.0), s"${p}")
+    assert(both.blended([1.0, 1.0]).positions == block(30.0, 10.0, 50.0).positions, "both whole")
+    assert(both.blended([0.0, 0.3]).positions == alone.blended([0.3]).positions, "as if it were not there")
+
+    // Two that move the same corner the same way go twice as far.
+    val twice = forms_of(base, [("a", block(30.0, 10.0, 10.0)), ("b", block(30.0, 10.0, 10.0))]).unwrap()
+
+    assert(near(twice.blended([1.0, 1.0]).corner(7).x, 50.0), "added")
+end forms_add_and_one_with_no_amount_changes_nothing
+
+@test
+only_the_corners_a_form_moves_are_kept()
+    val base = block(10.0, 10.0, 10.0)
+    val forms = forms_of(base, [("peak", with_corner(base, 7, Vec3(10.0, 10.0, 15.0))), ("same", base)]).unwrap()
+
+    assert_eq((forms.forms[0].corners.len(), forms.forms[0].places.len(), forms.forms[1].corners.len()), (1usize, 3usize, 0usize), "kept")
+
+    val facts = forms.facts()
+
+    assert_eq((facts[0].name, facts[0].corners), ("peak", 1), "told")
+    assert(near(facts[0].furthest, 5.0), "how far")
+    assert(facts[0].box.unwrap().min == Vec3(10.0, 10.0, 10.0) && facts[0].box.unwrap().max == Vec3(10.0, 10.0, 15.0), "and where")
+    assert(facts[1].corners == 0 && facts[1].box.is_none(), "one that moves nothing")
+end only_the_corners_a_form_moves_are_kept
+
+@test
+meshes_that_are_not_drawn_alike_are_refused_with_what_differs()
+    val base = block(10.0, 10.0, 10.0)
+    val ball = smooth_shape(sphere(5.0, 8)).unwrap()
+
+    assert(refusal(base, [("ball", Mesh(ball.positions, ball.triangles))]).starts_with(s"`ball` has ${ball.vertex_count()} corners and the base has 8: "), "corners")
+    assert_eq(refusal(base, [("open", with_triangles(base, CUBE[0..<30]))]), "`open` has 10 triangles and the base has 12, over as many corners")
+
+    // Two corners by each other's numbers, where the first triangle is right.
+    val ts: Buf[u32] = buf()
+
+    for c in CUBE do ts.push(if c == 4 then 5 elif c == 5 then 4 else c)
+
+    assert_eq(refusal(base, [("fine", block(20.0, 10.0, 10.0)), ("other", with_triangles(base, ts.view()))]),
+              "`other` has as many corners and triangles as the base and joins them otherwise: its triangle 3 has corners 6, 5 and 8, near (10, 0, 10) in the base, which has none there")
+    assert_eq(refusal(base, []), "there is no form besides the base")
+
+    val many: Buf[(string, Mesh)] = buf()
+
+    for i in 0..MOST_FORMS do many.push((s"f${i}", base))
+
+    assert_eq(refusal(base, many.view()), "a mesh may have at most 200 forms, and here are 201")
+end meshes_that_are_not_drawn_alike_are_refused_with_what_differs
+
+@test
+a_flat_area_may_be_filled_either_way_and_is_folded_as_a_form_folds_it()
+    val base = block(10.0, 10.0, 10.0)
+    val lifted = with_corner(crossed(base), 7, Vec3(10.0, 10.0, 15.0))
+    val f = forms_of(base, [("wide", block(20.0, 10.0, 10.0)), ("peak", lifted)]).unwrap()
+    val volume = (m: Mesh) -> kept_shape(m.positions, m.triangles).unwrap().volume
+
+    // A corner lifted 5 over half the top: a third of the height over its triangle. Cut the other way it would be twice that.
+    assert(near(volume(f.blended([0.0, 1.0])), 1000.0 + 50.0 * 5.0 / 3.0), "the form as it was folded")
+    assert(near(volume(f.blended([0.0, 0.0])), 1000.0) && near(volume(f.blended([1.0, 0.0])), 2000.0), "and the others as they were")
+    assert(f.base.triangles != base.triangles, "with the triangles of the one that folds")
+
+    // The triangles in another order are the same triangles.
+    val ts: Buf[u32] = buf()
+
+    for t in 0..<12 do for k in [1usize, 2, 0] do ts.push(CUBE[3 * (11 - usize(t)) + k])
+
+    assert(forms_of(base, [("again", with_triangles(block(20.0, 10.0, 10.0), ts.view()))]).unwrap().base.triangles == base.triangles, "another order")
+end a_flat_area_may_be_filled_either_way_and_is_folded_as_a_form_folds_it
+
+@test
+forms_that_fold_one_face_along_different_lines_are_refused()
+    val base = block(10.0, 10.0, 10.0)
+    val one = with_corner(base, 7, Vec3(10.0, 10.0, 15.0))
+    val other = with_corner(crossed(base), 5, Vec3(10.0, 0.0, 15.0))
+
+    for (a, b) in [(one, other), (other, one)]
+        val why = refusal(base, [("first", a), ("second", b)])
+
+        assert(why.starts_with("`second` and `first` fold a flat face of the base along different lines, near ("), why)
+
+    // A base folded there itself can only be drawn as it is.
+    val why = refusal(one, [("crossed", crossed(one))])
+
+    assert(why.starts_with("`crossed` has as many corners and triangles as the base and joins them otherwise: its triangle 3 "), why)
+end forms_that_fold_one_face_along_different_lines_are_refused
+
+@test
+a_blend_that_is_no_solid_is_told()
+    val base = block(10.0, 10.0, 10.0)
+    val f = forms_of(base, [("low", block(10.0, 10.0, 5.0)), ("pin", with_corner(base, 7, Vec3(4.0, -4.0, 10.0)))]).unwrap()
+    val of = (low: real, pin: real) ->
+        val m = f.blended([low, pin])
+
+        (f.facts_of(m), blend_problem(m, f.facts_of(m)))
+
+    val (half, fine) = of(1.0, 0.0)
+
+    assert(near(half.volume, 500.0) && half.size == Vec3(10.0, 10.0, 5.0) && half.turned_over == 0 && half.crosses.is_none() && fine.is_none(), "a good one")
+    assert(of(2.0, 0.0).1.unwrap().starts_with("is flattened to nothing"), "flat")
+    assert_eq(of(4.0, 0.0).1, Some("is turned inside out: what it encloses comes to -1000 mm³"), "inside out")
+    assert(near(of(4.0, 0.0).0.volume, -1000.0), "with its volume below 0")
+    assert_eq(of(4.0, 0.0).0.size, Vec3(10.0, 10.0, 10.0), "and its size")
+
+    // The corner pulled out past the front lays a triangle of the top over the other, in the same plane, where nothing crosses.
+    val (folded, problem) = of(0.0, 1.0)
+
+    assert(folded.turned_over > 0, "folded over")
+    assert(problem.is_none(), "which is a solid still")
+end a_blend_that_is_no_solid_is_told
+
+@test
+a_blend_that_passes_through_itself_is_told_where()
+    // A U whose arms lean into each other: a box with a slot, its left arm moved across the right one.
+    val text = "v 0 0 0\nv 30 0 0\nv 30 0 30\nv 20 0 30\nv 20 0 10\nv 10 0 10\nv 10 0 30\nv 0 0 30\n" +
+        "v 0 10 0\nv 30 10 0\nv 30 10 30\nv 20 10 30\nv 20 10 10\nv 10 10 10\nv 10 10 30\nv 0 10 30\n" +
+        "f 1 2 5 6\nf 2 3 4 5\nf 1 6 7 8\nf 10 9 14 13\nf 10 13 12 11\nf 9 16 15 14\n" +
+        "f 2 1 9 10\nf 3 2 10 11\nf 4 3 11 12\nf 5 4 12 13\nf 6 5 13 14\nf 7 6 14 15\nf 8 7 15 16\nf 1 8 16 9\n"
+    val u = read_model("u.obj", text.bytes).unwrap()
+
+    assert_eq(u.notes.len(), 0usize, s"${u.notes}")
+
+    val shape = u.parts[0].shape
+    val base = Mesh(shape.positions, shape.triangles)
+    val ps = shape.positions.copy()
+
+    for i in 0..<shape.vertex_count() do if ps[3 * i + 2] > 20.0 && ps[3 * i] < 15.0 then ps[3 * i] += 8.0
+
+    val f = forms_of(base, [("shut", Mesh(ps, shape.triangles))]).unwrap()
+
+    assert(f.facts_of(f.blended([1.0])).crosses.is_none(), "its arms apart")
+
+    val crossed = f.facts_of(f.blended([2.5]))
+    val p = crossed.crosses.expect("its arms through each other")
+
+    assert(p.x > 10.0 && p.x < 32.0 && p.z > 10.0 && p.z <= 30.0, s"${p}")
+    assert(crossed.volume > 0.0, "which its volume does not show")
+end a_blend_that_passes_through_itself_is_told_where
+
+@test
+a_mesh_of_a_hundred_thousand_triangles_in_ten_forms_is_blended_at_once()
+    val ball = smooth_shape(sphere(50.0, 452)).unwrap()
+    val base = Mesh(ball.positions, ball.triangles)
+    val others: Buf[(string, Mesh)] = buf()
+
+    for n in 1..10
+        val ps = ball.positions.copy()
+
+        for i in 0..<ball.vertex_count() do ps[3 * i] = ps[3 * i] * (1.0 + 0.01 * real(n))
+
+        others.push((s"form${n}", Mesh(ps, ball.triangles)))
+
+    val began = monotonic()
+    val f = forms_of(base, others.view()).unwrap()
+    val matched = monotonic()
+    val m = f.blended([0.1; 10])
+    val added = monotonic()
+    val facts = f.facts_of(m)
+    val looked = monotonic()
+    val shape = kept_shape(m.positions, m.triangles).unwrap()
+    val made = monotonic()
+
+    print(s"${base.triangle_count()} triangles: matched in ${matched - began}, blended in ${added - matched}, looked at in ${looked - added}, made in ${made - looked}\n")
+    assert(base.triangle_count() > 100000, "as many as that")
+    assert((shape.bounds.size().x - 105.5).abs() < 0.02, s"${shape.bounds}")
+    assert(facts.turned_over == 0 && facts.crosses.is_none(), "a good solid")
+end a_mesh_of_a_hundred_thousand_triangles_in_ten_forms_is_blended_at_once

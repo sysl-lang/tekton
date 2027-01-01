@@ -1,0 +1,213 @@
+module sh.sysl.tekton.forms
+
+import sh.sysl.tekton.models.figure
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, Set, map, set}
+
+// Whether meshes are one mesh in several forms, and the triangles that draw them all.
+//
+// **Corners are matched by their numbers and by nothing else**: as many of them, and the same three in every triangle.
+//
+// **One thing is no difference: which triangles fill a flat area.** The top of a box is the same top cut along either of its
+// diagonals, and a form that lifts one corner of it has to fold it along one of them. So where a mesh fills an area otherwise
+// than another, with the same corners round it the same way, the triangles of the one in which it is folded are used for both,
+// if it is flat in the other. Where it is folded in both, or two forms fold it along different lines, no triangles draw both,
+// and the form is refused.
+
+// How far a corner may lie out of a flat area: what an editable mesh allows its faces.
+private const FLAT: real = 0.0005
+
+private struct Triple derives Eq, Hash
+    a: u32
+    b: u32
+    c: u32
+
+// A triangle by its corners, the same wherever it starts.
+private triple(ts: []const u32, t: usize) -> Triple
+    val (a, b, c) = (ts[3 * t], ts[3 * t + 1], ts[3 * t + 2])
+
+    if a < b && a < c then Triple(a, b, c)
+    elif b < c then Triple(b, c, a)
+    else Triple(c, a, b)
+end triple
+
+// The triangles that draw the base and every other mesh, or why there are none. They are the base's own where each form has the
+// same ones.
+private[forms] drawn_alike(base: Mesh, others: []const (string, Mesh)) -> Result[Buf[u32], string]
+    var triangles = base.triangles
+
+    for i in 0..<others.len
+        val (name, mesh) = others[i]
+
+        if mesh.corner_count() != base.corner_count()
+            return Err(s"`${name}` has ${mesh.corner_count()} corners and the base has ${base.corner_count()}: a form is the base with its corners in other places, none added and none left out")
+
+        if mesh.triangle_count() != base.triangle_count()
+            return Err(s"`${name}` has ${mesh.triangle_count()} triangles and the base has ${base.triangle_count()}, over as many corners")
+
+        if mesh.triangles != triangles then triangles = refilled(base, triangles, others[0..<i], name, mesh)?
+    end for
+
+    Ok(triangles)
+end drawn_alike
+
+// The triangles `known`, which draw the base and the meshes before this one, with those areas refilled that this one folds.
+private refilled(base: Mesh, known: Buf[u32], before: []const (string, Mesh), name: string, mesh: Mesh) -> Result[Buf[u32], string]
+    val theirs = mesh.triangles.view()
+    val mine = known.view()
+    val (my_own, their_own) = (only_in(mine, theirs), only_in(theirs, mine))
+
+    if my_own.len() == 0 && their_own.len() == 0 then return Ok(known)
+
+    val areas = areas_of(mine, my_own, theirs, their_own).ok_or(differs(name, mesh, base, their_own))?
+    val out = known.copy()
+
+    for area in areas.view()
+        if fills(mine, area.mine, mesh.positions.view()) then continue
+
+        if !fills(theirs, area.theirs, base.positions.view()) then return Err(differs(name, mesh, base, area.theirs))
+
+        for (other, earlier) in before
+            if !fills(theirs, area.theirs, earlier.positions.view())
+                return Err(s"`${name}` and `${other}` fold a flat face of the base along different lines, ${near(base, theirs, area.theirs[0])}, so no one mesh has both: move the same corners of that face in both, or all of them")
+
+        for i in 0..<area.mine.len()
+            for k in 0usize..<3 do out[3 * usize(area.mine[i]) + k] = theirs[3 * usize(area.theirs[i]) + k]
+    end for
+
+    Ok(out)
+end refilled
+
+private differs(name: string, mesh: Mesh, base: Mesh, triangles: Buf[u32]) -> string
+    val t = usize(triangles[0])
+    val c = mesh.triangles.view()[3 * t..<3 * t + 3]
+
+    s"`${name}` has as many corners and triangles as the base and joins them otherwise: its triangle ${t + 1} has corners ${c[0] + 1}, ${c[1] + 1} and ${c[2] + 1}, ${near(base, mesh.triangles.view(), triangles[0])} in the base, which has none there"
+end differs
+
+// Where the first corner of a triangle is in the base.
+private near(base: Mesh, ts: []const u32, t: u32) -> string
+    val p = base.corner(usize(ts[3 * usize(t)]))
+
+    s"near (${figure(p.x)}, ${figure(p.y)}, ${figure(p.z)})"
+end near
+
+// The triangles of `ts` that are none of `others`, in order.
+private only_in(ts: []const u32, others: []const u32) -> Buf[u32]
+    var known: Set[Triple] = set()
+    val out: Buf[u32] = buf()
+
+    for t in 0..<others.len / 3 do known.add(triple(others, t))
+    for t in 0..<ts.len / 3 do if !known.has(triple(ts, t)) then out.push(u32(t))
+
+    out
+end only_in
+
+// An area two meshes fill with as many triangles each, over the same line round it.
+private struct Area
+    mine: Buf[u32]
+    theirs: Buf[u32]
+
+// The areas in which two meshes differ, by the triangles that only one of them has; or nothing where the lines round those
+// are not the same.
+private areas_of(mine: []const u32, my_own: Buf[u32], theirs: []const u32, their_own: Buf[u32]) -> Option[Buf[Area]]
+    if my_own.len() != their_own.len() then return None
+
+    val mine_at = ways_of(mine, my_own)
+    val theirs_at = ways_of(theirs, their_own)
+
+    // The triangles of both in one row, the base's first, and each in the group of the one `into` leads to.
+    val count = my_own.len()
+    val into: []u32 = [0; 2 * count]
+
+    for i in 0..<into.len do into[i] = u32(i)
+
+    for (ts, own, at, other, first) in [(mine, my_own, mine_at, theirs_at, 0usize), (theirs, their_own, theirs_at, mine_at, count)]
+        val other_first = count - first
+
+        for i in 0..<count
+            val t = usize(own[i])
+
+            for k in 0usize..<3
+                val (a, b) = (ts[3 * t + k], ts[3 * t + (k + 1) % 3])
+
+                at.get(way(b, a)) match
+                    Some(j) -> join(into, first + i, first + usize(j))
+                    None ->
+                        // The line round the area, which the other mesh has as well and not inside its own.
+                        if other.has(way(b, a)) then return None
+
+                        join(into, first + i, other_first + usize(other.get(way(a, b))?))
+    end for
+
+    var number: Map[u32, usize] = map()
+    val out: Buf[Area] = buf()
+
+    for i in 0..<into.len
+        val root = root_of(into, u32(i))
+        val n = number.get(root) match
+            Some(n) -> n
+            None ->
+                number.put(root, out.len())
+                out.push(Area(buf(), buf()))
+                out.len() - 1
+
+        if i < count then out[n].mine.push(my_own[i]) else out[n].theirs.push(their_own[i - count])
+    end for
+
+    for area in out.view() do if area.mine.len() != area.theirs.len() then return None
+
+    Some(out)
+end areas_of
+
+private way(a: u32, b: u32) -> u64 = u64(a) << 32 | u64(b)
+
+// Each way along an edge these triangles go, and the place in the list of the one that goes it.
+private ways_of(ts: []const u32, own: Buf[u32]) -> Map[u64, u32]
+    var out: Map[u64, u32] = map()
+
+    for i in 0..<own.len()
+        val t = usize(own[i])
+
+        for k in 0usize..<3 do out.put(way(ts[3 * t + k], ts[3 * t + (k + 1) % 3]), u32(i))
+
+    out
+end ways_of
+
+// The first of the group `i` is in. What is passed on the way is led nearer to it, so that no way stays long.
+private root_of(into: []u32, i: u32) -> u32
+    var at = i
+
+    while into[usize(at)] != at
+        into[usize(at)] = into[usize(into[usize(at)])]
+        at = into[usize(at)]
+
+    at
+end root_of
+
+private join(into: []u32, a: usize, b: usize)
+    val (ra, rb) = (root_of(into, u32(a)), root_of(into, u32(b)))
+
+    if ra < rb then into[usize(rb)] = ra else into[usize(ra)] = rb
+
+// Whether these triangles lie in one plane where the corners are at `ps`, all seen from the same side, so that they fill what is
+// inside the line round them and nothing else.
+private fills(ts: []const u32, own: Buf[u32], ps: []const real) -> bool
+    var sum = Vec3(0.0, 0.0, 0.0)
+
+    for t in own.view() do sum = sum + spread_of(ps, ts, usize(t))
+
+    if sum.length() == 0.0 then return false
+
+    val out = sum.unit()
+    val at = place_of(ps, usize(ts[3 * usize(own[0])]))
+
+    for t in own.view()
+        if spread_of(ps, ts, usize(t)).dot(out) <= 0.0 then return false
+
+        for k in 0usize..<3
+            if (place_of(ps, usize(ts[3 * usize(t) + k])) - at).dot(out).abs() > FLAT then return false
+
+    true
+end fills
