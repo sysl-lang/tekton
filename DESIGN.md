@@ -1118,7 +1118,7 @@ show(s.turned(upper, 0, 20, 0).solid())
 - **Limits.** An area counts as a surface of as many corners does against the 10 million of a run. Of the 100 million that may be gone through,
   growing, shrinking and softening take ten times the corners and sides of the surface, a push four times, and `.seen` a quarter of the corners for each place of its outline. Smoothing takes 400 for every corner
   it works on, those of the area and those round it within the size, and filling 10 for every corner times the root of their number. So one run may smooth all of a surface of 200 thousand
-  corners once, which takes some seconds, or one of 13 thousand near twenty times, and fill a part of some 46 thousand corners once.
+  corners once, which takes some seconds, or one of 13 thousand some seventeen times, and fill a part of some 46 thousand corners once.
 
 `script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each.
 
