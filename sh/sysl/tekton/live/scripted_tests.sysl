@@ -5,10 +5,11 @@ import sh.sysl.sdl3.control.{Request, Respond}
 import sh.sysl.tekton.camera.new_camera
 import sh.sysl.tekton.document.{Document, Primitive, Setting, new_document}
 import sh.sysl.tekton.files.{document_from_text, document_text}
-import sh.sysl.tekton.interface.new_workspace
+import sh.sysl.tekton.interface.{Workspace, new_workspace}
 import sh.sysl.tekton.script.{add_script, set_parameter}
 import sysl.buf.{Buf, buf}
 import sysl.encoding.json.parse
+import sysl.time.{millis, sleep}
 import sysl.text.{from_utf8_lossy, replace_all}
 
 // What `/tekton/state` says of a scripted item: all it says of a group, and its script.
@@ -103,3 +104,39 @@ private a_blend_a_script_shows_is_measured_and_edited_over_the_socket()
     assert(moved == 200 && told.contains("\"changed\":true"), told)
     assert((w.doc.final_solid().unwrap().volume() - 2000.0).abs() < 1.0e-3, "20 high now")
 end a_blend_a_script_shows_is_measured_and_edited_over_the_socket
+
+// A parameter played over the socket does what the button does.
+@test
+private a_parameter_is_played_and_paused_over_the_socket()
+    val w = new_workspace()
+    val ask = (method: string, path: string) ->
+        routes(w, Request(method, path, "", buf(), buf())) match
+            Respond(r) -> (r.status, from_utf8_lossy(r.body.view()))
+            _ -> (0, "")
+
+    assert(state_of(w).contains("\"playing\":null}"), state_of(w))
+    assert_eq(ask("POST", "/tekton/play").0, 409, "nothing to play")
+    assert_eq(ask("GET", "/tekton/play").0, 405)
+    assert_eq(ask("GET", "/tekton/pause").0, 405)
+    assert_eq(ask("POST", "/tekton/pause").0, 200, "nothing to pause is no mistake")
+
+    val id = add_script(w.doc, "a.sl", "val a = param(\"a\", 20, { min: 0, max: 80, play: 1 })\nshow(box(5 + a, 5, 5))").unwrap()
+
+    assert(ask("POST", "/tekton/play").1.contains(s"\"playing\":{\"item\":${id},\"parameter\":\"a\",\"playing\":true,\"value\":null,\"prepared\":"))
+
+    for _ in 0..<5000
+        w.next_frame(0.0)
+
+        if state_of(w).contains("\"done\":true") then break
+
+        sleep(millis(1))
+
+    assert(state_of(w).contains("\"playing\":true,\"value\":20,\"prepared\":32,\"of\":32,\"done\":true}"), state_of(w))
+    assert(ask("POST", "/tekton/pause").1.contains("\"playing\":false,\"value\":20,"))
+    parse(state_of(w)).unwrap()
+end a_parameter_is_played_and_paused_over_the_socket
+
+private state_of(w: &Workspace) -> string
+    routes(w, Request("GET", "/tekton/state", "", buf(), buf())) match
+        Respond(r) -> from_utf8_lossy(r.body.view())
+        _ -> ""

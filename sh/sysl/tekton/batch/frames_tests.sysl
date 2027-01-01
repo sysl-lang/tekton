@@ -1,0 +1,110 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.tekton.options.parse_options
+import sh.sysl.tekton.sheet.in_desktop_session
+import sh.sysl.png
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, make_dir, make_temp_dir, read_bytes, remove_dir_all, write_text}
+
+// `--frames`: a picture of every step of a played parameter.
+
+private const PART: string =
+    raw"""
+    val a = param("a", 30, { min: 0, max: 80, play: 1, label: "Along" })
+    val w = param("w", 10, { min: 5, max: 20 })
+    show(box(w, 20, 5).colored("#c0504d"))
+    show(sphere(10).at(20 + a, 0, 0).colored("#3a7bd5"))
+    """
+
+private told(args: []string) -> Result[string, string]
+    var all: Buf[string] = buf()
+    var said = ""
+
+    all.push("tekton")
+    all.extend(args)
+    batch_command(parse_options(all.view())?, text -> said += text).map(_ -> said)
+
+private with_part(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-frames").unwrap()
+    val file = s"${dir}/part.sl"
+
+    write_text(file, PART).unwrap()
+    body(dir, file)
+    remove_dir_all(dir).unwrap()
+
+@test
+private what_frames_cannot_do_has_a_sentence()
+    with_part((dir, file) ->
+        val out = s"${dir}/out"
+
+        assert(told([file, "--steps", "8"]).unwrap_err().contains("--steps goes with --frames"))
+        assert(told([file, "--frames", out, "--steps", "1"]).unwrap_err().contains("from 2 to 10000"))
+        assert_eq(told([file, "--frames", out, "--set", "a=3"]),
+                  Err("--frames plays \"a\" from one end to the other, so --set cannot set it"))
+        assert_eq(told([file, "--frames", file]), Err(s"--frames takes a directory, and this is a file: ${file}"))
+        assert_eq(told([file, "--frames", dir]), Err(s"--frames takes an empty directory or a new one, and there is something in ${dir}"))
+
+        val still = s"${dir}/still.sl"
+
+        write_text(still, "show(box(1, 1, 1))").unwrap()
+        assert(told([still, "--frames", out]).unwrap_err().contains("has `play`"))
+        assert(told([s"${dir}/part.tekton", "--frames", out]).is_err(), "a document has nothing to play")
+
+        val fails = s"${dir}/fails.sl"
+
+        write_text(fails, "val a = param(\"a\", 0, { min: 0, max: 80, play: 1 })\nif a > 30 then box(0, 1, 1)\nshow(box(1, 1, 1))").unwrap()
+
+        val why = told([fails, "--frames", out]).unwrap_err()
+
+        assert(why.starts_with("At \"a\" ") && why.contains("fails.sl:2: the width of `box`"), why)
+        assert(entries(out).is_err(), "and nothing is written"))
+end what_frames_cannot_do_has_a_sentence
+
+@test
+private every_picture_is_of_one_size_and_what_stands_still_is_the_same_in_all()
+    if !in_desktop_session()
+        println("skipped outside the desktop session: every_picture_is_of_one_size_and_what_stands_still_is_the_same_in_all")
+        return
+
+    with_part((dir, file) ->
+        val out = s"${dir}/out"
+
+        make_dir(out).unwrap()
+        assert(told([file, "--frames", out, "--steps", "6", "--size", "400x300", "--view", "0,20", "--set", "w=12"]).unwrap()
+                   .contains("6 pictures in"))
+        assert_eq(entries(out).unwrap().len(), 6)
+
+        var first: []const u8 = []
+        var moved = 0
+
+        for i in 0..<6
+            val p = png.decode(read_bytes(s"${out}/000${i}.png").unwrap().view()).unwrap()
+
+            assert_eq((p.width, p.height), (400usize, 300usize), s"picture ${i}")
+
+            if i == 0 then first = p.data
+
+            var reds = 0
+
+            // The red box is there in each with the same pixels, and the blue ball never comes near it.
+            for at in 0..<usize(400 * 300)
+                val (r, b) = (first[at * 4], first[at * 4 + 2])
+
+                if first[at * 4 + 3] > 0 && int(r) > int(b) + 30
+                    reds += 1
+
+                    for k in 0..<4 do assert_eq(p.data[at * 4 + usize(k)], first[at * 4 + usize(k)], s"picture ${i}, pixel ${at}")
+                elif p.data[at * 4 + 2] != first[at * 4 + 2]
+                    moved += 1
+            end for
+
+            assert(reds > 200, s"${reds} pixels of the box")
+
+            // Nothing is cut off.
+            for x in 0..<400 do assert(p.data[usize(x * 4 + 3)] == 0 && p.data[usize((299 * 400 + x) * 4 + 3)] == 0)
+            for y in 0..<300 do assert(p.data[usize(y * 400 * 4 + 3)] == 0 && p.data[usize((y * 400 + 399) * 4 + 3)] == 0)
+        end for
+
+        assert(moved > 200, "and the ball moves"))
+end every_picture_is_of_one_size_and_what_stands_still_is_the_same_in_all

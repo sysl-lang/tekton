@@ -69,6 +69,9 @@ struct Preparing
     private whole: bool
     private asked: Option[int]
     private limit: usize
+
+    // Whether every step is made, those too that there is no room to keep.
+    private every: bool
     private workers: usize
 
     // The steps, once one has been timed and it is known how many there are to be.
@@ -81,13 +84,16 @@ struct Preparing
     failure: Option[Failure]
     failed_at: real
 
+    // Who is shown each step as it comes, kept or not.
+    private seen: Option[&Fn(&sync Step) -> unit]
+
     private waiting: Buf[(int, &sync Step)]
     private ordered: int
     private came: int
 
     // Whether all there will be is there.
     is_done(&self) -> bool = self.failure.is_some() || (self.steps match
-        Some(s) -> s.full || self.came >= self.ordered
+        Some(s) -> s.full && !self.every || self.came >= self.ordered
         None -> false)
 
     // How many steps are kept, and how many there are to be.
@@ -119,6 +125,8 @@ struct Preparing
 
         val step = one.step.unwrap()
 
+        if self.seen is Some(show) then show(step)
+
         if self.steps is Some(s)
             self.came += 1
             s.put(one.slot, step)
@@ -140,7 +148,7 @@ struct Preparing
         val possible = PREPARING_SECONDS * real(self.workers) / cost.max(1.0e-6)
         val count = self.asked.unwrap_or(steps_for(self.least, self.most, self.play, self.whole, possible))
         val pass = Pass(self.least, self.most, self.play, self.whole, count)
-        val s = new_kept_steps(pass, self.limit)
+        val s = new_kept_steps(pass, self.limit, !self.every)
         val jobs: Buf[Job] = buf()
 
         self.cost = cost
@@ -182,7 +190,16 @@ private stop_work(work: &sync Work)
 // while that is done: what is prepared is the item as it is now. `count` is how many steps to make where that is not left to
 // the time they take.
 prepare(doc: &Document, item: &Node, p: Parameter, count: Option[int] = None, limit: usize = MAX_KEPT_BYTES,
-        workers: usize = 0) -> &Preparing
+        workers: usize = 0) -> &Preparing = preparing(doc, item, p, count, limit, workers, None)
+
+// Prepare every step there is, however long it takes, and keep those that fit. `seen` is handed each as it comes.
+prepare_all(doc: &Document, item: &Node, p: Parameter, seen: &Fn(&sync Step) -> unit, count: Option[int] = None, limit: usize = MAX_KEPT_BYTES) -> &Preparing
+    val all = steps_for(p.min.unwrap(), p.max.unwrap(), p.play.unwrap(), p.whole, 1.0e9)
+
+    preparing(doc, item, p, Some(count.unwrap_or(all)), limit, 0, Some(seen))
+end prepare_all
+
+private preparing(doc: &Document, item: &Node, p: Parameter, count: Option[int], limit: usize, workers: usize, seen: Option[&Fn(&sync Step) -> unit]) -> &Preparing
     val play = p.play.expect("a parameter that can be played")
     val (least, most) = (p.min.unwrap(), p.max.unwrap())
     val alone: Buf[&Node] = buf()
@@ -192,7 +209,7 @@ prepare(doc: &Document, item: &Node, p: Parameter, count: Option[int] = None, li
     val work: &sync Work = Work(bytes_of(document_text(restored_document(alone, doc.next_id, None, 1, false))), bytes_of(p.name),
                                 Mutex.new(buf()), Condvar.new(), Mutex.new(buf()), Condvar.new(), Atomic(0), Atomic(0))
     val many = if workers > 0 then workers else (cpu_count() / 2).max(1).min(MOST_WORKERS)
-    val made: &Preparing = Preparing(work, least, most, play, p.whole, count, limit, many, None, 0.0, None, 0.0, buf(), 0, 0)
+    val made: &Preparing = Preparing(work, least, most, play, p.whole, count, limit, seen.is_some(), many, None, 0.0, None, 0.0, seen, buf(), 0, 0)
     val second = made.trial()
 
     work.jobs.with(j ->
@@ -200,7 +217,7 @@ prepare(doc: &Document, item: &Node, p: Parameter, count: Option[int] = None, li
         j.push(Job(0, least)))
     start(work)
     made
-end prepare
+end preparing
 
 private bytes_of(text: string) -> &sync Frozen[u8]
     val out: Buf[u8] = buf()

@@ -70,8 +70,9 @@ struct MeshesKept
 
 new_meshes_kept() -> MeshesKept = MeshesKept(map())
 
-// What this item of a document shows. An item whose parts are only joined is shown part by part, each in its place, which
-// looks the same and leaves the joining undone. One that is reflected, hollowed, a hole or an intersection, or some of whose
+// What this item of a document shows. Of an item whose parts are only joined, those that stand clear of all others are each
+// shown in their place, which looks the same and leaves the joining undone. Those that touch or reach into each other are joined
+// as they are in the item, since two faces in one plane would each show through the other. One that is reflected, hollowed, a hole or an intersection, or some of whose
 // parts are drawn smooth and others not, is shown as the one solid it makes.
 step_of(doc: &Document, item: &Node, kept: *MeshesKept) -> &sync Step
     val next: Map[int, &sync KeptMesh] = map()
@@ -79,7 +80,9 @@ step_of(doc: &Document, item: &Node, kept: *MeshesKept) -> &sync Step
     var box: Option[Aabb] = None
 
     if shown_in_parts(item)
-        for part in item.children.view()
+        for together in clear_of_each_other(doc, item.children.view()).view()
+            val part = if together.len() == 1 then together[0]
+                       else restored_group(item.id, identity_transform(), item.tint, false, together)
             val mesh = doc.mesh_of(part)
 
             if mesh.indices.len() == 0 then continue
@@ -102,6 +105,46 @@ step_of(doc: &Document, item: &Node, kept: *MeshesKept) -> &sync Step
     kept.known = next
     Step(parts.freeze(), box.unwrap_or(Aabb(item.transform.translation, item.transform.translation)))
 end step_of
+
+// How far apart two parts' boxes have to be for the parts to be clear of each other, in millimetres.
+private const CLEAR: real = 0.001
+
+// These parts, those that touch or may touch together, in the order of the first of each.
+private clear_of_each_other(doc: &Document, parts: []const &Node) -> Buf[Buf[&Node]]
+    // Each part's box, and the first part it is together with.
+    val boxes: Buf[Aabb] = buf()
+    val first: Buf[usize] = buf()
+
+    for i in 0..<parts.len
+        boxes.push(doc.bounds_of(parts[i]))
+        first.push(i)
+
+        for j in 0..<i
+            if first[j] != first[i] && !are_clear(boxes[i], boxes[j])
+                val (to, from) = (first[i].min(first[j]), first[i].max(first[j]))
+
+                for k in 0..i do if first[k] == from then first[k] = to
+    end for
+
+    val out: Buf[Buf[&Node]] = buf()
+    val place: Buf[usize] = buf()
+
+    for i in 0..<parts.len
+        if first[i] == i
+            place.push(out.len())
+            out.push(buf())
+        else
+            place.push(place[first[i]])
+
+        out[place[i]].push(parts[i])
+    end for
+
+    out
+end clear_of_each_other
+
+private are_clear(a: Aabb, b: Aabb) -> bool =
+    a.min.x > b.max.x + CLEAR || b.min.x > a.max.x + CLEAR || a.min.y > b.max.y + CLEAR || b.min.y > a.max.y + CLEAR ||
+    a.min.z > b.max.z + CLEAR || b.min.z > a.max.z + CLEAR
 
 private shown_in_parts(item: &Node) -> bool
     if item.children.len() == 0 || item.mirror.any || item.is_hollow || item.hole || item.intersects then return false

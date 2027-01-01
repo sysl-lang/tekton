@@ -1,0 +1,83 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Parameter, Play, Setting}
+import sysl.text.from_utf8
+
+// The option `play` of `param`, and the example that has it.
+
+private first(source: string) -> Parameter = run_script(source + "\nshow(box(1, 1, 1))", "a.sl").unwrap().parameters[0]
+
+private refused(options: string, wanted: string)
+    val why = failure(s"\nparam(\"a\", 1, { ${options} })")
+
+    assert_eq(why.sentence, wanted, options)
+    assert_eq(why.line, Some(2), s"the line of ${options}")
+end refused
+
+@test
+a_number_with_a_range_can_be_played()
+    assert_eq(first("param(\"a\", 1, { min: 0, max: 9, play: 4 })").play, Some(Play(4.0, false)))
+    assert_eq(first("param(\"a\", 1, { min: 0, max: 9, play: 0.25 })").play, Some(Play(0.25, false)))
+    assert_eq(first("param(\"a\", 1, { min: 0, max: 9, play: { seconds: 600, back: true } })").play, Some(Play(600.0, true)))
+    assert_eq(first("param(\"a\", 1, { min: 0, max: 9, play: { seconds: 4 } })").play, Some(Play(4.0, false)), "one way unless told")
+    assert(first("param(\"a\", 1, { min: 0, max: 9 })").play.is_none(), "and not unless asked for")
+end a_number_with_a_range_can_be_played
+
+@test
+a_mistake_in_play_has_a_sentence_at_its_line()
+    val range = "`play` of \"a\" must be more than 0 and at most 600 seconds, and this is "
+    val needs = "\"a\" has `play`, so it needs a `min` and a `max` above it to run between"
+
+    refused("min: 0, max: 9, play: 0", range + "0")
+    refused("min: 0, max: 9, play: -2", range + "-2")
+    refused("min: 0, max: 9, play: 601", range + "601")
+    refused("min: 0, max: 9, play: { seconds: 0, back: true }", range + "0")
+    refused("play: 4", needs)
+    refused("min: 0, play: 4", needs)
+    refused("max: 9, play: 4", needs)
+    refused("min: 1, max: 1, play: 4", needs)
+    refused("min: 0, max: 9, play: { back: true }", "`play` of \"a\" needs `seconds`, how long it takes from `min` to `max`")
+    refused("min: 0, max: 9, play: { seconds: 4, ease: 1 }", "`play` of \"a\" has no `ease`: it has `seconds` and `back`")
+    refused("min: 0, max: 9, play: { seconds: 4, back: 1 }", "`back` of \"a\" must be true or false, and this is 1")
+    refused("min: 0, max: 9, play: true", "`play` of \"a\" must be a number of seconds or a record of `seconds` and `back`, and this is true")
+
+    val two = failure("param(\"a\", 1, { min: 0, max: 9, play: 4 })\nparam(\"b\", 1, { min: 0, max: 9, play: 4 })")
+
+    assert_eq((two.sentence, two.line), ("only one `param` of a script may have `play`, and \"a\" has it", Some(2)))
+end a_mistake_in_play_has_a_sentence_at_its_line
+
+@test
+a_flag_and_a_choice_cannot_be_played()
+    for declared in ["param(\"a\", true, { play: 4 })", "param(\"a\", \"x\", { choices: [\"x\", \"y\"], play: 4 })"]
+        val why = failure("\n" + declared)
+
+        assert(why.sentence.contains("play"), why.sentence)
+        assert_eq(why.line, Some(2))
+end a_flag_and_a_choice_cannot_be_played
+
+@test
+only_what_can_be_played_says_so_in_json()
+    val run = run_script("param(\"a\", 1, { min: 0, max: 9, play: { seconds: 2, back: true } })\nparam(\"b\", 1)\nshow(box(1, 1, 1))", "a.sl").unwrap()
+    val shown = parameters_json(run.parameters.view())
+
+    assert(shown.contains("\"choices\":[],\"play\":{\"seconds\":2,\"back\":true}}"), shown)
+    assert(shown.ends_with("\"choices\":[]}]"), shown)
+end only_what_can_be_played_says_so_in_json
+
+private val CRANK_SLIDER = from_utf8(embed("crank_slider.sl")).unwrap()
+
+// How far out the slider is with the crank at this angle.
+private slider_at(angle: real) -> real
+    val run = run_script(CRANK_SLIDER, "crank_slider.sl", [("angle", Setting.Number(angle))]).unwrap()
+    val doc = script_document(run).unwrap()
+
+    assert_eq(doc.items().len, 4, "the bed, the crank, the rod and the slider")
+    doc.solid_of(doc.items()[3]).bounding_box().max().x
+end slider_at
+
+@test
+the_crank_drives_the_slider_by_twice_its_length()
+    assert((slider_at(0.0) - 115.0).abs() < 0.01, s"${slider_at(0.0)}")
+    assert((slider_at(180.0) - 75.0).abs() < 0.01, s"${slider_at(180.0)}")
+    assert((slider_at(360.0) - slider_at(0.0)).abs() < 0.001, "and round again")

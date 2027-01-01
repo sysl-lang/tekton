@@ -1,0 +1,382 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.document.{Primitive, Script, Setting}
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.script.{add_script, set_parameter}
+import sh.sysl.ui.*
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.time.{millis, sleep}
+
+// A parameter that is played in the window: by its button and the space bar, what stops it, what it leaves alone, and what
+// throws its steps away.
+
+private val TALL: Rect = Rect(0, 0, 1280, 3000)
+
+private const SPACE: u32 = 32
+
+private const PART: string =
+    raw"""
+    val a = param("a", 20, { min: 0, max: 80, play: 1, label: "Along" })
+    val w = param("w", 10, { min: 5, max: 20, step: 1 })
+    show(box(w, 20, 5))
+    show(sphere(10).at(a, 40, 0))
+    """
+
+private const FAILS: string =
+    raw"""
+    val a = param("a", 0, { min: 0, max: 80, play: 1 })
+    if a > 30 then box(0, 1, 1)
+    show(box(5, 5, 5))
+    """
+
+private paint(w: &Workspace, c: *Recorder)
+    c.taps.reset()
+    render(w.tree(), c, TALL)
+
+private frame(w: &Workspace, c: *Recorder, seconds: real = 0.016)
+    w.next_frame(seconds)
+    paint(w, c)
+
+private entry(w: &Workspace, c: *Recorder, name: string) -> Entry = snapshot(w.tree(), c, TALL).find(name).unwrap()
+
+private tap(w: &Workspace, c: *Recorder, name: string)
+    frame(w, c)
+
+    val (x, y) = snapshot(w.tree(), c, TALL).click_point(name).unwrap()
+
+    c.point(x, y, true)
+    frame(w, c)
+    c.release(x, y)
+    frame(w, c)
+end tap
+
+private with_part(source: string = PART) -> (&Workspace, int)
+    val w = new_workspace()
+    val id = add_script(w.doc, "part.sl", source).unwrap()
+
+    (w, id)
+
+// Turn the loop until the steps are all there.
+private prepared(w: &Workspace, c: *Recorder)
+    for _ in 0..<20000
+        frame(w, c, 0.0)
+
+        if w.playing.and_then(p -> p.preparing).map(s -> s.is_done()).unwrap_or(true) then return
+
+        sleep(millis(1))
+
+    panic("the steps were not ready in twenty seconds")
+end prepared
+
+// Play it by its button until it has moved on.
+private playing(w: &Workspace, c: *Recorder)
+    tap(w, c, "script.play")
+    prepared(w, c)
+    frame(w, c, 0.25)
+
+private shown(w: &Workspace) -> real = w.playing.and_then(p -> p.shown).map(s -> s.0).unwrap_or(-1.0)
+
+private runs(w: &Workspace) -> bool = w.playing.map(p -> p.running).unwrap_or(false)
+
+private has_steps(w: &Workspace) -> bool = w.playing.and_then(p -> p.preparing).is_some()
+
+@test
+private the_button_plays_and_pauses_and_the_controls_follow()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    frame(w, &c)
+    assert_eq(entry(w, &c, "script.play").label, "Play")
+    assert(snapshot(w.tree(), &c, TALL).find("script.slider.w").is_ok())
+    playing(w, &c)
+    assert(runs(w))
+    assert_eq(entry(w, &c, "script.play").label, "Pause")
+    assert_eq(entry(w, &c, "script.play.steps").label, "32 steps")
+    assert_eq(shown(w), 40.0, "from 20, a quarter of the way on")
+    assert_eq(entry(w, &c, "script.value.a").value, "40", "the number")
+    assert_eq(entry(w, &c, "script.slider.a").value, "40", "and the slider")
+    assert(shown_step(w).is_some(), "and the view")
+
+    // Round and round.
+    frame(w, &c, 0.75)
+    assert_eq(shown(w), 20.0)
+    frame(w, &c, 0.25)
+
+    tap(w, &c, "script.play")
+    assert(!runs(w))
+
+    val stood = shown(w)
+
+    frame(w, &c, 0.3)
+    assert_eq(shown(w), stood, "it stands where it was stopped")
+    assert_eq(entry(w, &c, "script.play").label, "Play")
+    assert(has_steps(w), "and has its steps still")
+
+    // And goes on from there.
+    tap(w, &c, "script.play")
+    frame(w, &c, 0.0)
+    assert(runs(w) && (shown(w) - stood).abs() < 6.0, s"${shown(w)} after ${stood}")
+end the_button_plays_and_pauses_and_the_controls_follow
+
+@test
+private playing_leaves_the_document_and_its_history_alone()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    w.doc.undo()
+    w.doc.redo()
+
+    val (root, text, dirty, undo, redo) = (w.doc.root, document_text(w.doc), w.doc.is_dirty(), w.doc.can_undo, w.doc.can_redo)
+
+    playing(w, &c)
+    pause(w)
+    frame(w, &c)
+    assert(w.doc.root === root, "the very same")
+    assert_eq(document_text(w.doc), text, "what is saved")
+    assert_eq((w.doc.is_dirty(), w.doc.can_undo, w.doc.can_redo), (dirty, undo, redo))
+end playing_leaves_the_document_and_its_history_alone
+
+@test
+private the_space_bar_starts_and_stops_it_but_not_while_typing()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    frame(w, &c)
+    assert(w.shortcut(SPACE, 0u16, false), "taken")
+    assert(runs(w))
+    assert(w.shortcut(SPACE, 0u16, true) && runs(w), "held down it does not flutter")
+    w.shortcut(SPACE, 0u16, false)
+    assert(!runs(w))
+
+    tap(w, &c, "script.value.w")
+    assert(!w.shortcut(SPACE, 0u16, false) && !runs(w), "a field has it")
+
+    // And where there is nothing to play it is not taken.
+    val plain = new_workspace()
+
+    plain.doc.add_shape(Primitive.Box)
+    assert(!plain.shortcut(SPACE, 0u16, false))
+end the_space_bar_starts_and_stops_it_but_not_while_typing
+
+@test
+private the_slider_moved_by_hand_pauses_it_and_its_value_is_the_documents()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    playing(w, &c)
+
+    val r = entry(w, &c, "script.slider.a").rect
+
+    c.point(r.x + r.w - 1, r.y + r.h / 2, true)
+    frame(w, &c)
+    assert(!runs(w), "paused")
+    c.release(r.x + r.w - 1, r.y + r.h / 2)
+    frame(w, &c)
+    frame(w, &c)
+    assert_eq(w.doc.find(id).unwrap().script.unwrap().value("a"), Some(Setting.Number(80.0)))
+    assert(shown_step(w).is_none(), "the document is what is seen")
+    assert(has_steps(w), "the steps are of every value, so they hold")
+end the_slider_moved_by_hand_pauses_it_and_its_value_is_the_documents
+
+@test
+private any_other_change_throws_the_steps_away()
+    // Each change, and whether the item stands on as it was shown.
+    val changes: []const (string, &Fn(&Workspace, int) -> unit, bool) =
+        [("another parameter", (w: &Workspace, id: int) ->
+              set_parameter(w.doc, id, "w", Setting.Number(15.0)).unwrap()
+              (), false),
+         ("another item", (w: &Workspace, id: int) ->
+              w.doc.add_shape(Primitive.Box)
+              (), true),
+         ("the item deleted", (w: &Workspace, id: int) ->
+              w.doc.select(Some(id))
+              w.doc.delete_selected().unwrap()
+              (), false),
+         ("undone", (w: &Workspace, id: int) ->
+              w.doc.undo()
+              (), false)]
+
+    for (name, change, stands) in changes
+        val (w, id) = with_part()
+        var c = recorder()
+
+        playing(w, &c)
+        change(w, id)
+        frame(w, &c)
+        assert(!runs(w), s"${name}: stopped")
+        assert(!has_steps(w), s"${name}: the steps are gone")
+        assert_eq(shown_step(w).is_some(), stands, s"${name}: what is seen")
+    end for
+end any_other_change_throws_the_steps_away
+
+@test
+private the_script_changed_or_another_document_throws_the_steps_away()
+    val dir = make_temp_dir("tekton-play").unwrap()
+    val file = s"${dir}/part.sl"
+    var c = recorder()
+
+    write_text(file, PART).unwrap()
+
+    val w = new_workspace()
+
+    assert(w.open_path(file))
+    playing(w, &c)
+    replace_source_of(w, PART + "\nshow(box(1, 1, 1).at(0, -40, 0))\n")
+    frame(w, &c)
+    assert(!runs(w) && !has_steps(w) && shown_step(w).is_none(), "another source")
+
+    playing(w, &c)
+    assert(w.open_path(file))
+    frame(w, &c)
+    assert(!runs(w) && w.playing.is_none(), "another document")
+    remove_dir_all(dir).unwrap()
+end the_script_changed_or_another_document_throws_the_steps_away
+
+private replace_source_of(w: &Workspace, source: string)
+    sh.sysl.tekton.script.replace_source(w.doc, w.doc.selected.unwrap(), source).unwrap()
+
+@test
+private another_parameter_takes_the_value_shown_with_it_in_one_step()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    playing(w, &c)
+    pause(w)
+    frame(w, &c)
+    put_parameter(w, id, "w", Setting.Number(15.0))
+
+    val script = w.doc.find(id).unwrap().script.unwrap()
+
+    assert_eq((script.value("w"), script.value("a")), (Some(Setting.Number(15.0)), Some(Setting.Number(40.0))), "it does not jump back")
+    w.doc.undo()
+    assert_eq(w.doc.find(id).unwrap().script.unwrap().values.len(), 0, "one step")
+end another_parameter_takes_the_value_shown_with_it_in_one_step
+
+@test
+private a_step_that_fails_stops_it_and_is_told_in_the_panel()
+    val (w, id) = with_part(FAILS)
+    var c = recorder()
+
+    tap(w, &c, "script.play")
+
+    for _ in 0..<5000
+        frame(w, &c)
+
+        if !runs(w) then break
+
+        sleep(millis(1))
+
+    assert(!runs(w) && !has_steps(w))
+
+    val said = snapshot(w.tree(), &c, TALL).find("script.refused").unwrap().label
+
+    assert(said.starts_with("At ") && said.contains("Line 2: the width of `box` must be more than 0, and this is 0"), said)
+    assert(w.doc.find(id).unwrap().script.unwrap().fault.is_none(), "the document has what it had")
+end a_step_that_fails_stops_it_and_is_told_in_the_panel
+
+@test
+private a_small_limit_keeps_fewer_steps_and_says_so()
+    val (w, id) = with_part("val a = param(\"a\", 20, { min: 1, max: 80, play: 1 })\nshow(sphere(90) - box(a, 90, 90))")
+    var c = recorder()
+
+    playing(w, &c)
+
+    val all = w.playing.unwrap().preparing.unwrap().steps.unwrap().bytes
+
+    forget_playing(w)
+    w.play_limit = all / 3
+    playing(w, &c)
+
+    val steps = w.playing.unwrap().preparing.unwrap().steps.unwrap()
+
+    assert(steps.bytes <= w.play_limit)
+    assert_eq(entry(w, &c, "script.play.steps").label, s"${steps.count} steps fit in memory")
+    assert(runs(w), "and it plays those")
+end a_small_limit_keeps_fewer_steps_and_says_so
+
+@test
+private there_is_a_button_only_where_something_can_be_played()
+    val (w, id) = with_part("val a = param(\"a\", 20, { min: 0, max: 80 })\nshow(box(5, 5, 5))")
+    var c = recorder()
+
+    frame(w, &c)
+    assert(snapshot(w.tree(), &c, TALL).find("script.play").is_err())
+    assert(play(w).is_err(), "nor by asking")
+end there_is_a_button_only_where_something_can_be_played
+
+@test
+private an_export_has_the_value_shown()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    assert(document_shown(w).unwrap() === w.doc, "the document itself where nothing was played")
+    playing(w, &c)
+
+    val doc = document_shown(w).unwrap()
+
+    assert_eq(doc.solid_bounds().unwrap().max.x, 45.0, "the ball is at 40")
+    assert_eq(w.doc.solid_bounds().unwrap().max.x, 25.0)
+end an_export_has_the_value_shown
+
+// ## Opening a script
+
+@test
+private a_script_that_is_opened_is_selected_and_its_parameters_are_there()
+    val dir = make_temp_dir("tekton-play").unwrap()
+    val file = s"${dir}/part.sl"
+    val w = new_workspace()
+    var c = recorder()
+
+    write_text(file, PART).unwrap()
+    assert(w.open_path(file))
+    frame(w, &c)
+    assert_eq(w.doc.selected, Some(w.doc.items()[0].id))
+    assert_eq(entry(w, &c, "script.play").label, "Play", "its button is there without a click")
+    remove_dir_all(dir).unwrap()
+end a_script_that_is_opened_is_selected_and_its_parameters_are_there
+
+// ## What is over it
+
+@test
+private nothing_of_the_selection_is_over_it_while_it_plays()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    frame(w, &c)
+
+    val before = (w.overlay.spans.len(), w.measured.marks.len())
+
+    assert(before.0 > 0, "its handles")
+    playing(w, &c)
+    assert_eq((w.overlay.spans.len(), w.measured.marks.len()), (0usize, 0usize), "none")
+    assert(shown_step(w).unwrap().bare, "nor an outline")
+    assert_eq(w.doc.selected, Some(id), "and it is selected still")
+    pause(w)
+    frame(w, &c)
+    assert_eq((w.overlay.spans.len(), w.measured.marks.len()), before, "and back")
+    assert(!shown_step(w).unwrap().bare)
+end nothing_of_the_selection_is_over_it_while_it_plays
+
+// The view as a person turns it while it plays: from on the thing itself too, which stays where it is.
+@test
+private the_view_is_turned_from_on_what_plays()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    playing(w, &c)
+
+    val r = entry(w, &c, "viewport").rect
+    val (sx, sy) = w.camera.project(w.doc.solid_bounds().unwrap().center(), real(r.w), real(r.h)).unwrap()
+    val (x, y) = (r.x + int(sx), r.y + int(sy))
+    val (root, turn) = (w.doc.root, w.camera.turn)
+
+    c.point(x, y, true)
+    frame(w, &c)
+    c.point(x + 60, y, true)
+    frame(w, &c)
+    c.release(x + 60, y)
+    frame(w, &c)
+    assert(w.doc.root === root && runs(w) && has_steps(w), "it goes on, and was not moved")
+    assert(w.camera.turn != turn, "the view was turned")
+end the_view_is_turned_from_on_what_plays

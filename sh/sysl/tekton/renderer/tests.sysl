@@ -8,11 +8,11 @@ import sysl.buf.{Buf, buf}
 import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.palette.{DARK_PALETTE, LIGHT_PALETTE, Palette}
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Primitive, Transform, moved_to, new_document}
+import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Node, Primitive, Setting, Transform, moved_to, new_document, new_meshes_kept, step_of}
 import sh.sysl.tekton.files.document_from_text
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
-import sh.sysl.tekton.script.{run_script, script_document}
+import sh.sysl.tekton.script.{add_script, played_item, run_script, script_document, set_parameter}
 import sh.sysl.tekton.space.Vec3
 import sysl.process
 
@@ -39,14 +39,15 @@ private device() -> &GpuDevice
 
 // A frame of this document, as bytes of RGBA, drawn by this renderer on the device that made it.
 private frame(dev: &GpuDevice, r: &Renderer, doc: &Document, strokes: []const Stroke = [], printer: Printer = CORE_ONE,
-              volume: bool = true, palette: Palette = LIGHT_PALETTE, camera: &Camera = new_camera()) -> Buf[u8]
+              volume: bool = true, palette: Palette = LIGHT_PALETTE, camera: &Camera = new_camera(),
+              shown: Option[Shown] = None) -> Buf[u8]
     val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, SIZE, SIZE).unwrap()
     val depth = dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, SIZE, SIZE).unwrap()
     val readback = dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, SIZE * SIZE * 4).unwrap()
     val cmd = dev.command_buffer().unwrap()
 
     r.draw(dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, camera,
-           real(SIZE), real(SIZE), 1.0, strokes, printer, volume, palette)
+           real(SIZE), real(SIZE), 1.0, strokes, printer, volume, palette, shown = shown)
 
     val out = cmd.copy_pass().unwrap()
 
@@ -627,3 +628,63 @@ an_exact_colour_is_drawn_as_that_colour()
 
     assert((int(r) - int(g)).abs() <= 1 && (int(g) - int(b)).abs() <= 1, s"grey, not ${r} ${g} ${b}")
 end an_exact_colour_is_drawn_as_that_colour
+
+// A step stands for its item in the picture: what is the same solid is the same picture, selected or not, and `bare` leaves the
+// marks of the selection out.
+@test
+a_step_is_drawn_as_its_item_is_and_bare_without_the_selection()
+    if !can_use_gpu("a_step_is_drawn_as_its_item_is") then return
+
+    val dev = device()
+    val source = "val a = param(\"a\", 0, { min: 0, max: 20, play: 1 })\nshow(box(60, 30, 20))\nshow(box(20, 30, 20).at(a, 0, 15))\nshow(sphere(20).at(60, 0, 0))\nshow(cylinder(10, 40).at(-50, 0, 0))"
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", source).unwrap()
+
+    for selected in [false, true]
+        doc.select(if selected then Some(id) else None)
+
+        for value in [0.0, 7.5]
+            set_parameter(doc, id, "a", Setting.Number(value)).unwrap()
+
+            var kept = new_meshes_kept()
+            val step = step_of(doc, doc.find(id).unwrap(), &kept)
+            val itself = frame(dev, new_renderer(), doc)
+
+            assert(itself.view() == frame(dev, new_renderer(), doc, shown = Some(Shown(id, step))).view(), s"at ${value}, selected ${selected}")
+            assert_eq(selection_pixels(itself) > 20, selected)
+            assert(selection_pixels(frame(dev, new_renderer(), doc, shown = Some(Shown(id, step, bare = true)))) == 0, "none of its marks")
+    end for
+
+    doc.select(None)
+
+    // The value shown is another than the document's.
+    var kept = new_meshes_kept()
+    val step = step_of(doc, doc.find(id).unwrap(), &kept)
+
+    set_parameter(doc, id, "a", Setting.Number(20.0)).unwrap()
+    assert(frame(dev, new_renderer(), doc).view() != frame(dev, new_renderer(), doc, shown = Some(Shown(id, step))).view())
+end a_step_is_drawn_as_its_item_is_and_bare_without_the_selection
+
+@test
+a_mesh_that_steps_share_goes_up_once()
+    if !can_use_gpu("a_mesh_that_steps_share_goes_up_once") then return
+
+    val dev = device()
+    val r = new_renderer()
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", "val a = param(\"a\", 0, { min: 0, max: 20, play: 1 })\nshow(box(60, 30, 20))\nshow(sphere(10).at(50 + a, 0, 0))").unwrap()
+    val items: Buf[&Node] = buf()
+
+    for value in [0.0, 10.0]
+        items.push(played_item(doc, id, "a", value, doc.find(id).unwrap()).unwrap())
+
+    var kept = new_meshes_kept()
+
+    frame(dev, r, doc)
+
+    val before = r.uploads
+
+    for item in items.view() do frame(dev, r, doc, shown = Some(Shown(id, step_of(doc, item, &kept))))
+
+    assert_eq(r.uploads - before, 2, "the box and the ball, once each")
+end a_mesh_that_steps_share_goes_up_once

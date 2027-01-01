@@ -6,14 +6,17 @@ import sh.sysl.tekton.facts.{facts_json, facts_of}
 import sh.sysl.tekton.files.{load_file, save_file}
 import sh.sysl.tekton.options.parse_options
 import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.png
 import sh.sysl.tekton.scenes.add_demo_scene
+import sh.sysl.tekton.sheet.in_desktop_session
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 import sysl.env.get_or
 import sysl.fs.{copy_file, exists, make_dir_all, make_temp_dir, read_bytes, read_text, remove_dir_all, write_text}
-import sysl.process.{Status, capture}
+import sysl.process.{Status, capture, start}
 import sysl.testing.skip
 import sysl.text.{Search, parse_real, split}
+import sysl.time.{millis, sleep}
 
 private demo() -> &Document
     val doc = new_document()
@@ -176,6 +179,7 @@ private the_program_exports_without_a_window_and_fails_with_one_line_and_status_
     assert_eq((status, text, err), (Status.Exited(1), "", "error: --export takes a file\n"))
     runs_a_script(binary, dir)
     takes_a_model(binary, dir)
+    plays_a_parameter(binary, dir)
 
     remove_dir_all(dir).unwrap()
     remove_dir_all(direct).unwrap()
@@ -231,6 +235,96 @@ private runs_a_script(binary: string, dir: string)
     assert_eq(run_tekton(binary, ["--set", "w", script]),
               (Status.Exited(1), "", "error: --set takes name=value, and this is \"w\"\n"))
 end runs_a_script
+
+// -- the window -----------------------------------------------------------------------------------------------------
+
+// What the window answers to a request on its socket.
+private asked(socket: string, method: string, path: string) -> string =
+    capture("curl", ["-s", "--unix-socket", socket, "-X", method, s"http://tekton${path}"]).unwrap().text
+
+// Ask for the state until it says this.
+private until(socket: string, said: string)
+    for _ in 0..<600
+        if asked(socket, "GET", "/tekton/state").contains(said) then return
+
+        sleep(millis(50))
+
+    panic(s"never in thirty seconds: ${said}")
+end until
+
+// Where a named thing is in a picture of the window, from a line of its snapshot: left, top, width and height.
+private place_of(socket: string, name: string) -> Buf[int]
+    for line in split(asked(socket, "GET", "/snapshot"), "\n")
+        if line.contains(s"\"ref\":\"${name}\"")
+            val from = split(line, "\"rect\":[")[1]
+            val out: Buf[int] = buf()
+
+            for n in split(split(from, "]")[0], ",") do out.push(int(parse_real(n).unwrap()))
+
+            return out
+
+    panic(s"nothing is called ${name}")
+end place_of
+
+// A picture of the window, and of a named thing in it the bytes, in rows from the top.
+private shot_of(socket: string, file: string, place: Buf[int]) -> Buf[u8]
+    capture("curl", ["-s", "--unix-socket", socket, "-o", file, "http://tekton/shot"]).unwrap()
+
+    val p = png.decode(read_bytes(file).unwrap().view()).unwrap()
+    val scale = int(p.width) / 1280
+    val wide = usize(p.channels())
+    val out: Buf[u8] = buf()
+
+    for y in place[1] * scale..<(place[1] + place[3]) * scale
+        for x in place[0] * scale..<(place[0] + place[2]) * scale
+            for k in 0..<3usize do out.push(p.data[(usize(y) * p.width + usize(x)) * wide + k])
+
+    out
+end shot_of
+
+// How many pixels are mostly the selection's blue.
+private blue(pixels: Buf[u8]) -> int
+    var count = 0
+
+    for i in 0..<pixels.len() / 3 do if pixels[i * 3] < 60 && pixels[i * 3 + 1] < 170 && pixels[i * 3 + 2] > 200 then count += 1
+
+    count
+end blue
+
+// The window, which is never on the screen, while a parameter is played and while it is not: its button is another in each, and
+// the marks of the selection are over the item only while it stands still.
+private plays_a_parameter(binary: string, dir: string)
+    if !in_desktop_session() then return println("skipped outside the desktop session: plays_a_parameter")
+
+    val script = s"${dir}/play.sl"
+    val socket = s"${dir}/s"
+
+    write_text(script, "val a = param(\"a\", 0, { min: 0, max: 40, play: 2 })\nshow(box(60, 60, 5).colored(\"#c9a24a\"))\nshow(box(10, 10, 20).at(a - 20, 0, 10).colored(\"#c9a24a\"))").unwrap()
+
+    var window = start(binary, [script, "--control", socket, "--hidden"]).unwrap()
+
+    until(socket, "\"selection\":[1]")
+
+    val (button, view) = (place_of(socket, "script.play"), place_of(socket, "viewport"))
+    val file = s"${dir}/shot.png"
+    val (still, marks) = (shot_of(socket, file, button), blue(shot_of(socket, file, view)))
+
+    asked(socket, "POST", "/tekton/play")
+    until(socket, "\"done\":true")
+
+    val (running, bare) = (shot_of(socket, file, button), blue(shot_of(socket, file, view)))
+
+    assert(asked(socket, "GET", "/tekton/state").contains("\"selection\":[1]"), "selected all the while")
+    asked(socket, "POST", "/tekton/pause")
+
+    val (stopped, again) = (shot_of(socket, file, button), blue(shot_of(socket, file, view)))
+
+    asked(socket, "POST", "/tekton/quit")
+    window.wait().unwrap()
+    assert(still.view() != running.view(), "Play is not Pause")
+    assert(still.view() == stopped.view(), "and it is Play again")
+    assert(marks > 500 && again > 500 && bare * 20 < marks, s"blue: ${marks}, ${bare} while it plays, ${again}")
+end plays_a_parameter
 
 // -- PrusaSlicer ----------------------------------------------------------------------------------------------------
 

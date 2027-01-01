@@ -1,0 +1,157 @@
+module sh.sysl.tekton.playing
+@tests
+
+import sh.sysl.tekton.document.{Document, Node, Parameter, Play, Setting, Step, new_document, new_meshes_kept, step_of}
+import sh.sysl.tekton.script.{add_script, set_parameter}
+import sysl.buf.{Buf, buf}
+import sysl.time.{millis, sleep}
+
+// The steps of a played parameter: which there are, that each is what a run with its value shows, and what is kept.
+
+private const PART: string =
+    raw"""
+    val a = param("a", 30, { min: 0, max: 80, play: 1 })
+    val w = param("w", 10, { min: 5, max: 20 })
+    show(box(w, 20, 5))
+    show(sphere(10).at(a, 40, 0).colored("#3a7bd5"))
+    show((box(4, 4, 10) - box(4, 4, 10).at(0, 0, 5 + a / 20)).at(-40, 0, 0))
+    """
+
+private item_of(doc: &Document, source: string) -> (&Node, Parameter)
+    val id = add_script(doc, "part.sl", source).unwrap()
+    val item = doc.find(id).unwrap()
+
+    for p in item.script.unwrap().parameters.view() do if p.play.is_some() then return (item, p)
+
+    panic("nothing to play")
+end item_of
+
+private finished(p: &Preparing) -> &Preparing
+    for _ in 0..<20000
+        p.take()
+
+        if p.is_done() then return p
+
+        sleep(millis(1))
+
+    panic("the steps were not ready in twenty seconds")
+end finished
+
+@test
+a_pass_has_thirty_steps_a_second_and_fewer_where_fewer_are_possible()
+    assert_eq(steps_for(0.0, 720.0, Play(4.0, false), false, 1.0e9), 120)
+    assert_eq(steps_for(0.0, 720.0, Play(4.0, true), false, 1.0e9), 240, "there and back")
+    assert_eq(steps_for(0.0, 16.0, Play(4.0, false), true, 1.0e9), 16, "no more than there are whole values")
+    assert_eq(steps_for(0.0, 720.0, Play(4.0, false), false, 40.0), 40, "what there is time for")
+    assert_eq(steps_for(0.0, 720.0, Play(4.0, false), false, 0.5), EVEN_STEPS, "and some at the least")
+
+@test
+a_pass_goes_round_or_there_and_back()
+    val round = Pass(0.0, 360.0, Play(2.0, false), false, 8)
+
+    assert_eq((round.slots, round.value(0), round.value(1), round.value(7)), (8, 0.0, 45.0, 315.0), "the end is the start again")
+    assert_eq(round.further(0.75, 1.0), 0.25, "half a pass on")
+    assert_eq(round.place_of(360.0), 0.0)
+    assert_eq(round.place_of(90.0), 0.25)
+
+    val back = Pass(0.0, 360.0, Play(2.0, true), false, 16)
+
+    assert_eq((back.slots, back.value(0), back.value(8)), (9, 0.0, 360.0), "both ends are reached")
+    assert_eq(back.slot_at(0.25), back.slot_at(0.75), "the way back has the steps of the way there")
+    assert_eq(back.seconds, 4.0)
+end a_pass_goes_round_or_there_and_back
+
+@test
+the_steps_are_made_from_far_apart_to_near_and_each_once()
+    val p = Pass(0.0, 360.0, Play(4.0, false), false, 120)
+    val order = p.order()
+    val seen: []bool = [false; 120]
+
+    for (slot, _) in order.view()
+        assert(!seen[slot], s"${slot} twice")
+        seen[slot] = true
+
+    assert_eq(order.len(), 120)
+end the_steps_are_made_from_far_apart_to_near_and_each_once
+
+@test
+every_step_is_bit_for_bit_what_a_run_with_its_value_shows()
+    val doc = new_document()
+    val (item, p) = item_of(doc, PART)
+    val made = finished(prepare(doc, item, p))
+    val kept = made.steps.unwrap()
+
+    assert(made.failure.is_none())
+    assert_eq((kept.count, kept.pass.slots), (32, 32))
+
+    for slot in 0..<kept.pass.slots
+        set_parameter(doc, item.id, "a", Setting.Number(kept.pass.value(slot))).unwrap()
+
+        var meshes = new_meshes_kept()
+        val alone = step_of(doc, doc.find(item.id).unwrap(), &meshes)
+
+        assert(kept.at(slot).unwrap().same_as(alone), s"at ${kept.pass.value(slot)}")
+        assert_eq(alone.parts.len(), 3, "the parts are apart")
+    end for
+
+    assert(!kept.at(0).unwrap().same_as(kept.at(1).unwrap()), "and they differ from each other")
+end every_step_is_bit_for_bit_what_a_run_with_its_value_shows
+
+@test
+what_does_not_change_is_kept_once()
+    val doc = new_document()
+    val (item, p) = item_of(doc, PART)
+    val kept = finished(prepare(doc, item, p)).steps.unwrap()
+    val (a, b) = (kept.at(3).unwrap(), kept.at(20).unwrap())
+
+    assert(a.parts[0].mesh === b.parts[0].mesh, "what stands still")
+    assert(a.parts[1].mesh === b.parts[1].mesh, "and what only moves")
+    assert(a.parts[2].mesh !== b.parts[2].mesh, "but not what has another form")
+end what_does_not_change_is_kept_once
+
+@test
+no_more_is_kept_than_the_limit_and_what_is_lies_evenly()
+    val doc = new_document()
+    val (item, p) = item_of(doc, "val a = param(\"a\", 30, { min: 1, max: 80, play: 1 })\nshow(sphere(90) - box(a, 90, 90))")
+    val all = finished(prepare(doc, item, p)).steps.unwrap()
+    val limit = all.bytes / 3
+    val made = finished(prepare(doc, item, p, limit = limit))
+    val few = made.steps.unwrap()
+
+    assert(!all.full && few.full, "said")
+    assert(few.bytes <= limit, s"${few.bytes} of ${limit}")
+    assert(few.count >= 4 && few.count < all.count, s"${few.count} steps")
+
+    val stride = all.count / few.count
+
+    for slot in 0..<few.pass.slots do assert_eq(few.at(slot).is_some(), slot % stride == 0, s"${slot} of every ${stride}")
+    for slot in 0..<few.pass.slots do assert(few.nearest(slot).is_some())
+
+    // Every one is made where all are asked for, and what has no room is only let go of.
+    val shown: Buf[&sync Step] = buf()
+    val every = finished(prepare_all(doc, item, p, step -> shown.push(step), limit = limit))
+
+    assert_eq(shown.len(), 32, "each was made")
+    assert(every.steps.unwrap().bytes <= limit)
+end no_more_is_kept_than_the_limit_and_what_is_lies_evenly
+
+@test
+a_step_that_fails_is_told_with_its_value()
+    val doc = new_document()
+    val (item, p) = item_of(doc, "val a = param(\"a\", 0, { min: 0, max: 80, play: 1 })\nif a > 30 then box(0, 1, 1)\nshow(box(1, 1, 1))")
+    val made = finished(prepare(doc, item, p))
+
+    assert(made.failed_at > 30.0, s"${made.failed_at}")
+    assert_eq((made.failure.unwrap().sentence, made.failure.unwrap().line),
+              ("the width of `box` must be more than 0, and this is 0", Some(2)))
+end a_step_that_fails_is_told_with_its_value
+
+@test
+preparing_leaves_the_document_alone()
+    val doc = new_document()
+    val (item, p) = item_of(doc, PART)
+    val root = doc.root
+
+    finished(prepare(doc, item, p))
+    assert(doc.root === root)
+end preparing_leaves_the_document_alone

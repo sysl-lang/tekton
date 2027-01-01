@@ -76,6 +76,13 @@ sysl build . && ./tekton
   `./tekton --picture curl.png sh/sysl/tekton/script/biceps_curl.sl` draws an exercise. Any solid, a model from a file among them,
   [bends by joints put inside it](DESIGN.md#one-solid-with-joints-in-it): `script/lizard.sl` walks and curls its tail. Other solids go with it, soft ones that bend as it does and stiff ones that do not:
   `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle.
+- **A script's parameter can be played**, where the script says so: `param("angle", 30, { min: 0, max: 360, play: 3 })` goes from
+  0 to 360 in three seconds, round and round. Press Play beside it, or Space, and turn the view with the mouse while it runs. Try
+  `./tekton sh/sysl/tekton/script/crank_slider.sl`.
+- `./tekton --frames film crank_slider.sl` opens no window and writes one picture for each step of that into the new directory `film`,
+  `0000.png` and on, all of one size and seen from one place; `--steps` sets how many, and `--view`, `--size`, `--shadow` and `--set` are as
+  for `--picture`. [ffmpeg](https://ffmpeg.org) joins them into a film, here on white:
+  `ffmpeg -framerate 30 -i film/%04d.png -vf "split[a][b];[a]drawbox=c=white:t=fill:replace=1[w];[w][b]overlay,format=yuv420p" film.mp4`
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
   `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
   window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.
@@ -118,10 +125,11 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `board` | the sheet an outline is drawn and edited on: its tools, millimetres to the screen and back, what a press takes hold of, and the picture as paths | Manifold, for what crossing loops enclose |
 | `renderer` | draws a document and a handle layout into any targets it is handed | SDL_GPU |
 | `interface` | the palette, viewport, selection panel and number fields, a script's parameters, what was done to an imported file, the pointer and the shortcuts | syslUI, syslui-sdl |
+| `playing` | the steps of a parameter that is played: which there are, working them out on several threads, and keeping them within a limit | |
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
-| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--save`; and `--import` of a model file | |
+| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--frames`, a picture of each step of a played parameter; `--save`; and `--import` of a model file | |
 
 ## Thanks
 

@@ -10,7 +10,7 @@ import sh.sysl.tekton.camera.{Camera, view_name}
 import sh.sysl.tekton.document.{Document, Node, Operation, EDITABLE_KIND, MESH_KIND, exact_color, making_key, primitive_key}
 import sh.sysl.tekton.facts.{facts_json, facts_of}
 import sh.sysl.tekton.files.color_text
-import sh.sysl.tekton.interface.Workspace
+import sh.sysl.tekton.interface.{Workspace, pause, play}
 import sh.sysl.tekton.measure.{gaps, selection_box}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.script.script_json
@@ -118,9 +118,9 @@ outside_volume(doc: &Document, printer: Printer) -> bool =
 // projection and the named view it is at or going to, or `custom`), the file
 // (or `null` before there is one), whether anything is unsaved, whether Rigid is on, and whether a part sticks out
 // of the printer's build volume, the outline on the drawing board as `drawing_json` has it, and the mesh being edited as
-// `editing_json` does.
+// `editing_json` does, and the parameter that is played as `playing_json` does.
 state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: Printer = CORE_ONE,
-           drawing: string = "null", editing: string = "null") -> string
+           drawing: string = "null", editing: string = "null", playing: string = "null") -> string
     var out = "{\"items\":["
 
     val items = doc.items()
@@ -142,7 +142,7 @@ state_json(doc: &Document, camera: &Camera, file: string, dirty: bool, printer: 
     out = out + s"\"projection\":\"${if camera.orthographic then "orthographic" else "perspective"}\","
     out = out + s"\"view\":\"${camera.named_view().map(view_name).unwrap_or("custom")}\"},"
     out = out + s"\"file\":${if file == "" then "null" else quoted(file)},\"dirty\":${dirty},\"rigid\":${doc.rigid},"
-    out = out + s"\"outside_volume\":${outside_volume(doc, printer)},\"measure\":${measure_json(doc)},\"drawing\":${drawing},\"editing\":${editing}}"
+    out = out + s"\"outside_volume\":${outside_volume(doc, printer)},\"measure\":${measure_json(doc)},\"drawing\":${drawing},\"editing\":${editing},\"playing\":${playing}}"
     out
 end state_json
 
@@ -202,6 +202,22 @@ editing_json(w: &Workspace) -> string
         s"\"place\":${e.place.map(p -> vector(p)).unwrap_or("null")},\"extruding\":${e.extruding}}"
 end editing_json
 
+// The parameter that is played or stands where it was stopped, or `null`: the `item` and the `parameter`, whether it is
+// `playing`, the `value` shown, and of its steps how many are `prepared`, `of` how many, and whether that is `done`. `of` is
+// `null` until it is known.
+playing_json(w: &Workspace) -> string
+    val p = w.playing match
+        Some(one) -> one
+        None -> return "null"
+    val (have, wanted, done) = p.preparing match
+        Some(s) -> (s.have(), if s.steps.is_some() then s"${s.wanted()}" else "null", s.is_done())
+        None -> (0, "null", false)
+    val value = p.shown.map(s -> number(s.0)).unwrap_or("null")
+
+    s"{\"item\":${p.item},\"parameter\":${quoted(p.parameter)},\"playing\":${p.running},\"value\":${value}," +
+        s"\"prepared\":${have},\"of\":${wanted},\"done\":${done}}"
+end playing_json
+
 // What the selection measures: the size of the box around it in millimetres, and with exactly two things
 // selected the gap between their boxes along x, y and z, `null` along an axis where they overlap. `null` with
 // nothing selected, and `gaps` is `null` unless two are.
@@ -228,13 +244,14 @@ measure_json(doc: &Document) -> string
 end measure_json
 
 // The routes: `GET /tekton/state`, `GET /tekton/report` (what `--report` prints), `GET /tekton/views` (the PNG `--views`
-// writes), those about a mesh (`meshes.sysl`) and `POST /tekton/quit`. A document with nothing solid in it has no report and no
+// writes), those about a mesh (`meshes.sysl`), `POST /tekton/play` and
+// `POST /tekton/pause`, which do what the button at a script's parameter does and answer `playing` as the state has it, and `POST /tekton/quit`. A document with nothing solid in it has no report and no
 // views, which is a 409. Anything else is left to the toolkit's own.
 routes(w: &Workspace, req: Request) -> Routed
     if req.path == "/tekton/state"
         if req.method != "GET" then return Respond(error_response(405, "/tekton/state takes GET"))
 
-        return Respond(json(200, state_json(w.doc, w.camera, w.file, w.doc.is_dirty(), w.printer, drawing_json(w), editing_json(w)) + "\n"))
+        return Respond(json(200, state_json(w.doc, w.camera, w.file, w.doc.is_dirty(), w.printer, drawing_json(w), editing_json(w), playing_json(w)) + "\n"))
 
     if req.path == "/tekton/report"
         if req.method != "GET" then return Respond(error_response(405, "/tekton/report takes GET"))
@@ -251,6 +268,19 @@ routes(w: &Workspace, req: Request) -> Routed
             Err(why) -> error_response(409, why))
 
     if mesh_route(w, req) is Some(answer) then return Respond(answer)
+
+    if req.path == "/tekton/play"
+        if req.method != "POST" then return Respond(error_response(405, "/tekton/play takes POST"))
+
+        return Respond(play(w) match
+            Ok(_) -> json(200, s"{\"ok\":true,\"playing\":${playing_json(w)}}\n")
+            Err(why) -> error_response(409, why))
+
+    if req.path == "/tekton/pause"
+        if req.method != "POST" then return Respond(error_response(405, "/tekton/pause takes POST"))
+
+        pause(w)
+        return Respond(json(200, s"{\"ok\":true,\"playing\":${playing_json(w)}}\n"))
 
     if req.path == "/tekton/quit"
         if req.method != "POST" then return Respond(error_response(405, "/tekton/quit takes POST"))

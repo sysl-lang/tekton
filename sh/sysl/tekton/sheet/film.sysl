@@ -1,0 +1,110 @@
+module sh.sysl.tekton.sheet
+
+import sh.sysl.sdl3.GpuDevice
+import sh.sysl.tekton.camera.{Camera, new_camera}
+import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Step, new_document}
+import sh.sysl.tekton.renderer.{LIGHT_X, LIGHT_Y, LIGHT_Z, Renderer, Shown, new_renderer}
+import sh.sysl.tekton.space.{Mat4, Vec3}
+
+// Pictures of the steps of something that moves, all of one size and seen through one camera, so that they can be joined into
+// a film in which what stands still does not stir. Each is otherwise as `picture_of` draws one, but is not trimmed.
+
+// How much of a picture's width and height what moves may take up, the rest being the margin round it.
+private const FILLED: real = 0.94
+
+// An id no node has, so a step stands by itself.
+private const NO_NODE: int = -1
+
+struct Film
+    private dev: &GpuDevice
+    private renderer: &Renderer
+    private empty: &Document
+    private camera: &Camera
+    width: int
+    height: int
+    private shadow: bool
+
+    // One step's picture.
+    picture(&self, step: &sync Step) -> Result[Picture, string]
+        val drawn = clear_picture(self.dev, self.empty, self.camera, self.width, self.height, self.shadow,
+                                  Some(Shown(NO_NODE, step, true)), self.renderer)
+
+        // What the steps have in common goes to the device again for each, so that it never holds more than one of them.
+        self.renderer.forget_steps()
+        drawn
+    end picture
+end Film
+
+// A film through a camera that `Framing` found, or why there can be none.
+new_film(camera: &Camera, width: int, height: int, shadow: bool) -> Result[&Film, string]
+    if width < LEAST_SIDE || height < LEAST_SIDE || width > MOST_SIDE || height > MOST_SIDE
+        return Err(s"A picture is from ${LEAST_SIDE} to ${MOST_SIDE} pixels a side")
+
+    Ok(Film(drawing_device()?, new_renderer(), new_document(), camera, width, height, shadow))
+end new_film
+
+// Finds the place nearest to everything that a camera looking a certain way can stand and have all of it in its picture.
+//
+// What is in the picture is inside four planes through the eye, and which way those face does not rest on where the eye is. So
+// of everything it is enough to know how far it goes toward each of them, and the eye is where they just hold it.
+struct Framing
+    private camera: &Camera
+    private shadow: bool
+
+    // How far to the side, and up, a point may be for each millimetre it is away from the eye.
+    private wide: real
+    private high: real
+
+    // The way each plane faces, right, left, up and down, and how far there is anything that way.
+    private sides: [4]Vec3
+    private reach: [4]real
+    private depth: real
+
+    // Take note of a step, and with a shadow of what it casts on the ground.
+    add(&self, step: &sync Step)
+        for part in step.parts.view()
+            val at = Mat4(part.place)
+            val v = part.mesh.vertices.view()
+            var i = 0usize
+
+            while i < v.len
+                val (p, _) = at.apply(Vec3(real(v[i]), real(v[i + 1]), real(v[i + 2])))
+
+                self.reaches(p)
+
+                if self.shadow then self.reaches(Vec3(p.x - LIGHT_X * p.z / LIGHT_Z, p.y - LIGHT_Y * p.z / LIGHT_Z, 0.0))
+
+                i += usize(FLOATS_PER_VERTEX)
+    end add
+
+    private reaches(&self, p: Vec3)
+        for k in 0..<4 do self.reach[k] = self.reach[k].max(p.dot(self.sides[k]))
+
+        self.depth = self.depth.max(p.dot(self.camera.forward()))
+
+    // The camera that has all of what was added, or nothing where there was nothing.
+    found(&self) -> Option[&Camera]
+        if !self.depth.is_finite() then return None
+
+        val c = new_camera()
+        val (right, left, up, down) = (self.reach[0], self.reach[1], self.reach[2], self.reach[3])
+        val along = (-(right + left) / (2.0 * self.wide)).min(-(up + down) / (2.0 * self.high))
+        val eye = self.camera.right() * ((right - left) / 2.0) + self.camera.up() * ((up - down) / 2.0) + self.camera.forward() * along
+
+        c.turn = self.camera.turn
+        c.tilt = self.camera.tilt
+        c.distance = (self.depth - along).max(1.0)
+        c.target = eye + self.camera.forward() * c.distance
+        Some(c)
+    end found
+end Framing
+
+// For a picture of this size from the way this camera looks.
+new_framing(looking: &Camera, width: int, height: int, shadow: bool) -> &Framing
+    val high = (looking.fov * 0.5).tan() * FILLED
+    val wide = high * real(width) / real(height)
+    val (r, u, f) = (looking.right(), looking.up(), looking.forward())
+    val none = -real.infinity()
+
+    Framing(looking, shadow, wide, high, [r - f * wide, r * -1.0 - f * wide, u - f * high, u * -1.0 - f * high], [none, none, none, none], none)
+end new_framing
