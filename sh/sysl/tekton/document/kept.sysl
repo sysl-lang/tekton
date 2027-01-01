@@ -60,138 +60,96 @@ struct Step
     end same_as
 end Step
 
-// The pieces of the last step one thread has made, with the parts each was made of, so that one which the next step has too is
-// not made again.
-struct MeshesKept
-    known: Buf[(Buf[&Node], &sync KeptMesh)]
+// The most pieces an item is taken apart into. One with more is kept as it is, since each is drawn by itself.
+private const MOST_PIECES: int = 64
 
-new_meshes_kept() -> MeshesKept = MeshesKept(buf())
-
-// What this item of a document shows, which looks as the item does to the last pixel.
+// What this item of a document shows: **its own triangles**, so a step looks as the item does to the last pixel.
 //
-// Of an item whose parts are only joined, **those that stand clear of all others are each a piece by themselves**, so that what
-// does not move is the same piece in every step, and joining it to the rest is left out. Those that touch or reach into each other
-// are joined as they are in the item, since two faces in one plane would each show through the other. An item that is reflected,
-// hollowed, a hole or an intersection, or some of whose parts are drawn smooth and others not, is one piece.
-step_of(doc: &Document, item: &Node, kept: *MeshesKept) -> &sync Step
-    val next: Buf[(Buf[&Node], &sync KeptMesh)] = buf()
+// They are taken apart into the pieces that hang together, in the order the item has them. What does not move and touches nothing that
+// does is then the same piece in every step, and is kept once.
+step_of(doc: &Document, item: &Node) -> &sync Step
+    val mesh = doc.mesh_of(item)
     val parts: Buf[KeptPart] = buf()
-    var box: Option[Aabb] = None
 
-    if shown_in_parts(item)
-        for together in clear_of_each_other(doc, item.children.view()).view()
-            // Every piece is made the way the item is, a part alone too, so its corners are where the item has them.
-            val group = restored_group(item.id, item.transform, item.tint, false, together.copy())
-            val before = known_piece(doc, kept, together)
-            val made = before.or_else(() -> Some(kept_mesh(doc.mesh_of(group)))).unwrap()
+    if mesh.indices.len() == 0 then return Step(parts.freeze(), Aabb(item.transform.translation, item.transform.translation))
 
-            if made.indices.len() == 0 then continue
+    val (piece_of, count) = pieces_of(mesh)
 
-            val own = before.map(m -> bounds_after(m, item.transform)).unwrap_or(doc.bounds_of(group))
+    if count == 1 || count > MOST_PIECES
+        parts.push(KeptPart(kept_mesh(mesh.vertices.copy(), mesh.indices.copy(), mesh.smooth), item.tint))
+        return Step(parts.freeze(), doc.bounds_of(item))
 
-            next.push((together, made))
-            parts.push(KeptPart(made, if together.len() == 1 then together[0].tint else item.tint))
-            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
-    else
-        val mesh = doc.mesh_of(item)
+    val vertices: Buf[Buf[f32]] = buf()
+    val indices: Buf[Buf[u32]] = buf()
+    val moved: Buf[u32] = buf()
 
-        if mesh.indices.len() > 0
-            parts.push(KeptPart(kept_mesh(mesh), item.tint))
-            box = Some(doc.bounds_of(item))
-    end if
+    for _ in 0..<count
+        vertices.push(buf())
+        indices.push(buf())
 
-    kept.known = next
-    Step(parts.freeze(), box.unwrap_or(Aabb(item.transform.translation, item.transform.translation)))
+    for v in 0..<piece_of.len()
+        val to = vertices[piece_of[v]]
+
+        moved.push(u32(to.len() / usize(FLOATS_PER_VERTEX)))
+
+        for k in 0..<usize(FLOATS_PER_VERTEX) do to.push(mesh.vertices[v * usize(FLOATS_PER_VERTEX) + k])
+    end for
+
+    for corner in mesh.indices.view() do indices[piece_of[corner]].push(moved[corner])
+
+    for k in 0..<usize(count) do parts.push(KeptPart(kept_mesh(vertices[k], indices[k], mesh.smooth), item.tint))
+
+    Step(parts.freeze(), doc.bounds_of(item))
 end step_of
 
-// The piece the last step had of these parts, where they are the same and stand the same.
-private known_piece(doc: &Document, kept: *MeshesKept, parts: Buf[&Node]) -> Option[&sync KeptMesh]
-    for (before, mesh) in kept.known.view() do if same_parts(doc, before, parts) then return Some(mesh)
+// Which piece each vertex of a mesh is in, and how many pieces there are: two that are corners of one triangle are in one. They
+// are counted in the order of their first vertices.
+private pieces_of(mesh: &Mesh) -> (Buf[int], int)
+    val count = mesh.vertices.len() / usize(FLOATS_PER_VERTEX)
+    val above: Buf[u32] = buf()
 
-    None
+    for v in 0..<count do above.push(u32(v))
 
-private same_parts(doc: &Document, a: Buf[&Node], b: Buf[&Node]) -> bool
-    if a.len() != b.len() then return false
+    val top = (v: u32) ->
+        var at = v
 
-    for i in 0..<a.len()
-        if a[i] !== b[i] && (a[i].transform != b[i].transform || a[i].tint != b[i].tint || doc.mesh_of(a[i]).revision != doc.mesh_of(b[i]).revision)
-            return false
+        while above[at] != at
+            above[at] = above[above[at]]
+            at = above[at]
 
-    true
-end same_parts
+        at
+    var t = 0usize
 
-private bounds_after(mesh: &sync KeptMesh, t: Transform) -> Aabb
-    val v = mesh.vertices.view()
-    val first = t.apply(Vec3(real(v[0]), real(v[1]), real(v[2])))
-    var low = first
-    var high = first
-    var i = usize(FLOATS_PER_VERTEX)
+    while t + 2 < mesh.indices.len()
+        for k in [t + 1, t + 2]
+            val (a, b) = (top(mesh.indices[t]), top(mesh.indices[k]))
 
-    while i < v.len
-        val p = t.apply(Vec3(real(v[i]), real(v[i + 1]), real(v[i + 2])))
+            if a < b then above[b] = a elif b < a then above[a] = b
 
-        low = Vec3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
-        high = Vec3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
-        i += usize(FLOATS_PER_VERTEX)
+        t += 3
+    end while
 
-    Aabb(low, high)
-end bounds_after
+    // The top of a piece is its first vertex.
+    val out: Buf[int] = buf()
+    var pieces = 0
 
-// How far apart two parts' boxes have to be for the parts to be clear of each other, in millimetres.
-private const CLEAR: real = 0.001
+    for v in 0..<count
+        val first = top(u32(v))
 
-// These parts, those that touch or may touch together, in the order of the first of each.
-private clear_of_each_other(doc: &Document, parts: []const &Node) -> Buf[Buf[&Node]]
-    // Each part's box, and the first part it is together with.
-    val boxes: Buf[Aabb] = buf()
-    val first: Buf[usize] = buf()
-
-    for i in 0..<parts.len
-        boxes.push(doc.bounds_of(parts[i]))
-        first.push(i)
-
-        for j in 0..<i
-            if first[j] != first[i] && !are_clear(boxes[i], boxes[j])
-                val (to, from) = (first[i].min(first[j]), first[i].max(first[j]))
-
-                for k in 0..i do if first[k] == from then first[k] = to
-    end for
-
-    val out: Buf[Buf[&Node]] = buf()
-    val place: Buf[usize] = buf()
-
-    for i in 0..<parts.len
-        if first[i] == i
-            place.push(out.len())
-            out.push(buf())
+        if first == u32(v)
+            out.push(pieces)
+            pieces += 1
         else
-            place.push(place[first[i]])
+            out.push(out[first])
 
-        out[place[i]].push(parts[i])
-    end for
+    (out, pieces)
+end pieces_of
 
-    out
-end clear_of_each_other
+private kept_mesh(vertices: Buf[f32], indices: Buf[u32], smooth: bool) -> &sync KeptMesh
+    var digest = u64(vertices.len()) *% 0x9e3779b97f4a7c15
 
-private are_clear(a: Aabb, b: Aabb) -> bool =
-    a.min.x > b.max.x + CLEAR || b.min.x > a.max.x + CLEAR || a.min.y > b.max.y + CLEAR || b.min.y > a.max.y + CLEAR ||
-    a.min.z > b.max.z + CLEAR || b.min.z > a.max.z + CLEAR
+    for v in vertices.view() do digest = (digest ^ (digest >> 32) ^ u64(v.bits())) *% 0xd6e8feb86659fd93
+    for i in indices.view() do digest = (digest ^ (digest >> 32) ^ u64(i)) *% 0xd6e8feb86659fd93
 
-private shown_in_parts(item: &Node) -> bool
-    if item.children.len() == 0 || item.mirror.any || item.is_hollow || item.hole || item.intersects then return false
-
-    val smooth = is_smooth(item.children[0])
-
-    for part in item.children.view() do if part.hole || is_smooth(part) != smooth then return false
-
-    true
-end shown_in_parts
-
-private kept_mesh(mesh: &Mesh) -> &sync KeptMesh
-    var digest = u64(mesh.vertices.len()) *% 0x9e3779b97f4a7c15
-
-    for v in mesh.vertices.view() do digest = (digest ^ (digest >> 32) ^ u64(v.bits())) *% 0xd6e8feb86659fd93
-    for i in mesh.indices.view() do digest = (digest ^ (digest >> 32) ^ u64(i)) *% 0xd6e8feb86659fd93
-
-    KeptMesh(mesh.vertices.copy().freeze(), mesh.indices.copy().freeze(), mesh.smooth, digest)
+    KeptMesh(vertices.freeze(), indices.freeze(), smooth, digest)
 end kept_mesh

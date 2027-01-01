@@ -1378,11 +1378,9 @@ belt and gears, of 17 parts, took on the machine this was measured on:
 
 | | ms |
 |---|---|
-| running the script | 9 |
-| its parts, built and checked | 3 to 5 |
-| joining them into the item's solid | 60 to 80 |
-| the triangles of that, 250 KB | 1 |
-| their copy to the graphics device | UPLOAD |
+| running the script, and its parts built and checked | 11 |
+| joining them into the item's solid, and its triangles | 35 to 55 |
+| copying those, 500 KB, to the graphics device | 1 |
 
 - **A pass is cut into 30 steps a second**, in eights, or into fewer: as many as there are whole values, for a parameter that is whole, or as
   many as can be made in a minute, which the second step tells. The panel says so.
@@ -1390,8 +1388,10 @@ belt and gears, of 17 parts, took on the machine this was measured on:
   solids belong to one thread, so each thread reads the item from its text, as a file is read, and has all of its own. What crosses
   is frozen: a `Step`, which is triangles and where they stand, and holds no solid.
 - **They are made from far apart to near**, every eighth and so on, so that it plays coarsely as soon as eight are there.
-- **Parts that stand clear of all others are kept each by itself**, so one that stands still is made, kept and sent to the device once. Those that touch or reach into each other are joined as they are in the item. Two faces in one plane would
-  otherwise each show through the other, and a step has to look as the item does at that value.
+- **A step is the item's own triangles at that value**, joined as the item's are and in its colours, so it looks as the item does standing still to the
+  last pixel. To leave the joining out would take a fifth of the time, but then two parts with faces in one plane would each show
+  through the other. The triangles are taken apart into the pieces that hang together, so that one which stands still is kept and sent
+  to the device once.
 - **What is kept comes to at most 1 GB**, the device's copy counted. Where the steps do not fit, every second or fourth of them is
   kept, which the panel says too.
 - **Any other change throws them away**: another parameter, the script, the item's place or size, or anything else in the document. This is seen
