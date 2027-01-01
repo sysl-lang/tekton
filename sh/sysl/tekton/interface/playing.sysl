@@ -1,0 +1,355 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.{Document, Node, Parameter, Script, Step, restored_document}
+import sh.sysl.tekton.playing.{EVEN_STEPS, MAX_KEPT_BYTES, Preparing, prepare}
+import sh.sysl.tekton.renderer.Shown
+import sh.sysl.tekton.script.{plain, played_item}
+import sh.sysl.ui.*
+import sh.sysl.ui_sdl.redraw
+import sysl.buf.{Buf, buf}
+
+// Playing a parameter of a scripted item in the window.
+//
+// **The document does not know of it.** What is shown is a step that was worked out aside (`playing/`), drawn in the place of
+// the item, so nothing is run for a picture and there is nothing to undo or to save. When it is stopped the item and the
+// parameter's controls stand at the value shown. That value goes into the document with the next parameter of the item that
+// is changed, as part of that change, and it is what an export and a picture have.
+//
+// **The steps hold for the item as it is.** Once each frame it is seen whether the document is still the one they were made
+// from, by its root, which every change replaces. The played parameter itself may change, since the steps are all of its
+// values; any other change stops the playing and throws them away.
+
+// The button, and how long the window may sleep while steps are prepared and nothing moves, in seconds.
+private const LISTEN_SECONDS: real = 0.05
+
+// What is played, or stands where it was stopped.
+struct Playing
+    doc: &Document
+    item: int
+    parameter: string
+
+    // The steps, until something they were made from is changed.
+    preparing: Option[&Preparing]
+
+    // The document's root and the item's script as they were when last looked at.
+    root: &Node
+    script: &Script
+
+    // Whether it runs, and where on its circle it is, from 0 to 1. A pass does not run on before the first steps are there,
+    // nor by the time the window slept before it began.
+    running: bool
+    place: real
+    begun: bool
+
+    // The step that is shown and its value, or nothing while the item shows what the document has.
+    shown: Option[(real, &sync Step)]
+
+    // What the panel last said of the steps.
+    told: string
+end Playing
+
+// The item and the parameter the button and the space bar are for: of the selected item, or else what was played last, or
+// else the only one there is.
+playable(w: &Workspace) -> Option[(int, Parameter)]
+    if w.doc.selected.and_then(id -> played_parameter(w.doc, id)) is Some(found) then return Some(found)
+    if w.playing.and_then(p -> played_parameter(w.doc, p.item)) is Some(found) then return Some(found)
+
+    var only: Option[(int, Parameter)] = None
+
+    for item in w.doc.items()
+        if played_parameter(w.doc, item.id) is Some(found)
+            if only.is_some() then return None
+
+            only = Some(found)
+
+    only
+end playable
+
+private played_parameter(doc: &Document, id: int) -> Option[(int, Parameter)]
+    for p in doc.find(id)?.script?.parameters.view() do if p.play.is_some() then return Some((id, p))
+
+    None
+
+// Whether this item's parameter is being played now.
+is_playing(w: &Workspace, item: int) -> bool = w.playing.map(p -> p.running && p.item == item).unwrap_or(false)
+
+// What the button does.
+toggle_play(w: &Workspace)
+    playable(w) match
+        Some((id, _)) ->
+            if is_playing(w, id)
+                pause(w)
+            elif play(w) is Err(why)
+                w.problem.set(why)
+                w.changed()
+        None -> ()
+
+// Play what there is to play, from the value it stands at; or say why not.
+play(w: &Workspace) -> Result[unit, string]
+    if why_not_now(w) is Some(why) then return Err(why)
+
+    val (id, p) = playable(w).ok_or("There is no parameter to play: a script's `param` has one with `play`")?
+
+    if is_playing(w, id) then return Ok(())
+
+    // What is half typed is a change of its own, and may be to the script.
+    finish_typing_parameters(w)
+    heed_changes(w)
+
+    val script = w.doc.find(id).and_then(n -> n.script).unwrap()
+
+    if script.fault.is_some() then return Err("The script made no parts, so there is nothing to play")
+
+    val known = w.playing.filter(q -> q.item == id && q.parameter == p.name)
+    val playing = known match
+        Some(q) -> q
+        None ->
+            forget_playing(w)
+
+            val q: &Playing = Playing(w.doc, id, p.name, None, w.doc.root, script, false, 0.0, false, None, "")
+
+            w.playing = Some(q)
+            q
+
+    val at = standing_value(w, id, p.name).unwrap_or(p.value match
+        Number(n) -> n
+        _ -> 0.0)
+
+    if playing.preparing.is_none() then playing.preparing = Some(prepare(w.doc, w.doc.find(id).unwrap(), p, limit = w.play_limit))
+
+    playing.place = place_on(p, at)
+    playing.running = true
+    playing.begun = false
+    w.scripts.refusal = None
+    w.changed()
+    Ok(())
+end play
+
+// Where a value is on the circle of its parameter's pass.
+private place_on(p: Parameter, value: real) -> real
+    val along = ((value - p.min.unwrap()) / (p.max.unwrap() - p.min.unwrap())).clamp(0.0, 1.0)
+
+    if p.play.unwrap().back then along * 0.5 elif along >= 1.0 then 0.0 else along
+end place_on
+
+// Stop where it is. The steps stay, and go on being prepared.
+pause(w: &Workspace)
+    if w.playing is Some(p) && p.running
+        p.running = false
+        w.changed()
+end pause
+
+// Let go of all that playing keeps: the document it was for is going, or its steps hold no longer.
+forget_playing(w: &Workspace)
+    if w.playing is Some(p)
+        if p.preparing is Some(steps) then steps.stop()
+
+        w.playing = None
+        w.renderer.forget_steps()
+end forget_playing
+
+// The number this parameter stands at where playing it was stopped, or is at while it runs, if that is not the document's.
+standing_value(w: &Workspace, item: int, name: string) -> Option[real] =
+    w.playing.filter(p -> p.item == item && p.parameter == name).and_then(p -> p.shown).map(s -> s.0)
+
+// The same for whichever parameter of the item stands so, with its name.
+standing_of(w: &Workspace, item: int) -> Option[(string, real)] =
+    w.playing.filter(p -> p.item == item).and_then(p -> p.shown.map(s -> (p.parameter, s.0)))
+
+// The document's own value is shown again, as when the slider is moved by hand.
+let_stand(w: &Workspace)
+    if w.playing is Some(p)
+        p.running = false
+        p.shown = None
+
+// What the view draws in the place of the played item.
+shown_step(w: &Workspace) -> Option[Shown] = w.playing.and_then(p -> p.shown.map(s -> Shown(p.item, s.1)))
+
+// See whether the document is still the one the steps were made from.
+heed_changes(w: &Workspace)
+    val p = w.playing match
+        Some(one) -> one
+        None -> return
+
+    if p.doc !== w.doc then return forget_playing(w)
+    if p.root === w.doc.root then return
+
+    val before = p.root.find(p.item).unwrap()
+    val script = w.doc.find(p.item).and_then(n -> n.script) match
+        Some(s) -> s
+        None ->
+            forget_playing(w)
+            return w.changed()
+    val now = w.doc.find(p.item).unwrap()
+    val own = own_change(p, script)
+    val alone = same_but_for(p.root, w.doc.root, p.item)
+
+    p.root = w.doc.root
+
+    if own == Change.Other || !same_making(before, now)
+        forget_playing(w)
+        return w.changed()
+
+    p.script = script
+
+    // The value the document has now is the one to show.
+    if own == Change.Played then let_stand(w)
+
+    if own == Change.Nothing || !alone || !same_place(before, now)
+        // Something else was changed: the item stands as it was shown, and its steps are made again when it is played.
+        p.running = false
+
+        if p.preparing is Some(steps) then steps.stop()
+
+        p.preparing = None
+        p.told = ""
+
+    w.changed()
+end heed_changes
+
+// What became of a script: nothing, another value of the parameter that is played, or anything else.
+private enum Change
+    Nothing
+    Played
+    Other
+
+private own_change(p: &Playing, now: &Script) -> Change
+    val was = p.script
+
+    if was === now then return Change.Nothing
+    if was.name != now.name || was.source != now.source || was.files.len() != now.files.len() then return Change.Other
+
+    for i in 0..<was.files.len() do if !was.files[i].same_as(now.files[i]) then return Change.Other
+
+    for (a, b) in [(was, now), (now, was)]
+        for (name, setting) in a.values.view()
+            if name != p.parameter && b.value(name) != Some(setting) then return Change.Other
+
+    if was.parameter(p.parameter).map(q -> q.value) == now.parameter(p.parameter).map(q -> q.value) then Change.Nothing else Change.Played
+end own_change
+
+// Whether what the steps of the item are made by, beside its script, is the same.
+private same_making(a: &Node, b: &Node) -> bool =
+    a.mirror == b.mirror && a.shell == b.shell && a.hole == b.hole && (!a.is_hollow || a.transform == b.transform)
+
+private same_place(a: &Node, b: &Node) -> bool = a.transform == b.transform && a.tint == b.tint && a.clearance == b.clearance
+
+// Whether two documents have the same things in the same order, but for this one.
+private same_but_for(a: &Node, b: &Node, item: int) -> bool
+    if a.children.len() != b.children.len() then return false
+
+    for i in 0..<a.children.len()
+        val (one, other) = (a.children[i], b.children[i])
+
+        if one.id != other.id || one.id != item && one !== other then return false
+
+    true
+end same_but_for
+
+// Once a frame: take what has been prepared, and go on by so many seconds.
+advance_play(w: &Workspace, seconds: real)
+    heed_changes(w)
+
+    val p = w.playing match
+        Some(one) -> one
+        None -> return
+    val preparing = p.preparing match
+        Some(one) -> one
+        None -> return
+
+    if !preparing.is_done()
+        preparing.take()
+
+        if preparing.failure is Some(why) then return refuse_step(w, p, preparing)
+
+    val told = told_of(preparing)
+
+    if told != p.told
+        p.told = told
+        w.changed()
+
+    if !p.running then return
+
+    val steps = preparing.steps match
+        Some(s) -> s
+        None -> return
+
+    if steps.count < EVEN_STEPS && !preparing.is_done() then return
+
+    if p.begun then p.place = steps.pass.further(p.place, seconds)
+
+    p.begun = true
+
+    val slot = steps.nearest(steps.pass.slot_at(p.place)) match
+        Some(s) -> s
+        None -> return
+    val value = steps.pass.value(slot)
+
+    if p.shown.map(s -> s.0) != Some(value)
+        p.shown = Some((value, steps.at(slot).unwrap()))
+        redraw()
+end advance_play
+
+// A step could not be made: it stops, and the panel says why as it does of a run that failed.
+private refuse_step(w: &Workspace, p: &Playing, preparing: &Preparing)
+    val why = preparing.failure.unwrap()
+    val text = s"At ${plain(preparing.failed_at)}: ${said_at(why.sentence, why.line)}"
+
+    p.running = false
+    p.preparing = None
+    p.told = ""
+    refuse(w, p.item, p.parameter, text, Some(why.printed))
+
+    // The panel has room for it only while the item is selected.
+    if w.doc.selected != Some(p.item) then w.problem.set(text)
+end refuse_step
+
+// How far the steps are, as the panel says it beside the button.
+private told_of(p: &Preparing) -> string
+    val s = p.steps match
+        Some(s) -> s
+        None -> return "Preparing"
+
+    if s.full then s"${s.count} steps fit in memory"
+    elif !p.is_done() then s"${p.have()} of ${p.wanted()} steps"
+    elif s.pass.count < p.usual() then s"${s.pass.count} steps, as it is slow"
+    else s"${s.pass.count} steps"
+end told_of
+
+// How long the window may sleep for the sake of what is played, or nothing where it need not wake for it.
+play_pace(w: &Workspace) -> Option[real]
+    val p = w.playing?
+    val preparing = p.preparing?
+
+    if p.running then Some(0.0) elif !preparing.is_done() then Some(LISTEN_SECONDS) else None
+end play_pace
+
+// The document with the played item as it is shown, for an export or a picture, or the document itself where the item stands
+// as it has it.
+document_shown(w: &Workspace) -> Result[&Document, string]
+    val p = w.playing match
+        Some(one) -> one
+        None -> return Ok(w.doc)
+    val (value, _) = p.shown match
+        Some(s) -> s
+        None -> return Ok(w.doc)
+    val item = w.doc.find(p.item).ok_or("Nothing is selected")?
+    val made = played_item(w.doc, p.item, p.parameter, value, item).map_err(why -> s"${why}")?
+    val items: Buf[&Node] = buf()
+
+    for one in w.doc.items() do items.push(if one.id == p.item then made else one)
+
+    val shown = restored_document(items, w.doc.next_id, None, w.doc.next_revision, w.doc.rigid)
+
+    Ok(shown)
+end document_shown
+
+// The button of a parameter that can be played, with what there is to say of its steps. It is as high whatever that is.
+play_row(w: &Workspace, item: int) -> &View
+    val playing = is_playing(w, item)
+    val told = w.playing.filter(p -> p.item == item).map(p -> p.told).unwrap_or("")
+
+    row([button(if playing then "Pause" else "Play", () -> toggle_play(w), Role.Primary, if playing then Variant.Filled else Variant.Soft)
+             .tooltip("Run this from one end to the other (Space)").named("script.play"),
+         text(told).font_size(11.0).named("script.play.steps")], 8)
+end play_row

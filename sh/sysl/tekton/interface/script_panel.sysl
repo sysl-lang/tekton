@@ -2,7 +2,7 @@ module sh.sysl.tekton.interface
 
 import sh.sysl.tekton.document.{Document, Parameter, Script, Setting, same_kind}
 import sh.sysl.tekton.files.files_beside
-import sh.sysl.tekton.script.{Failure, plain, replace_source, script_source, set_parameter}
+import sh.sysl.tekton.script.{Failure, plain, replace_source, script_source, set_parameters}
 import sh.sysl.ui.*
 import sh.sysl.ui.Size as Room
 import sysl.buf.{Buf, buf}
@@ -124,7 +124,9 @@ struct ParameterControl
             None -> return
 
         p.value match
-            Number(n) ->
+            Number(held) ->
+                val n = standing_value(self.owner, self.item, p.name).unwrap_or(held)
+
                 if !self.typed && self.text.read() != number_text(n) then self.text.set(number_text(n))
                 if !self.is_slid() && self.number.read() != n then self.number.set(n)
             Flag(on) -> if self.flag.read() != on then self.flag.set(on)
@@ -205,7 +207,17 @@ slide_step(step: Option[real], span: real) -> real
 private put_parameter(w: &Workspace, item: int, name: string, setting: Setting)
     if w.doc.find(item).is_none() then return
 
-    set_parameter(w.doc, item, name, setting) match
+    val settings: Buf[(string, Setting)] = buf()
+
+    settings.push((name, setting))
+
+    // What another was played to is part of the change, so the item does not jump back. The played one itself is the
+    // document's again.
+    standing_of(w, item) match
+        Some((played, at)) -> if played == name then let_stand(w) else settings.push((played, Setting.Number(at)))
+        None -> ()
+
+    set_parameters(w.doc, item, settings.view()) match
         Ok(_) -> w.scripts.refusal = None
         Err(why) -> refuse(w, item, name, said_at(why.sentence, why.line), Some(why.printed))
 
@@ -213,7 +225,7 @@ private put_parameter(w: &Workspace, item: int, name: string, setting: Setting)
     w.changed()
 end put_parameter
 
-private refuse(w: &Workspace, item: int, at: string, text: string, printed: Option[string])
+private[interface] refuse(w: &Workspace, item: int, at: string, text: string, printed: Option[string])
     w.doc.find(item).and_then(n -> n.script) match
         Some(script) -> w.scripts.refusal = Some(Refusal(script, at, text, printed))
         None -> ()
@@ -222,7 +234,7 @@ private refuse(w: &Workspace, item: int, at: string, text: string, printed: Opti
 end refuse
 
 // What is wrong as the panel says it, under the script's name: "Line 3: the width of `box` must be more than 0".
-private said_at(sentence: string, line: Option[int]) -> string =
+private[interface] said_at(sentence: string, line: Option[int]) -> string =
     line match
         Some(n) -> s"Line ${n}: ${sentence}"
         None -> sentence
@@ -286,6 +298,8 @@ private close_slide(w: &Workspace)
 end close_slide
 
 private begin_slide(w: &Workspace, control: &ParameterControl) -> &Slide
+    pause(w)
+
     val fault = w.doc.find(control.item).and_then(n -> n.script).and_then(s -> s.fault)
 
     w.scripts.slides += 1
@@ -381,6 +395,9 @@ script_parts(w: &Workspace, script: &Script) -> Buf[&View]
 
     for c in panel.controls.view()
         parts.push(Following(c, control_view(c)))
+
+        if c.parameter.play.is_some() then parts.push(play_row(w, c.item))
+
         push_refusal(w, &parts, c.parameter.name)
 
     parts.push(button("Reload script…", () -> w.reload_script(), Role.Primary, Variant.Soft)

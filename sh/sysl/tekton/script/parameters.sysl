@@ -1,7 +1,7 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Args, HostValue}
-import sh.sysl.tekton.document.{Parameter, Setting, same_kind}
+import sh.sysl.tekton.document.{Parameter, Play, Setting, same_kind}
 import sysl.buf.{Buf, buf}
 
 // The numbers and choices a script leaves to whoever uses it: declaring one (`Parameter`), and what a value set for it
@@ -14,7 +14,7 @@ const MAX_LABEL: usize = 200
 
 // `param(name, default, options)`: declare a parameter and answer the value to use.
 private[script] declared(session: &Session, args: Args) -> Result[HostValue, string]
-    val c = call(session, "`param`", args, 0, 2, 2, "a name, a default and options", ["min", "max", "step", "label", "choices"])?
+    val c = call(session, "`param`", args, 0, 2, 2, "a name, a default and options", ["min", "max", "step", "label", "choices", "play"])?
     val name = c.at(0).as_text().ok_or(s"the name of a `param` must be text, and this is ${c.given(0)}")?
 
     if name == "" then return Err("the name of a `param` must not be empty")
@@ -62,17 +62,17 @@ private refuse_options(c: Call, name: string, kind: string, words: []const strin
 end refuse_options
 
 private flag(c: Call, name: string, label: string, on: bool) -> Result[Parameter, string]
-    refuse_options(c, name, "true or false", ["min", "max", "step", "choices"])?
+    refuse_options(c, name, "true or false", ["min", "max", "step", "choices", "play"])?
 
     val value = set_for(c.session, name, Flag(on)) match
         Some(Flag(set)) -> Setting.Flag(set)
         _ -> Setting.Flag(on)
 
-    Ok(Parameter(name, label, Flag(on), value, None, None, None, false, buf()))
+    Ok(Parameter(name, label, Flag(on), value, None, None, None, false, buf(), None))
 end flag
 
 private choice(c: Call, name: string, label: string, text: string) -> Result[Parameter, string]
-    refuse_options(c, name, "a choice", ["min", "max", "step"])?
+    refuse_options(c, name, "a choice", ["min", "max", "step", "play"])?
 
     val listed = c.option("choices").ok_or(s"\"${name}\" has text for a default, so it needs `choices`, a list of the texts it may be")?
     val items = listed.as_list().ok_or(s"`choices` of \"${name}\" must be a list of texts, and this is ${said(c.session, listed)}")?
@@ -95,7 +95,7 @@ private choice(c: Call, name: string, label: string, text: string) -> Result[Par
         Some(Choice(set)) -> if choices.view().contains(set) then Setting.Choice(set) else Setting.Choice(text)
         _ -> Setting.Choice(text)
 
-    Ok(Parameter(name, label, Choice(text), value, None, None, None, false, choices))
+    Ok(Parameter(name, label, Choice(text), value, None, None, None, false, choices, None))
 end choice
 
 private numeric(c: Call, name: string, label: string) -> Result[Parameter, string]
@@ -119,6 +119,7 @@ private numeric(c: Call, name: string, label: string) -> Result[Parameter, strin
     if usual > high then return Err(s"the default of \"${name}\" is ${plain(usual)}, which is above its `max` of ${plain(high)}")
     if step.unwrap_or(1.0) <= 0.0 then return Err(s"`step` of \"${name}\" must be more than 0, and this is ${plain(step.unwrap())}")
 
+    val play = played(c, name, low < high && min.is_some() && max.is_some())?
     val whole = step.is_some() && is_whole(usual) && is_whole(step.unwrap()) && is_whole(low) && is_whole(high)
     val value = set_for(c.session, name, Number(usual)) match
         Some(Number(set)) -> if set.is_nan() then usual else within(if whole then set.round() else set, min, max)
@@ -127,8 +128,50 @@ private numeric(c: Call, name: string, label: string) -> Result[Parameter, strin
     // An infinite value with no range to bring it into is no number to build from.
     val used = if value.is_finite() then value else usual
 
-    Ok(Parameter(name, label, Number(usual), Number(used), min, max, step, whole, buf()))
+    Ok(Parameter(name, label, Number(usual), Number(used), min, max, step, whole, buf(), play))
 end numeric
+
+// The longest a number may take from its least to its most, in seconds.
+const MAX_PLAY: real = 600.0
+
+// The option `play` of a number: the seconds it takes, or a record of `seconds` and `back`. `ranged` is whether it has
+// somewhere to go from and to.
+private played(c: Call, name: string, ranged: bool) -> Result[Option[Play], string]
+    val given = c.option("play") match
+        Some(v) -> v
+        None -> return Ok(None)
+
+    val (time, back) = given match
+        Record(fields) ->
+            if fields.len() == 0 || said(c.session, given) != said_plainly(given) then return Err(unplayable(c, name, given))
+
+            for f in fields.view()
+                if f.name != "seconds" && f.name != "back" then return Err(s"`play` of \"${name}\" has no `${f.name}`: it has `seconds` and `back`")
+
+            val seconds = given.get("seconds").ok_or(s"`play` of \"${name}\" needs `seconds`, how long it takes from `min` to `max`")?
+            val back = given.get("back") match
+                Some(v) -> v.as_bool().ok_or(s"`back` of \"${name}\" must be true or false, and this is ${said(c.session, v)}")?
+                None -> false
+
+            (seconds, back)
+        Int(_) | Real(_) | Big(_) -> (given, false)
+        _ -> return Err(unplayable(c, name, given))
+
+    val seconds = number_in(c.session, time, s"`play` of \"${name}\"")?
+
+    if seconds <= 0.0 || seconds > MAX_PLAY
+        return Err(s"`play` of \"${name}\" must be more than 0 and at most ${plain(MAX_PLAY)} seconds, and this is ${plain(seconds)}")
+
+    if !ranged then return Err(s"\"${name}\" has `play`, so it needs a `min` and a `max` above it to run between")
+
+    for p in c.session.parameters.view()
+        if p.play.is_some() then return Err(s"only one `param` of a script may have `play`, and \"${p.name}\" has it")
+
+    Ok(Some(Play(seconds, back)))
+end played
+
+private unplayable(c: Call, name: string, v: HostValue) -> string =
+    s"`play` of \"${name}\" must be a number of seconds or a record of `seconds` and `back`, and this is ${said(c.session, v)}"
 
 private bound(c: Call, name: string, option: string) -> Result[Option[real], string] =
     c.option(option) match

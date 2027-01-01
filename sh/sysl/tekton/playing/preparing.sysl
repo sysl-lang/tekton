@@ -1,0 +1,276 @@
+module sh.sysl.tekton.playing
+
+import sh.sysl.tekton.document.{Document, Node, Parameter, Play, Setting, Step, new_meshes_kept, restored_document, step_of}
+import sh.sysl.tekton.files.{document_from_text, document_text}
+import sh.sysl.tekton.script.{Failure, played_item}
+import sysl.buf.{Buf, Frozen, buf}
+import sysl.cpu_count
+import sysl.raw.from_raw
+import sysl.sync.Atomic
+import sysl.text.from_utf8
+import sysl.threads.{Condvar, Mutex, spawn}
+import sysl.time.monotonic
+
+// Working out the steps of a pass ahead, on threads of their own, while whoever asked goes on with something else.
+//
+// **A thread shares nothing with the document it works for.** It is handed the item as the text a file would have, and
+// makes a document, an interpreter and solids of its own from that; what comes back is a `Step`, which is triangles and may
+// be read anywhere. So no lock is held while a script runs or a solid is built, and the window never waits.
+//
+// **How many steps there are is known once one has been timed**, so that a slow script is not prepared for ever.
+
+// How long preparing a pass may be expected to take, in seconds. A script too slow for all the steps of its pass in that
+// time gets fewer.
+const PREPARING_SECONDS: real = 60.0
+
+// The most threads that work at one pass. Half the processors are left alone, for the window and for the kernel's own.
+const MOST_WORKERS: usize = 8
+
+// How many steps may wait to be taken before the threads wait too, which bounds what is held that is not counted yet.
+const MOST_WAITING: usize = 16
+
+private struct Job
+    slot: int
+    value: real
+
+// A failure as it crosses from a thread: its texts as bytes, and its line, or 0 where it has none.
+private struct Told
+    name: &sync Frozen[u8]
+    sentence: &sync Frozen[u8]
+    printed: &sync Frozen[u8]
+    line: int
+
+private struct Made
+    slot: int
+    micros: long
+    step: Option[&sync Step]
+    wrong: Option[&sync Told]
+
+// What the threads and whoever started them share.
+private struct Work
+    text: &sync Frozen[u8]
+    parameter: &sync Frozen[u8]
+
+    // The steps to make, the next of them last, and those that are made.
+    jobs: Mutex[Buf[Job]]
+    more: Condvar
+    made: Mutex[Buf[Made]]
+    room: Condvar
+    stopped: Atomic[u32]
+    working: Atomic[u32]
+end Work
+
+// A pass being prepared.
+struct Preparing
+    private work: &sync Work
+    private least: real
+    private most: real
+    private play: Play
+    private whole: bool
+    private asked: Option[int]
+    private limit: usize
+    private workers: usize
+
+    // The steps, once one has been timed and it is known how many there are to be.
+    steps: Option[&KeptSteps]
+
+    // What the first step took, in seconds.
+    cost: real
+
+    // Why a step could not be made, after which no more are, and the value it was of.
+    failure: Option[Failure]
+    failed_at: real
+
+    private waiting: Buf[(int, &sync Step)]
+    private ordered: int
+    private came: int
+
+    // Whether all there will be is there.
+    is_done(&self) -> bool = self.failure.is_some() || (self.steps match
+        Some(s) -> s.full || self.came >= self.ordered
+        None -> false)
+
+    // How many steps are kept, and how many there are to be.
+    have(&self) -> int = self.steps.map(s -> s.count).unwrap_or(0)
+    wanted(&self) -> int = self.steps.map(s -> if s.full then s.count else s.pass.slots).unwrap_or(0)
+
+    // Take what the threads have made since this was last asked. Never waits.
+    take(&self)
+        if self.is_done() then return
+
+        loop
+            val one = self.work.made.with(m -> m.pop()) match
+                Some(made) -> made
+                None -> return
+
+            self.work.room.notify_all()
+            self.took(one)
+
+            if self.is_done() then return self.stop()
+        end loop
+    end take
+
+    private took(&self, one: Made)
+        if one.wrong is Some(why)
+            self.failure = Some(Failure(text_of(why.name), text_of(why.sentence), if why.line > 0 then Some(why.line) else None,
+                                        text_of(why.printed), buf()))
+            self.failed_at = self.steps.map(s -> s.pass.value(one.slot)).unwrap_or(if one.slot == 0 then self.least else self.middle())
+            return
+
+        val step = one.step.unwrap()
+
+        if self.steps is Some(s)
+            self.came += 1
+            s.put(one.slot, step)
+            return
+
+        self.waiting.push((one.slot, step))
+
+        // The first has everything to build, so the second is what each of the others will take.
+        if self.waiting.len() == 2 then self.set_out(real(one.micros) / 1.0e6)
+    end took
+
+    // How many steps the pass would have were the script fast enough.
+    usual(&self) -> int = self.asked.unwrap_or(steps_for(self.least, self.most, self.play, self.whole, 1.0e9))
+
+    private middle(&self) -> real = if self.play.back then self.most else (self.least + self.most) / 2.0
+
+    // Decide how many steps there are and set the threads to work on the rest.
+    private set_out(&self, cost: real)
+        val possible = PREPARING_SECONDS * real(self.workers) / cost.max(1.0e-6)
+        val count = self.asked.unwrap_or(steps_for(self.least, self.most, self.play, self.whole, possible))
+        val pass = Pass(self.least, self.most, self.play, self.whole, count)
+        val s = new_kept_steps(pass, self.limit)
+        val jobs: Buf[Job] = buf()
+
+        self.cost = cost
+        self.steps = Some(s)
+        s.put(0, self.waiting[0].1)
+
+        if pass.value(count / 2) == self.trial() && count > 1 then s.put(count / 2, self.waiting[1].1)
+
+        self.waiting = buf()
+
+        for (slot, _) in pass.order().view() do if s.at(slot).is_none() then jobs.push(Job(slot, pass.value(slot)))
+
+        self.ordered = int(jobs.len())
+        self.work.jobs.with(j -> for i in 0..<jobs.len() do j.push(jobs[jobs.len() - 1 - i]))
+
+        for _ in 1..<self.workers.min(jobs.len()) do start(self.work)
+
+        self.work.more.notify_all()
+    end set_out
+
+    private trial(&self) -> real = if self.whole then self.middle().round() else self.middle()
+
+    // Make no more. A thread ends with the step it is at.
+    stop(&self) = stop_work(self.work)
+
+    // How many threads are still at work, which is none some time after `stop`.
+    working(&self) -> int = int(self.work.working.load())
+end Preparing
+
+impl Drop for Preparing
+    drop(*self) = stop_work(self.work)
+
+private stop_work(work: &sync Work)
+    work.stopped.store(1)
+    work.more.notify_all()
+    work.room.notify_all()
+
+// Begin to prepare the pass of this parameter of a scripted item that stands on the ground. The document may change or go
+// while that is done: what is prepared is the item as it is now. `count` is how many steps to make where that is not left to
+// the time they take.
+prepare(doc: &Document, item: &Node, p: Parameter, count: Option[int] = None, limit: usize = MAX_KEPT_BYTES,
+        workers: usize = 0) -> &Preparing
+    val play = p.play.expect("a parameter that can be played")
+    val (least, most) = (p.min.unwrap(), p.max.unwrap())
+    val alone: Buf[&Node] = buf()
+
+    alone.push(item)
+
+    val work: &sync Work = Work(bytes_of(document_text(restored_document(alone, doc.next_id, None, 1, false))), bytes_of(p.name),
+                                Mutex.new(buf()), Condvar.new(), Mutex.new(buf()), Condvar.new(), Atomic(0), Atomic(0))
+    val many = if workers > 0 then workers else (cpu_count() / 2).max(1).min(MOST_WORKERS)
+    val made: &Preparing = Preparing(work, least, most, play, p.whole, count, limit, many, None, 0.0, None, 0.0, buf(), 0, 0)
+    val second = made.trial()
+
+    work.jobs.with(j ->
+        j.push(Job(1, second))
+        j.push(Job(0, least)))
+    start(work)
+    made
+end prepare
+
+private bytes_of(text: string) -> &sync Frozen[u8]
+    val out: Buf[u8] = buf()
+
+    out.extend(text.bytes)
+    out.freeze()
+end bytes_of
+
+private text_of(bytes: &sync Frozen[u8]) -> string = from_utf8(bytes.view()).unwrap_or("").copy()
+
+private start(work: &sync Work)
+    _ = work.working.add(1)
+
+    if spawn(&worked, work.into_raw(), WORKER_STACK).is_none() then _ = work.working.sub(1)
+
+// The stack of a thread: as much as the program's own, since scripts and solids nest as deep on it.
+private const WORKER_STACK: usize = 8 * 1024 * 1024
+
+private worked(at: *Work)
+    val work: &sync Work = from_raw(at)
+
+    work_on(work)
+    _ = work.working.sub(1)
+end worked
+
+private work_on(work: &sync Work)
+    val doc = document_from_text(text_of(work.text)) match
+        Ok(d) -> d
+        Err(why) -> return tell(work, 0, Failure("", why, None, "", buf()))
+    val item = doc.items()[0]
+    val name = text_of(work.parameter)
+    var like = item
+    var kept = new_meshes_kept()
+
+    loop
+        val job = next_job(work) match
+            Some(j) -> j
+            None -> return
+        val began = monotonic()
+
+        played_item(doc, item.id, name, job.value, like) match
+            Ok(made) ->
+                val step = step_of(doc, made, &kept)
+
+                like = made
+                hand_over(work, Made(job.slot, long((monotonic() - began).us), Some(step), None))
+            Err(why) -> return tell(work, job.slot, why)
+    end loop
+end work_on
+
+private tell(work: &sync Work, slot: int, why: Failure) =
+    hand_over(work, Made(slot, 0, None, Some(Told(bytes_of(why.name), bytes_of(why.sentence), bytes_of(why.printed), why.line.unwrap_or(0)))))
+
+// The next step to make, once there is one, or nothing where the work is stopped.
+private next_job(work: &sync Work) -> Option[Job]
+    val jobs = work.jobs.lock_raw()
+
+    while jobs.len() == 0 && work.stopped.load() == 0 do work.more.wait(&work.jobs)
+
+    val one = if work.stopped.load() == 0 then jobs.pop() else None
+
+    work.jobs.unlock_raw()
+    one
+end next_job
+
+private hand_over(work: &sync Work, one: Made)
+    val made = work.made.lock_raw()
+
+    while made.len() >= MOST_WAITING && work.stopped.load() == 0 do work.room.wait(&work.made)
+
+    made.push(one)
+    work.made.unlock_raw()
+end hand_over

@@ -1,0 +1,146 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, Frozen, buf}
+import sysl.container.{Map, map}
+
+// What a scripted item shows at one value of a parameter, as triangles that are never changed again.
+//
+// **All of it may be read by any thread at once**, which a `Mesh` and a `Node` may not, so one thread can work it out and
+// another draw it. It holds no solid and no operation: it is only for drawing.
+//
+// **A part that only moves between two steps is one mesh in both**, since a step says where each of its meshes stands.
+
+// The triangles of one part in its own space, laid out as a `Mesh`'s are.
+struct KeptMesh
+    vertices: &sync Frozen[f32]
+    indices: &sync Frozen[u32]
+    smooth: bool
+
+    // A number made of everything above: two that are equal have the same one.
+    digest: u64
+
+    bytes -> usize = self.vertices.len() * sizeof(f32) + self.indices.len() * sizeof(u32)
+
+    same_as(&sync self, other: &sync KeptMesh) -> bool =
+        self.digest == other.digest && self.smooth == other.smooth && self.indices.view() == other.indices.view() &&
+        same_floats(self.vertices.view(), other.vertices.view())
+end KeptMesh
+
+// Whether these are the same numbers bit for bit.
+private same_floats(a: []const f32, b: []const f32) -> bool
+    if a.len != b.len then return false
+
+    for i in 0..<a.len do if a[i].bits() != b[i].bits() then return false
+
+    true
+end same_floats
+
+// A mesh, and where it stands in the space of its item.
+struct KeptPart
+    mesh: &sync KeptMesh
+    place: [16]real
+    normals: [16]real
+
+    // The colour the script gave it, as a node's.
+    tint: int
+end KeptPart
+
+// All an item shows at one value, and the box round it in the space the item stands in.
+struct Step
+    parts: &sync Frozen[KeptPart]
+    bounds: Aabb
+
+    same_as(&sync self, other: &sync Step) -> bool
+        if self.parts.len() != other.parts.len() || self.bounds != other.bounds then return false
+
+        for i in 0..<self.parts.len()
+            val (a, b) = (self.parts[i], other.parts[i])
+
+            if a.tint != b.tint || a.place != b.place || a.normals != b.normals || !a.mesh.same_as(b.mesh) then return false
+
+        true
+    end same_as
+end Step
+
+// The meshes one thread has made for steps, by the number of the mesh each was made from, so that a part which two
+// steps have in common is copied once. Only those of the last step are remembered.
+struct MeshesKept
+    known: Map[int, &sync KeptMesh]
+
+new_meshes_kept() -> MeshesKept = MeshesKept(map())
+
+// What this item of a document shows. An item whose parts are only joined is shown part by part, each in its place, which
+// looks the same and leaves the joining undone. One that is reflected, hollowed, a hole or an intersection, or some of whose
+// parts are drawn smooth and others not, is shown as the one solid it makes.
+step_of(doc: &Document, item: &Node, kept: *MeshesKept) -> &sync Step
+    val next: Map[int, &sync KeptMesh] = map()
+    val parts: Buf[KeptPart] = buf()
+    var box: Option[Aabb] = None
+
+    if shown_in_parts(item)
+        for part in item.children.view()
+            val mesh = doc.mesh_of(part)
+
+            if mesh.indices.len() == 0 then continue
+
+            parts.push(KeptPart(kept_mesh(mesh, kept, next), part.transform.matrix().m, part.transform.normal_matrix().m, part.tint))
+
+            // The box of a part turned within a stretched item is found from its corners, and may be a little wide.
+            val own = if item.transform == identity_transform() then doc.bounds_of(part) else box_after(doc.bounds_of(part), item.transform)
+
+            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
+    else
+        val mesh = doc.mesh_of(item)
+        val still = identity_transform()
+
+        if mesh.indices.len() > 0
+            parts.push(KeptPart(kept_mesh(mesh, kept, next), still.matrix().m, still.normal_matrix().m, item.tint))
+            box = Some(doc.bounds_of(item))
+    end if
+
+    kept.known = next
+    Step(parts.freeze(), box.unwrap_or(Aabb(item.transform.translation, item.transform.translation)))
+end step_of
+
+private shown_in_parts(item: &Node) -> bool
+    if item.children.len() == 0 || item.mirror.any || item.is_hollow || item.hole || item.intersects then return false
+
+    val smooth = is_smooth(item.children[0])
+
+    for part in item.children.view() do if part.hole || is_smooth(part) != smooth then return false
+
+    true
+end shown_in_parts
+
+private box_after(b: Aabb, t: Transform) -> Aabb
+    var low = t.apply(b.min)
+    var high = low
+
+    for i in 1..<8
+        val p = t.apply(Vec3(if i % 2 == 1 then b.max.x else b.min.x, if i / 2 % 2 == 1 then b.max.y else b.min.y,
+                             if i / 4 == 1 then b.max.z else b.min.z))
+
+        low = Vec3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+        high = Vec3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+
+    Aabb(low, high)
+end box_after
+
+private kept_mesh(mesh: &Mesh, before: *MeshesKept, next: Map[int, &sync KeptMesh]) -> &sync KeptMesh
+    next.get(mesh.revision).or_else(() -> before.known.get(mesh.revision)) match
+        Some(known) ->
+            next.put(mesh.revision, known)
+            return known
+        None -> ()
+
+    var digest = u64(mesh.vertices.len()) *% 0x9e3779b97f4a7c15
+
+    for v in mesh.vertices.view() do digest = (digest ^ (digest >> 32) ^ u64(v.bits())) *% 0xd6e8feb86659fd93
+    for i in mesh.indices.view() do digest = (digest ^ (digest >> 32) ^ u64(i)) *% 0xd6e8feb86659fd93
+
+    val made: &sync KeptMesh = KeptMesh(mesh.vertices.copy().freeze(), mesh.indices.copy().freeze(), mesh.smooth, digest)
+
+    next.put(mesh.revision, made)
+    made
+end kept_mesh
