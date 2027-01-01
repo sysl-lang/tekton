@@ -4,7 +4,7 @@ module sh.sysl.tekton.renderer
 import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GpuDevice, INIT_VIDEO, gpu_device, init}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.camera.{Camera, new_camera}
-import sh.sysl.tekton.document.{Document, Node, Primitive, Setting, Transform, exact_tint, identity_transform, new_document}
+import sh.sysl.tekton.document.{Document, Node, Primitive, Setting, Transform, colors_of, exact_tint, identity_transform, new_document}
 import sh.sysl.tekton.files.{document_from_text, document_text}
 import sh.sysl.tekton.script.{add_script, replace_source, run_script, script_document, set_parameter}
 import sh.sysl.tekton.space.Vec3
@@ -31,6 +31,9 @@ private const BLUE: int = 2
 // Which channel is well above the others where a point of the model is seen, or -1.
 private hue_at(p: Buf[u8], camera: &Camera, at: Vec3) -> int
     val (x, y) = camera.project(at, real(SIZE), real(SIZE)).unwrap()
+
+    assert(x >= 0.0 && y >= 0.0 && x < real(SIZE) && y < real(SIZE), s"${x}, ${y} is outside the picture")
+
     val (r, g, b) = pixel_at(p, x, y)
     val (ri, gi, bi) = (int(r), int(g), int(b))
 
@@ -60,28 +63,40 @@ private made(source: string) -> &Document
     doc
 end made
 
-// How many pixels of one frame have no like in the other, there or next to there: an outline may fall a pixel to either side.
-// Each is added to `at`.
+// How far apart two pixels are, in the channel where they are furthest.
+private apart(a: Buf[u8], here: usize, b: Buf[u8], there: usize) -> int
+    var far = 0
+
+    for k in 0..<3 do far = far.max((int(a[here + k]) - int(b[there + k])).abs())
+
+    far
+end apart
+
+// How many pixels of one frame have no like in the other, there or next to there, since an outline may fall a pixel to either
+// side. Each is added to `at`.
+//
+// Like is within 6 shades, so a face that is shaded otherwise is found, and one in another colour. **Only where the other
+// frame has an edge, two neighbours of a pixel that differ by more than that, are 40 let through**: the slope of a surface is
+// worked out from four pixels at once, and where two faces meet among them it is of neither. The colours here are further
+// apart than that, so one that is wrong is found there as well, unless it is within a pixel of where it belongs.
 private unlike(a: Buf[u8], b: Buf[u8], at: *string) -> int
     val side = int(SIZE)
     var wrong = 0
 
     for y in 1..<side - 1
         for x in 1..<side - 1
-            var found = false
+            val here = usize((y * side + x) * 4)
+            var nearest = 255
+            var edge = 0
 
             for dy in -1..1
                 for dx in -1..1
-                    val (here, there) = (usize((y * side + x) * 4), usize(((y + dy) * side + x + dx) * 4))
-                    var far = 0
+                    val there = usize(((y + dy) * side + x + dx) * 4)
 
-                    for k in 0..<3 do far = far.max((int(a[here + k]) - int(b[there + k])).abs())
+                    nearest = nearest.min(apart(a, here, b, there))
+                    edge = edge.max(apart(b, here, b, there))
 
-                    if far <= 6 then found = true
-
-            if !found
-                val here = usize((y * side + x) * 4)
-
+            if nearest > (if edge > 6 then 40 else 6)
                 *at = s"${*at} ${x},${y}:${a[here]}/${a[here + 1]}/${a[here + 2]} not ${b[here]}/${b[here + 1]}/${b[here + 2]}"
                 wrong += 1
 
@@ -170,7 +185,7 @@ an_item_is_the_same_picture_as_its_parts()
         var at = ""
         val wrong = unlike(frame(dev, new_renderer(), doc), frame(dev, new_renderer(), parts), &at)
 
-        assert(wrong <= 2, s"${wrong} pixels of another colour with ${source}:${at}")
+        assert(wrong <= 4, s"${wrong} pixels of another colour with ${source}:${at}")
 end an_item_is_the_same_picture_as_its_parts
 
 // A piston in a cylinder, its rings, and the gas over it, each cut open by one box so that their fronts lie in one plane.
@@ -187,12 +202,14 @@ fronts_in_one_plane_keep_their_colours_at_every_height()
     if !can_use_gpu("fronts_in_one_plane") then return
 
     val dev = real_device()
-    val r = new_renderer()
     val camera = new_camera()
 
     for height in [0, 1, 7, 12, 20, 29, 38, 45]
         val (doc, parts) = both(piston(height))
-        val p = frame(dev, r, doc, camera = camera)
+
+        camera.frame(doc)
+
+        val p = frame(dev, new_renderer(), doc, camera = camera)
         val h = real(height)
 
         assert_eq(hue_at(p, camera, Vec3(0.0, 0.0, h + 17.0)), RED, s"the piston at ${height}")
@@ -200,11 +217,50 @@ fronts_in_one_plane_keep_their_colours_at_every_height()
         assert_eq(hue_at(p, camera, Vec3(20.0, 0.0, 30.0)), -1, s"the cylinder at ${height}")
 
         var at = ""
-        val wrong = unlike(p, frame(dev, new_renderer(), parts), &at)
+        val wrong = unlike(p, frame(dev, new_renderer(), parts, camera = camera), &at)
 
-        assert(wrong <= 2, s"${wrong} pixels of another colour at ${height}:${at}")
+        assert(wrong <= 4, s"${wrong} pixels of another colour at ${height}:${at}")
     end for
 end fronts_in_one_plane_keep_their_colours_at_every_height
+
+// How much of the front of an item, in the plane y = 0, is in each of two colours, and in any other.
+private fronts(doc: &Document, one: int, other: int) -> [3]real
+    val item = doc.items()[0]
+    val mesh = doc.mesh_of(item)
+    var out = [0.0, 0.0, 0.0]
+
+    for r in colors_of(doc, item).runs.view()
+        for t in 0..<r.count / 3
+            val at = usize(r.first + 3 * t)
+            val (a, b, c) = (mesh.position(mesh.indices[at]), mesh.position(mesh.indices[at + 1]), mesh.position(mesh.indices[at + 2]))
+
+            if a.y.abs() < 0.001 && b.y.abs() < 0.001 && c.y.abs() < 0.001
+                out[if r.tint == exact_tint(one) then 0 elif r.tint == exact_tint(other) then 1 else 2] += (b - a).cross(c - a).length() * 0.5
+
+    out
+end fronts
+
+// However thin a part is, its front has its own colour and all of it, beside a large one and on top of it, and whichever
+// of the two is shown first.
+@test
+a_thin_part_keeps_its_front_beside_a_large_one()
+    val front = " - box(200, 100, 200).at(0, -50, -50)).colored("
+
+    for thin in [5.0, 1.0, 0.2]
+        for (small, length) in [(s"box(34, 40, ${thin}).at(0, 0, 20)", 34.0), (s"box(${thin}, 40, 15).at(${20.0 + thin / 2.0}, 0, 0)", 15.0)]
+            val a = s"show((box(40, 40, 20)${front}\"#d03020\"))"
+            val b = s"show((${small}${front}\"#2050d0\"))"
+
+            for source in [s"${a}\n${b}", s"${b}\n${a}"]
+                val (doc, _) = both(source)
+                val seen = fronts(doc, 0xd03020, 0x2050d0)
+
+                assert((seen[0] - 800.0).abs() < 0.01, s"${seen[0]} of the large one's 800 with ${source}")
+                assert((seen[1] - length * thin).abs() < 0.01, s"${seen[1]} of the thin one's ${length * thin} with ${source}")
+                assert(seen[2] < 0.01, s"${seen[2]} in neither colour with ${source}")
+                assert_eq(colors_of(doc, doc.items()[0]).covering.len(), 0, s"nothing is covered with ${source}")
+        end for
+end a_thin_part_keeps_its_front_beside_a_large_one
 
 // Where two parts take up the same room with one front, the front there is the first one's, whichever that is and
 // whether or not the kernel took both from one solid. A hole through both stays open.

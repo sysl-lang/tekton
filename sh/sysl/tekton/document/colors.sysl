@@ -1,7 +1,7 @@
 module sh.sysl.tekton.document
 
 import sh.sysl.manifold.MeshGL
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.space.{Aabb, Vec3}
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.math.max
@@ -43,6 +43,20 @@ struct Affine
     private[document] reflects(self) -> bool = self.x.cross(self.y).dot(self.z) < 0.0
 
     private[document] apply(self, p: Vec3) -> Vec3 = self.at + self.turned(p)
+
+    // The smallest box that holds a box put here.
+    private[document] box_of(self, b: Aabb) -> Aabb
+        var out = Aabb(self.apply(b.min), self.apply(b.min))
+
+        for x in [b.min.x, b.max.x]
+            for y in [b.min.y, b.max.y]
+                for z in [b.min.z, b.max.z]
+                    val p = self.apply(Vec3(x, y, z))
+
+                    out = out.joined(Aabb(p, p))
+
+        out
+    end box_of
 
     private turned(self, v: Vec3) -> Vec3 = self.x * v.x + self.y * v.y + self.z * v.z
 
@@ -228,7 +242,7 @@ private const SAMPLES: usize = 16
 // The piece some triangles of a mesh came from, among these, which are all of one solid in one place: two parts cut open by the
 // same box. **It is the one whose own faces they lie on**, and the first of those that take up the same room there. The
 // triangles are given by their corners.
-private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usize, end: usize) -> Piece
+private lying_on(doc: &Document, pieces: []const Piece, parts: *Buf[Shown], mesh: &Mesh, first: usize, end: usize) -> Piece
     var one = true
 
     for p in pieces do if p.part_of != pieces[0].part_of then one = false
@@ -241,7 +255,8 @@ private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usiz
     var most = 0
 
     for p in pieces
-        val faces = faces_of(doc, p)
+        val faces = faces_of(doc, parts, usize(p.part_of))
+        val own = faces.at.view()[usize(faces.starts[p.run])..<usize(faces.starts[p.run + 1])]
         var found = 0
         var t = 0usize
 
@@ -249,7 +264,7 @@ private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usiz
             val at = first + 3 * t
             val middle = (mesh.position(mesh.indices[at]) + mesh.position(mesh.indices[at + 1]) + mesh.position(mesh.indices[at + 2])) * (1.0 / 3.0)
 
-            if is_on(faces.view(), middle) then found += 1
+            if is_on(own, middle) then found += 1
 
             t += stride
 
@@ -261,21 +276,36 @@ private lying_on(doc: &Document, pieces: []const Piece, mesh: &Mesh, first: usiz
     best
 end lying_on
 
-// The corners of a piece's triangles, in the space of the mesh, three to a triangle.
-private faces_of(doc: &Document, p: Piece) -> Buf[Vec3]
-    val out = doc.local_of(p.part).to_mesh()
+// The triangles of a part in the space of the mesh, three corners to each, and where each of its runs begins among them.
+private[document] struct Faces
+    at: Buf[Vec3]
+    starts: Buf[u32]
+end Faces
+
+// A part's triangles, which are asked of the kernel once for all that is done with them.
+private[document] faces_of(doc: &Document, parts: *Buf[Shown], part: usize) -> &Faces
+    parts[part].faces match
+        Some(known) -> return known
+        None -> ()
+
+    val space = parts[part].space
+    val out = doc.local_of(parts[part].part).to_mesh()
     val stride = out.num_prop()
-    val corners = out.vert_properties()
+    val given = out.vert_properties()
+    val corners: Buf[Vec3] = buf()
+    val at: Buf[Vec3] = buf()
+
+    for v in 0..<given.len() / stride
+        corners.push(space.apply(Vec3(real(given[v * stride]), real(given[v * stride + 1]), real(given[v * stride + 2]))))
+
     val indices = out.tri_verts()
-    val starts = out.run_index()
-    val faces: Buf[Vec3] = buf()
 
-    for i in usize(starts[p.run])..<usize(starts[p.run + 1])
-        val at = usize(indices[i]) * stride
+    for i in 0..<indices.len() do at.push(corners[usize(indices[i])])
 
-        faces.push(p.space.apply(Vec3(real(corners[at]), real(corners[at + 1]), real(corners[at + 2]))))
+    val made: &Faces = Faces(at, out.run_index())
 
-    faces
+    parts[part].faces = Some(made)
+    made
 end faces_of
 
 // Whether a point is on one of these triangles.
@@ -343,7 +373,7 @@ colors_of(doc: &Document, node: &Node) -> &Colors
 
         if near.len() == 0 then return whole(corners, node.tint)
 
-        val piece = lying_on(doc, near.view(), mesh, usize(first), usize(end))
+        val piece = lying_on(doc, near.view(), &parts, mesh, usize(first), usize(end))
         val tint = piece.tint
 
         owners.push(piece.part_of)
@@ -354,7 +384,7 @@ colors_of(doc: &Document, node: &Node) -> &Colors
             runs.push(ColorRun(first, end - first, tint))
     end for
 
-    val (covering, covers) = covering_faces(doc, mesh, of, owners, parts)
+    val (covering, covers) = covering_faces(doc, mesh, of, owners, &parts)
 
     Colors(runs, covering, covers)
 end colors_of
@@ -382,6 +412,8 @@ private[document] struct Shown
     part: &Node
     space: Affine
     cut: bool
+    faces: Option[&Faces] = None
+end Shown
 
 // Take note of every solid under a node by what the kernel calls it, and of the parts they are in. `place` is where the node's
 // own space stands, and `cut` whether the node is cut out there.
