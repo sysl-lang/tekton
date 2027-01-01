@@ -1,0 +1,139 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.{Vec3, vec3}
+import sysl.buf.{Buf, buf}
+
+// A surface changed where an area is, each corner going its amount of the way: all of it where the amount is 1, half of it
+// where it is one half.
+//
+// **A corner that is out stays exactly where it is**, to the last digit. Each of these answers another surface with the same
+// faces and groups, and refuses an area of another number of corners.
+
+impl Surface
+    // Moved by so much along x, y and z.
+    moved_in(&self, a: &Area, by: Vec3) -> Result[&Surface, string] = self.changed_in(a, (_, p, amount) -> p + by * amount)
+
+    // Turned about x, then y, then z, by angles in radians. **A corner that is partly in is turned by that much less**, each of
+    // the three angles being less, and so goes along the arc and not straight across to where the whole turn ends: a turn of a
+    // whole round or of several winds up what is between.
+    //
+    // It is about the middle of the area where no other place is given.
+    turned_in(&self, a: &Area, angles: Vec3, about: Option[Vec3]) -> Result[&Surface, string]
+        if !angles.is_finite() then return Err("A surface can only be turned by angles that are numbers")
+
+        self.changed_about(a, about, (off, amount) ->
+            vec3(Quaternion.from_euler(angles.z * amount, angles.y * amount, angles.x * amount).rotate(off.array())))
+    end turned_in
+
+    // Stretched away from a place, or from the middle of the area, by a number above zero along each axis.
+    stretched_in(&self, a: &Area, by: Vec3, about: Option[Vec3]) -> Result[&Surface, string]
+        if !(by.is_finite() && by.x > 0.0 && by.y > 0.0 && by.z > 0.0) then
+            return Err("A surface can only be stretched by numbers above zero")
+
+        self.changed_about(a, about, (off, amount) -> off + Vec3(off.x * (by.x - 1.0), off.y * (by.y - 1.0), off.z * (by.z - 1.0)) * amount)
+    end stretched_in
+
+    // Every corner moved the way the surface faces there, or against it where `by` is below zero. A corner that faces no way
+    // stays: one no face uses, and one whose faces look against each other.
+    pushed(&self, a: &Area, by: real) -> Result[&Surface, string]
+        a.fits(self)?
+
+        val ways = self.facing()
+
+        self.changed_in(a, (i, p, amount) -> p + ways[i] * (by * amount))
+    end pushed
+
+    // The way the surface faces at each corner, at length one, or nothing where it faces no way. It is the sum of the ways its faces there
+    // look, each counted by the angle it has at the corner, so it is the same however a flat part is cut into faces.
+    facing(&self) -> []Vec3
+        val out: []Vec3 = [Vec3(0.0, 0.0, 0.0); self.corner_count()]
+
+        for f in 0..<self.face_count()
+            val normal = self.normal_of(f)
+
+            if normal.length() == 0.0 then continue
+
+            val front = normal.unit()
+            val face = self.face(f)
+
+            for i in 0..<face.len
+                val p = self.corner(usize(face[i]))
+                val onward = self.corner(usize(face[if i + 1 == face.len then 0usize else i + 1])) - p
+                val back = self.corner(usize(face[if i == 0 then face.len - 1 else i - 1])) - p
+
+                out[usize(face[i])] = out[usize(face[i])] + front * inner_angle(onward, back, front)
+            end for
+        end for
+
+        for i in 0..<out.len do out[i] = if out[i].length() > NO_WAY then out[i].unit() else Vec3(0.0, 0.0, 0.0)
+
+        out
+    end facing
+
+    private changed_about(&self, a: &Area, about: Option[Vec3], where: (Vec3, real) -> Vec3) -> Result[&Surface, string]
+        val middle = a.middle(self)?
+
+        about.or_else(() -> middle) match
+            Some(o) -> self.changed_in(a, (_, p, amount) -> o + where(p - o, amount))
+            None -> Ok(self)
+    end changed_about
+
+    // Every corner that is at all in put where `where` says, by its number, its place and its amount.
+    private changed_in(&self, a: &Area, where: (usize, Vec3, real) -> Vec3) -> Result[&Surface, string]
+        a.fits(self)?
+
+        val out: Buf[real] = buf()
+
+        out.extend(self.positions())
+
+        for i in 0..<self.corner_count()
+            val amount = a.amount(i)
+
+            if amount > 0.0 then
+                val p = where(i, self.corner(i), amount)
+
+                out[3 * i] = p.x
+                out[3 * i + 1] = p.y
+                out[3 * i + 2] = p.z
+        end for
+
+        self.with_corners(out.view())
+    end changed_in
+end Surface
+
+impl Area
+    // The mean of the corners that faces use, each counted by its amount, or nothing where all of them are out.
+    middle(&self, s: &Surface) -> Result[Option[Vec3], string]
+        self.fits(s)?
+
+        val counted: []bool = [false; self.corner_count()]
+        var sum = Vec3(0.0, 0.0, 0.0)
+        var all = 0.0
+
+        for c in s.round.view()
+            val i = usize(c)
+
+            if counted[i] then continue
+
+            counted[i] = true
+            sum = sum + s.corner(i) * self.held[i]
+            all += self.held[i]
+        end for
+
+        Ok(if all > 0.0 then Some(sum * (1.0 / all)) else None)
+    end middle
+end Area
+
+// The length of a sum of directions that is taken for none at all.
+private const NO_WAY: real = 1.0e-9
+
+private const ROUND: real = 6.283185307179586
+
+// The angle inside a face between its two sides at a corner, from nothing to a whole round: more than half of one where the
+// face is hollow there.
+private inner_angle(onward: Vec3, back: Vec3, front: Vec3) -> real
+    val angle = onward.cross(back).dot(front).atan2(onward.dot(back))
+
+    if angle < -NO_WAY then angle + ROUND else angle.max(0.0)
+end inner_angle
