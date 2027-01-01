@@ -1,0 +1,240 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.models.{counted, quoted, usable}
+import sh.sysl.tekton.space.{Aabb, Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// A surface as it was drawn: corners, faces of any number of sides, and named groups of faces.
+//
+// **Corners and faces keep the numbers they were given**, from 0, so what another file says about a corner by its number
+// goes on being true. A corner no face uses stays where it is. Nothing is mended, joined, turned or cut into triangles.
+//
+// **A surface promises little.** It may be open, be in several pieces, have edges with more than two faces and neighbours
+// that face against each other; `facts` tells which. What is promised is that it has at least one face, that every face
+// has three or more corners, no corner twice running and only corners that are there, and that every place is a number
+// within the reach `models` allows. `solid` is the way from here to something that can be printed.
+//
+// **Nothing in a `Surface` is changed once it is made**: what would change one answers another, and the two hold in common
+// what is the same in both.
+
+// A name and its faces, in rising order. Every group of a surface has at least one.
+struct Group
+    name: string
+    private[surface] members: Buf[u32]
+
+    faces(&self) -> []const u32 = self.members.view()
+end Group
+
+struct Surface
+    // Three numbers a corner.
+    private[surface] places: Buf[real]
+
+    // The corners round every face, one face after another.
+    private[surface] round: Buf[u32]
+
+    // Where each face begins in `round`, and after the last of them where `round` ends.
+    private[surface] starts: Buf[u32]
+    private[surface] named: Buf[&Group]
+
+    // Where each name is in `named`.
+    private[surface] index: Map[string, usize]
+
+    corner_count(&self) -> usize = self.places.len() / 3
+
+    face_count(&self) -> usize = self.starts.len() - 1
+
+    // Three numbers a corner, those no face uses among them.
+    positions(&self) -> []const real = self.places.view()
+
+    corner(&self, i: usize) -> Vec3 = Vec3(self.places[3 * i], self.places[3 * i + 1], self.places[3 * i + 2])
+
+    // The corners round a face, in the order they were drawn.
+    face(&self, i: usize) -> []const u32 = self.round.view()[usize(self.starts[i])..<usize(self.starts[i + 1])]
+
+    // The named groups, in the order their names were first given.
+    groups(&self) -> []const &Group = self.named.view()
+
+    // The group of a name, or a sentence with names that are there.
+    group(&self, name: string) -> Result[&Group, string] =
+        self.index.get(name) match
+            Some(i) -> Ok(self.named[i])
+            None -> Err(s"There is no group ${quoted(name.bytes)}. ${self.names_there()}")
+
+    private names_there(&self) -> string
+        val many = self.named.len()
+        val shown = if many > NAMES_TOLD + 1 then NAMES_TOLD else many
+        var out = "The surface has"
+
+        if many == 0 then return "The surface has no named groups"
+
+        for i in 0..<shown
+            val between = if i == 0 then " " elif i + 1 == many then " and " else ", "
+
+            out = out + between + quoted(self.named[i].name.bytes)
+
+        if shown < many then s"${out} and ${many - shown} more" else out
+    end names_there
+
+    // The faces of some groups and no others. The corners keep their numbers, all of them; the faces are numbered anew in
+    // the order they were; a group keeps those of its faces that are left, and goes where none is.
+    only(&self, names: []const string) -> Result[&Surface, string]
+        if names.len == 0 then return Err("Name at least one group to keep")
+
+        Ok(self.keeping(self.chosen(names)?, true))
+    end only
+
+    // The faces that are in none of some groups, numbered as `only` numbers them.
+    without(&self, names: []const string) -> Result[&Surface, string]
+        val out = self.chosen(names)?
+        var left = false
+
+        for c in out do if !c then left = true
+
+        if !left then return Err("Without those groups there would be no faces left")
+
+        Ok(self.keeping(out, false))
+    end without
+
+    // Whether each face is in one of some groups.
+    private chosen(&self, names: []const string) -> Result[[]bool, string]
+        val out: []bool = [false; self.face_count()]
+
+        for name in names do for f in self.group(name)?.faces() do out[usize(f)] = true
+
+        Ok(out)
+    end chosen
+
+    // The surface of the faces whose mark is `kept`.
+    private keeping(&self, marks: []const bool, kept: bool) -> &Surface
+        val round: Buf[u32] = buf()
+        val starts: Buf[u32] = buf()
+        val named: Buf[&Group] = buf()
+        val now: []u32 = [0; marks.len]
+
+        for f in 0..<marks.len
+            if marks[f] == kept then
+                now[f] = u32(starts.len())
+                starts.push(u32(round.len()))
+                round.extend(self.face(f))
+
+        starts.push(u32(round.len()))
+
+        for g in self.named.view()
+            val members: Buf[u32] = buf()
+
+            for f in g.faces() do if marks[usize(f)] == kept then members.push(now[usize(f)])
+
+            if members.len() > 0 then named.push(Group(g.name, members))
+
+        surface_from(self.places, round, starts, named)
+    end keeping
+
+    // The box round the corners the faces use.
+    box(&self) -> Aabb = self.box_round(self.round.view())
+
+    // The middle of the corners the faces use: the mean of their places, each corner counted once however many faces have it.
+    middle(&self) -> Vec3 = self.mean_of(self.round.view())
+
+    // The box round the corners one group's faces use.
+    box_of(&self, name: string) -> Result[Aabb, string] = self.group(name).map(g -> self.box_round(self.corners_in(g).view()))
+
+    // The middle of the corners one group's faces use, as `middle` has it.
+    middle_of(&self, name: string) -> Result[Vec3, string] = self.group(name).map(g -> self.mean_of(self.corners_in(g).view()))
+
+    private corners_in(&self, g: &Group) -> Buf[u32]
+        val out: Buf[u32] = buf()
+
+        for f in g.faces() do out.extend(self.face(usize(f)))
+
+        out
+    end corners_in
+
+    private box_round(&self, corners: []const u32) -> Aabb
+        var low = self.corner(usize(corners[0]))
+        var high = low
+
+        for c in corners
+            val p = self.corner(usize(c))
+
+            low = Vec3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z))
+            high = Vec3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z))
+
+        Aabb(low, high)
+    end box_round
+
+    private mean_of(&self, corners: []const u32) -> Vec3
+        val counted: []bool = [false; self.corner_count()]
+        var sum = Vec3(0.0, 0.0, 0.0)
+        var n = 0usize
+
+        for c in corners
+            if !counted[usize(c)] then
+                counted[usize(c)] = true
+                sum = sum + self.corner(usize(c))
+                n += 1
+
+        sum * (1.0 / real(n))
+    end mean_of
+
+    // The same faces with other places for the corners: three numbers each, for as many corners as there are.
+    with_corners(&self, positions: []const real) -> Result[&Surface, string]
+        if positions.len != self.places.len() then
+            return Err(s"There are ${positions.len} numbers, and the surface's ${counted(self.corner_count(), "corner", "corners")} take ${self.places.len()}, three each")
+
+        for i in 0..<positions.len / 3
+            usable(positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]) match
+                Some(why) -> return Err(s"Corner ${i} ${why}")
+                None -> ()
+
+        val own: Buf[real] = buf()
+
+        own.extend(positions)
+        Ok(Surface(own, self.round, self.starts, self.named, self.index))
+    end with_corners
+
+    private placed(&self, where: Vec3 -> Vec3) -> Result[&Surface, string]
+        val out: Buf[real] = buf()
+
+        out.reserve(self.places.len())
+
+        for i in 0..<self.corner_count() do out.extend(where(self.corner(i)).array())
+
+        self.with_corners(out.view())
+    end placed
+
+    // The whole surface moved.
+    moved(&self, by: Vec3) -> Result[&Surface, string] = self.placed(p -> p + by)
+
+    // The whole surface turned about a place. The rotation need not have length one.
+    turned(&self, rotation: Quaternion[real], about: Vec3) -> Result[&Surface, string]
+        val r = rotation.normalize()
+
+        if !(r.w.is_finite() && r.x.is_finite() && r.y.is_finite() && r.z.is_finite()) then
+            return Err("A surface can only be turned by a rotation, and this is not one")
+
+        self.placed(p -> about + vec3(r.rotate((p - about).array())))
+    end turned
+
+    // The whole surface stretched away from a place, by a number above zero along each axis, so that it is never flattened and
+    // never seen in a mirror.
+    scaled(&self, by: Vec3, about: Vec3) -> Result[&Surface, string]
+        if !(by.is_finite() && by.x > 0.0 && by.y > 0.0 && by.z > 0.0) then
+            return Err("A surface can only be scaled by numbers above zero")
+
+        self.placed(p -> about + (p - about).times(by))
+    end scaled
+end Surface
+
+// How many names of groups a sentence gives before it says how many more there are.
+private const NAMES_TOLD: usize = 5
+
+// A surface of corners and faces that are as `Surface` promises, and groups with different names.
+private[surface] surface_from(places: Buf[real], round: Buf[u32], starts: Buf[u32], named: Buf[&Group]) -> &Surface
+    var index: Map[string, usize] = map()
+
+    for i in 0..<named.len() do index.put(named[i].name, i)
+
+    Surface(places, round, starts, named, index)
+end surface_from

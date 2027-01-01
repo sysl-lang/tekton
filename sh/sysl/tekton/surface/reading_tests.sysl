@@ -1,0 +1,160 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.text.{StrBuilder, str_builder}
+
+@test
+corners_and_faces_keep_the_numbers_of_the_file()
+    val s = read("v 9 9 9\nv 0 0 0\nv 1 0 0\nv 8 8 8\nv 1 1 0\nv 0 1 0\nv 0.5 2 0\nf 2 3 5 6\nf 6 5 7\n")
+
+    assert_eq((s.corner_count(), s.face_count()), (7, 2))
+    assert_eq(numbers(s.face(0)), "1 2 4 5")
+    assert_eq(numbers(s.face(1)), "5 4 6")
+    near_to(s.corner(0), Vec3(9.0, 9.0, 9.0))
+    near_to(s.corner(3), Vec3(8.0, 8.0, 8.0))
+    near_to(s.corner(6), Vec3(0.5, 2.0, 0.0))
+    assert_eq(s.positions().len, 21)
+end corners_and_faces_keep_the_numbers_of_the_file
+
+// Corners at one place are not made one, and a face that is there twice is there twice.
+@test
+nothing_is_joined_or_dropped()
+    val s = read("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 4 5 6\nf 1 2 3\nf 3 2 1\n")
+
+    assert_eq((s.corner_count(), s.face_count()), (6, 4))
+    assert_eq(numbers(s.face(1)), "3 4 5")
+    assert_eq(numbers(s.face(3)), "2 1 0")
+end nothing_is_joined_or_dropped
+
+@test
+every_way_of_naming_a_corner_is_read()
+    val s = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvn 0 0 1\nf 1/1 2/2 3/3\nf 1//1 2//1 3//1\nf 1/1/1 2/2/1 \\\n 3/3/1 # round\nf -3 -2 -1\nv 5 5 5\nf -4/1 -3/2 -1/3\n")
+
+    for f in 0..<4 do assert_eq(numbers(s.face(f)), "0 1 2")
+
+    assert_eq(numbers(s.face(4)), "0 1 3")
+end every_way_of_naming_a_corner_is_read
+
+@test
+a_face_may_come_before_its_corners()
+    assert_eq(numbers(read("f 1 2 3\nv 0 0 0\nv 1 0 0\nv 1 1 0\n").face(0)), "0 1 2")
+end a_face_may_come_before_its_corners
+
+@test
+a_face_is_in_every_group_its_line_names()
+    val s = read(OPEN_BOX)
+
+    assert_eq(s.groups().len, 6)
+    assert_eq(s.groups()[2].name, "wall")
+    assert_eq(numbers(s.group("wall").unwrap().faces()), "1 2 3 4")
+    assert_eq(numbers(s.group("floor").unwrap().faces()), "0")
+    assert_eq(numbers(s.group("back").unwrap().faces()), "3")
+end a_face_is_in_every_group_its_line_names
+
+@test
+objects_are_groups_and_a_name_used_again_goes_on()
+    val v = "v 0 0 0\nv 1 0 0\nv 1 1 0\n"
+    val f = "f 1 2 3\n"
+    val s = read(s"${v}${f}o  left arm \n${f}g a b a\n${f}o hat\n${f}g\n${f}o\n${f}g a hat\n${f}o hat\n${f}g empty\no nothing\n")
+
+    assert_eq(s.groups().len, 4)
+    assert_eq(numbers(s.group("left arm").unwrap().faces()), "1 2")
+    assert_eq(numbers(s.group("a").unwrap().faces()), "2 3 6 7")
+    assert_eq(numbers(s.group("b").unwrap().faces()), "2 3")
+    // The last face is in the object and in the group of one name, and is there once.
+    assert_eq(numbers(s.group("hat").unwrap().faces()), "3 4 6 7")
+    says(why_not(s.group("empty")), "no group “empty”")
+end objects_are_groups_and_a_name_used_again_goes_on
+
+@test
+what_is_passed_over_is_told()
+    val text = "mtllib a.mtl\nv 0 0 0 1 0 0\nv 1 0 0\nv 1 1 0\nl 1 2\nf 1 2\nf 1 1 2 2 1\nf 1 2 2 3 1\nusemtl x\ncurv 0 1 1 2\n"
+    val (s, notes) = read_surface("A.OBJ", bytes_of(text).view()).unwrap()
+
+    assert_eq(s.face_count(), 1)
+    assert_eq(numbers(s.face(0)), "0 1 2")
+    assert_eq(notes.len(), 4)
+    assert_eq(notes[0], "Left out 2 faces with fewer than three corners, the first on line 6")
+    assert_eq(notes[1], "Materials were ignored")
+    says(notes[2], "Curved surfaces")
+    says(notes[3], "Loose lines")
+end what_is_passed_over_is_told
+
+@test
+a_file_that_is_no_good_is_refused_with_its_line()
+    val v = "v 0 0 0\nv 1 0 0\nv 1 1 0\n"
+
+    assert_eq(refused(""), "The file is empty")
+    assert_eq(refused("# nothing\n"), "The file holds no faces")
+    assert_eq(refused(v), "The file holds no faces")
+    assert_eq(refused(v + "f 1 2\n"), "The file holds no faces")
+    says(refused("surf 0 1 0 1 1 2 3 4\n"), "curved surfaces and no faces")
+    assert_eq(refused("v 0 0 0\nv 1 0\n"), "Line 2 should hold a corner's three numbers")
+    assert_eq(refused("v 0 0 zero\n"), "Line 1 should hold a corner's three numbers")
+    says(refused("v 0 0 0\nv 1e999 0 0\n"), "corner on line 2")
+    assert_eq(refused("v 0 2e9 0\n"), "The corner on line 1 is more than 1000 km from the origin")
+    assert_eq(refused(v + "f 1 2 three\n"), "Line 4 has “three”, which is not the number of a corner")
+    assert_eq(refused(v + "f 1 2 0\n"), "Line 4 has “0”, which is not the number of a corner")
+    assert_eq(refused(v + "f 1 2 -4\n"), "Line 4 has “-4”, which is not the number of a corner")
+    assert_eq(refused(v + "f 1 2 3\nf 1 2 4\n"), "Line 5 names corner 4, and the file has 3")
+    says(refused(v + "f 1 2 4294967297\n"), "not the number of a corner")
+end a_file_that_is_no_good_is_refused_with_its_line
+
+// Cut short at any byte, a file is read or answered with a sentence.
+@test
+a_file_cut_short_anywhere_is_answered()
+    val bytes = bytes_of(OPEN_BOX)
+    var good = 0
+
+    for n in 0..<bytes.len()
+        read_surface("a.obj", bytes.view()[0..<n]) match
+            Ok((s, _)) ->
+                s.facts()
+                good += 1
+            Err(why) -> assert(why.len > 10)
+
+    assert(good > 10 && good < int(bytes.len()), s"${good}")
+end a_file_cut_short_anywhere_is_answered
+
+@test
+files_with_no_numbering_are_refused()
+    val some = bytes_of("solid a\nendsolid a\n")
+
+    says(why_not(read_surface("a.stl", some.view())), "An STL file cannot be read as it was drawn")
+    says(why_not(read_surface("a.3mf", some.view())), "A 3MF file cannot")
+    says(why_not(read_surface("a.obj", bytes_of("PK\x03\x04 and more").view())), "A 3MF file cannot")
+    says(why_not(read_surface("a.ply", some.view())), "from an .obj file only")
+    says(why_not(read_surface("a", some.view())), "from an .obj file only")
+end files_with_no_numbering_are_refused
+
+@test
+too_many_groups_are_refused_and_one_name_over_and_over_is_one()
+    val many: &StrBuilder = str_builder()
+    val same: &StrBuilder = str_builder()
+    val v = "v 0 0 0\nv 1 0 0\nv 1 1 0\n"
+
+    many.push("g")
+    same.push("g")
+
+    for i in 0..100000 do many.push(s" n${i}")
+    for _ in 0..<300000 do same.push(" a")
+
+    assert_eq(refused(many.finish() + "\n" + v + "f 1 2 3\n"), "Line 1: the file names more than 100000 groups, which is the most Tekton reads")
+
+    val s = read(same.finish() + "\n" + v + "f 1 2 3\n")
+
+    assert_eq((s.groups().len, s.group("a").unwrap().faces().len), (1, 1))
+end too_many_groups_are_refused_and_one_name_over_and_over_is_one
+
+@test
+more_faces_in_groups_than_are_read_are_refused()
+    val b: &StrBuilder = str_builder()
+
+    b.push("v 0 0 0\nv 1 0 0\nv 1 1 0\ng")
+
+    for i in 0..<99999 do b.push(s" n${i}")
+    for _ in 0..<201 do b.push("\nf 1 2 3")
+
+    assert_eq(refused(b.finish()), "Line 205: the file puts its faces in more groups than Tekton reads")
+end more_faces_in_groups_than_are_read_are_refused

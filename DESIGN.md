@@ -697,6 +697,45 @@ seconds and 0.8 to 1 GB to read, by format, and four million takes about four ti
 not finite, indices out of range, sizes that lie, objects made of each other, and a file cut short at any byte are
 answered with a sentence, and an XML entity is neither expanded nor fetched.
 
+## Surfaces as they were drawn
+
+`sh.sysl.tekton.surface` holds a mesh one wants to work on as somebody drew it, where `models` holds what can be printed.
+A `Surface` is corners, faces of three or more corners, and named groups of faces. **Corners and faces have the numbers
+the file gave them**, counted from 0, so what another file says about corner 1204 is true of corner 1204 here; a corner
+that no face uses stays, with its number. Nothing is mended, joined, turned or cut into triangles: a surface may be open,
+be in several pieces, and have edges with more than two faces. It is never changed once made, and the module knows nothing of
+scripts or documents.
+
+| what | does |
+|---|---|
+| `read_surface(name, bytes)` | the surface of an OBJ and what was passed over, or one sentence, with the line, saying why not |
+| `only(names)`, `without(names)` | some of the faces; corners keep their numbers and faces are numbered anew in the same order |
+| `box()`, `middle()`, `box_of(name)`, `middle_of(name)` | of the corners the faces use; the middle is the mean of them, each counted once |
+| `moved`, `turned`, `scaled`, `with_corners(positions)` | the same faces with other places for the corners |
+| `facts()` | what it is made of, its pieces, its open edges and their rims, edges with more than two faces, neighbours that face against each other |
+| `triangles()` | triangles over the surface's own corners, and the face each is of |
+| `solid()` | the closed solid `models` mends it into, with its notes, or why there is none |
+| `surface_of(solid)` | a solid's flat faces as the editable mesh has them, or its triangles where it cannot be edited so |
+
+**Groups.** A `g` line puts the faces after it in every group it names and an `o` line in the one it names, each until the
+next line of its own kind, so a face may be in groups of both. A name used again goes on with the same group, and faces
+before any name are in none. A name with no faces is not a group. What is left of a surface keeps the groups that still
+have faces. A name that is not there is refused with names that are.
+
+**What a surface promises** is a face at least, three or more corners to a face, and every number finite and within 1000 km.
+So `only` and `without` refuse to leave nothing, and a scale is above zero along each axis, since a mirror would turn every face.
+
+**Pieces and rims.** Faces that share an edge are one piece; two that share only a corner are two. Every open edge is in
+one rim, and a rim passes no corner twice: at a corner it goes on round the faces that meet there, so pieces that touch keep
+rims of their own, and openings that touch at a corner are two. Where an edge with more than two faces is in the way a rim may
+be cut off, and `closed` is then false. A rim runs the way the first of its faces goes along it.
+
+**What is refused.** An STL and a 3MF, which have no such numbering, and whatever `models` refuses in an OBJ, with the
+same limits; also more than 100 thousand names, and more than 20 million places of faces in groups. A face the file gives with
+fewer than three different corners in a row is left out with a note, and the faces after it are then numbered as if it was not there.
+
+**Time.** TIMES
+
 ## The layers
 
 | layer | what |
@@ -704,6 +743,8 @@ answered with a sentence, and an XML entity is neither expanded nor fetched.
 | kernel | `sysl-lang/manifold`: watertight booleans and primitives |
 | viewport | SDL_GPU through `sysl-lang/sdl3`, with a depth buffer |
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
+| model files | `models`: other programs' files into closed solids (§ Reading model files) |
+| surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
 | scripting | slate, embedded in the application (§ Scripting) |
 
