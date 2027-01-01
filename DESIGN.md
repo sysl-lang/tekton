@@ -813,6 +813,50 @@ is measured from the corners on either side of it, so it is steepest between tho
 
 Corners no face uses are counted in none of these. A rim ends at an open edge, or at an edge with more than two faces.
 
+### Making part of a surface smooth
+
+Two things take an `Area` and answer a `Reshaped`: a surface with the same faces, groups and numbers of corners, and how many
+triangles now face against the surface round them that did not before, with the first face that has one. A corner with amount 0 keeps its place to the last
+bit, and one between goes that much of the way. An area that holds nothing answers the same surface.
+
+| what | does |
+|---|---|
+| `smoothed(area, size)` | takes away detail smaller than `size` and leaves what is larger |
+| `filled(area)` | rubs out what is in the area and lays a thin plate over the gap |
+
+**The size of a detail is from crest to crest, along the surface.** Of a ripple as long as the size half the height is left, of one half as long a
+seventeenth, and one twice as long keeps sixteen parts of seventeen. It is not a number of rounds: the places are those for
+which `x + t² B B x = p`, where `B x` is the way the surface bends, by the cotangents of its triangles and their areas, and `t` is the
+square of `size / 2π`. So the same surface drawn finer or coarser comes out alike, a flat part has no bend and its corners do not slide, and
+what is large loses only the fourth power of the size beside it: a ball of radius 50 smoothed by 5 is out by under 0.002. One step
+of plain averaging takes off the square. The fourth power costs no more than the square, since it is solved as one
+system in complex numbers, `(1 + i t B) z = p`, whose real part it is.
+
+The surface meets what is outside the area in place, and bends there as it would if everything round it had been smoothed
+too, which is found first from as far out as the size. Filters as sharp as this overshoot a little: beside a step there is a
+faint wave, of a few parts in the hundred of its height.
+
+**Filling** first puts every corner of the gap at the mean of those it shares an edge with, so how they lay before is
+forgotten and a crowded part makes no spikes. Then it lays the plate, which has the least sum of squared bends of all that go on from the rest in place
+and slope, three times, each on the shape the last had. A bump on a plane comes back to the plane, and its corners evenly spread. Out of a ball a
+plate is not quite round: with a cap gone that reaches 24 degrees from its middle it is out by 0.3 parts in the hundred of the radius, with 41
+degrees 2.4, and with 60 degrees 10.
+
+**An open rim** is a line of its own in both, done first, and the rest meets it. It is smoothed along itself. In filling, the part of it in the area is drawn
+between what is left of it outside; a rim with fewer than two corners outside has nothing to go by and stays as it is.
+So only these are refused: an area that holds all of a piece with no open rim, and one with only one or two corners of the surface round it.
+
+**Triangles that are hardly any**, thin as a line or all in one place, are taken as if their three sides were a little longer, by
+a ten thousandth of the longest. That is enough to work with, and leaves every other triangle as it is.
+
+**The equations** are in `sparse`, which knows nothing of surfaces. Smoothing goes step by step, by conjugate gradients, since each corner hangs on
+those within the size. In filling every corner hangs on all the others, where steps would be many thousands, so there the
+matrix is taken apart exactly, with its unknowns in an order that keeps it small.
+
+**Time.** In a release build on an Apple silicon Mac that was busy with other work, as time the processor worked. Smoothing 13 thousand rough faces takes 25, 41 and 51 ms
+by 5, 20 and 50 times their size, and 200 thousand 0.8, 1.4 and 1.8 s, since a larger size takes more steps. Filling 3300 corners takes
+35 ms, 7800 190 ms, 50 thousand 1.8 s and 120 thousand 16 s.
+
 ## The layers
 
 | layer | what |
