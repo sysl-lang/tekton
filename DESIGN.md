@@ -981,7 +981,8 @@ its target on three. A bench or a bar is a `box` or a `cylinder` beside the figu
 
 - **`"mesh"`**, the usual one, is a drawn body bent by its joints (§ Skins on joints): skin, shirt and shorts are three meshes, and the
   head, the hair and the shoes are Tekton's own. The data, `figure/person.bin`, is 0.86 MB inside the program, one side of the body with
-  the other mirrored. It takes about three tenths of a second for a position.
+  the other mirrored. It takes about six tenths of a second for a position
+  on an M5 Pro.
 - **`"soft"`** is made of soft shapes, and is described below.
 
 The mesh is made from the base mesh and targets of **MakeHuman**, with thanks to its makers, who released them under **CC0 1.0**.
@@ -990,7 +991,8 @@ MakeHuman project. It is a mean of several builds, with a plain head and nothing
 
 `figure/person.sysl` holds only what is truly a person's: where its joints are in the drawing, which of them have a half-way bone or a fold, how
 a resting hand lies, and how thick a finger is. **What the mesh body cannot do**: it has two builds and no others, a height only
-scales it, its clothes follow the skin and do not hang or swing, and its fingers have no words of their own beside `grip`.
+scales it, its clothes follow the skin and do not hang or swing, and its fingers have no words of their own beside `grip`. A collar stands a
+little off the neck of somebody who leans forward, a shirt clings to the seat in a plank, and the shorts pucker where the legs part.
 
 **The soft body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
 joint and no ring round a straight one. The trunk is one limb carried up the bending spine. Hulls and lofts were the alternative; a hull
