@@ -737,6 +737,65 @@ fewer than three different corners in a row is left out with a note, and the fac
 **Time.** A sheet of 200 thousand four-sided faces is read in 21 ms, its facts told in 6 ms and its triangles made in 10 ms, in a
 release build on an Apple silicon Mac. 200 thousand faces that all share one corner, in 100 thousand pieces, are read and told of in 47 ms.
 
+### Which part of a surface is meant
+
+An `Area` says how far each corner of a surface is in: 1 wholly, 0 not at all, and between them in part. It is what a tool
+that works on a part of a surface takes, and knows nothing of any such tool. **It holds amounts by the numbers of the corners and
+nothing else**, so it goes on fitting after `with_corners`, `moved`, `only` and `without`; a surface with another number of
+corners refuses it, in a sentence. It is never changed once made.
+
+| made by | what is in |
+|---|---|
+| `whole_area()`, `empty_area()` | every corner; none |
+| `area_of(names)` | every corner of the faces of some named groups |
+| `area_in_ball`, `area_in_box`, `area_beside_plane` | what is in the shape, or on the side of the plane that a direction points to |
+| `area_along(a, radius, b, radius, fade)` | what is near a line, the radius going evenly from the one end to the other |
+| `area_in_outline(points, looking, fade, facing)` | what a closed outline goes round as seen along a direction, at any depth; with `facing`, only corners of faces whose front is towards the one who looks |
+| `area_reached(from, stops)` | all that can be reached over shared edges from the corner nearest a place, without crossing some edges |
+| `area_from(amounts)` | what is said, one amount a corner |
+
+**A fade** is how far outside the shape the amount goes on. It is 1 in the shape and on its side and falls to 0 at that distance
+outside, level at both ends and one half half way. An outline's fade is measured in the view.
+
+**An outline that crosses itself** holds all it goes round: every place it winds about more often one way than the other, so the middle
+of a star drawn in one line is in, and so are both halves of a figure of eight. `facing` goes by the way faces are wound, and
+does not ask whether another face hides them. An outline whose points are on one line as seen from there is refused.
+
+**What is reached** begins with the face, at the corner nearest the place, that is nearest the place itself, so a place beside the edges is
+on its own side of them; one as near to both sides is refused. The corners of the edges that stop it are in.
+
+| changed by | does |
+|---|---|
+| `most`, `least`, `less`, `opposite`, `times` | corner by corner, never below 0 or above 1 |
+| `grown(surface, by)`, `shrunk(surface, by)` | at each corner the greatest, or the least, amount no farther away than that along the surface |
+| `softened(surface, by)` | a sharp side becomes a slope from 1 that far inside to 0 that far outside, and a fade twice as wide as that stays as it is |
+
+**Distance goes along the surface and not through the air**, so two leaves of a fold that lie a millimetre apart are as far from
+each other as the way round the fold, and separate pieces are never near. It is measured from corner to corner along edges, across faces, and
+from a triangle over an edge into the next with the two laid flat. It is never less than the true distance. On a flat grid
+of squares it is over by 8.24 in the hundred at most, where edges alone would make it 41; finding those steps is most of the 30
+to 40 ms that the smallest growing takes. Across one convex face it is exact up to 64 sides, and over by up to 5 in the hundred to
+256 and 12 beyond, as measured at 200 and 1000; a face that is not convex, or has more than 4096 sides, is crossed by way of the triangles that fill it. Nothing shrinks in from an open edge, where there is no
+surface to be out.
+
+**Time.** On 200 thousand four-sided faces, in a release build on an Apple silicon Mac that was busy with other work: a ball, a box, a
+plane or a line takes under 1 ms, an outline of 200 points 2 ms, or 90 ms where its fade covers everything, and what is
+reached 10 ms. Growing or shrinking a sharp area takes 44 to 63 ms whatever the distance, and softening 44 to 80. Growing one that is
+all fade by 20 faces takes 90 ms, and by 100 faces 220, since amounts pass through each other all the way. The facts take 14 ms and the rims 2.
+
+**Growing is exact where the amounts are 0 and 1.** Amounts between are carried in 16 steps, and the answer is out by less than one of them;
+a fade that goes smoothly over many faces is out by less than 0.02. What a side becomes in softening
+is measured from the corners on either side of it, so it is steepest between those two, more so the larger the faces are beside the distance.
+
+| told by | what |
+|---|---|
+| `amount(corner)`, `amounts()` | how far in |
+| `facts(surface)` | how many corners are in, in part and out; the square millimetres, by the amounts; the box round the corners with one half or more |
+| `faces_within(surface)`, `faces_half_in(surface)` | the faces with every corner wholly in, and those where the mean of their corners is one half or more |
+| `rims(surface)` | where in meets out at one half: places on edges, or corners where it passes through them, in order, with what is in on the left |
+
+Corners no face uses are counted in none of these. A rim ends at an open edge, or at an edge with more than two faces.
+
 ## The layers
 
 | layer | what |

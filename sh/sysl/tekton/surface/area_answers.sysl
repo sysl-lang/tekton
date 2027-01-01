@@ -1,0 +1,248 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.NONE
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by_key
+
+// What is told of an area on a surface. Only corners that faces use are counted.
+//
+// **In meets out at one half**: a corner with half or more is on the inside of a rim and one with less is outside.
+
+struct AreaFacts
+    // How many corners are wholly in, partly in, and out.
+    within: usize
+    partly: usize
+    out: usize
+
+    // In square millimetres, each part of the surface counted by its amount, which goes evenly between corners.
+    square: real
+
+    // The box round the corners with half or more, where there are any.
+    box: Option[Aabb]
+end AreaFacts
+
+// A place on a rim: on the edge from a corner that is in to one that is out, `along` of the way, from 0 to 1. Where the rim
+// passes through a corner both are that corner.
+struct Crossing derives Eq
+    a: u32
+    b: u32
+    along: real
+
+    place(self, s: &Surface) -> Vec3
+        val from = s.corner(usize(self.a))
+
+        from + (s.corner(usize(self.b)) - from) * self.along
+    end place
+end Crossing
+
+// Where in meets out: places each joined to the next by a line over one face. What is in is on the left as one goes along it and
+// looks at the front of the face the rim begins on.
+struct AreaRim
+    places: Buf[Crossing]
+
+    // Whether the last place is joined to the first. Otherwise the rim ends at an open edge, or at one with more than two faces.
+    closed: bool
+end AreaRim
+
+impl Area
+    facts(&self, s: &Surface) -> Result[AreaFacts, string]
+        self.fits(s)?
+
+        val used: []bool = [false; self.corner_count()]
+        var within = 0usize
+        var partly = 0usize
+        var out = 0usize
+        var box: Option[Aabb] = None
+
+        for c in s.round.view()
+            val i = usize(c)
+
+            if used[i] then continue
+
+            used[i] = true
+
+            if self.held[i] >= 1.0 then within += 1 elif self.held[i] > 0.0 then partly += 1 else out += 1
+
+            if self.held[i] >= HALF then
+                val p = s.corner(i)
+                val own = Aabb(p, p)
+
+                box = Some(box match
+                    Some(b) -> b.joined(own)
+                    None -> own)
+        end for
+
+        val corners = s.triangles().corners
+        var square = 0.0
+
+        for t in 0..<corners.len() / 3
+            val (a, b, c) = (usize(corners[3 * t]), usize(corners[3 * t + 1]), usize(corners[3 * t + 2]))
+            val amount = self.held[a] + self.held[b] + self.held[c]
+
+            if amount > 0.0 then
+                square += amount * (s.corner(b) - s.corner(a)).cross(s.corner(c) - s.corner(a)).length() / 6.0
+
+        Ok(AreaFacts(within, partly, out, square, box))
+    end facts
+
+    // The faces with every corner wholly in, by number in rising order.
+    faces_within(&self, s: &Surface) -> Result[Buf[u32], string]
+        self.fits(s)?
+
+        Ok(faces_where(s, face ->
+            var least = 1.0
+
+            for c in face do least = least.min(self.held[usize(c)])
+
+            least >= 1.0))
+    end faces_within
+
+    // The faces that are at least half in, by the mean of the amounts at their corners, by number in rising order.
+    faces_half_in(&self, s: &Surface) -> Result[Buf[u32], string]
+        self.fits(s)?
+
+        Ok(faces_where(s, face ->
+            var sum = 0.0
+
+            for c in face do sum += self.held[usize(c)]
+
+            sum >= HALF * real(face.len)))
+    end faces_half_in
+
+    // The rims where in meets out at one half. Each crosses a side between a corner that is in and one that is out at the place
+    // where the amount, going evenly from the one to the other, is one half. In a face that it crosses more than twice, the
+    // corners that are in and next to each other are cut off together from the rest.
+    //
+    // An open edge is no rim by itself: one that is in all along has none there. A corner at exactly one half among others
+    // that are out has none round it.
+    rims(&self, s: &Surface) -> Result[Buf[AreaRim], string]
+        self.fits(s)?
+
+        val out: Buf[AreaRim] = buf()
+        val crossed = self.crossed_sides(s)
+        val done: []bool = [false; crossed.sides.len()]
+
+        // First those that end somewhere, from the end where what is in is on the left if there is such a one, and then those
+        // that close.
+        for (ends, left) in [(true, true), (true, false), (false, true)]
+            for i in 0..<crossed.sides.len()
+                val leaving = self.held[usize(crossed.sides[i].a)] >= HALF
+
+                if !done[i] && (leaving || !left) && (crossed.beside[i] == NONE || !ends) then self.walk(crossed, i, done, out)
+
+        Ok(out)
+    end rims
+
+    private crossed_sides(&self, s: &Surface) -> &Crossed
+        val round = s.round.view()
+        val sides: Buf[Edge] = buf()
+        val partner: Buf[u32] = buf()
+        val inside = (c: u32) -> self.held[usize(c)] >= HALF
+
+        for f in 0..<s.face_count()
+            val first = sides.len()
+            val face = s.face(f)
+
+            for i in 0..<face.len
+                val a = face[i]
+                val b = face[if i + 1 == face.len then 0usize else i + 1]
+
+                if inside(a) != inside(b) then sides.push(Edge(a, b))
+
+            // Ways in and ways out take turns round a face, and each way in goes with the way out that is next.
+            val n = sides.len() - first
+            val begins_in = n > 0 && !inside(sides[first].a)
+
+            for i in 0..<n
+                val goes_in = (i % 2 == 0) == begins_in
+
+                partner.push(u32(first + (if goes_in then (i + 1) % n else (i + n - 1) % n)))
+        end for
+
+        val beside: []u32 = [NONE; sides.len()]
+        val order: []u32 = [0; sides.len()]
+        val name = (i: u32) -> u64(sides[usize(i)].a.min(sides[usize(i)].b)) << 32 | u64(sides[usize(i)].a.max(sides[usize(i)].b))
+
+        for i in 0..<order.len do order[i] = u32(i)
+
+        sort_by_key(order, name)
+
+        var at = 0usize
+
+        while at < order.len
+            var past = at + 1
+
+            while past < order.len && name(order[past]) == name(order[at]) do past += 1
+
+            if past - at == 2 then
+                beside[usize(order[at])] = order[at + 1]
+                beside[usize(order[at + 1])] = order[at]
+
+            at = past
+
+        Crossed(sides, partner, beside)
+    end crossed_sides
+
+    // Walk a rim from a crossed side over its face, and on from face to face until it ends or is back.
+    private walk(&self, crossed: &Crossed, from: usize, done: []bool, out: Buf[AreaRim])
+        val places: Buf[Crossing] = buf()
+        var at = from
+        var closed = false
+
+        loop
+            val far = usize(crossed.partner[at])
+
+            done[at] = true
+            done[far] = true
+            add(places, self.crossing(crossed.sides[at]))
+
+            if crossed.beside[far] == NONE then
+                add(places, self.crossing(crossed.sides[far]))
+                break
+
+            at = usize(crossed.beside[far])
+
+            if at == from then
+                closed = true
+                break
+        end loop
+
+        if closed && places.len() > 1 && places[0] == places[places.len() - 1] then places.pop()
+
+        if places.len() > 1 then out.push(AreaRim(places, closed))
+    end walk
+
+    private crossing(&self, side: Edge) -> Crossing
+        val (a, b) = if self.held[usize(side.a)] >= HALF then (side.a, side.b) else (side.b, side.a)
+        val (high, low) = (self.held[usize(a)], self.held[usize(b)])
+
+        if high == HALF then Crossing(a, a, 0.0) else Crossing(a, b, (high - HALF) / (high - low))
+    end crossing
+end Area
+
+private const HALF: real = 0.5
+
+// The sides of faces that go from in to out or from out to in, as each face goes along them.
+private struct Crossed
+    sides: Buf[Edge]
+
+    // The side by which a rim that comes over this one leaves the same face.
+    partner: Buf[u32]
+
+    // The same edge as the one other face along it has it, or `NONE`.
+    beside: []u32
+end Crossed
+
+private faces_where(s: &Surface, chosen: []const u32 -> bool) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    for f in 0..<s.face_count() do if chosen(s.face(f)) then out.push(u32(f))
+
+    out
+end faces_where
+
+// Add a place to a rim, unless the rim is there already.
+private add(places: Buf[Crossing], c: Crossing)
+    if places.len() == 0 || places[places.len() - 1] != c then places.push(c)
+end add
