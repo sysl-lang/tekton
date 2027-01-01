@@ -1,0 +1,170 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{HostValue, Slate}
+import sh.sysl.tekton.joints.{GROUND, Tree}
+import sh.sysl.tekton.models.counted
+import sh.sysl.tekton.skinning.{Bound, MOST_BENDING, Parted, bound_as_given}
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.surface.{Given, Surface}
+import sysl.buf.{Buf, buf}
+
+// How much each corner of a surface follows each of some names, in a script: the word `.shared`, and what `skinned` makes of such shares.
+//
+// **The shares are the surface's** (`surface/shares.sysl`) and go along with it through every word that answers a surface. Which joint a name is of is
+// known only when a solid with joints in it is bent, as the joints are put in after the surface is there.
+
+// How much of a run's work a share is when it is given, and when it is mixed for new corners.
+private const GIVING: usize = 15
+private const MIXING: usize = 5
+
+// The seconds a triangle and a share of a surface take when it is bound to joints (`MAX_WORK`).
+private const FOR_A_BOUND_TRIANGLE: real = 1.0e-6
+private const FOR_A_BOUND_SHARE: real = 2.0e-7
+
+// How many names a sentence gives before it says how many more there are.
+private const LEFT_TOLD: usize = 5
+
+private[script] define_shares(s: &Slate, session: &Session) -> Result[unit, string] =
+    define(s, session, "surface_shared", args ->
+        val c = call(session, "`.shared`", args, 1, 1, 1, "a record with an area or a list of `[corner, share]` for each name", [])?
+        val d = surface_subject(c)?
+        val fields = c.at(0) match
+            Record(fields) -> fields
+            _ -> return Err(s"`.shared` takes a record with an area or a list of `[corner, share]` for each name, as in `{ arm: a }`, and this is ${c.given(0)}")
+        val all: Buf[Given] = buf()
+
+        for f in fields.view()
+            if f.name == "" || f.name.len > MAX_LABEL then return Err(s"a name `.shared` is given must have from 1 to ${MAX_LABEL} bytes")
+
+            all.push(share_given(c, d, f.name, f.value)?)
+
+        val made = d.surface.shared(all.view()).map_err(why -> s"`.shared` cannot be done. ${why}")?
+
+        // What it had before it has in common with the surface it was made of.
+        var count = 0usize
+
+        for g in all.view() do count += g.corners.len()
+
+        session.count_work(d.surface.corner_count())?
+        session.count_surface(count / 2)?
+        session.charge(1, listed_names(made))?
+        session.kept_surface(Drawn(made, d.name, d.size)))
+
+// What one name is given: an area of the surface, or pairs.
+private share_given(c: Call, d: Drawn, name: string, v: HostValue) -> Result[Given, string]
+    val session = c.session
+    val corners: Buf[real] = buf()
+    val amounts: Buf[real] = buf()
+
+    session.area_held(v) match
+        Some(a) ->
+            val many = d.surface.corner_count()
+
+            if a.area.corner_count() != many
+                return Err(s"what `.shared` is given for `${name}` is an area of ${counted(a.area.corner_count(), "corner", "corners")}, and this surface has ${many}: it is of another surface")
+
+            session.count_work(many)?
+
+            for i in 0..<many
+                if a.area.amount(i) > 0.0
+                    corners.push(real(i))
+                    amounts.push(a.area.amount(i))
+
+            return Ok(Given(name, corners, amounts))
+        None -> ()
+
+    val pairs = v.as_list().ok_or(s"`.shared` takes an area or a list of `[corner, share]` for each name, and for `${name}` this is ${said(session, v)}")?
+
+    session.count_work(GIVING * pairs.len())?
+    corners.reserve(pairs.len())
+    amounts.reserve(pairs.len())
+
+    for i in 0..<pairs.len()
+        val pair = pairs[i].as_list().filter(p -> p.len() == 2)
+            .ok_or(s"pair ${i} of `${name}` in `.shared` must be written `[corner, share]`, and this is ${said(session, pairs[i])}")?
+
+        (pair[0].as_real(), pair[1].as_real()) match
+            (Some(corner), Some(amount)) ->
+                corners.push(corner)
+                amounts.push(amount)
+            (None, _) -> return Err(s"the corner of pair ${i} of `${name}` in `.shared` must be a number, and this is ${said(session, pair[0])}")
+            _ -> return Err(s"the share of pair ${i} of `${name}` in `.shared` must be a number, and this is ${said(session, pair[1])}")
+    end for
+
+    Ok(Given(name, corners, amounts))
+end share_given
+
+// Count the shares that were mixed for the corners of a new surface, two of which take as much room as a corner, or say why there have been too many.
+private[script] count_shares(session: &Session, s: &Surface) -> Result[unit, string]
+    val count = s.shares().map(g -> g.count).unwrap_or(0)
+
+    if count == 0 then return Ok(())
+
+    session.count_work(MIXING * count)?
+    session.count_surface(count / 2)
+end count_shares
+
+// How many names slate is given a list of for a surface: those of its groups, and those it has shares for.
+private[script] listed_names(s: &Surface) -> long = long(s.groups().len) + long(s.shares().map(g -> g.names().len()).unwrap_or(0))
+
+// The corners and the triangles of a surface, which is open where it was drawn so.
+private[script] own_triangles(s: &Surface) -> (Buf[Vec3], Buf[u32])
+    val at: Buf[Vec3] = buf()
+
+    at.reserve(s.corner_count())
+    for i in 0..<s.corner_count() do at.push(s.corner(i))
+
+    (at, s.triangles().corners)
+end own_triangles
+
+// A surface with shares bound to the joints its names are of, and what is said of it.
+private[script] bound_by_names(session: &Session, d: Drawn, others: Option[string], tree: &Tree, soft: real) -> Result[&Bound, string]
+    val shares = d.surface.shares().unwrap()
+    val to = parts_named(tree, shares.names(), others)?
+    val (at, triangles) = own_triangles(d.surface)
+
+    if triangles.len() / 3 > MOST_BENDING
+        return Err(s"this surface has ${triangles.len() / 3} triangles, and one that bends may have at most ${MOST_BENDING}: make it less fine")
+
+    session.work += real(triangles.len() / 3) * FOR_A_BOUND_TRIANGLE + real(shares.count) * FOR_A_BOUND_SHARE
+
+    if session.work > MAX_WORK then return Err("this script has too many joints put into solids of too many triangles")
+
+    val (rows, left, first) = d.surface.shares_everywhere()
+    val of: Buf[u16] = buf()
+
+    for name in rows.of.view() do of.push(to[usize(name)])
+
+    if first is Some(corner)
+        session.say_once(s"${counted(left, "corner", "corners")} of ${d.shown}, the first of them corner ${corner}, ${if left == 1 then "is" else "are"} in a piece where none has a share, and ${if left == 1 then "goes" else "go"} with what stands still")
+
+    Ok(bound_as_given(at, triangles, tree, as_made(tree), Parted(rows.start, of, rows.amounts), soft))
+end bound_by_names
+
+// For each name, one more than the number of its joint, or of the one that takes those with none of their own.
+private parts_named(tree: &Tree, names: Buf[string], others: Option[string]) -> Result[Buf[u16], string]
+    val rest = others match
+        Some(name) -> Some(tree.find(name).ok_or(s"`others` of `skinned` hands names to the joint `${name}`, and there is none of that name")?)
+        None -> None
+    val out: Buf[u16] = buf()
+    val left: Buf[string] = buf()
+
+    for name in names.view()
+        tree.find(name) match
+            Some(part) -> out.push(u16(part + 1))
+            None ->
+                left.push(name)
+                out.push(u16(rest.unwrap_or(GROUND) + 1))
+
+    if left.len() == 0 || rest.is_some() then return Ok(out)
+
+    val told = if left.len() > LEFT_TOLD
+        var some = ""
+
+        for name in left.view()[0..<LEFT_TOLD] do some = some + (if some == "" then "" else ", ") + s"`${name}`"
+
+        s"${some} and ${left.len() - LEFT_TOLD} more"
+    else listed(left.view())
+
+    Err(s"the surface has shares for ${told}, and there is no joint of ${if left.len() == 1 then "that name" else "those names"}: add one, or hand them to a joint there is, as in `skinned(s, { others: \"arm\" })`")
+end parts_named
