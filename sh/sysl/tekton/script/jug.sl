@@ -36,4 +36,4 @@ press(s, side) =
 
 val jug = press(press(poured, 1), -1)
 
-show(jug.solid().colored("#4f7f9d"))
+show(jug.solid({ smooth: true }).colored("#4f7f9d"))
