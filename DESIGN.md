@@ -938,6 +938,8 @@ measure.
 | `a.amount(i)`, `a.facts()` | how far in a corner is, from 0 to 1, and what the area comes to, as a record |
 | `s.moved(a, x, y, z)`, `s.pushed(a, mm)` | the surface moved where the area is; pushed out the way it faces there, or in below 0 |
 | `s.turned(a, x, y, z, { about: place })`, `s.stretched(a, x, y, z, { about: place })` | turned and stretched where the area is |
+| `s.smoothed(a, mm)` | without detail smaller than that, from crest to crest, where the area is |
+| `s.filled(a)` | with what is in the area rubbed out and filled smoothly from what is round it |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
@@ -1112,8 +1114,11 @@ show(s.turned(upper, 0, 20, 0).solid())
   at least half in, `null` where there are none. `s.inside(a.facts())` takes it as a box.
 - An area with nothing in it is no error, and a change by it changes nothing; `print(a)` shows that it is so.
 - **`.pushed` moves the two skins of a thin wall apart or together**, since they face against each other. To dent a wall and keep its thickness, use `.moved`.
+- **`.smoothed` and `.filled`** (§ Making part of a surface smooth) print how many triangles of theirs now face against the surface round them, where any do.
 - **Limits.** An area counts as a surface of as many corners does against the 10 million of a run. Of the 100 million that may be gone through,
-  growing, shrinking and softening take ten times the corners and sides of the surface, a push four times, and `.seen` a quarter of the corners for each place of its outline.
+  growing, shrinking and softening take ten times the corners and sides of the surface, a push four times, and `.seen` a quarter of the corners for each place of its outline. Smoothing takes 400 for every corner
+  it works on, those of the area and those round it within the size, and filling 10 for every corner times the root of their number. So one run may smooth all of a surface of 200 thousand
+  corners once, which takes some seconds, or one of 13 thousand near twenty times, and fill a part of some 46 thousand corners once.
 
 `script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each.
 
