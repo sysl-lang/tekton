@@ -1,0 +1,361 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, HostValue, Slate}
+import sh.sysl.tekton.joints.DEGREE
+import sh.sysl.tekton.models.counted
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sh.sysl.tekton.surface.{Area, Reshaped, Surface}
+import sysl.buf.{Buf, buf}
+
+// Which part of a surface is meant, in a script: the words of a surface that answer an area, what an area answers after a dot,
+// and the words that change a surface where an area is.
+//
+// **An area stays outside slate**, as a surface does, and with it the surface it was made of, whose lengths it goes by where it
+// grows, shrinks, softens or is told of. What is made of two areas goes by the surface of the first. It fits every surface with as many
+// corners, so an area made of a surface is good for what was made of that one.
+
+private[script] struct Meant
+    area: &Area
+    of: Drawn
+end Meant
+
+// How much more of a run's work than one going through the surface each of these is: finding the ways over it and spreading along
+// them, and the turning of a corner.
+private const SPREADING: usize = 10
+private const TURNING: usize = 4
+
+// What smoothing and filling come to for each corner they work on. Filling takes that and as much again for every root of their number,
+// since each corner there hangs on all the others.
+private const SMOOTHING: usize = 400
+private const FILLING: real = 10.0
+
+// How many sides of an outline looked at from one corner are as much work as one corner.
+private const SIDES_LOOKED_AT: usize = 4
+
+private[script] define_areas(s: &Slate, session: &Session) -> Result[unit, string]
+    define_making(s, session)?
+    define_mixing(s, session)?
+    define_changing(s, session)
+end define_areas
+
+// ## Making one
+
+private define_making(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "surface_area", args ->
+        val c = call(session, "`.area`", args, 1, 0, 1, "nothing, the name of a group, or a list of names", [])?
+        val d = surface_subject(c)?
+
+        if c.count == 0 then return kept_made(c, d, () -> Ok(d.surface.whole_area()))
+
+        val names = group_names(c)?
+
+        for name in names.view()
+            val faces = d.surface.group(name)?.faces()
+
+            session.count_work(faces.len)?
+
+            var sides = 0usize
+
+            for f in faces do sides += d.surface.face(usize(f)).len
+
+            session.count_work(sides)?
+        end for
+
+        kept_made(c, d, () -> d.surface.area_of(names.view())))?
+
+    define(s, session, "surface_near", args ->
+        val c = making(session, "`.near`", args, 2, "a place and a radius", ["fade"])?
+        val d = surface_subject(c)?
+        val at = place_in(c, c.at(0), "the place of `.near`")?
+        val radius = c.number(1, "radius")?
+        val fade = option_number(c, "fade", 0.0)?
+
+        kept_made(c, d, () -> d.surface.area_in_ball(at, radius, fade)))?
+
+    define(s, session, "surface_inside", args ->
+        val c = making(session, "`.inside`", args, 1, "a box as { min, max }", ["fade"])?
+        val d = surface_subject(c)?
+        val box = box_in(c)?
+        val fade = option_number(c, "fade", 0.0)?
+
+        kept_made(c, d, () -> d.surface.area_in_box(box, fade)))?
+
+    define(s, session, "surface_beside", args ->
+        val c = making(session, "`.beside`", args, 2, "a place on a plane and the direction to the side that is meant", ["fade"])?
+        val d = surface_subject(c)?
+        val at = place_in(c, c.at(0), "the place of `.beside`")?
+        val towards = vector(session, c.at(1), "the direction of `.beside`")?
+        val fade = option_number(c, "fade", 0.0)?
+
+        kept_made(c, d, () -> d.surface.area_beside_plane(at, towards, fade)))?
+
+    define(s, session, "surface_along", args ->
+        val c = making(session, "`.along`", args, 3, "two places and the radius at the first", ["end", "fade"])?
+        val d = surface_subject(c)?
+        val a = place_in(c, c.at(0), "the first place of `.along`")?
+        val b = place_in(c, c.at(1), "the second place of `.along`")?
+        val radius = c.number(2, "radius")?
+        val end_radius = option_number(c, "end", radius)?
+        val fade = option_number(c, "fade", 0.0)?
+
+        kept_made(c, d, () -> d.surface.area_along(a, radius, b, end_radius, fade)))?
+
+    define(s, session, "surface_seen", args ->
+        val c = making(session, "`.seen`", args, 2, "a list of places and the direction one looks in", ["fade", "facing"])?
+        val d = surface_subject(c)?
+        val given = c.at(0).as_list().ok_or(s"`.seen` takes a list of places that go round what is meant, and this is ${c.given(0)}")?
+        val looking = vector(session, c.at(1), "the direction of `.seen`")?
+        val fade = option_number(c, "fade", 0.0)?
+        val facing = c.flag("facing")?
+
+        session.count_work(given.len() + d.surface.corner_count() * given.len() / SIDES_LOOKED_AT)?
+
+        if facing then session.count_work(d.size)?
+
+        val round: Buf[Vec3] = buf()
+
+        for i in 0..<given.len() do round.push(place_in(c, given[i], s"place ${i} of `.seen`")?)
+
+        kept_made(c, d, () -> d.surface.area_in_outline(round.view(), looking, fade, facing)))?
+
+    define(s, session, "surface_piece", args ->
+        val c = call(session, "`.piece`", args, 1, 1, 1, "a place", [])?
+        val d = surface_subject(c)?
+        val at = place_in(c, c.at(0), "the place of `.piece`")?
+
+        session.count_work(d.size)?
+        kept_made(c, d, () -> d.surface.area_reached(at, [])))
+end define_making
+
+// A call with `least` arguments of its own, each of which may be a record, and then perhaps one of options.
+private making(session: &Session, spoken: string, args: Args, least: usize, takes: string, options: []const string) -> Result[Call, string] =
+    call(session, spoken, args, 1, least, least, takes, if args.len > least + 1 then options else [])
+
+private option_number(c: Call, name: string, usual: real) -> Result[real, string] =
+    c.option(name) match
+        Some(v) -> number_in(c.session, v, s"`${name}` of ${c.spoken}")
+        None -> Ok(usual)
+
+// A place a script gives: three numbers in a list, or a record that holds them as `x`, `y` and `z`.
+private place_in(c: Call, v: HostValue, what: string) -> Result[Vec3, string]
+    v match
+        Record(_) ->
+            (v.get("x"), v.get("y"), v.get("z")) match
+                (Some(x), Some(y), Some(z)) ->
+                    return Ok(Vec3(number_in(c.session, x, s"x of ${what}")?, number_in(c.session, y, s"y of ${what}")?, number_in(c.session, z, s"z of ${what}")?))
+                _ -> ()
+        List(n) -> if n.len() == 3 then return vector(c.session, v, what)
+        _ -> ()
+
+    Err(s"${what} must be written `[x, y, z]`, or be what `.middle`, `.corner` or `.where` answers, and this is ${said(c.session, v)}")
+end place_in
+
+// The box `.inside` is given, as `.box` and the facts of an area have one.
+private box_in(c: Call) -> Result[Aabb, string]
+    val given = c.at(0)
+
+    if given.get("fade").is_some() then return Err("`fade` of `.inside` goes in a record of its own, after the box")
+
+    (given.get("min"), given.get("max")) match
+        (Some(low), Some(high)) -> Ok(Aabb(place_in(c, low, "`min` of `.inside`")?, place_in(c, high, "`max` of `.inside`")?))
+        _ -> Err(s"`.inside` takes a box as `{ min: [x, y, z], max: [x, y, z] }`, or what `.box` answers, and this is ${c.given(0)}")
+end box_in
+
+// Keep an area of a surface, which has been counted before it is made.
+private kept_made(c: Call, d: Drawn, make: () -> Result[&Area, string]) -> Result[HostValue, string]
+    c.session.count_surface(d.surface.corner_count())?
+    c.session.count_work(d.surface.corner_count())?
+    c.session.charge(1, 0)?
+
+    val made = make().map_err(why -> s"${c.spoken} cannot be done. ${why}")?
+
+    c.session.kept_area(Meant(made, d))
+end kept_made
+
+// ## What an area answers
+
+private define_mixing(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "area_plus", args -> mixed(session, "`+`", args, (a, b) -> a.most(b)))?
+    define(s, session, "area_minus", args -> mixed(session, "`-`", args, (a, b) -> a.less(b)))?
+    define(s, session, "area_and", args -> mixed(session, "`.and`", args, (a, b) -> a.least(b)))?
+    define(s, session, "area_negated", _ -> Err("there is nothing here to take this area from: what is out of it is `a.opposite()`"))?
+
+    define(s, session, "area_times", args ->
+        val c = call(session, "`*`", args, 1, 1, 1, "an area and a number", [])?
+        val a = area_subject(c)?
+
+        if session.area_held(c.at(0)).is_some() then return Err("`*` takes an area and a number: what two areas share is `a.and(b)`")
+
+        val by = number_in(session, c.at(0), "what an area is multiplied by")?
+
+        kept_made(c, a.of, () -> a.area.times(by)))?
+
+    define(s, session, "area_opposite", args ->
+        val c = call(session, "`.opposite`", args, 1, 0, 0, "nothing", [])?
+        val a = area_subject(c)?
+
+        kept_made(c, a.of, () -> Ok(a.area.opposite())))?
+
+    define(s, session, "area_grown", args -> spread(session, "`.grown`", args, (a, on, by) -> a.grown(on, by)))?
+    define(s, session, "area_shrunk", args -> spread(session, "`.shrunk`", args, (a, on, by) -> a.shrunk(on, by)))?
+    define(s, session, "area_softened", args -> spread(session, "`.softened`", args, (a, on, by) -> a.softened(on, by)))?
+
+    define(s, session, "area_amount", args ->
+        val c = call(session, "`.amount`", args, 1, 1, 1, "the number of a corner", [])?
+        val a = area_subject(c)?
+
+        Ok(HostValue.Real(a.area.amount(usize(c.whole(0, "corner", 0, int(a.area.corner_count()) - 1)?)))))?
+
+    define(s, session, "area_facts", args ->
+        val c = call(session, "`.facts`", args, 1, 0, 0, "nothing", [])?
+        val a = area_subject(c)?
+
+        session.count_work(2 * a.of.size)?
+
+        val f = a.area.facts(a.of.surface)?
+        val low = f.box.map(b -> axes_value(b.min)).unwrap_or(HostValue.Null)
+        val high = f.box.map(b -> axes_value(b.max)).unwrap_or(HostValue.Null)
+
+        Ok(fields_of([("within", HostValue.Int(long(f.within))), ("partly", HostValue.Int(long(f.partly))), ("out", HostValue.Int(long(f.out))),
+                      ("square", near_length(f.square)), ("min", low), ("max", high)])))?
+
+    define(s, session, "area_described", args ->
+        session.area_held(args.at(0)) match
+            Some(a) ->
+                session.count_work(2 * a.of.size)?
+                told_of_area(a).map(told -> Text(told))
+            None -> Ok(Text("an area of a surface")))
+end define_mixing
+
+private area_subject(c: Call) -> Result[Meant, string] =
+    c.session.area_held(c.args.at(0)).ok_or(s"${c.spoken} belongs after an area of a surface")
+
+// Two areas made one, which goes by the surface of the first.
+private mixed(session: &Session, spoken: string, args: Args, mix: (&Area, &Area) -> Result[&Area, string]) -> Result[HostValue, string]
+    val c = call(session, spoken, args, 1, 1, 1, "another area", [])?
+    val a = area_subject(c)?
+    val b = session.area_held(c.at(0)).ok_or(s"${spoken} takes two areas, and one of these is ${c.given(0)}")?
+
+    kept_made(c, a.of, () -> mix(a.area, b.area))
+end mixed
+
+// An area changed by a distance along the surface it was made of.
+private spread(session: &Session, spoken: string, args: Args, by_so_much: (&Area, &Surface, real) -> Result[&Area, string]) -> Result[HostValue, string]
+    val c = call(session, spoken, args, 1, 1, 1, "a distance", [])?
+    val a = area_subject(c)?
+    val by = c.number(0, "distance")?
+
+    session.count_work(SPREADING * a.of.size)?
+    kept_made(c, a.of, () -> by_so_much(a.area, a.of.surface, by))
+end spread
+
+// An area as `print` says it.
+private told_of_area(a: Meant) -> Result[string, string]
+    val f = a.area.facts(a.of.surface)?
+    val near = (x: real) -> plain((x * 100.0).round() / 100.0)
+    val place = (p: Vec3) -> s"${near(p.x)}, ${near(p.y)}, ${near(p.z)}"
+    val reach = f.box match
+        Some(b) -> s"from ${place(b.min)} to ${place(b.max)}"
+        None -> "no corner half in"
+
+    Ok(s"Area of ${a.of.shown}: ${counted(f.within, "corner", "corners")} in, ${f.partly} in part, ${f.out} out; ${near(f.square)} square mm, ${reach}")
+end told_of_area
+
+// ## Changing a surface where one is
+
+private define_changing(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "surface_moved", args ->
+        val c = call(session, "`.moved`", args, 1, 4, 4, "an area, and how far to move along x, y and z", [])?
+        val d = surface_subject(c)?
+        val a = area_first(c)?
+        val by = three_after(c)?
+
+        kept_placed(c, d, () -> d.surface.moved_in(a.area, by)))?
+
+    define(s, session, "surface_stretched", args ->
+        val c = call(session, "`.stretched`", args, 1, 4, 4, "an area, and one factor each for x, y and z", ["about"])?
+        val d = surface_subject(c)?
+        val a = area_first(c)?
+        val by = Vec3(c.length(1, "x")?, c.length(2, "y")?, c.length(3, "z")?)
+        val about = place_about(c)?
+
+        session.count_work(d.size)?
+        kept_placed(c, d, () -> d.surface.stretched_in(a.area, by, about)))?
+
+    define(s, session, "surface_pushed", args ->
+        val c = call(session, "`.pushed`", args, 1, 2, 2, "an area, and how far to push it out", [])?
+        val d = surface_subject(c)?
+        val a = area_first(c)?
+        val by = c.number(1, "distance")?
+
+        session.count_work(TURNING * d.size)?
+        kept_placed(c, d, () -> d.surface.pushed(a.area, by)))?
+
+    define(s, session, "surface_smoothed", args ->
+        val c = call(session, "`.smoothed`", args, 1, 2, 2, "an area, and how large the detail is that goes", [])?
+        val d = surface_subject(c)?
+        val a = area_first(c)?
+        val size = c.length(1, "size")?
+
+        session.count_work(SPREADING * d.size)?
+        session.count_work(SMOOTHING * worked_on(d, a.area, size))?
+        kept_placed(c, d, () -> told_of_turned(c, d.surface.smoothed(a.area, size))))?
+
+    define(s, session, "surface_filled", args ->
+        val c = call(session, "`.filled`", args, 1, 1, 1, "an area", [])?
+        val d = surface_subject(c)?
+        val a = area_first(c)?
+        val corners = real(corners_in(a.area))
+
+        session.count_work(SPREADING * d.size)?
+        session.count_work(usize(FILLING * corners * corners.sqrt()))?
+        kept_placed(c, d, () -> told_of_turned(c, d.surface.filled(a.area))))
+end define_changing
+
+// How many corners are at all in.
+private corners_in(a: &Area) -> usize
+    var n = 0usize
+
+    for amount in a.amounts() do if amount > 0.0 then n += 1
+
+    n
+end corners_in
+
+// How many corners smoothing goes through: those of the area, and those round it that are no farther away than the size. Where that
+// cannot be found the smoothing itself says why.
+private worked_on(d: Drawn, a: &Area, size: real) -> usize =
+    a.times(1.0e300).and_then(all -> all.grown(d.surface, size)).map(corners_in).unwrap_or(0)
+
+// What was made, when it has been printed whether some of it was folded over.
+private told_of_turned(c: Call, made: Result[&Reshaped, string]) -> Result[&Surface, string]
+    val r = made?
+
+    r.first_turned match
+        Some(face) -> c.session.say_once(s"${c.spoken}: ${counted(r.turned, "triangle", "triangles")} now ${if r.turned == 1 then "faces" else "face"} against the surface round ${if r.turned == 1 then "it" else "them"}, the first in face ${face}")
+        None -> ()
+
+    Ok(r.surface)
+end told_of_turned
+
+// `.turned` with an area before its angles.
+private[script] turned_in_area(session: &Session, args: Args) -> Result[HostValue, string]
+    val c = call(session, "`.turned`", args, 1, 4, 4, "an area, and the degrees to turn about x, y and z", ["about"])?
+    val d = surface_subject(c)?
+    val a = area_first(c)?
+    val angles = three_after(c)?
+    val about = place_about(c)?
+
+    session.count_work(d.size + TURNING * d.surface.corner_count())?
+    kept_placed(c, d, () -> d.surface.turned_in(a.area, angles * DEGREE, about))
+end turned_in_area
+
+private area_first(c: Call) -> Result[Meant, string] =
+    c.session.area_held(c.at(0)).ok_or(s"${c.spoken} takes an area of the surface first, as `s.area()` or `s.near(place, radius)` answers one, and this is ${c.given(0)}")
+
+// The three numbers after an area.
+private three_after(c: Call) -> Result[Vec3, string] = Ok(Vec3(c.number(1, "x")?, c.number(2, "y")?, c.number(3, "z")?))
+
+private place_about(c: Call) -> Result[Option[Vec3], string] =
+    c.option("about") match
+        Some(v) -> place_in(c, v, s"`about` of ${c.spoken}").map(p -> Some(p))
+        None -> Ok(None)

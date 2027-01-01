@@ -1,0 +1,261 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.NONE
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The part of a surface that something is worked out on, in triangles and with its corners numbered anew, and how stiff it is.
+
+// What came of moving corners of a surface: the same faces, groups and numbers of corners, in other places.
+struct Reshaped
+    surface: &Surface
+
+    // How many triangles of the faces now face against the surface round them and did not before, and the first face that
+    // has one.
+    turned: usize
+    first_turned: Option[u32]
+end Reshaped
+
+private[surface] struct Patch
+    // The number in the surface of each corner here, and here of each in the surface, or `NONE`.
+    corners: Buf[u32]
+    here: []u32
+
+    // Where each corner was, from the middle of the patch.
+    places: []Vec3
+
+    // Three corners a triangle, and the face of the surface each is of.
+    triangles: Buf[u32]
+    faces: Buf[u32]
+
+    // The open edges among these corners, and how many of them each corner has.
+    open: Buf[Edge]
+    on_rim: []u32
+
+    size(&self) -> usize = self.corners.len()
+end Patch
+
+// The corners of a surface that its faces use and that have an amount above 0.
+private[surface] moving(s: &Surface, area: &Area) -> []bool
+    val out: []bool = [false; s.corner_count()]
+
+    for c in s.round.view() do if area.amount(usize(c)) > 0.0 then out[usize(c)] = true
+
+    out
+end moving
+
+// The part of a surface that has every triangle round each `wanted` corner.
+private[surface] patch_of(s: &Surface, wanted: []const bool, rims: []const Rim) -> &Patch
+    val filling = s.triangles()
+    val round = filling.corners.view()
+    val corners: Buf[u32] = buf()
+    val triangles: Buf[u32] = buf()
+    val faces: Buf[u32] = buf()
+    val here: []u32 = [NONE; s.corner_count()]
+
+    for t in 0..<filling.faces.len()
+        val three = round[3 * t..<3 * t + 3]
+
+        if !(wanted[usize(three[0])] || wanted[usize(three[1])] || wanted[usize(three[2])]) then continue
+
+        faces.push(filling.faces[t])
+
+        for c in three
+            if here[usize(c)] == NONE then
+                here[usize(c)] = u32(corners.len())
+                corners.push(c)
+
+            triangles.push(here[usize(c)])
+    end for
+
+    val open: Buf[Edge] = buf()
+    val on_rim: []u32 = [0; corners.len()]
+
+    for rim in rims
+        val n = rim.corners.len()
+
+        for i in 0..<(if rim.closed then n else n - 1)
+            val a = here[usize(rim.corners[i])]
+            val b = here[usize(rim.corners[(i + 1) % n])]
+
+            if a == NONE || b == NONE then continue
+
+            open.push(Edge(a, b))
+            on_rim[usize(a)] += 1
+            on_rim[usize(b)] += 1
+
+    var middle = Vec3(0.0, 0.0, 0.0)
+
+    for c in corners.view() do middle = middle + s.corner(usize(c)) * (1.0 / real(corners.len()))
+
+    val places: []Vec3 = [middle; corners.len()]
+
+    for i in 0..<places.len do places[i] = s.corner(usize(corners[i])) - middle
+
+    Patch(corners, here, places, triangles, faces, open, on_rim)
+end patch_of
+
+// How a net of corners resists being bent: `stiff` times the places, over `mass`, is how the surface bends at each corner,
+// outward and by the sum of its two curvatures, and along a rim by its one.
+private[surface] struct Net
+    stiff: &Sparse
+    mass: []real
+end Net
+
+// How nearly a triangle may be a line, as the part of its longest side by which the other two are longer together.
+private const THINNEST: real = 1.0e-4
+
+// The net of a patch's triangles with its corners in some places.
+//
+// The stiffness of an edge is half the cotangents of the angles that face it, and a corner's mass is the part of the
+// triangles that is nearest to it. So what comes of a net belongs to the surface and not to how it was cut up, and **a flat
+// part has no bend at any corner**, however uneven its triangles are, which is what keeps corners from sliding in it.
+//
+// **Bad triangles are made safe by their lengths and not by cutting off cotangents**: where two sides of a triangle are
+// together hardly longer than the third, or the corners are all in one place, all three are taken as a little longer, as
+// much as makes an honest triangle. That leaves the rest as they are, and the whole never negative, which cutting off need not.
+private[surface] net_of(p: &Patch, places: []const Vec3) -> &Net
+    val mass: []real = [0.0; p.size()]
+    val diagonal: []real = [0.0; p.size()]
+    val entries: Buf[Entry] = buf()
+    val least = least_length(p, places)
+
+    entries.reserve(p.triangles.len())
+
+    for t in 0..<p.faces.len()
+        val (i, j, k) = (p.triangles[3 * t], p.triangles[3 * t + 1], p.triangles[3 * t + 2])
+        var a = (places[usize(k)] - places[usize(j)]).length()
+        var b = (places[usize(i)] - places[usize(k)]).length()
+        var c = (places[usize(j)] - places[usize(i)]).length()
+        val longest = a.max(b).max(c)
+        val more = THINNEST * longest.max(least) - (a + b + c - 2.0 * longest)
+
+        if more > 0.0 then
+            a += more
+            b += more
+            c += more
+
+        // Sixteen times the square of the area.
+        val four = ((a + b + c) * (b + c - a) * (a + c - b) * (a + b - c)).sqrt()
+        val (aa, bb, cc) = (a * a, b * b, c * c)
+        val at_i = (bb + cc - aa) / four
+        val at_j = (aa + cc - bb) / four
+        val at_k = (aa + bb - cc) / four
+
+        for (u, v, w) in [(j, k, 0.5 * at_i), (i, k, 0.5 * at_j), (i, j, 0.5 * at_k)]
+            // A face that comes back to a corner has sides from it to itself.
+            if u == v then continue
+
+            entries.push(Entry(u, v, -w))
+            diagonal[usize(u)] += w
+            diagonal[usize(v)] += w
+
+        if at_i < 0.0 || at_j < 0.0 || at_k < 0.0 then
+            mass[usize(i)] += four / (if at_i < 0.0 then 8.0 else 16.0)
+            mass[usize(j)] += four / (if at_j < 0.0 then 8.0 else 16.0)
+            mass[usize(k)] += four / (if at_k < 0.0 then 8.0 else 16.0)
+        else
+            mass[usize(i)] += (bb * at_j + cc * at_k) / 8.0
+            mass[usize(j)] += (aa * at_i + cc * at_k) / 8.0
+            mass[usize(k)] += (aa * at_i + bb * at_j) / 8.0
+    end for
+
+    Net(sparse_of(diagonal, entries.view()), mass)
+end net_of
+
+// The net of a patch's open edges, each rim a line of its own.
+private[surface] rim_net_of(p: &Patch, places: []const Vec3) -> &Net
+    val mass: []real = [0.0; p.size()]
+    val diagonal: []real = [0.0; p.size()]
+    val entries: Buf[Entry] = buf()
+    val least = least_length(p, places)
+
+    for e in p.open.view()
+        val (a, b) = (usize(e.a), usize(e.b))
+        val long = (places[b] - places[a]).length().max(THINNEST * least)
+
+        entries.push(Entry(e.a, e.b, -1.0 / long))
+        diagonal[a] += 1.0 / long
+        diagonal[b] += 1.0 / long
+        mass[a] += 0.5 * long
+        mass[b] += 0.5 * long
+
+    Net(sparse_of(diagonal, entries.view()), mass)
+end rim_net_of
+
+// A length above 0 that is small beside the sides of the triangles as a whole.
+private least_length(p: &Patch, places: []const Vec3) -> real
+    var sum = 0.0
+
+    for t in 0..<p.faces.len()
+        sum += (places[usize(p.triangles[3 * t + 1])] - places[usize(p.triangles[3 * t])]).length()
+
+    (THINNEST * sum / real(p.faces.len())).max(1.0e-9)
+end least_length
+
+// Of each corner, the sum of the triangles round it, each as a direction as long as twice its area.
+private[surface] normals_of(p: &Patch, places: []const Vec3) -> []Vec3
+    val out: []Vec3 = [Vec3(0.0, 0.0, 0.0); p.size()]
+
+    for t in 0..<p.faces.len()
+        val n = facing(p, t, places)
+
+        for c in p.triangles.view()[3 * t..<3 * t + 3] do out[usize(c)] = out[usize(c)] + n
+
+    out
+end normals_of
+
+private facing(p: &Patch, t: usize, places: []const Vec3) -> Vec3
+    val a = places[usize(p.triangles[3 * t])]
+
+    (places[usize(p.triangles[3 * t + 1])] - a).cross(places[usize(p.triangles[3 * t + 2])] - a)
+end facing
+
+// The surface with the corners of a patch gone from where they were towards other places, each as much of the way as its
+// amount says, and those that are not `free` left alone.
+private[surface] reshaped(s: &Surface, area: &Area, p: &Patch, free: []const bool,
+                         to: []const Vec3) -> Result[&Reshaped, string]
+    val out: Buf[real] = buf()
+    val now: []Vec3 = [Vec3(0.0, 0.0, 0.0); p.size()]
+
+    out.extend(s.positions())
+
+    for i in 0..<p.size()
+        now[i] = p.places[i]
+
+        if !free[i] then continue
+
+        val c = usize(p.corners[i])
+        val by = (to[i] - p.places[i]) * area.amount(c)
+
+        now[i] = p.places[i] + by
+        out[3 * c] = out[3 * c] + by.x
+        out[3 * c + 1] = out[3 * c + 1] + by.y
+        out[3 * c + 2] = out[3 * c + 2] + by.z
+
+    val surface = s.with_corners(out.view())?
+    val before = normals_of(p, p.places)
+    val after = normals_of(p, now)
+    var turned = 0usize
+    var first: Option[u32] = None
+
+    for t in 0..<p.faces.len()
+        if against(p, t, now, after) && !against(p, t, p.places, before) then
+            turned += 1
+
+            first match
+                None -> first = Some(p.faces[t])
+                Some(_) -> ()
+
+    Ok(Reshaped(surface, turned, first))
+end reshaped
+
+// Whether a triangle faces against what is round its corners, itself counted.
+private against(p: &Patch, t: usize, places: []const Vec3, normals: []const Vec3) -> bool
+    val own = facing(p, t, places)
+    var round = Vec3(0.0, 0.0, 0.0)
+
+    for c in p.triangles.view()[3 * t..<3 * t + 3] do round = round + normals[usize(c)]
+
+    own.dot(round) < -1.0e-9 * round.dot(round)
+end against

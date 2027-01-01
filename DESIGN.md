@@ -828,6 +828,66 @@ is measured from the corners on either side of it, so it is steepest between tho
 
 Corners no face uses are counted in none of these. A rim ends at an open edge, or at an edge with more than two faces.
 
+**A surface is changed where an area is**, each corner going its amount of the way, by words of the surface (`surface/area_changing.sysl`).
+A corner that is out stays where it is to the last digit, and every answer is another surface with the same faces.
+
+| changes | how |
+|---|---|
+| `moved_in(area, by)` | along x, y and z |
+| `turned_in(area, angles, about)` | about x, then y, then z. Half in is turned by half of each angle, so it goes along the arc, and a turn of a whole round winds up what is between |
+| `stretched_in(area, by, about)` | away from a place, by a number above zero along each axis |
+| `pushed(area, by)` | the way the surface faces at each corner, or against it below 0 |
+
+Without a place to be about, a turn and a stretch are about the middle of the area: the mean of the corners that faces use, each counted by
+its amount. **Which way a surface faces at a corner** is the sum of the ways its faces there look, each counted by the angle it has there, so how a
+flat part is cut into faces makes no difference. At a sharp edge that is between its two sides, so a box pushed out by 3 mm has its corners 3 mm
+out and its sides less. A corner whose faces look against each other faces no way and stays. Nothing looks whether the surface then goes through itself.
+
+### Making part of a surface smooth
+
+Two things take an `Area` and answer a `Reshaped`: a surface with the same faces, groups and numbers of corners, and how many
+triangles now face against the surface round them that did not before, with the first face that has one. A corner with amount 0 keeps its place to the last
+bit, and one between goes that much of the way. An area that holds nothing answers the same surface.
+
+| what | does |
+|---|---|
+| `smoothed(area, size)` | takes away detail smaller than `size` and leaves what is larger |
+| `filled(area)` | rubs out what is in the area and lays a thin plate over the gap |
+
+**The size of a detail is from crest to crest, along the surface.** Of a ripple as long as the size half the height is left, of one half as long a
+seventeenth, and one twice as long keeps sixteen parts of seventeen. It is not a number of rounds: the places are those for
+which `x + t² B B x = p`, where `B x` is the way the surface bends, by the cotangents of its triangles and their areas, and `t` is the
+square of `size / 2π`. So the same surface drawn finer or coarser comes out alike, a flat part has no bend and its corners do not slide, and
+what is large loses only the fourth power of the size beside it: a ball of radius 50 smoothed by 5 is out by under 0.002. One step
+of plain averaging takes off the square. The fourth power costs no more than the square, since it is solved as one
+system in complex numbers, `(1 + i t B) z = p`, whose real part it is.
+
+The surface meets what is outside the area in place, and bends there as it would if everything round it had been smoothed
+too, which is found first from as far out as the size. Filters as sharp as this overshoot a little: beside a step there is a
+faint wave, of a few parts in the hundred of its height. **A limb that is less round than the size is detail too**: it is drawn
+out thin, as a spike, and at a size several times as large its triangles begin to turn over, which is told.
+
+**Filling** first puts every corner of the gap at the mean of those it shares an edge with, so how they lay before is
+forgotten and a crowded part makes no spikes. Then it lays the plate, which has the least sum of squared bends of all that go on from the rest in place
+and slope, three times, each on the shape the last had. A bump on a plane comes back to the plane, and its corners evenly spread. Out of a ball a
+plate is not quite round: with a cap gone that reaches 24 degrees from its middle it is out by 0.3 parts in the hundred of the radius, with 41
+degrees 2.4, and with 60 degrees 10.
+
+**An open rim** is a line of its own in both, done first, and the rest meets it. It is smoothed along itself. In filling, the part of it in the area is drawn
+between what is left of it outside; a rim with fewer than two corners outside has nothing to go by and stays as it is.
+So only these are refused: an area that holds all of a piece with no open rim, and one with only one or two corners of the surface round it.
+
+**Triangles that are hardly any**, thin as a line or all in one place, are taken as if their three sides were a little longer, by
+a ten thousandth of the longest. That is enough to work with, and leaves every other triangle as it is.
+
+**The equations** are in `sparse`, which knows nothing of surfaces. Smoothing goes step by step, by conjugate gradients, since each corner hangs on
+those within the size. In filling every corner hangs on all the others, where steps would be many thousands, so there the
+matrix is taken apart exactly, with its unknowns in an order that keeps it small.
+
+**Time.** In a release build on an Apple silicon Mac that was busy with other work, as time the processor worked. Smoothing 13 thousand rough faces takes 25, 41 and 51 ms
+by 5, 20 and 50 times their size, and 200 thousand 0.8, 1.4 and 1.8 s, since a larger size takes more steps. Filling 3300 corners takes
+35 ms, 7800 190 ms, 50 thousand 1.8 s and 120 thousand 16 s.
+
 ### A layer over a part of a surface
 
 `cover(area, gap, thickness)` lays a layer of even thickness over the part of a surface where an area has one half or more: a sleeve on a
@@ -876,7 +936,7 @@ Nothing finds that out or says so, except that corners were pulled in. The cover
 
 The faces of both sides keep the groups of the faces they came from, and walls are in `rim` alone; with no rim there is no such group.
 
-**Time.** 200 thousand four-sided faces wholly covered take 72 ms flat and 120 ms bent, and 154 ms where every corner is pulled in, in a release
+**Time.** 200 thousand four-sided faces wholly covered take about 70 ms, and 90 to 150 where every corner is pulled in, in a release
 build on an Apple silicon Mac.
 
 ## The layers
@@ -916,7 +976,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -978,6 +1038,20 @@ measure.
 | `s.facts()` | what it is made of, as a record |
 | `s.finer()`, `s.finer(2)`, `s.finer(2, { sharp: 40 })` | more faces on a smooth curve, 1 to 4 times over; an edge that turns by more than `sharp` degrees stays a crease |
 | `s.solid()`, `s.solid({ smooth: true })` | the closed solid of it, mended as a model file is; `smooth` has it drawn with shading that runs across faces |
+| `s.area()`, `s.area("lid")`, `s.area(["lid", "rim"])` | which part of a surface is meant: all of it, or some groups (Areas in a script, below) |
+| `s.near(place, radius, { fade: 0 })` | the part in a ball |
+| `s.inside({ min, max }, { fade: 0 })` | the part in a box, as `.box` answers one |
+| `s.beside(place, direction, { fade: 0 })` | the part on the side of a plane that the direction points to |
+| `s.along(a, b, radius, { end: radius, fade: 0 })` | the part near a line, `end` being the radius at b |
+| `s.seen(places, direction, { fade: 0, facing: false })` | the part an outline goes round, seen looking along the direction |
+| `s.piece(place)` | the whole piece nearest the place |
+| `a + b`, `a - b`, `a.and(b)`, `a * 0.5`, `a.opposite()` of areas | the most of two, the first less the second, the least of two, so much of it, and what is out |
+| `a.grown(mm)`, `a.shrunk(mm)`, `a.softened(mm)` | carried out or in along the surface, and its sides made gradual |
+| `a.amount(i)`, `a.facts()` | how far in a corner is, from 0 to 1, and what the area comes to, as a record |
+| `s.moved(a, x, y, z)`, `s.pushed(a, mm)` | the surface moved where the area is; pushed out the way it faces there, or in below 0 |
+| `s.turned(a, x, y, z, { about: place })`, `s.stretched(a, x, y, z, { about: place })` | turned and stretched where the area is |
+| `s.smoothed(a, mm)` | without detail smaller than that, from crest to crest, where the area is |
+| `s.filled(a)` | with what is in the area rubbed out and filled smoothly from what is round it |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
@@ -1131,6 +1205,41 @@ show(bottle.solid())
   the start of the program, reading the 8 MB of files included, on an Apple silicon Mac.
 
 `script/bottle.sl` is an example, a bottle with a slider for each of the two tables beside it, made finer and drawn smooth, and a stopper measured from its mouth.
+
+**Areas in a script.** An area says which part of a surface is meant, softly or sharply (§ Which part of a surface is meant), and a change takes one to
+change that part alone (`script/area_words.sysl`):
+
+```slate
+val s = surface("bottle.obj")
+val top = s.box().max.z
+val upper = s.beside([0, 0, top * 0.6], [0, 0, 1], { fade: top * 0.3 })
+
+print(upper)
+show(s.turned(upper, 0, 20, 0).solid())
+```
+
+- **A place** is `[x, y, z]`, or what `.middle`, `.corner` and `.where` answer, or one corner of a box. A direction is `[x, y, z]` of any length.
+- **A `fade`** is how many millimetres outside the shape the amount goes on, falling smoothly from 1 to 0. Without one a shape is sharp.
+- **Every corner goes its amount of the way**: one that is half in moves half as far, and turns by half the angle along the arc.
+  `about` is the middle of the area, by its amounts, where it is not given, and the whole surface's words, as `s.turned(x, y, z)`, go on being
+  about the origin.
+- **An area fits every surface with as many corners**, by their numbers, so one made of a surface is good for what was made of that by
+  `.moved`, `.scaled` or `.only`. On a surface with another number of corners it is refused. `.finer` makes new corners, so make areas after it.
+- **An area goes by the lengths of the surface it was made of**, in `.grown`, `.shrunk` and `.softened`, and in what `.facts()` and `print` tell. That is not the
+  surface it is used on: after a stretch, make the area anew where the new lengths are meant. What is made of two areas goes by the surface of the first.
+- **`+` is the most of two and no sum**, so two areas that overlap do not count twice. `a * 2` is held to 1.
+- **`.facts()`** answers `within`, `partly` and `out` (corners), `square` (mm², by the amounts), and `min` and `max` of the box round the corners
+  at least half in, `null` where there are none. `s.inside(a.facts())` takes it as a box.
+- An area with nothing in it is no error, and a change by it changes nothing; `print(a)` shows that it is so.
+- **`.pushed` moves the two skins of a thin wall apart or together**, since they face against each other. To dent a wall and keep its thickness, use `.moved`.
+- **`.smoothed` and `.filled`** (§ Making part of a surface smooth) print how many triangles of theirs now face against the surface round them, where any do.
+  What is thinner than the size `.smoothed` is given, as a stalk or a fin, is drawn out by it: leave such a part out of the area, as in `s.smoothed(s.area() - s.near(stalk, 5), 8)`.
+- **Limits.** An area counts as a surface of as many corners does against the 10 million of a run. Of the 100 million that may be gone through,
+  growing, shrinking and softening take ten times the corners and sides of the surface, a push four times, and `.seen` a quarter of the corners for each place of its outline. Smoothing takes 400 for every corner
+  it works on, those of the area and those round it within the size, and filling 10 for every corner times the root of their number. So one run may smooth all of a surface of 200 thousand
+  corners once, which takes some seconds, or one of 13 thousand some seventeen times, and fill a part of some 46 thousand corners once.
+
+`script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over

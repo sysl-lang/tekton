@@ -1,0 +1,122 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.space.Vec3
+
+// Taking small detail off a surface and leaving what is large.
+
+// How many times as long as the box round the surface a size may be and still make a difference.
+private const BEYOND: real = 10.0
+
+// A length, as a part of the surface's box, that is as good as none.
+private const STILL: real = 1.0e-10
+
+impl Surface
+    // The surface without detail smaller than `size` millimetres, in an area.
+    //
+    // **The size is measured along the surface, from crest to crest.** Of a ripple as long as the size half the height is left;
+    // of one half as long a seventeenth, and of a third a part in eighty; one twice as long keeps sixteen parts of
+    // seventeen, and three times eighty of eighty-one. Nothing there goes by how finely the surface is drawn.
+    //
+    // **What is large hardly shrinks**, since what is taken off goes as the fourth power of the size beside it. Each place
+    // `p` becomes the `x` for which `x + t² B B x = p`, with `B x` the way the surface bends at `x`, and `t` the square of
+    // `size / 2π`. Plain averaging, which is `x + t B x = p`, would take off with the square, and blunt what it ought to keep.
+    //
+    // An open rim is done first, as a line of its own that bends only along itself, and the rest then meets it. A corner
+    // with amount 0 keeps its place to the last bit, and the surface meets it there: it bends there as it would
+    // if everything round it had been smoothed too. A corner between goes as much of the way as its amount.
+    smoothed(&self, area: &Area, size: real) -> Result[&Reshaped, string]
+        area.fits(self)?
+
+        if !(size > 0.0) then return Err("The size of the detail to take away must be above 0")
+
+        sized(size, "The size of the detail to take away")?
+
+        val free = moving(self, area)
+        var any = false
+        var all = true
+
+        for c in self.round.view() do if free[usize(c)] then any = true else all = false
+
+        if !any then return Ok(Reshaped(self, 0, None))
+
+        val box = self.box().size().length()
+        val length = size.min(BEYOND * box)
+        val near = if all then free else within_reach(self, free, length)?
+        val p = patch_of(self, near, self.facts().rims.view())
+        val blur: &Blur = blur_over(p, length / 6.283185307179586, STILL * box)
+
+        if !all && !blur.run(near) then return Err(TOO_UNEVEN)
+        if !blur.run(free) then return Err(TOO_UNEVEN)
+
+        reshaped(self, area, p, blur.chosen(free), blur.x)
+    end smoothed
+end Surface
+
+private const TOO_UNEVEN: string = "The surface is too uneven to be smoothed by that size"
+
+// The corners no farther along the surface from some of them than a length, those among them.
+private within_reach(s: &Surface, from: []const bool, far: real) -> Result[[]bool, string] =
+    area_by(from.len, i -> if from[i] then 1.0 else 0.0).grown(s, far).map(a -> moving(s, a))
+
+private struct Blur
+    p: &Patch
+
+    // The square of the length of a wave of which half is left, over that of a whole turn.
+    t: real
+    still: real
+    net: &Net
+    rim: &Net
+    normals: []Vec3
+
+    // Where each corner goes, and how the smoothed surface bends there, inward and times `t`; and how a rim does.
+    x: []Vec3
+    y: []Vec3
+    along: []Vec3
+
+    // Some corners of the surface, by their numbers here.
+    chosen(&self, marks: []const bool) -> []bool
+        val out: []bool = [false; self.p.size()]
+
+        for i in 0..<out.len do out[i] = marks[usize(self.p.corners[i])]
+
+        out
+    end chosen
+
+    // Smooth some corners, the others being where they were and bending as they were last found to, which is not at all to
+    // begin with. Answers whether it could be done.
+    run(&self, marks: []const bool) -> bool
+        val free = self.chosen(marks)
+        val line: []bool = [false; free.len]
+
+        for i in 0..<free.len
+            if !free[i] then self.x[i] = self.p.places[i]
+
+            if self.p.on_rim[i] > 0 then
+                // The end of a rim that is cut off is held, having nothing to go by.
+                line[i] = free[i] && self.p.on_rim[i] > 1
+                free[i] = false
+
+        if !solve_shifted(self.rim.stiff, self.rim.mass, self.t, self.p.places, line, self.x, self.along, self.still) then
+            return false
+
+        for i in 0..<free.len do if line[i] then self.y[i] = out_of(self.along[i], self.normals[i])
+
+        solve_shifted(self.net.stiff, self.net.mass, self.t, self.p.places, free, self.x, self.y, self.still)
+    end run
+end Blur
+
+// The part of a rim's bend that is out of the surface and not in it. Across its rim a surface is not bent, so this is all its bend.
+private[surface] out_of(bend: Vec3, normal: Vec3) -> Vec3
+    val n = normal.unit()
+
+    n * n.dot(bend)
+end out_of
+
+private blur_over(p: &Patch, length: real, still: real) -> &Blur
+    val x: []Vec3 = [Vec3(0.0, 0.0, 0.0); p.size()]
+
+    for i in 0..<x.len do x[i] = p.places[i]
+
+    Blur(p, length * length, still, net_of(p, p.places), rim_net_of(p, p.places), normals_of(p, p.places), x,
+         [Vec3(0.0, 0.0, 0.0); p.size()], [Vec3(0.0, 0.0, 0.0); p.size()])
+end blur_over

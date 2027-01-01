@@ -1,0 +1,532 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.NONE
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort
+
+// Large symmetric systems of equations with few numbers in each row, solved for three right-hand sides at once, which are
+// the three axes of a `Vec3`. Nothing here knows what the unknowns are.
+//
+// There are two ways. `solve_shifted` goes nearer step by step, and is quick where the answer at one unknown hangs mostly
+// on those near it. `factored` is exact, for systems whose every unknown hangs on all the others, where steps would be too many.
+
+// A symmetric matrix. Each number beside the diagonal is held in both of its rows.
+private[surface] struct Sparse
+    // Where each row begins in `to` and `value`, and where the last of them ends.
+    starts: []u32
+    to: []u32
+    value: []real
+    diagonal: []real
+
+    size(&self) -> usize = self.diagonal.len
+end Sparse
+
+// A number beside the diagonal, in the row of one unknown and the column of another.
+private[surface] struct Entry
+    a: u32
+    b: u32
+    value: real
+
+// The matrix of some numbers, each given for one of its two rows. Those of one place are added.
+private[surface] sparse_of(diagonal: []real, entries: []const Entry) -> &Sparse
+    val n = diagonal.len
+    val begins: []u32 = [0; n + 1]
+
+    for e in entries
+        begins[usize(e.a) + 1] += 1
+        begins[usize(e.b) + 1] += 1
+
+    for i in 0..<n do begins[i + 1] += begins[i]
+
+    // The column in the top half and the entry in the bottom one, so that those of one place come together.
+    val keys: []u64 = [0; 2 * entries.len]
+    val next: []u32 = [0; n]
+
+    for i in 0..<n do next[i] = begins[i]
+
+    for k in 0..<entries.len
+        val a = usize(entries[k].a)
+        val b = usize(entries[k].b)
+
+        keys[usize(next[a])] = u64(b) << 32 | u64(k)
+        next[a] += 1
+        keys[usize(next[b])] = u64(a) << 32 | u64(k)
+        next[b] += 1
+
+    val starts: []u32 = [0; n + 1]
+    val to: []u32 = [0; keys.len]
+    val value: []real = [0.0; keys.len]
+    var filled = 0usize
+
+    for i in 0..<n
+        val row = keys[usize(begins[i])..<usize(begins[i + 1])]
+
+        if row.len > 1 then sort(row)
+
+        for key in row
+            val column = u32(key >> 32)
+
+            if filled == usize(starts[i]) || to[filled - 1] != column then
+                to[filled] = column
+                filled += 1
+
+            value[filled - 1] += entries[usize(key & 0xffffffff)].value
+
+        starts[i + 1] = u32(filled)
+
+    Sparse(starts, to[0..<filled], value[0..<filled], diagonal)
+end sparse_of
+
+// How much smaller what is wrong becomes before `solve_shifted` is content, and the most steps it takes.
+private const CONTENT: real = 1.0e-5
+private const MOST_STEPS: int = 20000
+
+// Solve `(mass + i t stiff) (x + i y) = mass goal` at the unknowns that are `free`, the others keeping the `x` and `y` they
+// have, and answer whether it was solved. What is in `x` and `y` at the free ones is where it begins.
+//
+// **The real part is a sharp filter for the price of a blunt one.** With `k` a number of `stiff` against `mass`, `x` is the
+// goal times `1 / (1 + (t k)²)`, where a real step gives `1 / (1 + t k)`; and the steps go as the root of `t k` and not as
+// `t k` itself, which is what solving for the square outright would take.
+//
+// It is the method of conjugate gradients for matrices that are symmetric and complex, which leaves out the conjugate. Both
+// parts are positive, so what it divides by is zero only when there is nothing left to do. `still` is a length that is as
+// good as none.
+private[surface] solve_shifted(stiff: &Sparse, mass: []const real, t: real, goal: []const Vec3, free: []const bool,
+                               x: []Vec3, y: []Vec3, still: real) -> bool
+    val zero = Vec3(0.0, 0.0, 0.0)
+    val n = stiff.size()
+    val rows: Buf[u32] = buf()
+
+    for i in 0..<n do if free[i] then rows.push(u32(i))
+
+    if rows.is_empty() then return true
+
+    val rx: []Vec3 = [zero; n]
+    val ry: []Vec3 = [zero; n]
+    val px: []Vec3 = [zero; n]
+    val py: []Vec3 = [zero; n]
+    val qx: []Vec3 = [zero; n]
+    val qy: []Vec3 = [zero; n]
+    val over: []real = [0.0; n]
+
+    // What would be wrong if the answer were the goal is the measure of what is wrong.
+    var whole = 0.0
+    var weight = 0.0
+
+    shifted(stiff, mass, t, goal, px, rows.view(), qx, qy)
+
+    for r in rows.view()
+        val i = usize(r)
+
+        over[i] = 1.0 / (mass[i] + t * stiff.diagonal[i])
+        whole += qy[i].dot(qy[i]) * over[i]
+        weight += mass[i]
+
+    val enough = (CONTENT * CONTENT * whole).max(still * still * weight)
+
+    shifted(stiff, mass, t, x, y, rows.view(), qx, qy)
+
+    var ax = zero
+    var ay = zero
+    var left = 0.0
+
+    for r in rows.view()
+        val i = usize(r)
+
+        rx[i] = goal[i] * mass[i] - qx[i]
+        ry[i] = zero - qy[i]
+        px[i] = rx[i] * over[i]
+        py[i] = ry[i] * over[i]
+        ax = ax + (rx[i].times(rx[i]) - ry[i].times(ry[i])) * over[i]
+        ay = ay + rx[i].times(ry[i]) * (2.0 * over[i])
+        left += (rx[i].dot(rx[i]) + ry[i].dot(ry[i])) * over[i]
+
+    for _ in 0..<MOST_STEPS
+        if left <= enough then return true
+        if !left.is_finite() then return false
+
+        shifted(stiff, mass, t, px, py, rows.view(), qx, qy)
+
+        var mx = zero
+        var my = zero
+
+        for r in rows.view()
+            val i = usize(r)
+
+            mx = mx + px[i].times(qx[i]) - py[i].times(qy[i])
+            my = my + px[i].times(qy[i]) + py[i].times(qx[i])
+
+        val (gx, gy) = ratio(ax, ay, mx, my)
+        var bx = zero
+        var by = zero
+
+        left = 0.0
+
+        for r in rows.view()
+            val i = usize(r)
+
+            x[i] = x[i] + gx.times(px[i]) - gy.times(py[i])
+            y[i] = y[i] + gx.times(py[i]) + gy.times(px[i])
+
+            val u = rx[i] - gx.times(qx[i]) + gy.times(qy[i])
+            val v = ry[i] - gx.times(qy[i]) - gy.times(qx[i])
+
+            rx[i] = u
+            ry[i] = v
+            bx = bx + (u.times(u) - v.times(v)) * over[i]
+            by = by + u.times(v) * (2.0 * over[i])
+            left += (u.dot(u) + v.dot(v)) * over[i]
+        end for
+
+        val (hx, hy) = ratio(bx, by, ax, ay)
+
+        for r in rows.view()
+            val i = usize(r)
+            val u = px[i]
+            val v = py[i]
+
+            px[i] = rx[i] * over[i] + hx.times(u) - hy.times(v)
+            py[i] = ry[i] * over[i] + hx.times(v) + hy.times(u)
+
+        ax = bx
+        ay = by
+    end for
+
+    false
+end solve_shifted
+
+// `(mass + i t stiff) (x + i y)` in some rows.
+private shifted(stiff: &Sparse, mass: []const real, t: real, x: []const Vec3, y: []const Vec3, rows: []const u32,
+                outx: []Vec3, outy: []Vec3)
+    for r in rows
+        val i = usize(r)
+        var sx = x[i] * stiff.diagonal[i]
+        var sy = y[i] * stiff.diagonal[i]
+
+        for k in usize(stiff.starts[i])..<usize(stiff.starts[i + 1])
+            val j = usize(stiff.to[k])
+            val w = stiff.value[k]
+
+            sx = sx + x[j] * w
+            sy = sy + y[j] * w
+
+        outx[i] = x[i] * mass[i] - sy * t
+        outy[i] = y[i] * mass[i] + sx * t
+end shifted
+
+// One complex number divided by another, axis by axis, and 0 where the other is 0.
+private ratio(ax: Vec3, ay: Vec3, bx: Vec3, by: Vec3) -> (Vec3, Vec3)
+    val (x, u) = ratio_of(ax.x, ay.x, bx.x, by.x)
+    val (y, v) = ratio_of(ax.y, ay.y, bx.y, by.y)
+    val (z, w) = ratio_of(ax.z, ay.z, bx.z, by.z)
+
+    (Vec3(x, y, z), Vec3(u, v, w))
+end ratio
+
+private ratio_of(ax: real, ay: real, bx: real, by: real) -> (real, real)
+    val most = bx.abs().max(by.abs())
+
+    if most == 0.0 then return (0.0, 0.0)
+
+    // Made near one first, since the squares of very small numbers are nothing.
+    val c = bx / most
+    val d = by / most
+    val square = (c * c + d * d) * most
+
+    ((ax * c + ay * d) / square, (ay * c - ax * d) / square)
+end ratio_of
+
+// Rows as few as this are taken in any order.
+private const FEW: usize = 24
+
+// An order of the unknowns that keeps what `factored` has to hold small: those of `late` last of all, and the others cut in
+// two again and again by as few as will part them, each cut after the two halves it parts.
+//
+// The cuts are found by going outward from an unknown at the far end, a layer at a time, to the layer that holds the middle
+// one.
+private[surface] cut_order(m: &Sparse, late: []const bool) -> []u32
+    val out: Buf[u32] = buf()
+    val cuts: &Cuts = Cuts(m, [0; m.size()], [0; m.size()], [0; m.size()], 0)
+
+    for i in 0..<m.size()
+        if late[i] then cuts.seen[i] = NONE else out.push(u32(i))
+
+    val first = out.len()
+
+    for i in 0..<m.size() do if late[i] then out.push(u32(i))
+
+    val order: []u32 = [0; m.size()]
+
+    for i in 0..<order.len do order[i] = out[i]
+
+    cuts.part(order[0..<first])
+    order
+end cut_order
+
+private struct Cuts
+    m: &Sparse
+
+    // The number of the search that reached each unknown last, and how many layers out it was. `NONE` is never reached.
+    seen: []u32
+    layer: []u32
+    way: []u32
+    searches: u32
+
+    // Order some unknowns, none of which has a number in common with any not yet ordered but through these.
+    part(&self, those: []u32)
+        if those.len <= FEW then return
+
+        // Marked, so that no search goes out of them.
+        self.searches += 1
+
+        val mine = self.searches
+
+        for v in those do self.seen[usize(v)] = mine
+
+        // The parts that hang together, one after another.
+        val ends: Buf[usize] = buf()
+        val again: []u32 = [0; those.len]
+        var filled = 0usize
+
+        self.searches += 1
+
+        val reached = self.searches
+
+        for v in those
+            if self.seen[usize(v)] == mine then
+                filled += self.outward(v, mine, reached, again[filled..<those.len])
+                ends.push(filled)
+
+        for i in 0..<those.len do those[i] = again[i]
+
+        var from = 0usize
+
+        for end in ends.view()
+            self.cut(those[from..<end], reached)
+            from = end
+    end part
+
+    // Order unknowns that hang together and were last reached by the search `mine`.
+    private cut(&self, those: []u32, mine: u32)
+        if those.len <= FEW then return
+
+        // The last that is reached from anywhere is near an end.
+        self.searches += 2
+
+        val there = self.searches - 1
+        val back = self.searches
+        val way = self.way[0..<those.len]
+
+        self.outward(those[0], mine, there, way)
+
+        val far = way[those.len - 1]
+
+        self.outward(far, there, back, way)
+
+        // The last layer parts nothing, so the one before it is as far as a cut goes, and two layers have no cut.
+        val last = self.layer[usize(way[those.len - 1])]
+
+        if last < 2 then return
+
+        val middle = self.layer[usize(way[those.len / 2])].min(last - 1)
+        var next = 0usize
+
+        // Those before the middle layer, those after it, and the layer itself but for what has nothing beyond it, which goes
+        // with the first.
+        for v in way
+            val at = self.layer[usize(v)]
+
+            if at < middle || (at == middle && !self.goes_on(v, middle, back)) then
+                those[next] = v
+                next += 1
+
+        val low = next
+
+        for v in way
+            if self.layer[usize(v)] > middle then
+                those[next] = v
+                next += 1
+
+        val high = next
+
+        for v in way
+            if self.layer[usize(v)] == middle && self.goes_on(v, middle, back) then
+                those[next] = v
+                next += 1
+
+        self.part(those[0..<low])
+        self.part(those[low..<high])
+    end cut
+
+    private goes_on(&self, v: u32, layer: u32, search: u32) -> bool
+        for k in usize(self.m.starts[usize(v)])..<usize(self.m.starts[usize(v) + 1])
+            val w = usize(self.m.to[k])
+
+            if self.seen[w] == search && self.layer[w] > layer then return true
+
+        false
+    end goes_on
+
+    // Put what can be reached from one unknown over those marked `from` in `out`, nearest first, marking them `now`, and
+    // answer how many.
+    private outward(&self, first: u32, from: u32, now: u32, out: []u32) -> usize
+        var filled = 1usize
+        var at = 0usize
+
+        out[0] = first
+        self.seen[usize(first)] = now
+        self.layer[usize(first)] = 0
+
+        while at < filled
+            val v = usize(out[at])
+
+            for k in usize(self.m.starts[v])..<usize(self.m.starts[v + 1])
+                val w = self.m.to[k]
+
+                if self.seen[usize(w)] == from then
+                    self.seen[usize(w)] = now
+                    self.layer[usize(w)] = self.layer[v] + 1
+                    out[filled] = w
+                    filled += 1
+
+            at += 1
+        end while
+
+        filled
+    end outward
+end Cuts
+
+// A matrix as a lower triangle, a diagonal and the same triangle the other way.
+private[surface] struct Factors
+    order: []u32
+    starts: []usize
+    row: []u32
+    value: []real
+
+    // One over each number of the diagonal, and 0 for an unknown that nothing holds: it is answered with 0.
+    over: []real
+
+    solve(&self, right: []const Vec3) -> []Vec3
+        val n = self.order.len
+        val v: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+        val out: []Vec3 = [Vec3(0.0, 0.0, 0.0); n]
+
+        for j in 0..<n do v[j] = right[usize(self.order[j])]
+
+        for j in 0..<n
+            val x = v[j]
+
+            for p in self.starts[j]..<self.starts[j + 1] do v[usize(self.row[p])] = v[usize(self.row[p])] - x * self.value[p]
+
+        for back in 0..<n
+            val j = n - 1 - back
+            var x = v[j] * self.over[j]
+
+            for p in self.starts[j]..<self.starts[j + 1] do x = x - v[usize(self.row[p])] * self.value[p]
+
+            v[j] = x
+
+        for j in 0..<n do out[usize(self.order[j])] = v[j]
+
+        out
+    end solve
+end Factors
+
+// What is left of a number on the diagonal, beside what it was, when it is only what rounding left of it.
+private const NOTHING: real = 1.0e-13
+
+// Take a matrix apart, its unknowns in some order. It must be positive, or positive in all but the last of them and negative
+// in those: then no number it divides by comes near zero, whatever the order, and there is nothing to exchange.
+private[surface] factored(m: &Sparse, order: []u32) -> &Factors
+    val n = m.size()
+    val place: []u32 = [0; n]
+
+    for j in 0..<n do place[usize(order[j])] = u32(j)
+
+    // Each row's numbers lie along the way up a tree, so the tree says how many there will be.
+    val up: []u32 = [NONE; n]
+    val seen: []u32 = [NONE; n]
+    val starts: []usize = [0; n + 1]
+
+    for j in 0..<n
+        seen[j] = u32(j)
+
+        val old = usize(order[j])
+
+        for k in usize(m.starts[old])..<usize(m.starts[old + 1])
+            var i = usize(place[usize(m.to[k])])
+
+            if i > j then continue
+
+            while seen[i] != u32(j)
+                if up[i] == NONE then up[i] = u32(j)
+
+                starts[i + 1] += 1
+                seen[i] = u32(j)
+                i = usize(up[i])
+        end for
+    end for
+
+    for j in 0..<n do starts[j + 1] += starts[j]
+
+    val next: []usize = [0; n]
+    val row: []u32 = [0; starts[n]]
+    val value: []real = [0.0; starts[n]]
+    val over: []real = [0.0; n]
+    val sum: []real = [0.0; n]
+    val stack: []u32 = [0; n]
+    val climb: []u32 = [0; n]
+
+    for j in 0..<n
+        next[j] = starts[j]
+        seen[j] = NONE
+
+    for j in 0..<n
+        val old = usize(order[j])
+        var top = n
+
+        seen[j] = u32(j)
+
+        for k in usize(m.starts[old])..<usize(m.starts[old + 1])
+            var i = usize(place[usize(m.to[k])])
+
+            if i > j then continue
+
+            sum[i] += m.value[k]
+
+            var steps = 0usize
+
+            while seen[i] != u32(j)
+                climb[steps] = u32(i)
+                steps += 1
+                seen[i] = u32(j)
+                i = usize(up[i])
+
+            while steps > 0
+                steps -= 1
+                top -= 1
+                stack[top] = climb[steps]
+        end for
+
+        var d = m.diagonal[old]
+
+        for s in top..<n
+            val i = usize(stack[s])
+            val y = sum[i]
+            val l = y * over[i]
+
+            sum[i] = 0.0
+
+            for p in starts[i]..<next[i] do sum[usize(row[p])] -= value[p] * y
+
+            d -= l * y
+            row[next[i]] = u32(j)
+            value[next[i]] = l
+            next[i] += 1
+
+        if d.is_finite() && d.abs() > NOTHING * m.diagonal[old].abs() then over[j] = 1.0 / d
+    end for
+
+    Factors(order, starts, row, value, over)
+end factored

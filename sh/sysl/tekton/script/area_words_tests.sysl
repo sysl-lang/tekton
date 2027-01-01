@@ -1,0 +1,314 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.read_data
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Setting}
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, from_utf8, parse_real, split, str_builder}
+
+// Areas of a surface in a script: each way to make one, what an area answers, a surface changed where one is, what is refused and in
+// what words, and how much of it one run may do.
+
+// Ten on a side from the origin, corners 0 to 3 below and 4 to 7 above.
+private const BOX: string = "v 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n" +
+    "g floor\nf 4 3 2 1\ng wall front\nf 1 2 6 5\ng wall\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\ng lid\nf 5 6 7 8\n"
+
+private find(kind: FileKind, name: string) -> Result[Contents, string]
+    val text = name match
+        "box.obj" -> BOX
+        "two.obj" -> BOX + "v 50 0 0\nv 60 0 0\nv 50 10 0\ng far\nf 9 10 11\n"
+        "sheet.obj" -> sheet(20)
+        "large.obj" -> sheet(150)
+        "bent.obj" -> bent()
+        _ -> return Err("it is not there")
+
+    read_data(text.bytes).map(d -> Contents.OfData(d))
+end find
+
+// `n` corners along each side, 1 mm apart, looking up. Corner (i, j) is number `n * j + i`.
+private sheet(n: int) -> string
+    val b: &StrBuilder = str_builder()
+
+    for j in 0..<n do for i in 0..<n do b.push(s"v ${i} ${j} 0\n")
+    for j in 0..<n - 1 do for i in 1..<n do b.push(s"f ${n * j + i} ${n * j + i + 1} ${n * j + i + n + 1} ${n * j + i + n}\n")
+
+    b.finish()
+end sheet
+
+// A flat sheet of 24 squares on a side, bent four fifths of a round in its own plane, and all but its two outer rows as a group.
+private bent() -> string
+    val b: &StrBuilder = str_builder()
+
+    for j in 0..24 do for i in 0..24
+        val turn = 0.8 * 6.283185307179586 * real(j) / 24.0
+
+        b.push(s"v ${(3.0 + real(i)) * turn.cos()} ${(3.0 + real(i)) * turn.sin()} 0\n")
+
+    for inner in [false, true]
+        b.push(if inner then "g inner\n" else "g outer\n")
+
+        for j in 0..<24 do for i in 1..24
+            if (j > 1 && j < 22 && i > 2 && i < 23) == inner then b.push(s"f ${25 * j + i} ${25 * j + i + 1} ${25 * j + i + 26} ${25 * j + i + 25}\n")
+    end for
+
+    b.finish()
+end bent
+
+private printed(source: string) -> string =
+    run_script(source + "\nshow(box(1, 1, 1))", "test.sl", find = find).map_err(why -> s"${source}: ${why}").unwrap().printed
+
+private refusal(source: string) -> string =
+    run_script("\n" + source + "\nshow(box(1, 1, 1))", "test.sl", find = find) match
+        Ok(_) -> panic(s"expected a refusal of ${source}")
+        Err(why) -> s"${why}"
+
+private const S: string = "val s = surface(\"box.obj\")\n"
+private const SHEET: string = "val s = surface(\"sheet.obj\")\n"
+
+// The amount of every corner of the box, in order.
+private amounts(area: string) -> string = printed(S + s"val a = ${area}\nprint(map(array(0..7), i -> a.amount(i)))")
+
+@test
+an_area_is_made_in_each_of_the_ways_there_are()
+    for (words, wanted) in [
+        ("s.area()", "[1, 1, 1, 1, 1, 1, 1, 1]"),
+        ("s.area(\"front\")", "[1, 1, 0, 0, 1, 1, 0, 0]"),
+        ("s.area([\"front\", \"lid\"])", "[1, 1, 0, 0, 1, 1, 1, 1]"),
+        ("s.near([0, 0, 0], 10)", "[1, 1, 0, 1, 1, 0, 0, 0]"),
+        ("s.near([0, 0, 0], 0, { fade: 20 })", "[1, 0.5, 0.2071067811865475, 0.5, 0.5, 0.2071067811865475, 0.0490381056766580, 0.2071067811865475]"),
+        ("s.near(s.corner(6), 1)", "[0, 0, 0, 0, 0, 0, 1, 0]"),
+        ("s.near(s.middle(\"lid\"), 8)", "[0, 0, 0, 0, 1, 1, 1, 1]"),
+        ("s.near(jointed(box(4, 4, 4)).hinge(\"lid\", box(4, 4, 1), { at: [10, 0, 10], axis: [0, 1, 0] }).where(\"lid\"), 1)", "[0, 0, 0, 0, 0, 1, 0, 0]"),
+        ("s.inside({ min: [-1, -1, -1], max: [11, 1, 1] })", "[1, 1, 0, 0, 0, 0, 0, 0]"),
+        ("s.inside(s.box(\"lid\"))", "[0, 0, 0, 0, 1, 1, 1, 1]"),
+        ("s.inside(s.box(\"lid\"), { fade: 20 })", "[0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1]"),
+        ("s.inside(s.area(\"lid\").facts())", "[0, 0, 0, 0, 1, 1, 1, 1]"),
+        ("s.beside([5, 5, 5], [0, 0, 3])", "[0, 0, 0, 0, 1, 1, 1, 1]"),
+        ("s.beside(s.corner(4), [0, 0, 1], { fade: 20 })", "[0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1]"),
+        ("s.along([0, 0, 0], [0, 0, 10], 1)", "[1, 0, 0, 0, 1, 0, 0, 0]"),
+        ("s.along(s.corner(0), s.corner(4), 1, { end: 10 })", "[1, 0, 0, 0, 1, 1, 0, 1]"),
+        ("s.along([0, 0, 0], [0, 0, 10], 0, { fade: 20 })", "[1, 0.5, 0.2071067811865475, 0.5, 1, 0.5, 0.2071067811865475, 0.5]"),
+        ("s.seen([[-1, -1, 0], [5, -1, 0], s.middle(\"lid\"), [-1, 5, 0]], [0, 0, -1])", "[1, 0, 0, 0, 1, 0, 0, 0]"),
+        ("s.seen([[-1, -1, 0], [11, -1, 0], [11, 11, 0], [-1, 11, 0]], [0, 0, -1], { facing: true })", "[0, 0, 0, 0, 1, 1, 1, 1]"),
+        ("s.seen([[0, 0, 0], [0, 0, 10], [0, 10, 10], [0, 10, 0]], [1, 0, 0], { fade: 3, facing: true })", "[1, 0, 0, 1, 1, 0, 0, 1]")]
+        val got = amounts(words)
+
+        assert(alike(got, wanted), s"${words}: ${got} and not ${wanted}")
+    end for
+
+    val two = "val s = surface(\"two.obj\")\nval a = s.piece([58, 1, 1])\nprint(a.amount(0), a.amount(7), a.amount(8), a.amount(10))"
+
+    assert_eq(printed(two), "0 0 1 1\n")
+    assert_eq(printed("val s = surface(\"two.obj\")\nprint(s.piece(s.middle(\"lid\")).facts().within)"), "8\n", "a place that is a record is no options")
+end an_area_is_made_in_each_of_the_ways_there_are
+
+// Whether two lists of numbers, as a script prints them, are the same but for the last digits.
+private alike(a: string, b: string) -> bool
+    val (x, y) = (numbers(a), numbers(b))
+
+    if x.len() != y.len() then return false
+
+    for i in 0..<x.len() do if (x[i] - y[i]).abs() > 1.0e-6 then return false
+
+    true
+end alike
+
+private numbers(list: string) -> Buf[real]
+    val s = list.trim()
+    val out: Buf[real] = buf()
+
+    for word in split(s[1..<s.len - 1], ", ") do out.push(parse_real(word).unwrap())
+
+    out
+end numbers
+
+@test
+areas_are_mixed_corner_by_corner()
+    val two = "s.near([0, 0, 0], 0, { fade: 20 })"
+
+    for (words, wanted) in [
+        ("s.area(\"front\") + s.area(\"lid\")", "[1, 1, 0, 0, 1, 1, 1, 1]"),
+        ("s.area(\"front\") * 0.25 + s.area(\"lid\") * 0.5", "[0.25, 0.25, 0, 0, 0.5, 0.5, 0.5, 0.5]"),
+        ("s.area(\"front\") - s.area(\"lid\")", "[1, 1, 0, 0, 0, 0, 0, 0]"),
+        ("s.area() - s.area(\"lid\") * 0.25", "[1, 1, 1, 1, 0.75, 0.75, 0.75, 0.75]"),
+        ("s.area(\"front\").and(s.area(\"lid\"))", "[0, 0, 0, 0, 1, 1, 0, 0]"),
+        ("s.area(\"lid\").opposite()", "[1, 1, 1, 1, 0, 0, 0, 0]"),
+        ("s.area(\"lid\") * 3", "[0, 0, 0, 0, 1, 1, 1, 1]"),
+        (two + " * 0", "[0, 0, 0, 0, 0, 0, 0, 0]")]
+        assert(alike(amounts(words), wanted), s"${words}: ${amounts(words)}")
+
+    assert_eq(printed(S + "val a = s.area(\"lid\")\na.opposite()\na * 0\nprint(a.amount(0), a.amount(4))"), "0 1\n", "what it was made of stays")
+end areas_are_mixed_corner_by_corner
+
+// Along the surface it was made of, though that was stretched since.
+@test
+an_area_grows_by_the_lengths_of_the_surface_it_was_made_of()
+    val row = "print(map(array(0..5), i -> a.amount(i)))"
+
+    for (words, wanted) in [
+        ("grown(2)", "[1, 1, 1, 0, 0, 0]\n"),
+        ("grown(3).shrunk(2)", "[1, 1, 0, 0, 0, 0]\n"),
+        ("grown(0)", "[1, 0, 0, 0, 0, 0]\n")]
+        assert_eq(printed(SHEET + s"val a = s.near([0, 0, 0], 0).${words}\n${row}"), wanted, words)
+
+    val wide = SHEET + "val a = s.near([0, 0, 0], 0)\nval t = s.scaled(2)\n"
+
+    assert_eq(printed(wide + "print(t.moved(a.grown(2), 0, 0, 1).corner(2).z, t.near([0, 0, 0], 0).grown(2).amount(2))"), "1 0\n")
+    assert_eq(printed(SHEET + "val a = s.beside([9.5, 0, 0], [1, 0, 0]).softened(3)\nprint(a.amount(5), a.amount(9) + a.amount(10), a.amount(9) < 0.5, a.amount(14))"), "0 1 true 1\n")
+    assert_eq(printed(wide + "print((a + t.near([0, 0, 0], 3)).facts().square < (t.near([0, 0, 0], 3) + a).facts().square)"), "true\n", "of two, the first one's")
+end an_area_grows_by_the_lengths_of_the_surface_it_was_made_of
+
+@test
+an_area_says_what_is_in_it()
+    val f = "print(f.within, f.partly, f.out, f.square, f.min, f.max)"
+
+    assert_eq(printed(S + "val f = s.area(\"lid\").facts()\nprint(f.within, f.partly, f.out, f.square, f.min.z, f.max.x)"), "4 0 4 300 10 10\n")
+    assert_eq(printed(S + s"val f = (s.area() * 0.25).facts()\n${f}"), "0 8 0 150 null null\n", "nothing is half in")
+    assert_eq(printed(S + "print(s.area(\"lid\"))"), "Area of \"box.obj\": 4 corners in, 0 in part, 4 out; 300 square mm, from 0, 0, 10 to 10, 10, 10\n")
+    assert_eq(printed(S + "print(s.near([99, 0, 0], 1))"), "Area of \"box.obj\": 0 corners in, 0 in part, 8 out; 0 square mm, no corner half in\n")
+    assert_eq(printed("print(surface(box(10, 10, 10)).area() * 0.5)"), "Area of the surface: 0 corners in, 8 in part, 0 out; 300 square mm, from -5, -5, 0 to 5, 5, 10\n")
+end an_area_says_what_is_in_it
+
+private corner_after(change: string, i: int) -> string = printed(S + s"val p = s.${change}.corner(${i})\nprint(p.x, p.y, p.z)")
+
+@test
+a_surface_is_changed_where_an_area_is()
+    for (change, corner, wanted) in [
+        ("moved(s.area(\"lid\"), 1, 2, 3)", 4, "1 2 13\n"),
+        ("moved(s.area(\"lid\"), 1, 2, 3)", 0, "0 0 0\n"),
+        ("moved(s.area(\"lid\") * 0.5, 1, 2, 3)", 4, "0.5 1 11.5\n"),
+        ("turned(s.area(\"lid\"), 0, 0, 90)", 4, "10 0 10\n"),
+        ("turned(s.area(\"lid\") * 0.5, 0, 0, 180)", 4, "10 0 10\n"),
+        ("turned(s.area(\"lid\"), 0, 0, 90, { about: [0, 0, 0] })", 5, "0 10 10\n"),
+        ("turned(s.area(\"lid\"), 90, 0, 90, { about: s.corner(4) })", 7, "0 0 20\n"),
+        ("stretched(s.area(\"lid\"), 2, 1, 1)", 5, "15 0 10\n"),
+        ("stretched(s.area(\"lid\") * 0.5, 2, 1, 1, { about: [0, 0, 0] })", 5, "15 0 10\n"),
+        ("moved(s.near([0, 0, 0], 1), 0, 0, 0)", 0, "0 0 0\n"),
+        ("turned(0, 0, 90)", 5, "0 10 10\n")]
+        assert_eq(corner_after(change, corner), wanted, change)
+
+    assert_eq(printed(SHEET + "val t = s.pushed(s.near([10, 10, 0], 2), 3)\nprint(t.corner(210).z, t.corner(0).z, s.pushed(s.area(), -3).corner(0).z)"), "3 0 -3\n")
+    assert_eq(printed(S + "val a = s.area(\"lid\")\nval t = s.only(\"lid\").moved(a, 0, 0, 1)\nprint(t.faces, t.groups, t.at(5, 0, 0).moved(a, 0, 0, 1).corner(4).z)"), "1 [\"lid\"] 12\n",
+              "an area is good for what was made of its surface")
+end a_surface_is_changed_where_an_area_is
+
+// A sheet with a small bump in the middle and a broad one under it.
+private const BUMPY: string = SHEET + "val at = [10, 10, 0]\nval t = s.moved(s.near(at, 0, { fade: 9 }), 0, 0, 3).moved(s.near(at, 0), 0, 0, 1)\n"
+
+@test
+small_detail_is_smoothed_off_and_a_part_is_filled_from_what_is_round_it()
+    assert_eq(printed(BUMPY + "val u = t.smoothed(s.area(), 8)\nprint(t.corner(210).z, u.corner(210).z > 2, u.corner(210).z < 3.5, u.faces, u.groups)"), "4 true true 361 []\n")
+    assert_eq(printed(BUMPY + "val u = t.smoothed(s.near(at, 2), 8)\nprint(u.corner(210).z < 3.7, u.corner(213).z == t.corner(213).z)"), "true true\n", "what is out stays")
+    assert_eq(printed(BUMPY + "val u = t.filled(s.near(at, 9))\nprint(abs(u.corner(210).z) < 0.000001)"), "true\n", "back to the plane")
+    assert_eq(printed(BUMPY + "print(t.smoothed(s.area() * 0, 4).corner(210).z, t.filled(s.area() * 0).corner(210).z)"), "4 4\n")
+
+    // Out of a flat sheet bent most of the way round, what is spread evenly cuts across the turn, over what is there.
+    val told = printed("val s = surface(\"bent.obj\")\nval a = s.area(\"inner\")\ns.filled(a)\ns.filled(a)")
+
+    assert(told.starts_with("`.filled`: ") && told.contains(" against the surface round ") && told.contains(", the first in face "), told)
+    assert_eq(split(told.trim(), "\n").len, 1usize, "said once")
+end small_detail_is_smoothed_off_and_a_part_is_filled_from_what_is_round_it
+
+@test
+what_is_wrong_with_an_area_is_said_at_its_line()
+    for (words, why) in [
+        ("s.area(\"roof\")", "There is no group “roof”. The surface has “floor”, “wall”, “front” and “lid”"),
+        ("s.area(3)", "`.area` takes the name of a group in quotes, or a list of them, and this is 3"),
+        ("s.area([])", "`.area` cannot be done. Name at least one group to take an area of"),
+        ("s.near([0, 0], 1)", "the place of `.near` must be written `[x, y, z]`, or be what `.middle`, `.corner` or `.where` answers, and this is a list"),
+        ("s.near(s, 1)", "the place of `.near` must be written `[x, y, z]`, or be what `.middle`, `.corner` or `.where` answers, and this is a surface"),
+        ("s.near({ x: 1, y: \"up\", z: 2 }, 1)", "y of the place of `.near` must be a number, and this is the text \"up\""),
+        ("s.near([0, 0, 0 / 0], 1)", "z of the place of `.near` must be a finite number, and this is not a number"),
+        ("s.near([0, 0, 0], -1)", "`.near` cannot be done. The radius of the ball must be from 0 to 1000 km"),
+        ("s.near([0, 0, 0])", "`.near` takes a place and a radius, and this gives it 1 value"),
+        ("s.near([0, 0, 0], { fade: 1 })", "the radius of `.near` must be a number, and this is a record"),
+        ("s.near([0, 0, 0], 1, 2)", "`.near` takes a place and a radius, and this gives it 3 values"),
+        ("s.near([0, 0, 0], 1, { fade: -2 })", "`.near` cannot be done. The fade must be from 0 to 1000 km"),
+        ("s.near([0, 0, 0], 1, { fades: 2 })", "`.near` has no option `fades`: it has `fade`"),
+        ("s.inside([1, 2, 3])", "`.inside` takes a box as `{ min: [x, y, z], max: [x, y, z] }`, or what `.box` answers, and this is a list"),
+        ("s.inside({ min: [0, 0, 0], max: [1, 1, 1], fade: 2 })", "`fade` of `.inside` goes in a record of its own, after the box"),
+        ("s.inside({ min: [2, 0, 0], max: [1, 1, 1] })", "`.inside` cannot be done. The low corner of the box is beyond its high corner"),
+        ("s.inside((s.area() * 0).facts())", "`min` of `.inside` must be written `[x, y, z]`, or be what `.middle`, `.corner` or `.where` answers, and this is null"),
+        ("s.beside([0, 0, 0], 3)", "the direction of `.beside` must be written `[x, y, z]`, and this is 3"),
+        ("s.beside([0, 0, 0], [0, 0, 0])", "`.beside` cannot be done. The direction the plane faces has no length"),
+        ("s.along([0, 0, 0], 3)", "`.along` takes two places and the radius at the first, and this gives it 2 values"),
+        ("s.along([0, 0, 0], [1, 0, 0], 1, { end: -1 })", "`.along` cannot be done. The radius at the end must be from 0 to 1000 km"),
+        ("s.seen(3, [0, 0, 1])", "`.seen` takes a list of places that go round what is meant, and this is 3"),
+        ("s.seen([[0, 0, 0], [1, 0, 0]], [0, 0, 1])", "`.seen` cannot be done. An outline takes three points or more"),
+        ("s.seen([[0, 0, 0], [1, 0, 0], 4], [0, 0, 1])", "place 2 of `.seen` must be written `[x, y, z]`, or be what `.middle`, `.corner` or `.where` answers, and this is 4"),
+        ("s.seen([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 0, 1], { facing: 1 })", "`facing` of `.seen` must be true or false, and this is 1"),
+        ("s.piece()", "`.piece` takes a place, and this gives it nothing"),
+        ("s.area() + 1", "`+` takes two areas, and one of these is 1"),
+        ("s.area().and(s)", "`.and` takes two areas, and one of these is a surface"),
+        ("s.area() - surface(\"two.obj\").area()", "`-` cannot be done. One area is of 8 corners and the other of 11, so they are not of one surface"),
+        ("s.area() * s.area()", "`*` takes an area and a number: what two areas share is `a.and(b)`"),
+        ("s.area() * -1", "`*` cannot be done. An area can only be multiplied by a number from 0 up"),
+        ("-s.area()", "there is nothing here to take this area from: what is out of it is `a.opposite()`"),
+        ("s.area().grown(-1)", "`.grown` cannot be done. The distance to grow by must be from 0 to 1000 km"),
+        ("s.area().softened(\"a\")", "the distance of `.softened` must be a number, and this is the text \"a\""),
+        ("s.area().amount(8)", "the corner of `.amount` must be a whole number from 0 to 7, and this is 8"),
+        ("s.moved(1, 2, 3)", "`.moved` takes an area, and how far to move along x, y and z, and this gives it 3 values"),
+        ("s.moved(\"faces up\", 0, 0, 1)", "`.moved` takes an area of the surface first, as `s.area()` or `s.near(place, radius)` answers one, and this is the text \"faces up\""),
+        ("s.moved(s.area(), 0, 0, 1 / 0)", "the z of `.moved` must be a finite number, and this is infinite"),
+        ("s.moved(s.area(), 0, 0, 1e12)", "`.moved` cannot be done. Corner 0 is more than 1000 km from the origin"),
+        ("s.moved(surface(\"two.obj\").area(), 0, 0, 1)", "`.moved` cannot be done. The area is of 11 corners, and the surface has 8"),
+        ("s.turned(s.area(), 1)", "`.turned` takes an area, and the degrees to turn about x, y and z, and this gives it 2 values"),
+        ("s.turned(s.area(), 0, 0, 1, { about: 3 })", "`about` of `.turned` must be written `[x, y, z]`, or be what `.middle`, `.corner` or `.where` answers, and this is 3"),
+        ("s.stretched(s.area(), 1, 0, 1)", "the y of `.stretched` must be more than 0, and this is 0"),
+        ("s.pushed(2)", "`.pushed` takes an area, and how far to push it out, and this gives it 1 value"),
+        ("s.pushed(s.area())", "`.pushed` takes an area, and how far to push it out, and this gives it 1 value"),
+        ("s.smoothed(s.area())", "`.smoothed` takes an area, and how large the detail is that goes, and this gives it 1 value"),
+        ("s.smoothed(2, 2)", "`.smoothed` takes an area of the surface first, as `s.area()` or `s.near(place, radius)` answers one, and this is 2"),
+        ("s.smoothed(s.area(), 0)", "the size of `.smoothed` must be more than 0, and this is 0"),
+        ("s.smoothed(s.area(), 1e12)", "`.smoothed` cannot be done. The size of the detail to take away must be from 0 to 1000 km"),
+        ("s.smoothed(surface(\"two.obj\").area(), 1)", "`.smoothed` cannot be done. The area is of 11 corners, and the surface has 8"),
+        ("s.filled(s.area())", "`.filled` cannot be done. The area holds a whole piece of the surface, the one with corner 0, so there is nothing round it to fill it from"),
+        ("show(s.area())", "`show` takes one solid, and this is an area of a surface")]
+        assert_eq(refusal(S + words), "test.sl:3: " + why)
+end what_is_wrong_with_an_area_is_said_at_its_line
+
+// 22500 corners and 88804 sides of faces.
+@test
+a_script_may_make_and_use_only_so_much_of_areas()
+    val big = "val s = surface(\"large.obj\")\nval a = s.near([70, 70, 0], 20)\n"
+    val held = "the surfaces of a script and their areas may come to at most 10000000 corners altogether, counting every one that was made"
+    val done = "this script asks about and changes too many corners of its surfaces"
+
+    for (words, why) in [
+        ("s.area()", held), ("a.opposite()", held), ("a + a", held), ("a * 0.5", held), ("s.moved(a, 0, 0, 1)", held),
+        ("a.grown(1)", done), ("a.shrunk(1)", done), ("a.softened(1)", done), ("a.facts()", done), ("s\"${a}\"", done),
+        ("s.smoothed(a, 2)", done), ("s.filled(a)", done),
+        ("s.seen(map(array(0..<400), i -> [i, i * i, 0]), [0, 0, 1])", done)]
+        val got = refusal(big + s"while true\n    ${words}")
+
+        assert(got.ends_with(why), s"${words}: ${got}")
+    end for
+
+    assert_eq(printed(big + "for i in 0..<40 do a.softened(5)\nprint(a.amount(0))"), "0\n", "forty are not too many")
+end a_script_may_make_and_use_only_so_much_of_areas
+
+// ## The example
+
+private jug(spout: real, neck: real, grip: real) -> (&Document, string)
+    val source = from_utf8(embed("jug.sl")).unwrap()
+    val run = run_script(source, "jug.sl", [("spout", Setting.Number(spout)), ("neck", Setting.Number(neck)), ("grip", Setting.Number(grip))]).map_err(why -> s"${why}").unwrap()
+
+    (script_document(run).unwrap(), run.printed)
+end jug
+
+@test
+the_jug_is_one_sound_vessel_at_every_setting()
+    for (spout, neck, grip) in [(0.0, 1.0, 0.0), (14.0, 0.65, 8.0), (14.0, 1.1, 0.0), (0.0, 0.65, 8.0), (9.0, 0.8, 6.0)]
+        val (doc, said) = jug(spout, neck, grip)
+        val solid = doc.solid_of(doc.items()[0])
+        val box = doc.solid_bounds().unwrap()
+        val plain_box = jug(0.0, neck, 0.0).0.solid_bounds().unwrap()
+
+        assert_eq(doc.items().len, 1usize)
+        assert_eq((solid.decompose().len(), solid.genus()), (1usize, 0), "one piece with no hole through its wall")
+        assert_eq(said, "", "nothing needed mending")
+        assert_near(box.max.y, plain_box.max.y, 1.0e-4, "the spout and the hollows leave the back as it was")
+        assert(box.min.y <= plain_box.min.y + 1.0e-4, "and the front no farther in")
+        assert((box.size().x < plain_box.size().x - 1.0) == (grip > 0.0), "a hollow on each side")
+    end for
+end the_jug_is_one_sound_vessel_at_every_setting
