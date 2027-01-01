@@ -55,8 +55,25 @@ struct Bound
     surface: &Surface
     followers: Buf[Follower]
 
+    // The joints it bends at, and how many times as short as usual its sides are there, for what lies on it to be divided alike.
+    bending: Buf[Vec3]
+    finer: real
+
     // Which of the followers each corner goes with most.
     private leading: []u16
+    private known: Option[&Faces]
+
+    // Its faces, to find the nearest of, kept once they are made.
+    private[skinning] faces(&self) -> &Faces
+        self.known match
+            Some(f) -> return f
+            None -> ()
+
+        val made = faces_of(self.surface)
+
+        self.known = Some(made)
+        made
+    end faces
 
     // Where the corners stand when the parts stand like this.
     bent(&self, now: Buf[Place]) -> Buf[Vec3]
@@ -69,16 +86,8 @@ struct Bound
         out
 
     // A point that goes with corner `i`, or a direction there.
-    private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3
-        var q = Vec3(0.0, 0.0, 0.0)
-
-        for k in usize(self.start[i])..<usize(self.start[i + 1])
-            val bone = motion.bones[usize(self.bones[k])]
-
-            q = q + (if point then bone.apply(p) else bone.direction(p)) * self.shares[k]
-
-        q
-    end moved
+    private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3 =
+        mixed(motion, self.start, self.bones, self.shares, i, p, point)
 
     // The box of the corners that go with a follower more than with any other, with the corners standing at `corners`.
     box_of(&self, follower: usize, corners: Buf[Vec3]) -> Option[(Vec3, Vec3)]
@@ -137,6 +146,18 @@ struct Bound
     end crossed
 end Bound
 
+// Where the bones of corner `i`, which are from `start[i]` to `start[i + 1]` in `bones`, take a point or a direction together.
+private[skinning] mixed(motion: Motion, start: Buf[u32], bones: Buf[u16], shares: Buf[real], i: usize, p: Vec3, point: bool) -> Vec3
+    var q = Vec3(0.0, 0.0, 0.0)
+
+    for k in usize(start[i])..<usize(start[i + 1])
+        val bone = motion.bones[usize(bones[k])]
+
+        q = q + (if point then bone.apply(p) else bone.direction(p)) * shares[k]
+
+    q
+end mixed
+
 // The two parts whose skin crosses most, the same one twice where it crosses itself, the middle of where they do, and how far across
 // that place is.
 struct Crossed
@@ -157,7 +178,8 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
 
     for i in 0..<n do if tree.joints[i].kind != Kind.Fixed then bending.push(rest[i].at)
 
-    val s = refined(made, bending, (1.0 / soft).max(1.0), MOST_BENDING).ok_or(Unbound.TooFine)?
+    val finer = (1.0 / soft).max(1.0)
+    val s = refined(made, bending, finer, MOST_BENDING).ok_or(Unbound.TooFine)?
     val sharing = shares_of(s, bones, soft)
     val rig = rig_of(tree, rest)
 
@@ -192,7 +214,7 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
 
     for k in 0..n do followers.push(Follower(int(k) - 1, bones[k], if whole > 0.0 then follows[k] / whole else 0.0, inside(made, bones[k])))
 
-    Ok(Bound(rig, new_skin(s.at, buf(), buf(), s.triangles), start, of, shares, s, followers, leading))
+    Ok(Bound(rig, new_skin(s.at, buf(), buf(), s.triangles), start, of, shares, s, followers, bending, finer, leading, None))
 end bound
 
 private turns(j: Joint) -> bool = j.kind == Kind.Hinge || j.kind == Kind.Ball

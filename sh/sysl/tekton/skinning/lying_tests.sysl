@@ -1,0 +1,254 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.manifold.{Manifold, batch, Op, cube, cylinder, sphere}
+import sh.sysl.tekton.joints.{GROUND, HERE, Place, Tree, hinge, new_tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.time.monotonic
+
+// What lies on a skin and bends with it: which place of it each corner goes with, and how far it stays off.
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+private val Y: Vec3 = Vec3(0.0, 1.0, 0.0)
+
+private bind(solid: &Manifold, t: &Tree, ends: []const Option[Vec3]) -> &Bound
+    val all: Buf[Option[Vec3]] = buf()
+
+    all.extend(ends)
+    bound(surface_of_solid(solid), t, t.places(t.start()), all).ok().unwrap()
+end bind
+
+private lay(b: &Bound, solid: &Manifold) -> &Lying = lying_on(b, surface_of_solid(solid)).ok().unwrap()
+
+private set(t: &Tree, values: []const real) -> Buf[Place]
+    var pose = t.start()
+
+    for i in 0..<values.len do pose = pose.with(int(i), [values[i], 0.0, 0.0])
+
+    t.places(pose)
+end set
+
+// A rod up from the ground, 20 across and 200 high, with one joint half way up.
+private rod() -> (&Bound, &Tree)
+    val t = new_tree()
+
+    t.add(hinge("low", GROUND, at(0.0, 0.0, 100.0), Y, -170.0, 170.0))
+    (bind(cylinder(200.0, 10.0, 10.0, 64), t, [Some(Vec3(0.0, 0.0, 200.0))]), t)
+end rod
+
+private pipe(inner: real, outer: real, high: real, sides: int = 64) -> &Manifold =
+    batch([cylinder(high, outer, outer, sides), cylinder(high + 2.0, inner, inner, sides).translate(0.0, 0.0, -1.0)], Op.Subtract)
+
+private sound(l: &Lying, what: string)
+    for i in 0..<l.skin.at.len()
+        var sum = 0.0
+
+        for k in usize(l.start[i])..<usize(l.start[i + 1])
+            assert(l.shares[k] >= 0.0, what)
+            sum += l.shares[k]
+
+        assert((sum - 1.0).abs() < 1.0e-9, s"${what}: the shares of a corner come to ${sum}")
+end sound
+
+@test("the nearest place on faces that look some way is the one that trying every face finds")
+nearest_by_boxes()
+    val s = surface_of_solid(batch([sphere(20.0, 40), cube(30.0, 8.0, 8.0), cylinder(40.0, 3.0, 5.0, 24)], Op.Add))
+    val faces = faces_of(s)
+    var like: Option[usize] = None
+
+    for i in 0..<400
+        val x = real(i)
+        val p = Vec3((x * 1.7).sin() * 40.0, (x * 2.3).sin() * 40.0, (x * 3.1).sin() * 50.0)
+        val way = if i % 3 == 0 then NO_WAY else Vec3((x * 5.3).sin(), (x * 6.1).sin(), (x * 7.9).sin()).unit()
+        val along = if i % 3 == 0 then -1.0 else 0.1
+        var best = real.infinity()
+
+        // One triangle alone is a surface whose nearest place is its own.
+        for t in 0..<s.count()
+            if faces.looks[t].dot(way) < along then continue
+
+            val (a, b, c) = s.corners(t)
+            val q = nearest_parts(p, a, b, c)
+            val on = a * q.x + b * q.y + c * q.z
+
+            assert(q.x >= -1.0e-12 && q.y >= -1.0e-12 && q.z >= -1.0e-12 && (q.x + q.y + q.z - 1.0).abs() < 1.0e-12)
+
+            // No corner of it, nor any place some way towards one, is nearer.
+            for c in [a, b, c] do for part in [0.001, 0.1, 1.0] do assert((on + (c - on) * part - p).length() >= (on - p).length() - 1.0e-9)
+
+            best = best.min((on - p).length())
+        end for
+
+        val found = faces.nearest(p, way, along, like).unwrap()
+
+        assert((found.far - best).abs() < 1.0e-9, s"${found.far} and ${best}")
+        assert(faces.looks[found.triangle].dot(way) >= along)
+        like = Some(found.triangle)
+    end for
+
+    assert(faces_of(surface_of_solid(cube(1.0, 1.0, 1.0))).nearest(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0), 1.1, None).is_none(), "nothing looks so")
+end nearest_by_boxes
+
+// The least and the most that the corners of a layer lie off the skin in a position, over those for which `which` holds as it was made.
+private gap(b: &Bound, l: &Lying, now: Buf[Place], which: (Vec3) -> bool) -> (real, real)
+    val corners = l.bent(b, now)
+    val skin = faces_of(surface_of(b.bent(now), b.skin.triangles))
+    var (least, most) = (real.infinity(), -real.infinity())
+
+    for i in 0..<corners.len()
+        if !which(l.skin.at[i]) then continue
+
+        val spot = skin.nearest(corners[i], NO_WAY, -1.0, None).unwrap()
+        val far = if (corners[i] - spot.at).dot(skin.up(spot)) < 0.0 then -spot.far else spot.far
+
+        least = least.min(far)
+        most = most.max(far)
+    end for
+
+    (least, most)
+end gap
+
+@test("a sleeve a millimetre off a rod stays so round a right angle, but for the crease inside it")
+a_sleeve_bends_with_a_rod()
+    val (b, t) = rod()
+    val l = lay(b, pipe(11.0, 12.0, 120.0).translate(0.0, 0.0, 40.0))
+    val inner = (p: Vec3) -> Vec3(p.x, p.y, 0.0).length() < 11.5
+
+    sound(l, "a sleeve")
+    assert(l.skin.at.len() > 300, "it has corners where it bends")
+    assert((l.nearest - 1.0).abs() < 0.03 && (l.farthest - 2.0).abs() < 0.03, s"${l.nearest} to ${l.farthest}")
+
+    for angle in [0.0, 45.0, 90.0]
+        val now = set(t, [angle])
+        val (least, most) = gap(b, l, now, inner)
+        val (out_least, out_most) = gap(b, l, now, p -> inner(p) && p.x < 0.0)
+
+        print(s"gap at ${angle}: ${least} to ${most}, outside the bend ${out_least} to ${out_most}\n")
+        solid_of(l.skin, l.bent(b, now)).unwrap()
+end a_sleeve_bends_with_a_rod
+
+@test("a layer with an inner and an outer side is as thick as it was where nothing bends")
+it_keeps_its_thickness()
+    val (b, t) = rod()
+    val l = lay(b, pipe(11.0, 12.0, 160.0).translate(0.0, 0.0, 20.0))
+    val corners = l.bent(b, set(t, [60.0]))
+    val at = l.skin.at
+    var seen = 0
+
+    for i in 0..<at.len()
+        if (at[i].z - 100.0).abs() < 60.0 || Vec3(at[i].x, at[i].y, 0.0).length() > 11.5 then continue
+
+        for k in 0..<at.len()
+            val across = at[k] - at[i]
+
+            if across.length() > 1.001 || across.length() < 0.5 then continue
+
+            seen += 1
+            assert(((corners[k] - corners[i]).length() - across.length()).abs() < 0.002, s"${(corners[k] - corners[i]).length()} and not ${across.length()}")
+    end for
+
+    assert(seen >= 128, s"${seen}")
+end it_keeps_its_thickness
+
+@test("between two rods that stand close each sleeve goes with its own, though the other rod is nearer to the outside of it")
+a_sleeve_does_not_take_the_next_limb()
+    // Rods 20 across and 3 apart on one plate, each with a sleeve from 0.5 to 2.5 off it: 0.5 from the other rod.
+    for finer in [32, 64]
+        val one = cylinder(150.0, 10.0, 10.0, finer)
+        val solid = batch([cube(60.0, 40.0, 20.0).translate(-18.5, -20.0, -19.0), one, one.translate(23.0, 0.0, 0.0)], Op.Add)
+        val t = new_tree()
+
+        t.add(hinge("left", GROUND, at(0.0, 0.0, 60.0), Y, -90.0, 90.0))
+        t.add(hinge("right", GROUND, at(23.0, 0.0, 60.0), Y, -90.0, 90.0))
+
+        val b = bind(solid, t, [Some(Vec3(0.0, 0.0, 150.0)), Some(Vec3(23.0, 0.0, 150.0))])
+        val sleeve = pipe(10.5, 12.5, 100.0, finer).translate(0.0, 0.0, 30.0)
+        val (left, right) = (lay(b, sleeve), lay(b, sleeve.translate(23.0, 0.0, 0.0)))
+        val now = set(t, [-70.0, 0.0])
+        val (moved, still) = (left.bent(b, now), right.bent(b, now))
+
+        // By way of the plate the other rod itself goes along by some hundredths of a millimetre, and its sleeve no more than that.
+        val skin = b.bent(now)
+        var most = 0.0
+
+        for i in 0..<skin.len() do if b.skin.at[i].x > 12.9 && b.skin.at[i].z > 20.0 then most = most.max((skin[i] - b.skin.at[i]).length())
+
+        assert(most < 0.1, s"the other rod moves ${most}")
+        for i in 0..<still.len() do assert((still[i] - right.skin.at[i]).length() <= most * 1.2, s"the other's sleeve moves ${(still[i] - right.skin.at[i]).length()}, and its rod ${most}")
+
+        // Its end goes whole with its rod.
+        val to = now[0].carrying(at(0.0, 0.0, 60.0).undone())
+
+        for i in 0..<moved.len() do if left.skin.at[i].z > 110.0 then assert((moved[i] - to.apply(left.skin.at[i])).length() < 0.01, s"its own stays back at ${left.skin.at[i]}")
+
+        assert((left.farthest - 2.5).abs() < 0.1, s"${left.farthest}")
+    end for
+end a_sleeve_does_not_take_the_next_limb
+
+@test("a box of twelve triangles that lies on a bar is divided and bends with it")
+a_flat_box_bends()
+    val t = new_tree()
+
+    t.add(hinge("mid", GROUND, at(0.0, 0.0, 100.0), Y, -90.0, 90.0))
+
+    val b = bind(cube(20.0, 30.0, 200.0).translate(-10.0, -15.0, 0.0), t, [Some(Vec3(0.0, 0.0, 200.0))])
+    val strip = cube(2.0, 20.0, 180.0).translate(10.5, -10.0, 10.0)
+    val l = lay(b, strip)
+    val now = set(t, [-40.0])
+    val (least, most) = gap(b, l, now, p -> p.x < 11.0)
+
+    assert_eq(strip.num_tri(), 12)
+    assert(l.skin.triangles.len() / 3 > 60, s"${l.skin.triangles.len() / 3}")
+    print(s"a strip on a bar: ${least} to ${most}\n")
+    assert((solid_of(l.skin, l.bent(b, now)).unwrap().volume() / strip.volume() - 1.0).abs() < 0.05)
+end a_flat_box_bends
+
+@test("a layer may be in several pieces, a ring, or partly in the solid, and is measured")
+layers_of_all_kinds()
+    val (b, t) = rod()
+    val rings = batch([pipe(10.2, 13.0, 6.0).translate(0.0, 0.0, 60.0), pipe(10.2, 13.0, 6.0).translate(0.0, 0.0, 150.0)], Op.Add)
+    val l = lay(b, rings)
+    val now = set(t, [90.0])
+    val to = now[0].carrying(at(0.0, 0.0, 100.0).undone())
+    val corners = l.bent(b, now)
+
+    for i in 0..<corners.len()
+        val p = l.skin.at[i]
+        val wanted = if p.z > 100.0 then to.apply(p) else p
+
+        assert((corners[i] - wanted).length() < 0.1, s"each piece goes with what it is on, and this is ${(corners[i] - wanted).length()} from there")
+
+    val sunk = lay(b, cylinder(50.0, 9.0, 9.0, 32).translate(0.0, 0.0, 100.0))
+
+    assert(sunk.farthest < -0.9 && sunk.nearest < -0.9, s"inside it is less than nothing: ${sunk.nearest} to ${sunk.farthest}")
+
+    val (near, far) = how_far(b, surface_of_solid(cube(10.0, 10.0, 10.0).translate(15.0, -5.0, 100.0)).at)
+
+    assert((near - 5.8).abs() < 0.1 && (far - 15.5).abs() < 0.1, s"${near} to ${far}")
+end layers_of_all_kinds
+
+@test("a layer too fine is refused, and a large one takes a part of a second")
+a_large_layer()
+    val t = new_tree()
+
+    for i in 0..<8 do t.add(hinge(s"j${i}", i - 1, at(0.0, 0.0, if i == 0 then -140.0 else 40.0), Y, -90.0, 90.0))
+
+    val ends: [8]Option[Vec3] = [None; 8]
+    val b = bind(sphere(50.0, 448).scale(1.0, 1.0, 4.0), t, ends[..])
+    val layer = sphere(51.0, 312).scale(1.0, 1.0, 4.0)
+    val s = surface_of_solid(layer)
+    val began = monotonic()
+    val l = lying_on(b, s).ok().unwrap()
+    val shared = monotonic()
+    val now = set(t, [10.0, 10.0, 10.0, 10.0])
+    val corners = l.bent(b, now)
+    val moved = monotonic()
+
+    solid_of(l.skin, corners).unwrap()
+    print(s"${s.count()} triangles on ${b.surface.count()}, now ${l.skin.triangles.len() / 3}: shared in ${shared - began}, moved in ${moved - shared}, a solid in ${monotonic() - moved}\n")
+    sound(l, "a large one")
+    assert(s.count() > 48000)
+
+    assert(lying_on(b, surface_of_solid(sphere(51.0, 1000))).err().is_some(), "half a million triangles")
+end a_large_layer

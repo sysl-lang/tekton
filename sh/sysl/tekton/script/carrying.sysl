@@ -1,0 +1,193 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Field, HostValue, Slate}
+import sh.sysl.tekton.document.Node
+import sh.sysl.tekton.joints.Place
+import sh.sysl.tekton.skinning.{Bound, Lying, MOST_BENDING, Unbound, how_far, lying_on, solid_of as skin_solid, surface_of_solid}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Other solids that go with the joints in a solid: `.carry`.
+//
+// **A layer bends as what is under it does**, and a stiff thing goes whole with one joint. A stiff thing is the very solid it was, stood
+// elsewhere, so it keeps its shape, its colours and its shading. A layer is made anew for each position, as the skinned solid is.
+
+private[script] struct Carried
+    name: string
+    solid: &Solid
+
+    // The joint a stiff thing goes with. A layer has none.
+    on: Option[int]
+end Carried
+
+// A layer whose shares were worked out, and for which skin.
+private[script] struct Lain
+    made: &Bound
+    node: &Node
+    layer: &Lying
+end Lain
+
+// A stiff thing that was measured: its corners, and how far the nearest and the farthest are from the skin.
+private[script] struct Stood
+    made: &Bound
+    node: &Node
+    corners: Buf[Vec3]
+    nearest: real
+    farthest: real
+end Stood
+
+// The most things one solid may carry.
+private const MAX_CARRIED: usize = 100
+
+// How much work a triangle of something carried is, beside one of a skin for each of its joints (`MAX_WORK`).
+private const FOR_A_TRIANGLE: real = 5.0
+
+// A layer whose corners lie farther off than this, as a part of the skinned solid's size, is spoken of.
+private const FAR_OFF: real = 0.25
+
+private[script] define_carry(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "jointed_carry", args ->
+        val c = call(session, "`.carry`", args, 1, 2, 2, "a name and a solid", ["on"])?
+        val j = jointed_subject(c)?
+        val m = j.thing match
+            Machine(m) -> m
+            _ -> return Err("`.carry` is for a solid with joints in it, made with `skinned`, and this is a figure")
+        val skin = m.skin.ok_or("`.carry` is for a solid with joints in it, made with `skinned`: a joint of this machine has a solid of its own, and more can be joined to that")?
+        val name = c.at(0).as_text().ok_or(s"`.carry` takes the name of the solid first, and this is ${c.given(0)}")?
+
+        if name == "" || name.len > MAX_LABEL then return Err(s"the name of what `.carry` is given must have from 1 to ${MAX_LABEL} bytes")
+        if skin.carried.view().any(k -> k.name == name) then return Err(s"there is already something carried called `${name}`")
+        if skin.carried.len() == MAX_CARRIED then return Err(s"a solid may carry at most ${MAX_CARRIED} others")
+
+        val solid = session.solid_of(c.at(1)).ok_or(s"`.carry` takes a solid after the name, and this is ${c.given(1)}")?
+        val on = c.option("on") match
+            Some(Text(joint)) -> Some(part_named(m, joint)?)
+            Some(Null) -> return Err("`on` of `.carry` must be the name of a joint, and this is null: what stands still can be carried by a `.fixed` joint, and a layer that bends has no `on`")
+            Some(v) -> return Err(s"`on` of `.carry` must be the name of a joint, and this is ${said(session, v)}")
+            None -> None
+        val all = skin.carried.copy()
+
+        all.push(Carried(name, solid, on))
+        session.charge(1, long(all.len()))?
+
+        session.kept_jointed(Jointed(Thing.Machine(Machine(m.tree, m.pose, m.solids, m.base, Some(Covering(skin.solid, skin.soft, skin.ends, all, skin.made)))), j.place)))
+
+// The solids carried, where they go with the machine as it is set, in the order they were given.
+private[script] carried_solids(session: &Session, m: Machine, place: Place) -> Result[Buf[&Solid], string]
+    val out: Buf[&Solid] = buf()
+    val things = m.skin.unwrap().carried
+
+    if things.len() == 0 then return Ok(out)
+
+    for k in things.view()
+        k.on match
+            Some(joint) -> out.push(carried(k.solid, place.carrying(taken_by(m, joint)))?)
+            None ->
+                if m.tree.len() == 0
+                    out.push(carried(k.solid, place)?)
+                    continue
+
+                val made = worked_out(session, m)?
+                val layer = laid_on(session, made, k)?
+
+                session.count_bent(layer.skin.triangles.len() / 3)?
+                out.push(carried(from_surface(k.name, skin_solid(layer.skin, layer.bent(made, m.places())).map_err(why -> s"`${k.name}` cannot be bent: ${why}")?, k.solid.node.tint)?, place)?)
+    end for
+
+    Ok(out)
+end carried_solids
+
+// What a joint has done to what goes with it, from where that was made.
+private taken_by(m: Machine, joint: int) -> Place = m.places()[usize(joint)].carrying(as_made(m.tree)[usize(joint)].undone())
+
+// Which part of the skin a layer lies over, worked out once in a run for the same solid on the same skin.
+private laid_on(session: &Session, made: &Bound, k: Carried) -> Result[&Lying, string]
+    for l in session.lain.view() do if l.made === made && l.node === k.solid.node then return Ok(l.layer)
+
+    val surface = surface_of_solid(session.built(k.solid).map_err(why -> s"`${k.name}` cannot be made: ${why}")?)
+
+    if surface.count() == 0 then return Err(s"nothing is left of `${k.name}`")
+
+    count_carried(session, surface.count())?
+
+    val layer = lying_on(made, surface) match
+        Ok(l) -> l
+        Err(TooMany(n)) -> return Err(s"`${k.name}` has ${n} triangles, and a layer that bends may have at most ${MOST_BENDING}: make it less fine")
+        Err(_) -> return Err(s"`${k.name}` would come to more than ${MOST_BENDING} triangles once it was fine enough to bend: make it less fine, or give `skinned` a larger `soft`")
+
+    session.lain.push(Lain(made, k.solid.node, layer))
+
+    val off = layer.farthest.max(-layer.nearest)
+
+    if off > made.surface.size() * FAR_OFF
+        session.say_once(s"`${k.name}` lies up to ${plain((off * 10.0).round() / 10.0)} mm from the solid it is to bend with, more than a quarter of its size")
+
+    Ok(layer)
+end laid_on
+
+private measured(session: &Session, made: &Bound, k: Carried) -> Result[Stood, string]
+    for t in session.stood.view() do if t.made === made && t.node === k.solid.node then return Ok(t)
+
+    val surface = surface_of_solid(session.built(k.solid).map_err(why -> s"`${k.name}` cannot be made: ${why}")?)
+
+    if surface.count() == 0 then return Err(s"nothing is left of `${k.name}`")
+
+    count_carried(session, surface.count())?
+
+    val (nearest, farthest) = how_far(made, surface.at)
+    val out = Stood(made, k.solid.node, surface.at, nearest, farthest)
+
+    session.stood.push(out)
+    Ok(out)
+end measured
+
+private count_carried(session: &Session, triangles: usize) -> Result[unit, string]
+    session.work += real(triangles) * FOR_A_TRIANGLE
+
+    if session.work > MAX_WORK then Err("this script has too many triangles in what its solids with joints carry") else Ok(())
+end count_carried
+
+// A record for each thing carried: its name, the joint it goes with or null, the box it is in as it now stands, and how far the nearest and
+// the farthest of its corners are from the skin with the joints at rest.
+private[script] facts_of_carried(session: &Session, m: Machine, place: Place) -> Result[Buf[HostValue], string]
+    val out: Buf[HostValue] = buf()
+    val made = worked_out(session, m)?
+
+    for k in m.skin.unwrap().carried.view()
+        val (corners, nearest, farthest) = k.on match
+            Some(joint) ->
+                val t = measured(session, made, k)?
+                val to = taken_by(m, joint)
+                val at: Buf[Vec3] = buf()
+
+                for p in t.corners.view() do at.push(to.apply(p))
+
+                (at, t.nearest, t.farthest)
+            None ->
+                val layer = laid_on(session, made, k)?
+
+                (layer.bent(made, m.places()), layer.nearest, layer.farthest)
+        val first = place.apply(corners[0])
+        var (low, high) = (first, first)
+
+        for p in corners.view()
+            val q = place.apply(p)
+
+            low = Vec3(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = Vec3(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+
+        val fields: Buf[Field] = buf()
+
+        fields.push(Field("name", Text(k.name)))
+        fields.push(Field("joint", k.on match
+            Some(joint) -> Text(m.tree.joints[usize(joint)].name)
+            None -> HostValue.Null))
+        fields.push(Field("min", box_end(low)))
+        fields.push(Field("max", box_end(high)))
+        fields.push(Field("nearest", rounded_fact(nearest)))
+        fields.push(Field("farthest", rounded_fact(farthest)))
+        out.push(Record(fields))
+    end for
+
+    Ok(out)
+end facts_of_carried

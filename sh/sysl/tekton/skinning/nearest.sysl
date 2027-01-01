@@ -1,0 +1,199 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.space.Vec3
+
+// The place on a surface that is nearest to a point, among the faces that look some way.
+//
+// The boxes that `Surface` keeps its triangles in are gone through, the nearer of two first, and one that is farther off than what was found,
+// or holds no face that looks the way asked for, is passed over whole.
+
+// A place on a surface: how much each of the triangle's three corners counts in it, and how far off it is.
+private[skinning] struct Spot
+    triangle: usize
+    at: Vec3
+    parts: Vec3
+    far: real
+end Spot
+
+private[skinning] struct Faces
+    surface: &Surface
+
+    // Which way each triangle looks, and nothing for one of no size, which is never found: those beside it cover where it is.
+    looks: []Vec3
+
+    // Which way the surface looks at each corner, by the triangles round it, each as much as its size.
+    corners: []Vec3
+
+    // For each box, the least and the most of what its triangles look along x, y and z.
+    private least: []Vec3
+    private most: []Vec3
+
+    // Which way the surface looks at a place, going over evenly from corner to corner.
+    up(&self, s: Spot) -> Vec3
+        val t = self.surface.triangles
+        val way = self.corners[usize(t[3 * s.triangle])] * s.parts.x + self.corners[usize(t[3 * s.triangle + 1])] * s.parts.y +
+                  self.corners[usize(t[3 * s.triangle + 2])] * s.parts.z
+
+        // On a sheet of no thickness the two sides cancel out.
+        if way.length() > 1.0e-9 then way.unit() else self.looks[s.triangle]
+    end up
+
+    // The place nearest to `p` on a face that looks along `way` by at least `along`: 1 is straight that way, 0 across it. With no way, on any
+    // face. `like` is a triangle that may be near, which makes it quicker.
+    nearest(&self, p: Vec3, way: Vec3, along: real, like: Option[usize]) -> Option[Spot]
+        val s = self.surface
+        var out: Option[Spot] = None
+        var most = real.infinity()
+
+        if s.count() == 0 then return None
+
+        val tried = (t: usize) ->
+            if self.looks[t].dot(self.looks[t]) > 0.0 && self.looks[t].dot(way) >= along
+                val (a, b, c) = s.corners(t)
+                val parts = nearest_parts(p, a, b, c)
+                val at = a * parts.x + b * parts.y + c * parts.z
+                val far = (at - p).dot(at - p)
+
+                if far < most
+                    most = far
+                    out = Some(Spot(t, at, parts, far))
+
+        like match
+            Some(t) -> tried(t)
+            None -> ()
+
+        var waiting: [WAITING]u32 = [0; WAITING]
+        var off: [WAITING]real = [0.0; WAITING]
+        var n = 1
+
+        while n > 0
+            n -= 1
+
+            if off[n] >= most then continue
+
+            val k = usize(waiting[n])
+            val knot = s.knots[k]
+
+            if knot.last
+                for i in knot.from..<knot.to do tried(usize(s.order[usize(i)]))
+                continue
+
+            val (one, two) = (self.way_off(usize(knot.from), p, way, along), self.way_off(usize(knot.to), p, way, along))
+            val first_nearer = one <= two
+
+            // The nearer is put last and so is taken out first.
+            for near in [false, true]
+                val (which, far) = if near == first_nearer then (knot.from, one) else (knot.to, two)
+
+                if far < most
+                    waiting[n] = which
+                    off[n] = far
+                    n += 1
+        end while
+
+        out.map(f -> Spot(f.triangle, f.at, f.parts, f.far.sqrt()))
+    end nearest
+
+    // The square of how far a box is from a point, or no end where nothing in it looks the way asked for.
+    private way_off(&self, k: usize, p: Vec3, way: Vec3, along: real) -> real
+        val (a, b) = (self.least[k], self.most[k])
+        val best = (a.x * way.x).max(b.x * way.x) + (a.y * way.y).max(b.y * way.y) + (a.z * way.z).max(b.z * way.z)
+
+        if best < along then return real.infinity()
+
+        val knot = self.surface.knots[k]
+        val dx = (knot.low.x - p.x).max(p.x - knot.high.x).max(0.0)
+        val dy = (knot.low.y - p.y).max(p.y - knot.high.y).max(0.0)
+        val dz = (knot.low.z - p.z).max(p.z - knot.high.z).max(0.0)
+
+        dx * dx + dy * dy + dz * dz
+    end way_off
+end Faces
+
+private[skinning] val NO_WAY: Vec3 = Vec3(0.0, 0.0, 0.0)
+
+private[skinning] faces_of(s: &Surface) -> &Faces
+    val n = s.count()
+    val looks: []Vec3 = [NO_WAY; n]
+    val corners: []Vec3 = [NO_WAY; s.at.len()]
+    val least: []Vec3 = [NO_WAY; s.knots.len()]
+    val most: []Vec3 = [NO_WAY; s.knots.len()]
+
+    for t in 0..<n
+        val (a, b, c) = s.corners(t)
+        val way = (b - a).cross(c - a)
+
+        looks[t] = way.unit()
+        for k in 0usize..<3
+            val v = usize(s.triangles[3 * t + k])
+
+            corners[v] = corners[v] + way
+
+    for v in 0..<corners.len do corners[v] = corners[v].unit()
+
+    // A box's number is less than those of the boxes in it.
+    for back in 0..<s.knots.len()
+        val k = s.knots.len() - 1 - back
+        val knot = s.knots[k]
+
+        if knot.last
+            val first = looks[usize(s.order[usize(knot.from)])]
+            var (low, high) = (first, first)
+
+            for i in knot.from..<knot.to
+                low = lower(low, looks[usize(s.order[usize(i)])])
+                high = upper(high, looks[usize(s.order[usize(i)])])
+
+            least[k] = low
+            most[k] = high
+        else
+            least[k] = lower(least[usize(knot.from)], least[usize(knot.to)])
+            most[k] = upper(most[usize(knot.from)], most[usize(knot.to)])
+    end for
+
+    Faces(s, looks, corners, least, most)
+end faces_of
+
+// How much each corner of a triangle counts in the place on it that is nearest to `p` (Ericson, "Real-Time Collision Detection", 5.1.5).
+private[skinning] nearest_parts(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3
+    val (ab, ac, ap) = (b - a, c - a, p - a)
+    val (d1, d2) = (ab.dot(ap), ac.dot(ap))
+
+    if d1 <= 0.0 && d2 <= 0.0 then return Vec3(1.0, 0.0, 0.0)
+
+    val bp = p - b
+    val (d3, d4) = (ab.dot(bp), ac.dot(bp))
+
+    if d3 >= 0.0 && d4 <= d3 then return Vec3(0.0, 1.0, 0.0)
+
+    val vc = d1 * d4 - d3 * d2
+
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0
+        val v = d1 / (d1 - d3)
+
+        return Vec3(1.0 - v, v, 0.0)
+
+    val cp = p - c
+    val (d5, d6) = (ab.dot(cp), ac.dot(cp))
+
+    if d6 >= 0.0 && d5 <= d6 then return Vec3(0.0, 0.0, 1.0)
+
+    val vb = d5 * d2 - d1 * d6
+
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0
+        val w = d2 / (d2 - d6)
+
+        return Vec3(1.0 - w, 0.0, w)
+
+    val va = d3 * d6 - d5 * d4
+
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0
+        val w = (d4 - d3) / (d4 - d3 + (d5 - d6))
+
+        return Vec3(0.0, 1.0 - w, w)
+
+    val whole = 1.0 / (va + vb + vc)
+    val (v, w) = (vb * whole, vc * whole)
+
+    Vec3(1.0 - v - w, v, w)
+end nearest_parts

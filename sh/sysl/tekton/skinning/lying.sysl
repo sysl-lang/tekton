@@ -1,0 +1,217 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.joints.Place
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.cmp.Rev
+import sysl.container.{Heap, heap}
+
+// Another closed surface that lies on a bound one and bends with it, as a sleeve does on a hose.
+//
+// **Each of its corners takes the shares of the place it lies over**, mixed evenly between the three corners of the face that is there. So it
+// has no bones of its own, and goes exactly where that place would carry it.
+//
+// **Which place that is cannot be told from one corner alone.** Between two limbs that lie close, the outer side of one's sleeve is nearer to
+// the other limb than to its own, and the two sides of a sheet there look just alike. What tells them apart is the rest of the sheet: round the far
+// side of the limb there is no other. So for each corner it is first asked how much farther off the nearest face is that looks the other
+// way, which is how sure its own nearest place is. Each piece of the sheet is then gone over from its surest corner outwards, always on to
+// the surest corner beside those done, and each corner takes the nearest place whose face does not look against those of its neighbours that are
+// done. The corners between the limbs come last, and by then all round them are on one side.
+
+// A surface that lies on a bound one.
+struct Lying
+    // The surface to make a solid of, with more corners where it bends. It has no shares itself.
+    skin: &Skin
+
+    // The bones and the shares of its corners, as a `Bound` has them.
+    start: Buf[u32]
+    bones: Buf[u16]
+    shares: Buf[real]
+
+    // How far the nearest and the farthest of its corners are from the places they lie over, less than nothing for one inside the solid.
+    nearest: real
+    farthest: real
+
+    // Where its corners stand when the parts stand like this.
+    bent(&self, b: &Bound, now: Buf[Place]) -> Buf[Vec3]
+        val motion = b.rig.moved(now)
+        val out: Buf[Vec3] = buf()
+
+        out.reserve(self.skin.at.len())
+        for i in 0..<self.skin.at.len() do out.push(mixed(motion, self.start, self.bones, self.shares, i, self.skin.at[i], true))
+
+        out
+    end bent
+end Lying
+
+// How far a face may look against its neighbours': a little past square to them, so that a sheet goes round the edge of a box.
+private const AGAINST: real = -0.1
+
+// Lay a closed surface on a bound one, where both stand as they were made.
+lying_on(b: &Bound, made: &Surface) -> Result[&Lying, Unbound]
+    if made.count() > MOST_BENDING then return Err(Unbound.TooMany(made.count()))
+
+    val s = refined(made, b.bending, b.finer, MOST_BENDING).ok_or(Unbound.TooFine)?
+    val faces = b.faces()
+    val spots = places_under(faces, s)
+    val (start, bones, shares) = (buf[u32](), buf[u16](), buf[real]())
+    val own: []real = [0.0; usize(b.rig.count())]
+    val some: Buf[u16] = buf()
+    val under = b.surface.triangles
+
+    for spot in spots.view()
+        start.push(u32(bones.len()))
+
+        for k in 0..<3
+            val (v, part) = (usize(under[3 * spot.triangle + usize(k)]), spot.parts.axis(k))
+
+            if part <= 0.0 then continue
+
+            for i in usize(b.start[v])..<usize(b.start[v + 1])
+                val bone = usize(b.bones[i])
+
+                if own[bone] == 0.0 then some.push(b.bones[i])
+
+                own[bone] += b.shares[i] * part
+        end for
+
+        for bone in some.view()
+            bones.push(bone)
+            shares.push(own[usize(bone)])
+            own[usize(bone)] = 0.0
+
+        some.clear()
+    end for
+
+    start.push(u32(bones.len()))
+
+    val (nearest, farthest) = range_of(faces, s.at, spots)
+
+    Ok(Lying(Skin(s.at, buf(), buf(), s.triangles, buf()), start, bones, shares, nearest, farthest))
+end lying_on
+
+// How far the nearest and the farthest of these points are from a bound surface as it was made, less than nothing for one inside it.
+how_far(b: &Bound, points: Buf[Vec3]) -> (real, real)
+    val faces = b.faces()
+    val spots: Buf[Spot] = buf()
+    var like: Option[usize] = None
+
+    for p in points.view()
+        val spot = faces.nearest(p, NO_WAY, -1.0, like).unwrap()
+
+        like = Some(spot.triangle)
+        spots.push(spot)
+
+    range_of(faces, points, spots)
+end how_far
+
+private range_of(faces: &Faces, points: Buf[Vec3], spots: Buf[Spot]) -> (real, real)
+    var (least, most) = (real.infinity(), -real.infinity())
+
+    for i in 0..<points.len()
+        val far = if (points[i] - spots[i].at).dot(faces.up(spots[i])) < 0.0 then -spots[i].far else spots[i].far
+
+        least = least.min(far)
+        most = most.max(far)
+
+    (least, most)
+end range_of
+
+// The place on the surface under it that each corner of a sheet lies over.
+private places_under(faces: &Faces, s: &Surface) -> Buf[Spot]
+    val n = s.at.len()
+    val out: Buf[Spot] = buf()
+    val sure: []real = [0.0; n]
+    var like: Option[usize] = None
+    var beyond: Option[usize] = None
+
+    out.reserve(n)
+
+    for v in 0..<n
+        val spot = faces.nearest(s.at[v], NO_WAY, -1.0, like).unwrap()
+        val other = faces.nearest(s.at[v], faces.looks[spot.triangle] * -1.0, -AGAINST, beyond)
+
+        like = Some(spot.triangle)
+        out.push(spot)
+        sure[v] = other match
+            Some(o) ->
+                beyond = Some(o.triangle)
+                o.far - spot.far
+            None -> real.infinity()
+    end for
+
+    val (start, beside) = neighbours_of(s)
+    val order: Buf[Next] = buf()
+
+    for v in 0..<n do order.push(Next(sure[v], u32(v)))
+
+    order.sort_stable_by((a, b) -> b < a)
+
+    // Which way the surface under it looks where each corner that is done lies, and nothing for the others.
+    val ups: []Vec3 = [NO_WAY; n]
+    val done: []bool = [false; n]
+    val waits: []bool = [false; n]
+    var waiting: Heap[Rev[Next]] = heap()
+
+    for first in order.view()
+        if done[usize(first.corner)] then continue
+
+        waits[usize(first.corner)] = true
+        waiting.push(Rev(first))
+
+        while waiting.pop() is Some(next)
+            val v = usize(next.v.corner)
+            var round = NO_WAY
+
+            for k in usize(start[v])..<usize(start[v + 1]) do round = round + ups[usize(beside[k])]
+
+            val way = round.unit()
+
+            if faces.looks[out[v].triangle].dot(way) < AGAINST
+                faces.nearest(s.at[v], way, AGAINST, None) match
+                    Some(spot) -> out[v] = spot
+                    None -> ()
+
+            ups[v] = faces.up(out[v])
+            done[v] = true
+
+            for k in usize(start[v])..<usize(start[v + 1])
+                val w = usize(beside[k])
+
+                if !waits[w]
+                    waits[w] = true
+                    waiting.push(Rev(Next(sure[w], u32(w))))
+        end while
+    end for
+
+    out
+end places_under
+
+// A corner that is to be done, after every surer one. Of two as sure the one of the larger number comes first, so that a run is like the one before.
+private struct Next
+    sure: real
+    corner: u32
+end Next
+
+impl Ord for Next
+    lt(self, o: Self) -> bool = self.sure < o.sure || self.sure == o.sure && self.corner < o.corner
+
+// The corners beside each corner of a closed surface: those of `v` are from `start[v]` to `start[v + 1]` in the second.
+private neighbours_of(s: &Surface) -> ([]u32, []u32)
+    val start: []u32 = [u32(0); s.at.len() + 1]
+    val beside: []u32 = [u32(0); s.triangles.len()]
+
+    for v in s.triangles.view() do start[usize(v) + 1] += 1
+    for v in 0..<s.at.len() do start[v + 1] += start[v]
+
+    val used: []u32 = [u32(0); s.at.len()]
+
+    // Every side is in two triangles, one each way, so the next corner in each triangle is every neighbour once.
+    for i in 0..<s.triangles.len()
+        val v = usize(s.triangles[i])
+
+        beside[usize(start[v] + used[v])] = s.triangles[after(i)]
+        used[v] += 1
+
+    (start, beside)
+end neighbours_of

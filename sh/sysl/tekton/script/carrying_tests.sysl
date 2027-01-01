@@ -1,0 +1,165 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.Setting
+import sh.sysl.tekton.space.Vec3
+import sysl.text.{from_utf8, lines}
+
+// What goes with the joints in a solid: layers that bend with it, stiff things that do not, and what is said of both.
+
+private val HOSE = from_utf8(embed("hose.sl")).unwrap()
+
+// A rod 200 high with a joint half way up and one at three quarters, and two things to put on it.
+private val ROD = "val m = skinned(cylinder(20, 200).colored(\"#336699\")).hinge(\"low\", { at: [0, 0, 100], axis: \"y\", from: -90, to: 120 })" +
+                  ".hinge(\"top\", { at: [0, 0, 150], axis: \"y\", from: -90, to: 90 })\n" +
+                  "val sleeve = tube(26, 80, 2).at(0, 0, 60).colored(\"#cc0000\")\nval ring = (tube(30, 10, 4) + box(10, 6, 10).at(18, 0, 0)).at(0, 0, 160).colored(\"#00aa00\")\n"
+
+private printed(source: string) -> string = run_script(source + "\nshow(box(1, 1, 1))", "test.sl").unwrap().printed
+private tint_of(color: string) -> int = document_from(s"show(box(1, 1, 1).colored(\"${color}\"))").items()[0].tint
+
+private refused(source: string, wanted: string)
+    val why = failure(ROD + "\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(5), s"the line of ${source}")
+
+@test
+each_thing_carried_is_a_part_in_its_own_colour_after_the_solid()
+    val carrying = "val k = m.carry(\"sleeve\", sleeve).carry(\"ring\", ring, { on: \"top\" })\n"
+    val doc = document_from(ROD + carrying + "show(k.set({ low: 60 }))")
+    val items = doc.items()
+
+    assert_eq(items.len, 3)
+    assert_eq(items[0].tint, tint_of("#336699"))
+    assert_eq(items[1].tint, tint_of("#cc0000"))
+    assert_eq(items[2].tint, tint_of("#00aa00"))
+    assert(items[1].shape.unwrap().smooth, "a layer is drawn smooth as the solid is")
+    assert_eq(items[2].children.len(), 2, "and a stiff thing is the combination it was, so it is drawn as it was")
+    assert_eq(printed(ROD + carrying + "print(k.parts().length, m.parts().length)"), "3 1\n", "and a word changes nothing that was there")
+
+    // One that carries nothing is shown as ever, and so is the solid beside what it carries.
+    val (alone, with) = (document_from(ROD + "show(m.set({ low: 60 }))"), doc.solid_of(items[0]))
+
+    assert_eq(alone.items().len, 1)
+    assert_eq(alone.solid_of(alone.items()[0]).volume(), with.volume())
+end each_thing_carried_is_a_part_in_its_own_colour_after_the_solid
+
+@test
+a_stiff_thing_keeps_its_shape_and_stands_where_its_joint_puts_it()
+    // Made round the joint itself and held by it, the ring is where the joint is and nowhere else.
+    val doc = document_from(ROD + "val s = m.set({ low: 70, top: 35 }).at(3, 4, 5).turned(0, 0, 20)\nshow(s.carry(\"ring\", ring, { on: \"top\" }).parts()[1])\n" +
+                            "show(s.hold(\"top\", ring.at(0, 0, -150)))\nshow(ring)")
+    val (carried, held, was) = (doc.bounds_of(doc.items()[0]), doc.bounds_of(doc.items()[1]), doc.items()[2])
+
+    assert_box(carried, held.min, held.max, "where the joint puts it", 1.0e-9)
+    assert_eq(doc.items()[0].children.len(), was.children.len())
+
+    for i in 0..<was.children.len()
+        val (now, first) = (doc.items()[0].children[i], was.children[i])
+
+        assert(now.transform == first.transform, "every part of it is the same within it")
+
+    val scale = doc.items()[0].transform.scale
+
+    assert(scale == Vec3(1.0, 1.0, 1.0), "and it is not stretched")
+
+    // So is every distance in what is made of it.
+    val (a, b) = (doc.solid_of(doc.items()[0]).to_mesh64().vert_properties(), doc.solid_of(was).to_mesh64().vert_properties())
+    val apart = (p: []const real, i: usize, k: usize) -> Vec3(p[3 * i] - p[3 * k], p[3 * i + 1] - p[3 * k + 1], p[3 * i + 2] - p[3 * k + 2]).length()
+
+    assert_eq(a.len(), b.len())
+    for i in 0..<a.len() / 3 do for k in 0..<i do assert((apart(a.view(), i, k) - apart(b.view(), i, k)).abs() < 1.0e-10)
+end a_stiff_thing_keeps_its_shape_and_stands_where_its_joint_puts_it
+
+@test
+everything_carried_goes_along()
+    val k = ROD + "val k = m.carry(\"sleeve\", sleeve).carry(\"ring\", ring, { on: \"top\" })\n"
+    val boxes = (source: string) -> printed(k + source + "\nfor f in [p.facts()[3], p.facts()[4]] do print(round(f.min[0]), round(f.max[0]), round(f.min[2]), round(f.max[2]))")
+
+    assert_eq(boxes("val p = k"), "-13 13 60 140\n-15 23 160 170\n")
+    assert_eq(boxes("val p = k.at(100, 0, 7)"), "87 113 67 147\n85 123 167 177\n")
+    assert_eq(boxes("val p = k.turned(0, 90, 0)"), "60 140 -13 13\n160 170 -23 15\n")
+    assert_eq(boxes("val p = k.set({ top: 90 })"), "-13 13 60 142\n10 20 127 165\n", "the sleeve ends just below the joint at the top, and its edge rises a little with it")
+    assert_eq(boxes("val p = blend(k, k.set({ top: 90 }), 1)"), "-13 13 60 142\n10 20 127 165\n")
+    assert_eq(boxes("val p = k.reach(\"top\", [50, 0, 150], { point: [50, 0, 0] })").len > 10, true)
+
+    // A joint that comes after what is carried bends it as well.
+    val after = "val h = skinned(cylinder(20, 200)).hinge(\"low\", { at: [0, 0, 100], axis: \"y\" }).carry(\"end\", tube(26, 30, 2).at(0, 0, 165))" +
+                ".hinge(\"top\", { at: [0, 0, 150], axis: \"y\" })\nval f = h.set({ top: 90 }).facts()[3]\nprint(f.name, round(f.min[0]), round(f.max[0]))"
+
+    assert_eq(printed(after), "end 15 45\n")
+
+    // With no joints yet everything stands as it was made.
+    assert_box(box_from("show(skinned(box(10, 10, 10)).carry(\"lid\", box(12, 12, 2).at(0, 0, 10)).at(5, 0, 0))"), Vec3(-1.0, -6.0, 0.0), Vec3(11.0, 6.0, 12.0), "moved as one")
+end everything_carried_goes_along
+
+@test
+facts_name_what_is_carried_and_how_far_off_it_lies()
+    val said = printed(ROD + "val k = m.carry(\"sleeve\", sleeve).carry(\"ring\", ring, { on: \"top\" }).set({ low: 20 })\nval all = k.facts()\nprint(all.length)\n" +
+                       "for f in [all[3], all[4]] do print(f.name, f.joint, round(f.nearest * 10), round(f.farthest * 10))")
+
+    assert_eq(said, "5\nsleeve null 10 30\nring top 10 132\n")
+    assert_eq(printed(ROD + "val f = m.carry(\"pin\", cylinder(4, 30).at(0, 0, 185), { on: \"top\" }).facts()[3]\nprint(round(f.nearest), round(f.farthest))"), "-8 15\n",
+              "less than nothing inside the solid")
+    assert_eq(printed(ROD + "m.carry(\"ring\", ring, { on: \"top\" }).carry(\"far\", ring.at(90, 0, 0), { on: \"top\" }).facts()"), "", "a stiff thing may stand anywhere")
+    assert(printed(ROD + "val k = m.carry(\"wing\", box(4, 10, 20).at(80, 0, 100))\nk.facts()\nk.set({ low: 10 }).parts()")
+               .starts_with("`wing` lies up to 72.2 mm from the solid it is to bend with, more than a quarter of its size\n"))
+end facts_name_what_is_carried_and_how_far_off_it_lies
+
+@test
+what_a_layer_lies_over_is_worked_out_once()
+    val run = (source: string) -> run_script(source, "test.sl").unwrap().worked_out
+
+    assert_eq(run(ROD + "val k = m.carry(\"sleeve\", sleeve).carry(\"ring\", ring, { on: \"top\" })\nfor a in [0, 10, 20, 30] do show(k.set({ low: a }))\nk.facts()"), 2, "the skin and the sleeve")
+    assert_eq(run(ROD + "for a in [0, 10] do show(m.carry(\"sleeve\", sleeve).set({ low: a }))"), 2, "also where it is put on again")
+    assert_eq(run(ROD + "show(m.carry(\"a\", sleeve).carry(\"b\", sleeve.at(0, 0, 1)))"), 3)
+end what_a_layer_lies_over_is_worked_out_once
+
+@test
+a_wrong_use_of_carry_is_refused_at_its_line()
+    refused("m.carry()", "`.carry` takes a name and a solid, and this gives it nothing")
+    refused("m.carry(\"a\")", "`.carry` takes a name and a solid, and this gives it 1 value")
+    refused("m.carry(ring, \"a\")", "`.carry` takes the name of the solid first, and this is a solid")
+    refused("m.carry(\"a\", 4)", "`.carry` takes a solid after the name, and this is 4")
+    refused("m.carry(\"\", ring)", "the name of what `.carry` is given must have from 1 to 200 bytes")
+    refused("m.carry(\"a\", ring).carry(\"a\", sleeve)", "there is already something carried called `a`")
+    refused("m.carry(\"a\", ring, { in: \"low\" })", "`.carry` has no option `in`: it has `on`")
+    refused("m.carry(\"a\", ring, { on: \"mid\" })", "this machine has no joint `mid`: it has `low` and `top`")
+    refused("m.carry(\"a\", ring, { on: 2 })", "`on` of `.carry` must be the name of a joint, and this is 2")
+    refused("m.carry(\"a\", ring, { on: null })",
+            "`on` of `.carry` must be the name of a joint, and this is null: what stands still can be carried by a `.fixed` joint, and a layer that bends has no `on`")
+    refused("jointed(ring).carry(\"a\", ring)",
+            "`.carry` is for a solid with joints in it, made with `skinned`: a joint of this machine has a solid of its own, and more can be joined to that")
+    refused("show(m.carry(\"a\", ring - box(99, 99, 999)))", "`a` cannot be made: The holes in this group cut away all of its solid")
+    refused("m.carry(\"a\", ring - box(99, 99, 999), { on: \"low\" }).facts()", "`a` cannot be made: The holes in this group cut away all of its solid")
+    refused("skinned(ring).carry(\"a\", ring).facts()", "there are no joints in this solid yet: put some in with `.hinge`, `.slider`, `.ball` or `.fixed`")
+end a_wrong_use_of_carry_is_refused_at_its_line
+
+@test
+what_is_carried_counts_against_the_run()
+    val fine = ROD + "val s = tube(26, 60, 2, { sides: 512 })\n"
+
+    assert(failure(fine + "for i in 1..400 do m.carry(\"a\", sphere(30, { sides: 400 }).at(i / 100, 0, 90)).facts()").sentence.contains("too many"))
+    assert(failure(fine + "val k = m.carry(\"a\", sphere(30, { sides: 400 }).at(0, 0, 90))\nfor i in 1..200 do k.set({ low: i / 10 }).parts()").sentence
+               .contains("the solids this script bends may come to at most"))
+    assert_eq(failure(ROD + "var k = m\nfor i in 0..100 do k = k.carry(s\"a${i}\", ring)").sentence, "a solid may carry at most 100 others")
+end what_is_carried_counts_against_the_run
+
+@test
+a_hose_bends_with_its_sleeve_and_boot_and_its_clamp_and_nozzle_stay_stiff()
+    for bend in [0.0, 50.0, 60.0]
+        val run = run_script(HOSE, "hose.sl", [("bend", Setting.Number(bend))]).unwrap()
+        val doc = script_document(run).unwrap()
+        val items = doc.items()
+
+        assert_eq(items.len, 10, "five solids, twice")
+        assert_eq(run.worked_out, 3, "the hose and two layers, once for both")
+        assert_eq(lines(run.printed).len, 8, run.printed)
+
+        for i in 0..<5
+            val (was, now) = (doc.solid_of(items[i]), doc.solid_of(items[i + 5]))
+
+            assert_near(now.volume() / was.volume(), 1.0, if i < 3 then 0.05 else 1.0e-9, s"the volume of ${i}")
+            assert_eq(now.decompose().len(), was.decompose().len())
+    end for
+end a_hose_bends_with_its_sleeve_and_boot_and_its_clamp_and_nozzle_stay_stiff
