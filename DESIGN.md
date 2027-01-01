@@ -725,6 +725,7 @@ scripts or documents.
 |---|---|
 | `read_surface(name, bytes)` | the surface of an OBJ and what was passed over, or one sentence, with the line, saying why not |
 | `only(names)`, `without(names)` | some of the faces; corners keep their numbers and faces are numbered anew in the same order |
+| `only_in(area)`, `without_in(area)` | the same of the faces in an area, those whose every corner is at least half in |
 | `box()`, `middle()`, `box_of(name)`, `middle_of(name)` | of the corners the faces use; the middle is the mean of them, each counted once |
 | `moved`, `turned`, `scaled`, `with_corners(positions)` | the same faces with other places for the corners |
 | `finer(times, sharp)` | more faces, on a smooth curve (below); `finer_counts(times)` tells how many corners and faces before it is done |
@@ -976,7 +977,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, two are soft
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. Four more have joints (§ Figures and machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1026,11 +1027,13 @@ measure.
 | `model(name)`, `model(name, { unit: "inch" })` | the solid in a model file beside the script |
 | `text(name)` | what a data file beside the script holds, as text |
 | `table(name)` | the numbers in one (Data files, below) |
+| `table(rows)`, `table(rows, { names: ["a", "b"] })` | the same of a script's own numbers, a list of rows, each a list of numbers |
 | `t.rows`, `t.columns`, `t.names` of a table | how many rows, how long the longest is, and the names of its columns, a list with nothing in it where the file gives none |
 | `t.at(row, column)`, `t.row(i)`, `t.column(c)` | a number, and a row or a column as a list; rows and columns go by number from 0, and columns by name too |
 | `surface(name)`, `surface(name, { unit: "inch" })`, `surface(solid)` | the surface in an OBJ beside the script as it was drawn, or a solid's own (Surfaces in a script, below) |
 | `s.corners`, `s.faces`, `s.groups` of a surface | how many corners and faces, and the names of its groups, a list |
 | `s.only("lid")`, `s.only(["lid", "rim"])`, `s.without(...)` | the faces of some groups, or all but those |
+| `s.only(a)`, `s.without(a)` | the faces in an area, or all but those |
 | `s.middle()`, `s.middle("lid")`, `s.corner(i)` | a place, `{ x, y, z, turn }` as `.where` answers, `turn` always 0; the middle is the mean of the corners the faces use |
 | `s.box()`, `s.box("lid")` | `{ min, max, size }`, each `{ x, y, z }` |
 | `s.at(x, y, z)`, `s.turned(x, y, z)`, `s.scaled(f)`, `s.scaled(x, y, z)` | as of a solid |
@@ -1039,6 +1042,7 @@ measure.
 | `s.finer()`, `s.finer(2)`, `s.finer(2, { sharp: 40 })` | more faces on a smooth curve, 1 to 4 times over; an edge that turns by more than `sharp` degrees stays a crease |
 | `s.solid()`, `s.solid({ smooth: true })` | the closed solid of it, mended as a model file is; `smooth` has it drawn with shading that runs across faces |
 | `s.area()`, `s.area("lid")`, `s.area(["lid", "rim"])` | which part of a surface is meant: all of it, or some groups (Areas in a script, below) |
+| `s.area([4, 5, 6])`, `s.area([[4, 1], [5, 0.5]])` | the corners of these numbers, wholly in, or each as far as it says, from 0 to 1 |
 | `s.near(place, radius, { fade: 0 })` | the part in a ball |
 | `s.inside({ min, max }, { fade: 0 })` | the part in a box, as `.box` answers one |
 | `s.beside(place, direction, { fade: 0 })` | the part on the side of a plane that the direction points to |
@@ -1161,6 +1165,17 @@ show(section.pulled_up(4))
   it takes out may come to 256 MB, a number counting for 16 bytes. A whole number is one in slate too, good to count by.
 - A file may be 16 MB, and those of one script 64 MB together. A table is read once, and a slider step reads none again.
 - `print(t)` says how many rows and columns there are, and the names.
+- **A list of rows makes the same kind of table** of numbers a script has worked out or has read from a file of another form, good wherever
+  one from a file is, `.shifted` among them. Rows may differ in length and may be empty. `names` names the columns, and there are none without it.
+
+  ```slate
+  val moves = table(map(array(0..<s.corners), i -> [i, 0, 0, 2 * sin(s.corner(i).x / 5)]))
+  val read = parseJSON(text("moves.json")).value
+  val more = table(read.rows, { names: ["corner", "x", "y", "z"] })
+  ```
+
+  It is of the numbers as they were: the list may change afterwards. What is no finite number is refused with its row and its place in that, both from 0. It counts against
+  the 256 MB as what is taken out does, with 1 KB for the table itself. A list of 20 thousand rows of four numbers is a table in under 3 ms on an Apple silicon Mac.
 
 `script/wing_rib.sl` is an example, a rib of a wing whose outline is the file of points beside it.
 
@@ -1206,6 +1221,9 @@ show(bottle.solid())
 - A surface of 20 thousand corners with ten tables of 20 thousand rows each shifted in, made into a solid, takes 0.19 s from
   the start of the program, reading the 8 MB of files included, on an Apple silicon Mac.
 
+- **`.only` and `.without` take an area** too. A face is in it where the amount of every one of its corners is one half or more, so faces are hidden by the
+  numbers of their corners: `s.without(s.area([4, 5, 6, 7]))`. Corners keep their numbers and groups what is left of them, as with names. To leave no face is refused.
+
 `script/bottle.sl` is an example, a bottle with a slider for each of the two tables beside it, made finer and drawn smooth, and a stopper measured from its mouth.
 
 **Areas in a script.** An area says which part of a surface is meant, softly or sharply (§ Which part of a surface is meant), and a change takes one to
@@ -1221,6 +1239,9 @@ show(s.turned(upper, 0, 20, 0).solid())
 ```
 
 - **A place** is `[x, y, z]`, or what `.middle`, `.corner` and `.where` answer, or one corner of a box. A direction is `[x, y, z]` of any length.
+- **A list of numbers** is the corners with those numbers, wholly in, and a list of `[corner, amount]` has each as far in as it says. A corner named twice is in by the most said
+  of it. So what a script works out, or reads from a file, says which part is meant. A list is all names, all numbers or all pairs. An empty one is refused, since
+  nothing says what it was to be of: an area with nothing in it is `s.area() * 0`.
 - **A `fade`** is how many millimetres outside the shape the amount goes on, falling smoothly from 1 to 0. Without one a shape is sharp.
 - **Every corner goes its amount of the way**: one that is half in moves half as far, and turns by half the angle along the arc.
   `about` is the middle of the area, by its amounts, where it is not given, and the whole surface's words, as `s.turned(x, y, z)`, go on being
@@ -1237,7 +1258,7 @@ show(s.turned(upper, 0, 20, 0).solid())
 - **`.smoothed` and `.filled`** (§ Making part of a surface smooth) print how many triangles of theirs now face against the surface round them, where any do.
   What is thinner than the size `.smoothed` is given, as a stalk or a fin, is drawn out by it: leave such a part out of the area, as in `s.smoothed(s.area() - s.near(stalk, 5), 8)`.
 - **Limits.** An area counts as a surface of as many corners does against the 10 million of a run. Of the billion that may be gone through,
-  growing, shrinking and softening take four times the corners and sides of the surface, a push twice, and `.seen` a quarter of the corners for each place of its outline.
+  an entry of a list of corners counts for four, keeping or leaving out the faces in an area takes twice the corners and sides, growing, shrinking and softening take four times the corners and sides of the surface, a push twice, and `.seen` a quarter of the corners for each place of its outline.
   Smoothing takes 3 for every corner it works on, those of the area and those round it within the size, times the root of their number, and filling 10 for every corner times
   that root, and more by as many times as there are more than 50 thousand. So one run may smooth all of a surface of 200 thousand corners three times, or one of
   13 thousand over two hundred times, and fill a part of some 115 thousand corners once.
@@ -1245,7 +1266,8 @@ show(s.turned(upper, 0, 20, 0).solid())
   smoothing 0.1 to 2.3 s, the more the larger the size, growing 0.8 to 3.8 s, softening 0.8 to 1.4 s, a cover 0.1 to 1.3 s, `.finer` 0.8 to 1 s, `.near` 0.2 s and the other changes under 1 s, on surfaces of
   16 to 390 thousand corners on an Apple silicon Mac. So the dearest run the limit lets through is some 20 to 25 s of filling.
 
-`script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each.
+`script/jug.sl` is an example, a jug turned on a lathe whose spout, neck and hollows for the fingers are areas, with a slider for each. `script/ripple_panel.sl` is
+another, a front panel whose ripples are a table worked out in the script and whose opening is the faces between corners it picks by number.
 
 **Covers in a script.** `s.cover(a, { thick: 2, gap: 0.5 })` answers a closed layer over the part of the surface where the area is one half or more
 (`script/cover_words.sysl`), such as a sleeve, a boot or a pad that follows what it lies on:

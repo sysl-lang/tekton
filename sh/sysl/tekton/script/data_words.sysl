@@ -1,7 +1,7 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{HostValue, Slate}
-import sh.sysl.tekton.data.Table
+import sh.sysl.tekton.data.{Table, new_table}
 import sysl.buf.{Buf, buf}
 
 // Data files in a script: the words `text` and `table`, and what a table answers after a dot.
@@ -9,16 +9,20 @@ import sysl.buf.{Buf, buf}
 // **A table stays outside slate.** A script holds only its number, so a file of a hundred thousand rows takes none of the
 // script's memory and none of its steps, and only the rows and columns it asks for become lists.
 
-// The most the texts, rows and columns a script takes into slate may come to, in bytes, a number counting for `VALUE_COST`.
+// A table may be made of a script's own numbers too, by a list of rows. Nothing in it is changed when the list is.
+
+// The most the texts, rows and columns a script takes into slate may come to, with the tables it makes of its own numbers, in
+// bytes, a number counting for `VALUE_COST` and a table for `TABLE_COST` besides.
 const MAX_TAKEN: usize = 256 * 1024 * 1024
 private const VALUE_COST: usize = 16
+private const TABLE_COST: usize = 1024
 
-// A table by the name its script gives the file.
+// A table by the name its script gives the file, or with no name where the script gave its numbers.
 private[script] struct Named
     name: string
     table: &Table
 
-    shown -> string = s"\"${self.name}\""
+    shown -> string = if self.name == "" then "the table" else s"\"${self.name}\""
 
 private[script] define_data(s: &Slate, session: &Session) -> Result[unit, string]
     define(s, session, "text", args ->
@@ -30,7 +34,13 @@ private[script] define_data(s: &Slate, session: &Session) -> Result[unit, string
         Ok(Text(read.text)))?
 
     define(s, session, "table", args ->
-        val c = call(session, "`table`", args, 0, 1, 1, "the name of a data file", [])?
+        val c = call(session, "`table`", args, 0, 1, 1, "the name of a data file, or a list of rows", ["names"])?
+
+        c.at(0) match
+            List(rows) -> return session.kept_table(Named("", table_of_rows(c, rows)?))
+            Text(_) -> if c.option("names").is_some() then return Err("`names` of `table` is for a list of rows: a file names its columns in its first line")
+            _ -> return Err(s"`table` takes the name of a data file in quotes, or a list of rows, and this is ${c.given(0)}")
+
         val name = data_asked(c, "table")?
 
         session.tables_known.get(name) match
@@ -81,7 +91,7 @@ private[script] define_data(s: &Slate, session: &Session) -> Result[unit, string
 
     define(s, session, "table_described", args ->
         Ok(Text(session.table_of(args.at(0)) match
-            Some(t) -> s"Table ${t.shown}: ${t.table.told()}"
+            Some(t) -> s"${if t.name == "" then "Table" else s"Table ${t.shown}"}: ${t.table.told()}"
             None -> "a table")))
 end define_data
 
@@ -90,11 +100,53 @@ private data_asked(c: Call, word: string) -> Result[string, string] =
         Text(given) -> data_name(word, given)
         _ -> Err(s"`${word}` takes the name of a data file in quotes, and this is ${c.given(0)}")
 
-// Count what is about to be handed to slate, or say why there has been too much.
+// The table of a list of rows, each a list of numbers, with the names `names` gives its columns.
+private table_of_rows(c: Call, rows: Buf[HostValue]) -> Result[&Table, string]
+    val session = c.session
+
+    take(session, TABLE_COST + rows.len() * VALUE_COST)?
+
+    val t = new_table(column_names(c)?)
+
+    for i in 0..<rows.len()
+        val row = rows[i] match
+            List(numbers) -> numbers
+            _ -> return Err(s"row ${i} of `table` must be a list of numbers, and this is ${said(session, rows[i])}")
+
+        take(session, row.len() * VALUE_COST)?
+
+        for j in 0..<row.len() do t.push(listed_number(session, row[j], () -> s"number ${j} of row ${i} of `table`")?)
+
+        t.end_row()
+    end for
+
+    Ok(t)
+end table_of_rows
+
+private column_names(c: Call) -> Result[Buf[string], string]
+    val names: Buf[string] = buf()
+    val given = c.option("names") match
+        Some(List(v)) -> v
+        Some(v) -> return Err(s"`names` of `table` must be a list of names in quotes, and this is ${said(c.session, v)}")
+        None -> return Ok(names)
+
+    for i in 0..<given.len()
+        val name = given[i] match
+            Text(text) -> text
+            _ -> return Err(s"name ${i} of `names` of `table` must be a text, and this is ${said(c.session, given[i])}")
+
+        take(c.session, name.len + VALUE_COST)?
+        names.push(name)
+    end for
+
+    Ok(names)
+end column_names
+
+// Count what is about to be handed to slate or put in a table, or say why there has been too much.
 private take(session: &Session, bytes: usize) -> Result[unit, string]
     session.taken += bytes
 
-    if session.taken > MAX_TAKEN then Err("this script takes too much out of its data files: keep what `text`, `.row` and `.column` answer, and ask once")
+    if session.taken > MAX_TAKEN then Err("this script takes too much out of its data files and into tables: keep what `text`, `table`, `.row` and `.column` answer, and ask once")
     else Ok(())
 end take
 
@@ -125,7 +177,7 @@ private column_in(c: Call, i: usize, t: Named) -> Result[usize, string]
 
     if n == n.round() && n >= 0.0 && n < real(columns) then return Ok(usize(n))
 
-    Err(if columns == 0 then s"${t.shown} has no rows"
+    Err(if columns == 0 then s"${t.shown} has no ${if t.table.rows() == 0 then "rows" else s"numbers in its rows, and this asks for column ${plain(n)}"}"
         else s"${t.shown} has ${if columns == 1 then "one column, which is 0" else s"columns 0 to ${columns - 1}"}, and this asks for column ${plain(n)}")
 end column_in
 

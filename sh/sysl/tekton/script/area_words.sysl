@@ -30,6 +30,9 @@ private const SMOOTHING: real = 3.0
 private const FILLING: real = 10.0
 private const MANY_FILLED: real = 50000.0
 
+// How much of a run's work reading one entry of a list of corners is.
+private const ENTRY: usize = 4
+
 // How many sides of an outline looked at from one corner are as much work as one corner.
 private const SIDES_LOOKED_AT: usize = 4
 
@@ -43,10 +46,23 @@ end define_areas
 
 private define_making(s: &Slate, session: &Session) -> Result[unit, string]
     define(s, session, "surface_area", args ->
-        val c = call(session, "`.area`", args, 1, 0, 1, "nothing, the name of a group, or a list of names", [])?
+        val c = call(session, "`.area`", args, 1, 0, 1, "nothing, the name of a group, or a list of names or of corners", [])?
         val d = surface_subject(c)?
 
         if c.count == 0 then return kept_made(c, d, () -> Ok(d.surface.whole_area()))
+
+        c.at(0) match
+            List(given) ->
+                if given.len() == 0 then
+                    return Err("`.area` cannot be done. Name at least one group or corner to take an area of. One with nothing in it is `s.area() * 0`")
+
+                session.count_work(ENTRY * given.len())?
+
+                entries_of(c, given)? match
+                    Names -> ()
+                    Corners -> return area_of_corners(c, d, given, false)
+                    Pairs -> return area_of_corners(c, d, given, true)
+            _ -> ()
 
         val names = group_names(c)?
 
@@ -172,6 +188,76 @@ private kept_made(c: Call, d: Drawn, make: () -> Result[&Area, string]) -> Resul
 
     c.session.kept_area(Meant(made, d))
 end kept_made
+
+// What the entries of the list `.area` is given are, which is the same for all of them.
+private enum Listed
+    Names
+    Corners
+    Pairs
+
+private listed_as(v: HostValue) -> Option[Listed] =
+    v match
+        Text(_) -> Some(Listed.Names)
+        Int(_) -> Some(Listed.Corners)
+        Real(_) -> Some(Listed.Corners)
+        Big(_) -> Some(Listed.Corners)
+        List(_) -> Some(Listed.Pairs)
+        _ -> None
+
+private entries_of(c: Call, given: Buf[HostValue]) -> Result[Listed, string]
+    var all: Option[Listed] = None
+
+    for i in 0..<given.len()
+        val one = listed_as(given[i])
+
+        if one.is_none()
+            return Err(s"entry ${i} of the list of `.area` must be the name of a group, the number of a corner or `[corner, amount]`, and this is ${said(c.session, given[i])}")
+
+        if all.is_some() && all != one
+            return Err(s"the list of `.area` must be all names of groups, all numbers of corners or all `[corner, amount]`, and entry 0 is ${said(c.session, given[0])} and entry ${i} is ${said(c.session, given[i])}")
+
+        all = one
+    end for
+
+    Ok(all.expect("a list with something in it"))
+end entries_of
+
+// The area of the corners a list names by their numbers: wholly in, or each as far as the pair it stands in says. A corner named
+// again is in by the most that is said of it, and one that is not named is out.
+private area_of_corners(c: Call, d: Drawn, given: Buf[HostValue], pairs: bool) -> Result[HostValue, string]
+    val corners = d.surface.corner_count()
+    val amounts: Buf[real] = buf()
+
+    c.session.count_work(corners)?
+    amounts.reserve(corners)
+
+    for _ in 0..<corners do amounts.push(0.0)
+
+    for i in 0..<given.len()
+        val (named, amount) = if pairs then pair_in(c, given[i], i)? else (given[i], 1.0)
+        val n = listed_number(c.session, named, () -> s"the corner of entry ${i} of `.area`")?
+
+        if n != n.round() then return Err(s"entry ${i} of `.area` names corner ${plain(n)}, which is no whole number")
+        if n < 0.0 || n >= real(corners) then return Err(s"entry ${i} of `.area` names corner ${plain(n)}, and ${d.shown} has corners 0 to ${corners - 1}")
+
+        amounts[usize(n)] = amounts[usize(n)].max(amount)
+    end for
+
+    kept_made(c, d, () -> d.surface.area_from(amounts.view()))
+end area_of_corners
+
+// A corner as it was given, and how far in it is.
+private pair_in(c: Call, v: HostValue, i: usize) -> Result[(HostValue, real), string]
+    val pair = v.as_list().expect("a pair")
+
+    if pair.len() != 2 then return Err(s"entry ${i} of `.area` must be `[corner, amount]`, and this is a list of ${values(pair.len())}")
+
+    val amount = listed_number(c.session, pair[1], () -> s"the amount of entry ${i} of `.area`")?
+
+    if amount < 0.0 || amount > 1.0 then return Err(s"the amount of entry ${i} of `.area` must be from 0 to 1, and this is ${plain(amount)}")
+
+    Ok((pair[0], amount))
+end pair_in
 
 // ## What an area answers
 
