@@ -28,6 +28,12 @@ struct Stretch
 
     distance(self, p: Vec3) -> real = (p - self.nearest(p)).length()
 
+    // How far `p` lies along it from the point `q` of it nearest to `p`: nothing beside it, and less the more it lies behind its end.
+    private along(self, p: Vec3, q: Vec3) -> real
+        val way = (self.a + self.b) * 0.5 - q
+
+        if way.length() > 0.0 then (p - q).dot(way.unit()).min(0.0) else 0.0
+
     // The place to look at to see the point `q` of it: a little way in from there, as the end of a bone may lie in the skin itself.
     seen_at(self, q: Vec3) -> Vec3 = q + ((self.a + self.b) * 0.5 - q) * 0.01
 end Stretch
@@ -50,6 +56,9 @@ private const WARMTH: real = 4.0
 // How far past the nearest bone another counts as just as near. The corners round a joint are as near to the one before it as to the one after.
 private const AS_NEAR: real = 1.0001
 
+// How much nearer, as a part of the way, a bone must be by way of another corner to count as nearer.
+private const NEARER: real = 0.999
+
 // The least and the most the cotangent of a corner counts for. A blunt corner has one below nothing and a needle's has no end.
 private const LEAST_COT: real = 0.02
 private const MOST_COT: real = 20.0
@@ -57,9 +66,10 @@ private const MOST_COT: real = 20.0
 // The shares of every corner of a surface in these bones, each of one stretch or several. A bone of none has no share. `soft` is how many times as
 // long as usual the stretch is in which the skin goes over from one to the next.
 //
-// **A bone does not warm what it cannot see**: what lies beyond skin and air and skin again, as the next finger does. It is then
-// warmed by the nearest bone it can see, and what sees none by the skin round it. A piece of the surface that sees no bone anywhere, as a
-// ring round a finger does, goes with those nearest to it.
+// **How near a bone is counts through the solid and along its skin, and never across the air between two limbs.** A corner that sees a bone is as
+// far from it as the straight way is long. One that does not, because skin and air and skin again lie between, is as far as the way over the
+// skin to a corner that does, and on from there. So the next finger is far away, and the stem of a T is not, seen from the end of its bar. A
+// piece of the surface that sees no bone anywhere, as a ring round a finger does, goes with those nearest to it.
 shares_of(s: &Surface, bones: Buf[Buf[Stretch]], soft: real = 1.0) -> Sharing
     val n = s.at.len()
     val m = laplacian(s)
@@ -69,21 +79,31 @@ shares_of(s: &Surface, bones: Buf[Buf[Stretch]], soft: real = 1.0) -> Sharing
     val piece = pieces_of(s)
     val seen: []bool = [false; n]
 
-    val warm = (v: usize, looking: bool) ->
-        val (near, d) = nearest_bones(s, bones, v, looking)
-
-        if near.len() > 0 then heat[v] = WARMTH * m.area[v] / (d.max(least) * d.max(least) * soft * soft)
-
-        near
+    val far: []real = [real.infinity(); n]
 
     for v in 0..<n
-        val near = warm(v, true)
+        val (near, d) = nearest_bones(s, bones, v, true)
 
         if near.len() > 0 then seen[usize(piece[v])] = true
 
         nearest.push(near)
+        far[v] = d
+    end for
 
-    for v in 0..<n do if !seen[usize(piece[v])] then nearest[v] = warm(v, false)
+    m.go_round(s, nearest, far)
+
+    for v in 0..<n
+        if !seen[usize(piece[v])]
+            val (near, d) = nearest_bones(s, bones, v, false)
+
+            nearest[v] = near
+            far[v] = d
+
+        if nearest[v].len() > 0
+            val d = far[v].max(least)
+
+            heat[v] = WARMTH * m.area[v] / (d * d * soft * soft)
+    end for
 
     val out: []real = [0.0; n * bones.len()]
     val work = Work([0.0; n], [0.0; n], [0.0; n], [0.0; n], [0.0; n])
@@ -118,29 +138,39 @@ end shares_of
 
 // The bones nearest to a corner, more than one where they are as near, and how far away they are. `looking` passes over those it cannot
 // see.
+//
+// **Two bones that meet at a joint are equally near to all that lies behind the end of both**, as the end of a crossbar is where a limb
+// stands on it. There the corner goes with the one it lies less far behind, so that the plane half way between the two parts them, and only what is
+// in that plane goes with both.
 private nearest_bones(s: &Surface, bones: Buf[Buf[Stretch]], v: usize, looking: bool) -> (Buf[u16], real)
     val p = s.at[v]
     val far: Buf[real] = buf()
     val out: Buf[u16] = buf()
     val to: Buf[Vec3] = buf()
+    val along: Buf[real] = buf()
 
     for bone in bones.view()
         var best = real.infinity()
         var point = p
+        var ahead = 0.0
 
         for stretch in bone.view()
             val q = stretch.nearest(p)
             val d = (p - q).length()
+            val a = stretch.along(p, q)
 
-            if d < best
+            if d * AS_NEAR < best || d < best * AS_NEAR && a > ahead
                 best = d
                 point = stretch.seen_at(q)
+                ahead = a
 
         far.push(best)
         to.push(point)
+        along.push(ahead)
     end for
 
     var found = real.infinity()
+    var most = -real.infinity()
 
     loop
         var k = 0usize
@@ -149,8 +179,13 @@ private nearest_bones(s: &Surface, bones: Buf[Buf[Stretch]], v: usize, looking: 
 
         if far.len() == 0 || !far[k].is_finite() || far[k] > found * AS_NEAR then break
 
-        if !looking || !s.is_hidden(u32(v), to[k])
+        val by = far[k] * (AS_NEAR - 1.0)
+
+        if (out.len() == 0 || along[k] >= most - by) && (!looking || !s.is_hidden(u32(v), to[k]))
+            if along[k] > most + by then out.clear()
+
             found = found.min(far[k])
+            most = most.max(along[k])
             out.push(u16(k))
 
         far[k] = real.infinity()
@@ -193,6 +228,39 @@ private struct Laplacian
     // The sum of each corner's weights, and the part of the surface round it.
     own: []real
     area: []real
+
+    // Give each corner the bones of one beside it where those are nearer by way of that one than its own are, until none is.
+    go_round(self, s: &Surface, nearest: Buf[Buf[u16]], far: []real)
+        val n = far.len
+        val waiting: Buf[u32] = buf()
+        val waits: []bool = [true; n]
+        var next = 0usize
+
+        for v in 0..<n do waiting.push(u32(v))
+
+        while next < waiting.len()
+            val v = usize(waiting[next])
+
+            next += 1
+            waits[v] = false
+
+            if !far[v].is_finite() then continue
+
+            for i in self.start[v]..<self.start[v + 1]
+                val w = usize(self.beside[i])
+                val by = far[v] + (s.at[w] - s.at[v]).length()
+
+                if by >= far[w] * NEARER then continue
+
+                far[w] = by
+                nearest[w] = nearest[v]
+
+                if !waits[w]
+                    waits[w] = true
+                    waiting.push(u32(w))
+            end for
+        end while
+    end go_round
 
     // Find `x` with (L + H) x = H p, where H is `heat` and `x` begins as p.
     //
