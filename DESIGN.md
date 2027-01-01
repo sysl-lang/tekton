@@ -789,7 +789,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. Four more have joints (§ Figures and machines), two are soft (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
+made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. Four more have joints (§ Figures and machines), two are soft (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -840,6 +840,15 @@ measure.
 | `table(name)` | the numbers in one (Data files, below) |
 | `t.rows`, `t.columns`, `t.names` of a table | how many rows, how long the longest is, and the names of its columns, a list with nothing in it where the file gives none |
 | `t.at(row, column)`, `t.row(i)`, `t.column(c)` | a number, and a row or a column as a list; rows and columns go by number from 0, and columns by name too |
+| `surface(name)`, `surface(name, { unit: "inch" })`, `surface(solid)` | the surface in an OBJ beside the script as it was drawn, or a solid's own (Surfaces in a script, below) |
+| `s.corners`, `s.faces`, `s.groups` of a surface | how many corners and faces, and the names of its groups, a list |
+| `s.only("lid")`, `s.only(["lid", "rim"])`, `s.without(...)` | the faces of some groups, or all but those |
+| `s.middle()`, `s.middle("lid")`, `s.corner(i)` | a place, `{ x, y, z, turn }` as `.where` answers, `turn` always 0; the middle is the mean of the corners the faces use |
+| `s.box()`, `s.box("lid")` | `{ min, max, size }`, each `{ x, y, z }` |
+| `s.at(x, y, z)`, `s.turned(x, y, z)`, `s.scaled(f)`, `s.scaled(x, y, z)` | as of a solid |
+| `s.shifted(t, { amount: 1, scale: 1, first: 0 })` | the corners a table names, moved |
+| `s.facts()` | what it is made of, as a record |
+| `s.solid()` | the closed solid of it, mended as a model file is |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
@@ -949,6 +958,43 @@ show(section.pulled_up(4))
 - `print(t)` says how many rows and columns there are, and the names.
 
 `script/wing_rib.sl` is an example, a rib of a wing whose outline is the file of points beside it.
+
+**Surfaces in a script.** Where `model` answers a solid, `surface` answers what somebody drew (§ Surfaces as they were drawn),
+to measure by its groups and to change by numbers (`script/surface_words.sysl`):
+
+```slate
+val drawn = surface("bottle.obj")
+val bottle = drawn.shifted(table("bottle_waist.txt"), { amount: param("waist", 0.5, { min: 0, max: 1 }), first: 1 })
+
+print(bottle.box("mouth").size.x)
+show(bottle.solid())
+```
+
+- **It stands where it was drawn**, in the file's own axes and about the file's own origin, and so does the solid of it. `model` puts
+  what it reads in the middle on z = 0.
+- **The name** goes by a data file's rule and ends in `.obj`. An STL and a 3MF have no numbering to keep and are refused with a
+  sentence that points to `model`. `unit` is as `model` has it. What was passed over is printed once a run, and so is a size that looks like
+  another unit, though any size may be worked on; `.solid()` refuses one no part can have.
+- **Corners are numbered from 0 as the file gives them**, and keep their numbers through every change. So a table drawn for the
+  file is good for the surface after `.only`, `.at` and other tables.
+- **`.shifted` moves each corner a row names** by `amount` x `scale` x (x, y, z), along the surface's axes as it stands now. A row is four
+  numbers: corner, x, y, z. `first` is the number the table gives the first corner, 0 or 1; `scale` is for a table in another unit;
+  `amount` is from -10 to 10. A corner named twice moves by both. So several tables, one after another, each with its own amount,
+  mix several drawn variants of one thing. A row with another count of numbers, a corner that is no whole number and one the surface has
+  not are refused with the row, counted from 0 as `.row` counts.
+- **`.facts()`** answers `corners`, `faces`, `threes`, `fours` and `more` (faces by their sides), `pieces`, `open_edges`, `rims` (how many),
+  `longest_rims` (up to 100 of `{ corners, length, closed }`, the longest first), `crowded_edges` (with more than two faces) and `against_edges`
+  (whose two faces face against each other).
+- **A surface cannot be shown, joined or cut**: `.solid()` makes a solid of it first, prints what was mended, and says at its line why there
+  is none. Its groups are not in the solid. The mending is done again on every run, where a `model` is mended once when it is loaded.
+- **A document holds the file as text, as it holds a data file**, under the same limits: 16 MB, UTF-8, 64 MB for one script. So it opens
+  the same elsewhere, in the format data files have. A file asked for by `model` too is held twice, as a model and as text.
+- **Limits.** The surfaces of a run may come to 10 million corners altogether, counting every one made and the sides of its faces where
+  it has faces of its own, the smallest counting for 250; and the questions and changes may go through 100 million corners, sides and rows.
+- A surface of 20 thousand corners with ten tables of 20 thousand rows each shifted in, made into a solid, takes 0.19 s from
+  the start of the program, reading the 8 MB of files included, on an Apple silicon Mac.
+
+`script/bottle.sl` is an example, a bottle with a slider for each of the two tables beside it and a stopper measured from its mouth.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
