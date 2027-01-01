@@ -3,7 +3,7 @@ module sh.sysl.tekton.script
 
 import sh.sysl.manifold.{Manifold, cube, sphere}
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.document.{Document, Setting, exact_color}
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Setting, exact_color}
 import sh.sysl.tekton.models.{Format, Model, ORIGIN, Part, Place, Shape as ModelShape, kept_shape, model_of, read_model}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
@@ -47,6 +47,10 @@ private three_parts() -> &Model
                                 Part("", None, block, at(100.0, 200.0, 60.0), 2)])
 end three_parts
 
+// The finder of models found by this, which finds no data.
+private[script] only_models(find: &Fn(string) -> Result[&Model, string]) -> Finder =
+    (kind, name) -> if kind == FileKind.AsModel then find(name).map(m -> Contents.OfModel(m)) else Err(s"there is no data \"${name}\" here")
+
 private files(name: string) -> Result[&Model, string] =
     name match
         "roof.obj" -> Ok(read(PYRAMID))
@@ -58,7 +62,7 @@ private files(name: string) -> Result[&Model, string] =
         "ball.stl" -> Ok(model_with(Format.Stl, [Part("", None, shape_of_solid(sphere(10.0, 200)), ORIGIN, 0)]))
         _ -> Err(s"there is no \"${name}\" here")
 
-private run(source: string, find: Finder = files) -> Result[&Run, Failure] = run_script(source, "test.sl", find = find)
+private run(source: string, find: Finder = only_models(files)) -> Result[&Run, Failure] = run_script(source, "test.sl", find = find)
 
 private made(source: string) -> &Document = script_document(run(source).map_err(why -> s"${why}").unwrap()).unwrap()
 
@@ -199,9 +203,9 @@ end what_was_mended_and_a_doubtful_size_are_printed_once_each_after_the_files_na
 @test
 a_name_that_leads_out_of_the_folder_is_refused_before_anything_is_looked_for()
     val asked: Buf[string] = buf()
-    val find: Finder = name ->
+    val find = only_models(name ->
         asked.push(name)
-        Err("not there")
+        Err("not there"))
     val wrong = (name: string) -> run(s"model(\"${name}\")", find).err().unwrap().sentence
 
     for name in ["/roof.obj", "~/roof.obj", "~ed/roof.obj"]
@@ -213,9 +217,9 @@ a_name_that_leads_out_of_the_folder_is_refused_before_anything_is_looked_for()
     for name in ["roof", "roof.tekton", "part.sl", "roof.obj/", ".", "sub/", "obj"]
         assert_eq(wrong(name), s"`model` reads .stl, .obj and .3mf files, and \"${name}\" is none")
 
-    assert_eq(wrong(""), "`model` takes the name of a model file, and this one is empty")
-    assert_eq(wrong("sub\\\\roof.obj"), "folders in the name of a model are parted by `/`, and \"sub\\roof.obj\" has a `\\`")
-    assert_eq(wrong("a\\nb.obj"), "the name of this model has a character no name should have")
+    assert_eq(wrong(""), "`model` takes the name of a file, and this one is empty")
+    assert_eq(wrong("sub\\\\roof.obj"), "folders in the name of a file are parted by `/`, and \"sub\\roof.obj\" has a `\\`")
+    assert_eq(wrong("a\\nb.obj"), "the name of this file has a character no name should have")
     assert_eq(wrong("/" + repeat("a", 200)), "`model` reads files beside the script or in a folder there, so this name must be named from the script's folder")
     assert_eq(asked.len(), 0, "nothing was looked for")
 
@@ -290,18 +294,18 @@ end the_triangles_of_every_copy_count_towards_a_limit
 @test
 a_file_is_found_once_a_run_and_only_so_many_are_looked_for()
     val asked: Buf[string] = buf()
-    val find: Finder = name ->
+    val find = only_models(name ->
         asked.push(name)
-        files(name)
+        files(name))
     val both = run("for i in 0..<50\n    show(model(\"roof.obj\").at(i, 0))\nshow(model(\"./roof.obj\") + model(\"sub/roof.obj\"))\nmodel(\"no.stl\") catch e -> 1\nmodel(\"no.stl\") catch e -> 1", find).unwrap()
 
     assert_eq(asked.view(), ["roof.obj", "sub/roof.obj", "no.stl"][..], "each name once")
-    assert_eq((both.models.len(), both.models[0].name, both.models[1].name), (2, "roof.obj", "sub/roof.obj"), "and those that were there are answered")
+    assert_eq((both.files.len(), both.files[0].name, both.files[1].name), (2, "roof.obj", "sub/roof.obj"), "and those that were there are answered")
 
     val many = "for i in 0..<101\n    model(s\"${i}.stl\") catch e -> print(e)\nshow(box(1, 1, 1))"
     val told = run(many, find).unwrap().printed
 
-    assert(told.contains("a script may use at most 100 model files"), told)
+    assert(told.contains("a script may use at most 100 files"), told)
     assert_eq(asked.len(), 103, "and no more are looked for")
 end a_file_is_found_once_a_run_and_only_so_many_are_looked_for
 
@@ -309,7 +313,7 @@ end a_file_is_found_once_a_run_and_only_so_many_are_looked_for
 @test
 what_a_run_made_of_a_model_is_not_made_again()
     val shape = files("ball.stl").unwrap()
-    val find: Finder = name -> Ok(shape)
+    val find = only_models(name -> Ok(shape))
     val first = script_document(run("show(model(\"b.stl\") - cylinder(3, 40))", find).unwrap()).unwrap()
 
     first.solid_of(first.items()[0])
@@ -331,14 +335,14 @@ private beside(name: string) -> Result[&Model, string] = if name == "motor.stl" 
 
 @test
 the_example_holds_its_motor_at_every_size()
-    val motor = script_document(run_script("show(model(\"motor.stl\"))", "m.sl", find = beside).unwrap()).unwrap()
+    val motor = script_document(run_script("show(model(\"motor.stl\"))", "m.sl", find = only_models(beside)).unwrap()).unwrap()
 
     assert_box(motor.solid_bounds().unwrap(), Vec3(-17.5, -17.5, 0.0), Vec3(17.5, 17.5, 40.0), "the motor", 0.2)
 
     val motor_solid = motor.solid_of(motor.items()[0])
 
     for (name, to) in [("wall", 3.0), ("gap", 0.1), ("gap", 1.0), ("hole", 8.0), ("screws", 8.0), ("wall", 8.0)]
-        val made = run_script(MOUNT, "motor_mount.sl", [(name, Setting.Number(to))], find = beside).map_err(why -> s"${why}").unwrap()
+        val made = run_script(MOUNT, "motor_mount.sl", [(name, Setting.Number(to))], find = only_models(beside)).map_err(why -> s"${why}").unwrap()
         val doc = script_document(made).unwrap()
         val cup = doc.solid_of(doc.items()[0])
         val wall = made.parameters[0].value match

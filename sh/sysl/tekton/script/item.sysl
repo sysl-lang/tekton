@@ -1,7 +1,8 @@
 module sh.sysl.tekton.script
 
-import sh.sysl.tekton.document.{Document, Node, Parameter, Script, ScriptModel, Setting, held_shapes, model_called, new_document, same_kind,
-                                script_model, shared_model}
+import sh.sysl.tekton.document.{Contents, Document, Node, Parameter, Script, ScriptFile, Setting, file_called, held_files, held_shapes, new_document,
+                                same_kind, script_file, shared_model}
+import sh.sysl.tekton.data.DataFile
 import sysl.buf.{Buf, Frozen, buf}
 
 // The commands of a scripted item: one thing on the ground whose parts a script made, and which holds the script.
@@ -13,12 +14,12 @@ import sysl.buf.{Buf, Frozen, buf}
 // Giving the script up is the document's own (`Document.release_script`, and Ungroup), since it runs nothing.
 
 // Run a script and put what it makes on the ground as one item, selected, and answer its id. A value for a parameter the
-// script does not declare, or not of that kind, is left out. `find` is where the model files it names are found, and the
+// script does not declare, or not of that kind, is left out. `find` is where the files it names are found, and the
 // item holds each of them from then on.
-add_script(doc: &Document, name: string, source: string, values: []const (string, Setting) = [], find: Finder = no_models) -> Result[int, Failure]
+add_script(doc: &Document, name: string, source: string, values: []const (string, Setting) = [], find: Finder = no_files) -> Result[int, Failure]
     val (run, parts) = built(doc, None, name, source, values, shared_with(doc, find))?
 
-    doc.add_script_item(script_of(name, source, kept_values(values, run.parameters), run, run.models.freeze()), parts)
+    doc.add_script_item(script_of(name, source, kept_values(values, run.parameters), run, run.files.freeze()), parts)
         .map_err(why -> refused(name, why, run))
 end add_script
 
@@ -31,7 +32,7 @@ script_item_document(run: &Run, name: string, source: string, values: []const (s
     var parts: Buf[&Node] = buf()
 
     parts.extend(aside.items())
-    doc.add_script_item(script_of(name, source, kept_values(values, run.parameters), run, run.models.freeze()), parts, at_origin = true)?
+    doc.add_script_item(script_of(name, source, kept_values(values, run.parameters), run, run.files.freeze()), parts, at_origin = true)?
     doc.select(None)
     Ok(doc)
 end script_item_document
@@ -45,7 +46,7 @@ end script_item_document
 // **With Rigid on, a number goes only as far as it can**, as a size does: to the last of its steps on the way at which the
 // item presses into no solid beside it.
 //
-// The script is given the models the item holds and reads none, so one it did not ask for when it was loaded is refused.
+// The script is given the files the item holds and reads none, so one it did not ask for when it was loaded is refused.
 set_parameter(doc: &Document, id: int, name: string, setting: Setting) -> Result[unit, Failure] =
     set_parameters(doc, id, [(name, setting)])
 
@@ -93,26 +94,26 @@ end set_parameters
 
 // Give a scripted item another source, and another name where one is given, and run it. **The values set for the
 // parameters are kept where the new source still declares them**, a number brought into its new range, and dropped where
-// it does not, or offers a choice no longer. The same source again is run only where the item has no parts or holds model
+// it does not, or offers a choice no longer. The same source again is run only where the item has no parts or holds
 // files, and is no step where those are as they were.
 //
-// **Every model file is found afresh.** The item then holds those the run asked for. One it held before that the run did not
+// **Every file is found afresh.** The item then holds those the run asked for. One it held before that the run did not
 // ask for, as another value of a parameter may, is found again and held as long as the source still has its name.
-replace_source(doc: &Document, id: int, source: string, name: Option[string] = None, find: Finder = no_models) -> Result[unit, Failure]
+replace_source(doc: &Document, id: int, source: string, name: Option[string] = None, find: Finder = no_files) -> Result[unit, Failure]
     val (item, script) = script_item(doc, id)?
     val called = name.unwrap_or(script.name)
 
     val same = source == script.source && called == script.name && script.fault.is_none()
 
-    if same && script.models.len() == 0 then return Ok(())
+    if same && script.files.len() == 0 then return Ok(())
 
     val shared = shared_with(doc, find)
     val (run, parts) = built(doc, Some(item), called, source, script.values.view(), shared)?
-    val models = with_waiting(run.models, script, source, shared)
+    val files = with_waiting(run.files, script, source, shared)
 
-    if same && are_same(models.view(), script.models.view()) then return Ok(())
+    if same && are_same(files.view(), script.files.view()) then return Ok(())
 
-    val made = script_of(called, source, kept_values(script.values.view(), run.parameters), run, models.freeze())
+    val made = script_of(called, source, kept_values(script.values.view(), run.parameters), run, files.freeze())
     val ground = doc.remade_item(id, made, parts).map_err(why -> refused(called, why, run))?
 
     doc.pressed_by(ground) match
@@ -123,30 +124,44 @@ replace_source(doc: &Document, id: int, source: string, name: Option[string] = N
     Ok(())
 end replace_source
 
-// This finder, its models made of the shapes the document already holds where they are equal.
+// This finder, its models made of the shapes the document already holds where they are equal, and its data files the same
+// ones where they are.
 private shared_with(doc: &Document, find: Finder) -> Finder
-    val held = held_shapes(doc.root)
+    val shapes = held_shapes(doc.root)
+    val files = held_files(doc.root)
 
-    name -> find(name).map(model -> shared_model(model, held))
+    (kind, name) -> find(kind, name).map(contents -> contents match
+        OfModel(model) -> Contents.OfModel(shared_model(model, shapes))
+        OfData(data) -> Contents.OfData(shared_data(data, files.view())))
+end shared_with
 
-// The models a run asked for, and after them those the item held that wait for another value of a parameter.
-private with_waiting(asked: Buf[&ScriptModel], script: &Script, source: string, find: Finder) -> Buf[&ScriptModel]
+private shared_data(data: &DataFile, files: []const &ScriptFile) -> &DataFile
+    for f in files
+        f.data() match
+            Some(held) -> if held.same_as(data) then return held
+            None -> ()
+
+    data
+end shared_data
+
+// The files a run asked for, and after them those the item held that wait for another value of a parameter.
+private with_waiting(asked: Buf[&ScriptFile], script: &Script, source: string, find: Finder) -> Buf[&ScriptFile]
     val all = asked.copy()
 
-    for m in script.models.view()
-        if model_called(asked.view(), m.name).is_none() && source.contains(m.name)
-            find(m.name) match
-                Ok(model) -> all.push(script_model(m.name, model))
+    for f in script.files.view()
+        if file_called(asked.view(), f.kind, f.name).is_none() && source.contains(f.name)
+            find(f.kind, f.name) match
+                Ok(contents) -> all.push(script_file(f.name, contents))
                 Err(_) -> ()
 
     all
 end with_waiting
 
-// Whether these are the same models by the same names, in any order.
-private are_same(a: []const &ScriptModel, b: []const &ScriptModel) -> bool
+// Whether these are the same files by the same names, in any order.
+private are_same(a: []const &ScriptFile, b: []const &ScriptFile) -> bool
     if a.len != b.len then return false
 
-    for m in a do if !model_called(b, m.name).map(n -> n.same_as(m)).unwrap_or(false) then return false
+    for f in a do if !file_called(b, f.kind, f.name).map(n -> n.same_as(f)).unwrap_or(false) then return false
 
     true
 end are_same
@@ -185,8 +200,8 @@ private built(doc: &Document, like: Option[&Node], name: string, source: string,
             Ok((run, parts))
 end built
 
-private script_of(name: string, source: string, values: Buf[(string, Setting)], run: &Run, models: &Frozen[&ScriptModel]) -> &Script =
-    Script(name, source, values.freeze(), run.parameters.freeze(), run.printed, None, models)
+private script_of(name: string, source: string, values: Buf[(string, Setting)], run: &Run, files: &Frozen[&ScriptFile]) -> &Script =
+    Script(name, source, values.freeze(), run.parameters.freeze(), run.printed, None, files)
 
 // The thing on the ground as it would be with these parameters set, and the run that made it.
 private remade(doc: &Document, item: &Node, script: &Script, wanted: Buf[(Parameter, Setting)]) -> Result[(&Run, &Node), Failure]
@@ -197,7 +212,7 @@ private remade(doc: &Document, item: &Node, script: &Script, wanted: Buf[(Parame
         given = with_value(values, p.name, Some(setting))
         values = given.view()
 
-    val (run, parts) = built(doc, Some(item), script.name, script.source, values, held_models_of(script.models.view()))?
+    val (run, parts) = built(doc, Some(item), script.name, script.source, values, held_files_of(script.files.view()))?
 
     // What is kept is what the run used: a range may rest on another parameter.
     for (p, setting) in wanted.view()
@@ -207,7 +222,7 @@ private remade(doc: &Document, item: &Node, script: &Script, wanted: Buf[(Parame
         given = with_value(values, p.name, if used == usual then None else Some(used))
         values = given.view()
 
-    val made = script_of(script.name, script.source, given, run, script.models)
+    val made = script_of(script.name, script.source, given, run, script.files)
     val ground = doc.remade_item(item.id, made, parts).map_err(why -> refused(script.name, why, run))?
 
     Ok((run, ground))

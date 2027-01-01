@@ -1,6 +1,7 @@
 module sh.sysl.tekton.document
 
-import sh.sysl.tekton.models.{Model, format_key}
+import sh.sysl.tekton.data.DataFile
+import sh.sysl.tekton.models.{Model, Part, format_key}
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.text.str_builder
 
@@ -68,21 +69,57 @@ impl Display for Fault
 // copy in it. Finding the boxes of what is placed is what this bounds.
 const MAX_HELD_TRIANGLES: usize = 100000000
 
-// A model file a script uses, by the name the script gives it, as it was read: before any unit the script says it is in.
-// Never changed once made.
-struct ScriptModel
-    name: string
-    model: &Model
+// What a script asks for a file as.
+enum FileKind
+    AsModel
+    AsData
 
-    // What makes it what it is, as text. A shape's number stands for its corners and triangles.
+// What a file was read as.
+enum Contents
+    OfModel(model: &Model)
+    OfData(data: &DataFile)
+
+    kind(self) -> FileKind =
+        self match
+            OfModel(_) -> AsModel
+            OfData(_) -> AsData
+end Contents
+
+// A file a script uses, by the name the script gives it, as it was read: a model before any unit the script says it is in.
+// Never changed once made. One file that is asked for both as a model and as data is two of these.
+struct ScriptFile
+    name: string
+    contents: Contents
+
+    // What makes it what it is, as text. A shape's number stands for its corners and triangles, and a data file's digest for
+    // its text.
     text: string
 
-    // Whether another is the same model by the same name, in every number.
-    same_as(&self, other: &ScriptModel) -> bool
+    kind -> FileKind = self.contents.kind()
+
+    // The model it was read as, unless it is data.
+    model(&self) -> Option[&Model] =
+        self.contents match
+            OfModel(m) -> Some(m)
+            OfData(_) -> None
+
+    // The data it was read as, unless it is a model.
+    data(&self) -> Option[&DataFile] =
+        self.contents match
+            OfModel(_) -> None
+            OfData(d) -> Some(d)
+
+    // The parts of a model, and none of data.
+    parts(&self) -> Buf[Part] = self.model().map(m -> m.parts).unwrap_or(buf())
+
+    // Whether another is the same file by the same name, in every number.
+    same_as(&self, other: &ScriptFile) -> bool
         if self === other then return true
         if self.text != other.text then return false
 
-        for i in 0..<self.model.parts.len() do if !self.model.parts[i].shape.same_as(other.model.parts[i].shape) then return false
+        val (mine, theirs) = (self.parts(), other.parts())
+
+        for i in 0..<mine.len() do if !mine[i].shape.same_as(theirs[i].shape) then return false
 
         true
     end same_as
@@ -90,16 +127,21 @@ struct ScriptModel
     placed_triangles(&self) -> usize
         var total = 0usize
 
-        for p in self.model.parts.view() do total += p.shape.triangle_count()
+        for p in self.parts().view() do total += p.shape.triangle_count()
 
         total
     end placed_triangles
-end ScriptModel
+end ScriptFile
 
-script_model(name: string, model: &Model) -> &ScriptModel
+script_file(name: string, contents: Contents) -> &ScriptFile =
+    ScriptFile(name, contents, contents match
+        OfModel(m) -> s"${marked(name)} ${contents_text(m)}"
+        OfData(d) -> s"${marked(name)} data ${d.text.len} ${d.digest}")
+
+private contents_text(model: &Model) -> string
     var text = str_builder()
 
-    text.push(s"${marked(name)} ${format_key(model.format)}")
+    text.push(format_key(model.format))
 
     for note in model.notes.view() do text.push(s" note:${marked(note)}")
 
@@ -108,34 +150,34 @@ script_model(name: string, model: &Model) -> &ScriptModel
 
         text.push(s" [${shape_text(p.shape)} ${marked(p.name)} ${p.color.unwrap_or("-")} ${t.x} ${t.y} ${t.z} ${q.w} ${q.x} ${q.y} ${q.z} ${s.x} ${s.y} ${s.z}]")
 
-    ScriptModel(name, model, text.finish())
-end script_model
+    text.finish()
+end contents_text
 
-// The model of this name among some, exactly as it is written.
-model_called(models: []const &ScriptModel, name: string) -> Option[&ScriptModel]
-    for m in models do if m.name == name then return Some(m)
+// The file of this name that was read as this, among some, its name exactly as it is written.
+file_called(files: []const &ScriptFile, kind: FileKind, name: string) -> Option[&ScriptFile]
+    for f in files do if f.name == name && f.kind == kind then return Some(f)
 
     None
 
-// The different models the scripts under a node hold, in the order they are first met.
-held_models(node: &Node) -> Buf[&ScriptModel]
-    var out: Buf[&ScriptModel] = buf()
+// The different files the scripts under a node hold, in the order they are first met.
+held_files(node: &Node) -> Buf[&ScriptFile]
+    var out: Buf[&ScriptFile] = buf()
 
-    gather_models(node, &out)
+    gather_files(node, &out)
     out
-end held_models
+end held_files
 
-private gather_models(node: &Node, out: *Buf[&ScriptModel])
+private gather_files(node: &Node, out: *Buf[&ScriptFile])
     node.script match
         Some(script) ->
-            for m in script.models.view() do if held_place(out.view(), m).is_none() then out.push(m)
+            for f in script.files.view() do if held_place(out.view(), f).is_none() then out.push(f)
         // What a script made holds no script.
-        None -> for child in node.children.view() do gather_models(child, out)
-end gather_models
+        None -> for child in node.children.view() do gather_files(child, out)
+end gather_files
 
-// Where a model stands among some.
-held_place(models: []const &ScriptModel, m: &ScriptModel) -> Option[usize]
-    for i in 0..<models.len do if models[i].same_as(m) then return Some(i)
+// Where a file stands among some.
+held_place(files: []const &ScriptFile, f: &ScriptFile) -> Option[usize]
+    for i in 0..<files.len do if files[i].same_as(f) then return Some(i)
 
     None
 
@@ -147,19 +189,19 @@ too_many_held(total: usize) -> Option[string] =
 private[document] held_problem(root: &Node) -> Option[string]
     var total = 0usize
 
-    for m in held_models(root).view() do total += m.placed_triangles()
+    for m in held_files(root).view() do total += m.placed_triangles()
 
     too_many_held(total)
 end held_problem
 
 // The same with a script more in it.
 private[document] held_with(root: &Node, script: &Script) -> Option[string]
-    if script.models.len() == 0 then return None
+    if script.files.len() == 0 then return None
 
-    val held = held_models(root)
+    val held = held_files(root)
     var total = 0usize
 
-    for m in script.models.view() do if held_place(held.view(), m).is_none() then held.push(m)
+    for m in script.files.view() do if held_place(held.view(), m).is_none() then held.push(m)
 
     for m in held.view() do total += m.placed_triangles()
 
@@ -182,9 +224,9 @@ struct Script
     // Why it has no parts: only for a script that failed when its file was opened.
     fault: Option[Fault]
 
-    // The model files it may use, each by the name it gives them: those it asked for when it was last taken from its file,
+    // The files it may use, each by the name it gives them: those it asked for when it was last taken from its file,
     // and no others. They stay whatever its parameters are set to, since another value may ask for one again.
-    models: &Frozen[&ScriptModel]
+    files: &Frozen[&ScriptFile]
 
     // What the parameter of this name is set to, where it is set.
     value(&self, name: string) -> Option[Setting]
@@ -198,14 +240,14 @@ struct Script
 
         None
 
-    // What makes this script what it is: its name, its source, its values and its models, each marked off by its length,
+    // What makes this script what it is: its name, its source, its values and its files, each marked off by its length,
     // and nothing of what a run said.
     model(&self) -> string
         var values = ""
 
         for (name, setting) in self.values.view() do values = s"${values} ${marked(name)}=${setting_text(setting)}"
 
-        for m in self.models.view() do values = s"${values} model ${m.text}"
+        for f in self.files.view() do values = s"${values} file ${f.text}"
 
         s"script ${marked(self.name)} ${marked(self.source)}${values}"
     end model
@@ -220,8 +262,8 @@ private setting_text(s: Setting) -> string =
         Choice(text) -> marked(text)
 
 // A script with no run behind it.
-new_script(name: string, source: string, values: Buf[(string, Setting)], models: Buf[&ScriptModel] = buf()) -> &Script =
-    Script(name, source, values.freeze(), buf().freeze(), "", None, models.freeze())
+new_script(name: string, source: string, values: Buf[(string, Setting)], files: Buf[&ScriptFile] = buf()) -> &Script =
+    Script(name, source, values.freeze(), buf().freeze(), "", None, files.freeze())
 
 // The ids of the nodes under this one, each parent's before its parts'.
 private[document] ids_under(node: &Node) -> Buf[int]

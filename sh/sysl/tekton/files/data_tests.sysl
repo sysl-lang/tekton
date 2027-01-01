@@ -1,0 +1,150 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.tekton.data.data_file
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Script, Setting, new_document}
+import sh.sysl.tekton.models.read_model
+import sh.sysl.tekton.script.{Finder, add_script, set_parameter}
+import sysl.text.{repeat, replace_all}
+
+// The data files a document's scripts hold, in its file: byte for byte, with the models in one list, and not trusted.
+
+private const PYRAMID: string = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 1 4 3\n"
+private const SIZES: string = "a,b,c\n10,20,5\n30,10,4\n"
+
+private const PART: string =
+    raw"""
+    val row = param("row", 0, { min: 0, max: 1, step: 1 })
+    val t = table("size.csv")
+
+    show(box(t.at(row, 0), t.at(row, 1), t.at(row, 2)))
+    """
+
+// Finds every name: a model as the pyramid, and data as this text.
+private holding(text: string) -> Finder =
+    (kind, name) -> kind match
+        AsModel -> read_model("roof.obj", PYRAMID.bytes).map(m -> Contents.OfModel(m))
+        AsData -> data_file(text).map(d -> Contents.OfData(d))
+
+private document_of(source: string, text: string = SIZES) -> &Document
+    val doc = new_document()
+
+    add_script(doc, "part.sl", source, find = holding(text)).map_err(why -> s"${why}").unwrap()
+    doc
+
+private only_script(doc: &Document) -> &Script = doc.items()[0].script.unwrap()
+
+private wrong(text: string) -> string = document_from_text(text).err().unwrap()
+
+private ends(text: string, with: string) = assert(text.ends_with(with), s"${text}\n  does not end with ${with}")
+
+@test
+data_is_written_with_its_document_and_read_back()
+    val doc = document_of(PART)
+    val text = document_text(doc)
+
+    assert(text.starts_with("tekton = 11\n"), text)
+    assert(text.contains("    name = \"part.sl\"\n    files = [1]\n    source = "), text)
+    assert(text.contains("]\nfiles = [\n  {\n    id = 1\n    name = \"size.csv\"\n    text = \"\"\"" + SIZES + "\"\"\"\n  }\n]\n"), text)
+    assert(!text.contains("models"), text)
+
+    val back = document_from_text(text).unwrap()
+
+    assert_eq(document_text(back), text, "the same text again")
+    assert_eq(back.solid_bounds().unwrap().size().x, 10.0, "and the script ran on it")
+    set_parameter(back, back.items()[0].id, "row", Setting.Number(1.0)).map_err(why -> s"${why}").unwrap()
+    assert_eq(back.solid_bounds().unwrap().size().x, 30.0, "by the rows that came back")
+end data_is_written_with_its_document_and_read_back
+
+@test
+any_text_comes_back_byte_for_byte()
+    val source = "val t = text(\"a.txt\")\nshow(box(1, 1, 1))"
+
+    for given in ["", "\n", "a", "a\r\nb\rc\n", "\ttab  ", "say \"so\"", "\"", "ends with two \"\"", "three \"\"\" of them", "\"\"\"", "${x} # not a comment // nor this",
+                  "back \\ slash \\n", "{ [ } é 日本 \u{feff}", "\u{1} \u{0} \u{7f}", repeat("[", 500)]
+        val back = document_from_text(document_text(document_of(source, given))).map_err(why -> s"${why} of ${given}").unwrap()
+
+        assert(only_script(back).files[0].data().unwrap().text == given, given)
+        assert(back.items()[0].script.unwrap().fault.is_none(), given)
+end any_text_comes_back_byte_for_byte
+
+@test
+models_and_data_are_in_one_list_in_the_order_they_were_asked_for()
+    val doc = document_of("val t = table(\"roof.obj\").rows\nshow(model(\"roof.obj\"))\nval u = text(\"b\")")
+    val text = document_text(doc)
+
+    assert(text.starts_with("tekton = 11\n") && text.contains("    files = [1, 2, 3]\n"), text)
+    assert(text.contains("    id = 2\n    name = \"roof.obj\"\n    format = obj\n"), text)
+
+    val back = document_from_text(text).unwrap()
+    val files = only_script(back).files
+
+    assert_eq((files[0].kind, files[1].kind, files[2].kind), (FileKind.AsData, FileKind.AsModel, FileKind.AsData))
+    assert_eq(only_script(back).model(), only_script(doc).model(), "the same script")
+    assert_eq(document_text(back), text)
+end models_and_data_are_in_one_list_in_the_order_they_were_asked_for
+
+@test
+equal_data_of_two_scripts_is_written_once()
+    val doc = document_of(PART)
+
+    doc.duplicate_selected(5.0).unwrap()
+    add_script(doc, "other.sl", PART, find = holding(SIZES)).unwrap()
+
+    val text = document_text(doc)
+
+    assert_eq((text.len - replace_all(text, "files = [1]\n", "").len) / 12, 3, text)
+    assert_eq(text.len - replace_all(text, SIZES, "").len, SIZES.len, text)
+end equal_data_of_two_scripts_is_written_once
+
+@test
+what_a_file_says_of_its_data_is_not_taken_on_trust()
+    val text = document_text(document_of(PART))
+    val bad = (from: string, to: string) ->
+        assert(text.contains(from), from)
+        wrong(replace_all(text, from, to))
+
+    for name in ["../a.csv", "/a.csv", ".env", "a/.b/c", "", "./a.csv", "a/"]
+        ends(bad("\"size.csv\"\n", s"\"${name}\"\n"), s": no script can use a file called \"${name}\"")
+
+    ends(bad("files = [1]", "files = [2]"), ": there is no file 2")
+    ends(bad("files = [1]", "files = [1, 1]"), ": this script has two files called \"size.csv\"")
+    ends(bad("    files = [1]\n", ""), ": no script holds file 1")
+    ends(bad("files = [1]", "files = 1"), ": `files` must be a list of ids")
+    ends(bad("    files = [1]\n", "    files = [1]\n    models = [1]\n"), ": `files` holds the models too, so there is no `models` beside it")
+    ends(bad("files = [\n", "models = []\nfiles = [\n"), ": `files` holds the models too, so there is no `models` beside it")
+    ends(bad("    name = \"size.csv\"\n", "    name = \"size.csv\"\n    format = obj\n"), ": unknown key `format`")
+    ends(bad("    text = \"\"\"", "    text = 3\n    source = \"\"\""), ": unknown key `source`")
+    ends(wrong("tekton = 11\nnext = 1\nnodes = []\nfiles = [{ id = 1, name = \"a\", text = 3 }]\n"), "line 4: `text` must be text in quotes")
+    ends(wrong("tekton = 11\nnext = 1\nnodes = []\nfiles = 3\n"), "line 4: `files` must be a list")
+    ends(wrong("tekton = 11\nnext = 1\nnodes = []\nfiles = [3]\n"), "line 4: a file must be an object")
+    ends(bad(SIZES, repeat("1", 16 * 1024 * 1024 + 1)), ": this file cannot be used. The file is larger than 16 MB, which is the most a data file may be")
+
+    // Data that is no table is the script's own failure, and its item stands with what it says.
+    val broken = document_from_text(replace_all(text, "30,10,4", "30,x,4")).unwrap()
+
+    assert_eq(only_script(broken).fault.unwrap().sentence, "\"size.csv\" cannot be used. Line 3: \"x\" is not a finite number")
+end what_a_file_says_of_its_data_is_not_taken_on_trust
+
+// A model among `files`, with no data there, is as good as one among `models`.
+@test
+a_list_of_files_may_hold_models_alone()
+    val text = document_text(document_of("show(model(\"roof.obj\"))"))
+
+    assert(text.starts_with("tekton = 9\n") && !text.contains("files"), "what has no data is written as it was")
+
+    val back = document_from_text(replace_all(replace_all(text, "models = ", "files = "), "tekton = 9", "tekton = 11")).unwrap()
+
+    assert_eq(document_text(back), text)
+end a_list_of_files_may_hold_models_alone
+
+@test
+a_document_with_as_much_data_as_a_file_may_hold_is_saved_and_opened()
+    val line = "1 2 3 4 5 6 7\n"
+    val large = repeat(line, 16 * 1024 * 1024 / line.len)
+    val doc = document_of("show(box(table(\"large.txt\").at(9, 2), 1, 1))", large)
+    val back = document_from_text(document_text(doc)).unwrap()
+
+    assert(only_script(back).files[0].data().unwrap().text == large)
+    assert_eq(back.solid_bounds().unwrap().size().x, 3.0)
+end a_document_with_as_much_data_as_a_file_may_hold_is_saved_and_opened

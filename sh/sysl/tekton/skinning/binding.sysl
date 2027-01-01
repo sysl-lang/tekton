@@ -1,0 +1,348 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.joints.{GROUND, Joint, Kind, Place, Tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Joints put inside a closed surface, which then bends with them as one skin.
+//
+// A tree says where its joints are and nothing of bones, so a bone is taken to run from a joint to each of those it carries; or, where it is said
+// where it ends, to there, and from the nearest place along it to each of those. **The last
+// joint of a limb has none to run to**: its bone goes on the way the one before it went, until it comes out of the solid. Where nothing
+// says which way that is, it is asked for (`Unbound.NoWay`) and not guessed.
+
+// The most triangles a surface may have, with those added where it bends.
+const MOST_BENDING: usize = 400000
+
+// Why a surface cannot be bound.
+enum Unbound
+    // It has this many triangles, which is too many.
+    TooMany(triangles: usize)
+
+    // It would have too many once it was divided finely enough to bend at its joints.
+    TooFine
+
+    // Nothing says which way the bone of this part goes.
+    NoWay(part: int)
+
+// What goes with one part of the tree, or with the ground.
+struct Follower
+    part: int
+    bone: Buf[Stretch]
+
+    // How much of the surface goes with it, as a part of the whole.
+    follows: real
+
+    // How much of its bone the solid is round, from 0 to 1.
+    inside: real
+end Follower
+
+// A surface with a tree of joints in it.
+//
+// **A corner goes with as many bones as have some of it**, and not with the four largest as the corners of a drawn skin do. Where a neck and two
+// legs come together there are seven, all about as large. To keep four of those makes what is left of them nearly nothing, and the skin
+// there ragged.
+struct Bound
+    rig: &Rig
+
+    // The surface to make a solid of. It has no shares itself.
+    skin: &Skin
+
+    // The bones of corner `i` and its shares of them are from `start[i]` to `start[i + 1]` in these.
+    start: Buf[u32]
+    bones: Buf[u16]
+    shares: Buf[real]
+    surface: &Surface
+    followers: Buf[Follower]
+
+    // Which of the followers each corner goes with most.
+    private leading: []u16
+
+    // Where the corners stand when the parts stand like this.
+    bent(&self, now: Buf[Place]) -> Buf[Vec3]
+        val motion = self.rig.moved(now)
+        val out: Buf[Vec3] = buf()
+
+        out.reserve(self.skin.at.len())
+        for i in 0..<self.skin.at.len() do out.push(self.moved(motion, i, self.skin.at[i], true))
+
+        out
+
+    // A point that goes with corner `i`, or a direction there.
+    private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3
+        var q = Vec3(0.0, 0.0, 0.0)
+
+        for k in usize(self.start[i])..<usize(self.start[i + 1])
+            val bone = motion.bones[usize(self.bones[k])]
+
+            q = q + (if point then bone.apply(p) else bone.direction(p)) * self.shares[k]
+
+        q
+    end moved
+
+    // The box of the corners that go with a follower more than with any other, with the corners standing at `corners`.
+    box_of(&self, follower: usize, corners: Buf[Vec3]) -> Option[(Vec3, Vec3)]
+        var out: Option[(Vec3, Vec3)] = None
+
+        for i in 0..<corners.len()
+            if usize(self.leading[i]) != follower then continue
+
+            out = out match
+                Some((low, high)) -> Some((lower(low, corners[i]), upper(high, corners[i])))
+                None -> Some((corners[i], corners[i]))
+
+        out
+    end box_of
+
+    // Where the surface goes through itself with its corners standing at `corners`, if it does and did not as it was made.
+    crossed(&self, corners: Buf[Vec3]) -> Option[Crossed]
+        val now = surface_of(corners, self.skin.triangles)
+        val n = self.followers.len()
+        val count: []int = [0; n * n]
+        val far = real.infinity()
+        val low: []Vec3 = [Vec3(far, far, far); n * n]
+        val high: []Vec3 = [Vec3(-far, -far, -far); n * n]
+        var most = 0usize
+        var any = false
+
+        for i in 0..<now.triangles.len()
+            val (a, b) = (now.triangles[i], now.triangles[after(i)])
+
+            if a > b then continue
+
+            now.pierced(a, b) match
+                Some(t) ->
+                    if self.surface.pierced(a, b).is_some() then continue
+
+                    val (p, q) = (usize(self.leading[usize(a)]), usize(self.leading[usize(now.triangles[3 * t])]))
+                    val pair = p.min(q) * n + p.max(q)
+
+                    any = true
+                    count[pair] += 1
+
+                    val at = (corners[usize(a)] + corners[usize(b)]) * 0.5
+
+                    low[pair] = lower(low[pair], at)
+                    high[pair] = upper(high[pair], at)
+
+                    if count[pair] > count[most] then most = pair
+                None -> ()
+        end for
+
+        if !any then return None
+
+        val (p, q) = (self.followers[most / n].part, self.followers[most % n].part)
+
+        Some(Crossed(p, q, (low[most] + high[most]) * 0.5, (high[most] - low[most]).length()))
+    end crossed
+end Bound
+
+// The two parts whose skin crosses most, the same one twice where it crosses itself, the middle of where they do, and how far across
+// that place is.
+struct Crossed
+    a: int
+    b: int
+    at: Vec3
+    wide: real
+end Crossed
+
+// Bind a surface to a tree whose parts stand at `rest` in it. `ends` is where the bone of each part ends, for those that say so, and
+// `soft` how many times as long as usual the stretch is in which the skin bends.
+bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], soft: real = 1.0) -> Result[&Bound, Unbound]
+    if made.count() > MOST_BENDING then return Err(Unbound.TooMany(made.count()))
+
+    val n = rest.len()
+    val bones = bones_in(made, tree, rest, ends)?
+    val bending: Buf[Vec3] = buf()
+
+    for i in 0..<n do if tree.joints[i].kind != Kind.Fixed then bending.push(rest[i].at)
+
+    val s = refined(made, bending, (1.0 / soft).max(1.0), MOST_BENDING).ok_or(Unbound.TooFine)?
+    val sharing = shares_of(s, bones, soft)
+    val rig = rig_of(tree, rest)
+
+    // A bone half way for whatever turns. What slides needs none, as nothing is turned between the two.
+    for i in 0..<n do if turns(tree.joints[i]) then rig.change(int(i), (p) -> p.halved())
+
+    val corners = s.at.len()
+    val start: Buf[u32] = buf()
+    val of: Buf[u16] = buf()
+    val shares: Buf[real] = buf()
+    val leading: []u16 = [u16(0); corners]
+    val follows: []real = [0.0; n + 1]
+    val own: []real = [0.0; n + 1]
+    var whole = 0.0
+
+    for v in 0..<corners
+        for k in 0..n
+            own[k] = sharing.share(k, v)
+            follows[k] += own[k] * sharing.area[v]
+
+            if own[k] > own[usize(leading[v])] then leading[v] = u16(k)
+
+        whole += sharing.area[v]
+
+        start.push(u32(of.len()))
+        share_out(rig, tree, own, of, shares)
+    end for
+
+    start.push(u32(of.len()))
+
+    val followers: Buf[Follower] = buf()
+
+    for k in 0..n do followers.push(Follower(int(k) - 1, bones[k], if whole > 0.0 then follows[k] / whole else 0.0, inside(made, bones[k])))
+
+    Ok(Bound(rig, new_skin(s.at, buf(), buf(), s.triangles), start, of, shares, s, followers, leading))
+end bound
+
+private turns(j: Joint) -> bool = j.kind == Kind.Hinge || j.kind == Kind.Ball
+
+// The bones of the ground and of each part after it.
+private bones_in(s: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]]) -> Result[Buf[Buf[Stretch]], Unbound]
+    val n = rest.len()
+    val carried: Buf[Buf[usize]] = buf()
+    val out: Buf[Buf[Stretch]] = buf()
+
+    for _ in 0..n do carried.push(buf())
+    for i in 0..<n do carried[usize(tree.joints[i].parent + 1)].push(i)
+
+    out.push(buf())
+
+    for i in 0..<n
+        val at = rest[i].at
+        val bone: Buf[Stretch] = buf()
+
+        ends[i] match
+            Some(end) ->
+                val spine = Stretch(at, end)
+
+                bone.push(spine)
+
+                // And from there to each joint on it that stands aside, so that the part holds the skin up to that joint.
+                for c in carried[i + 1].view()
+                    val from = spine.nearest(rest[c].at)
+
+                    if (rest[c].at - from).length() > s.size() * 0.01 then bone.push(Stretch(from, rest[c].at))
+            None ->
+                for c in carried[i + 1].view() do if (rest[c].at - at).length() > 0.0 then bone.push(Stretch(at, rest[c].at))
+
+                if bone.len() == 0
+                    val parent = tree.joints[i].parent
+
+                    if carried[i + 1].len() > 0 then bone.push(Stretch(at, at))
+                    else
+                        // One that stands elsewhere than where the bone before it ends is a branch, and goes its own way.
+                        val branches = parent == GROUND || carried[usize(parent + 1)].len() > 1 ||
+                                       ends[usize(parent)].map(end -> (end - at).length() > s.size() * 0.01).unwrap_or(false)
+
+                        if branches then return Err(Unbound.NoWay(int(i)))
+
+                        bone.push(Stretch(at, way_out(s, at, at - rest[usize(parent)].at).ok_or(Unbound.NoWay(int(i)))?))
+                end if
+
+        out.push(bone)
+    end for
+
+    // **What stands still is what lies behind the first joint**, back to where the solid ends. A part that is fixed to the ground says
+    // where that is itself.
+    val first = carried[0]
+    val still = first.len() == 0 || first.view().any(i -> tree.joints[i].kind == Kind.Fixed)
+
+    if !still && first.len() == 1
+        val root = out[first[0] + 1][0]
+
+        way_out(s, root.a, root.a - root.b) match
+            Some(end) -> if (end - root.a).length() > s.size() * 1.0e-3 then out[0].push(Stretch(root.a, end))
+            None -> ()
+    elif !still
+        var middle = Vec3(0.0, 0.0, 0.0)
+
+        for i in first.view() do middle = middle + rest[i].at * (1.0 / real(first.len()))
+        for i in first.view() do out[0].push(Stretch(middle, rest[i].at))
+    end if
+
+    Ok(out)
+end bones_in
+
+// Where a way from a point comes out of the solid; or out of the box round it, where it goes through no more of its skin, as along the
+// hollow of a hose. Nothing, where the way is none.
+private way_out(s: &Surface, from: Vec3, way: Vec3) -> Option[Vec3]
+    if way.length() < 1.0e-9 then return None
+
+    val d = way.unit()
+    val to = from + d * (s.size() + (from - s.low).length())
+
+    s.comes_out(from, to) match
+        Some(t) -> return Some(from + (to - from) * t)
+        None -> ()
+
+    var far = real.infinity()
+
+    for i in 0..<3
+        val step = d.axis(i)
+
+        if step != 0.0 then far = far.min(((if step > 0.0 then s.high.axis(i) else s.low.axis(i)) - from.axis(i)) / step)
+
+    Some(from + d * far.max(0.0))
+end way_out
+
+// How many places along a bone are looked at to say how much of it is inside.
+private const PLACES: int = 9
+
+private inside(s: &Surface, bone: Buf[Stretch]) -> real
+    if bone.len() == 0 then return 1.0
+
+    var n = 0
+
+    for b in bone.view()
+        for i in 0..<PLACES do if s.surrounds(b.a + (b.b - b.a) * ((real(i) + 0.5) / real(PLACES))) then n += 1
+
+    real(n) / real(PLACES * int(bone.len()))
+end inside
+
+// The least share that is kept. Every share is made less by this, so that one comes to nothing with no step.
+private const LEAST_SHARE: real = 1.0e-4
+
+// Add the bones of a rig that a corner goes with, and its shares of them, where those of the ground and the parts are `own`.
+//
+// Where two parts that are joined both have some of a corner, the bone half way between them takes as much from each, so that the corner
+// only ever goes between two that are nearly alike. What a part has is divided among those it is joined to by how much they have.
+private share_out(rig: &Rig, tree: &Tree, own: []real, bones: Buf[u16], shares: Buf[real])
+    val n = own.len - 1
+    val left: []real = [0.0; n + 1]
+    val beside: []real = [0.0; n + 1]
+    val first = shares.len()
+    var sum = 0.0
+
+    val add = (bone: int, share: real) ->
+        if share > LEAST_SHARE
+            bones.push(u16(bone))
+            shares.push(share - LEAST_SHARE)
+
+    for k in 0..n do left[k] = own[k]
+
+    for i in 0..<n
+        val p = usize(tree.joints[i].parent + 1)
+
+        beside[i + 1] += own[p]
+        beside[p] += own[i + 1]
+
+    for i in 0..<n
+        if !turns(tree.joints[i]) then continue
+
+        val (k, p) = (i + 1, usize(tree.joints[i].parent + 1))
+
+        if own[k] <= 0.0 || own[p] <= 0.0 then continue
+
+        val both = (own[k] * own[p] / beside[k]).min(own[p] * own[k] / beside[p])
+
+        left[k] -= both
+        left[p] -= both
+        add(rig.half(int(i)), 2.0 * both)
+    end for
+
+    for k in 0..n do add(rig.bone(int(k) - 1), left[k])
+
+    for i in first..<shares.len() do sum += shares[i]
+    for i in first..<shares.len() do shares[i] /= sum
+end share_out
