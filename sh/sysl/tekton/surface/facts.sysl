@@ -1,0 +1,301 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.NONE
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort
+
+// What is so of a surface as it was drawn. None of it is a fault unless a closed solid is wanted.
+
+// The corners along open edges, each joined to the next, and no corner twice. They run the way the face beside the first
+// of them does, and so the way every face beside them does unless neighbours face against each other.
+struct Rim
+    corners: Buf[u32]
+
+    // Whether the last corner is joined to the first. It is, except where an edge with more than two faces cuts a rim off.
+    closed: bool
+
+// An edge by its two corners, the lower number first.
+struct Edge derives Eq
+    a: u32
+    b: u32
+
+struct Facts
+    // Every corner, those no face uses among them.
+    corners: usize
+    faces: usize
+
+    // Faces of three sides, of four, and of more.
+    threes: usize
+    fours: usize
+    more: usize
+
+    // Faces that can be reached from each other over shared edges are one piece. Two that share only a corner are two.
+    pieces: usize
+
+    // How many edges have one face, and the rims those edges make.
+    open_edges: usize
+    rims: Buf[Rim]
+
+    // The edges with more than two faces.
+    crowded: Buf[Edge]
+
+    // The edges whose two faces face against each other: both go along it the same way.
+    against: Buf[Edge]
+end Facts
+
+// Of a side of a face, that its edge has more than two.
+private const CROWDED: u32 = 0xfffffffe
+
+// The sides of every face, numbered as the corners they begin at are in `round`.
+private struct Sides
+    round: []const u32
+    starts: []const u32
+
+    // The face each side is of.
+    owner: []u32
+
+    // The other side along the same edge, `NONE` for an open edge, or `CROWDED`.
+    twin: []u32
+
+    next(&self, h: usize) -> usize
+        val f = usize(self.owner[h])
+
+        if h + 1 == usize(self.starts[f + 1]) then usize(self.starts[f]) else h + 1
+    end next
+
+    before(&self, h: usize) -> usize
+        val f = usize(self.owner[h])
+
+        if h == usize(self.starts[f]) then usize(self.starts[f + 1]) - 1 else h - 1
+    end before
+
+    // **An end of a side** is twice the side's number, and one more for the end it goes to.
+    corner_at(&self, end: usize) -> u32 = self.round[if end % 2 == 0 then end / 2 else self.next(end / 2)]
+
+    // The end of an open edge that is reached from another, both at one corner, by going round that corner from face to face;
+    // `NONE` where an edge with more than two faces is in the way. Going round from the one reached leads back.
+    reached(&self, end: usize) -> u32
+        val corner = self.corner_at(end)
+        var at = end
+
+        loop
+            val h = if at % 2 == 1 then self.next(at / 2) else self.before(at / 2)
+            val other = self.twin[h]
+
+            if other == NONE then return u32(2 * h + 1 - at % 2)
+            if other == CROWDED then return NONE
+
+            at = 2 * usize(other) + (if self.round[usize(other)] == corner then 0 else 1)
+    end reached
+end Sides
+
+impl Surface
+    facts(&self) -> Facts
+        val round = self.round.view()
+        val starts = self.starts.view()
+        val sides: &Sides = Sides(round, starts, [0; round.len], [NONE; round.len])
+        val crowded: Buf[Edge] = buf()
+        val against: Buf[Edge] = buf()
+        val parent: []u32 = [0; self.face_count()]
+        var threes = 0usize
+        var fours = 0usize
+        var open = 0usize
+        var pieces = self.face_count()
+
+        for f in 0..<self.face_count()
+            val from = usize(starts[f])
+            val to = usize(starts[f + 1])
+
+            parent[f] = u32(f)
+            for h in from..<to do sides.owner[h] = u32(f)
+
+            if to - from == 3 then threes += 1
+            if to - from == 4 then fours += 1
+
+        val (entries, buckets) = gathered(sides, self.corner_count())
+
+        for low in 0..<self.corner_count()
+            var at = usize(buckets[low])
+            val end = usize(buckets[low + 1])
+
+            while at < end
+                val high = entries[at] >> 32
+                val first = side_of(entries[at])
+                var past = at + 1
+
+                while past < end && entries[past] >> 32 == high
+                    if join(parent, sides.owner[first], sides.owner[side_of(entries[past])]) then pieces -= 1
+
+                    past += 1
+
+                if past - at == 1 then
+                    open += 1
+                elif past - at == 2 then
+                    val second = side_of(entries[at + 1])
+
+                    sides.twin[first] = u32(second)
+                    sides.twin[second] = u32(first)
+
+                    if round[first] == round[second] then against.push(Edge(u32(low), u32(high)))
+                else
+                    for e in entries[at..<past] do sides.twin[side_of(e)] = CROWDED
+
+                    crowded.push(Edge(u32(low), u32(high)))
+
+                at = past
+            end while
+        end for
+
+        val rims: Buf[Rim] = if open == 0 then buf() else rims_of(sides, self.corner_count())
+
+        Facts(self.corner_count(), self.face_count(), threes, fours, self.face_count() - threes - fours, pieces, open, rims,
+              crowded, against)
+    end facts
+
+private side_of(entry: u64) -> usize = usize(entry & 0xffffffff)
+
+// Every side, those of one lower corner together and then those along one edge: each entry is the edge's higher corner in
+// the top half and the side in the bottom one. And where each lower corner's begin.
+//
+// Gathering by the lower corner is a counting sort, so the time goes with the sides, and only a corner's own few are compared.
+private gathered(s: &Sides, corners: usize) -> ([]u64, []u32)
+    val begins: []u32 = [0; corners + 1]
+    val out: []u64 = [0; s.round.len]
+
+    for h in 0..<s.round.len do begins[usize(s.round[h].min(s.round[s.next(h)])) + 1] += 1
+    for i in 0..<corners do begins[i + 1] += begins[i]
+
+    val next: []u32 = [0; corners]
+
+    for i in 0..<corners do next[i] = begins[i]
+
+    for h in 0..<s.round.len
+        val a = s.round[h]
+        val b = s.round[s.next(h)]
+        val low = usize(a.min(b))
+
+        out[usize(next[low])] = u64(a.max(b)) << 32 | u64(h)
+        next[low] += 1
+
+    for i in 0..<corners
+        val run = out[usize(begins[i])..<usize(begins[i + 1])]
+
+        if run.len > 1 then sort(run)
+
+    (out, begins)
+end gathered
+
+private root(parent: []u32, f: u32) -> u32
+    var at = f
+
+    while parent[usize(at)] != at
+        parent[usize(at)] = parent[usize(parent[usize(at)])]
+        at = parent[usize(at)]
+
+    at
+end root
+
+// Make the pieces of two faces one, and answer whether they were two.
+private join(parent: []u32, a: u32, b: u32) -> bool
+    val x = root(parent, a)
+    val y = root(parent, b)
+
+    if x == y then return false
+
+    parent[usize(x.max(y))] = x.min(y)
+    true
+end join
+
+// The rims the open edges make. **Every open edge is in exactly one.**
+//
+// At each corner an open edge goes on into the one that is reached by going round the corner over the faces there, so two
+// pieces that share corners have rims of their own. What an edge with more than two faces cuts off goes on into another such
+// at the same corner, where there is one. A way that comes to a corner again is a rim from there to there, which is what
+// keeps two openings that touch at a corner apart.
+private rims_of(s: &Sides, corners: usize) -> Buf[Rim]
+    val out: Buf[Rim] = buf()
+    val onward: []u32 = [NONE; 2 * s.round.len]
+    var cut: Buf[u64] = buf()
+
+    for h in 0..<s.round.len
+        if s.twin[h] == NONE then
+            for end in 2 * h..<2 * h + 2
+                if onward[end] == NONE then
+                    val to = s.reached(end)
+
+                    if to == NONE then
+                        cut.push(u64(s.corner_at(end)) << 32 | u64(end))
+                    else
+                        onward[end] = to
+                        onward[usize(to)] = u32(end)
+
+    sort(cut.view_mut())
+
+    val ends: Buf[usize] = buf()
+    var i = 0usize
+
+    while i < cut.len()
+        if i + 1 < cut.len() && cut[i] >> 32 == cut[i + 1] >> 32 then
+            onward[side_of(cut[i])] = u32(side_of(cut[i + 1]))
+            onward[side_of(cut[i + 1])] = u32(side_of(cut[i]))
+            i += 2
+        else
+            ends.push(side_of(cut[i]))
+            i += 1
+
+    val done: []bool = [false; s.round.len]
+    val where: []u32 = [NONE; corners]
+
+    for end in ends.view() do if !done[end / 2] then follow(s, onward, end, done, where, out)
+    for h in 0..<s.round.len do if s.twin[h] == NONE && !done[h] then follow(s, onward, 2 * h, done, where, out)
+
+    out
+end rims_of
+
+// Follow the open edges from one end of one of them until they stop or come back to it, and add the rims on the way.
+// `where` is all `NONE`, and is left so.
+private follow(s: &Sides, onward: []const u32, from: usize, done: []bool, where: []u32, out: Buf[Rim])
+    val way: Buf[u32] = buf()
+    var end = from
+    var closed = false
+
+    loop
+        step(way, s.corner_at(end), where, out)
+        done[end / 2] = true
+
+        // To the other end of the same edge, and on.
+        val far = if end % 2 == 0 then end + 1 else end - 1
+
+        if onward[far] == NONE then
+            step(way, s.corner_at(far), where, out)
+            break
+
+        end = usize(onward[far])
+
+        if end == from then
+            closed = true
+            break
+    end loop
+
+    for c in way.view() do where[usize(c)] = NONE
+
+    if way.len() > 1 then out.push(Rim(way, closed))
+end follow
+
+// Add a corner to the way, and where it is on the way already, take what lies between off as a rim.
+private step(way: Buf[u32], corner: u32, where: []u32, out: Buf[Rim])
+    if where[usize(corner)] == NONE then
+        where[usize(corner)] = u32(way.len())
+        way.push(corner)
+        return
+
+    val from = usize(where[usize(corner)])
+    val rim: Buf[u32] = buf()
+
+    rim.extend(way.view()[from..])
+
+    for c in way.view()[from + 1..] do where[usize(c)] = NONE
+
+    way.truncate(from + 1)
+    out.push(Rim(rim, true))
+end step

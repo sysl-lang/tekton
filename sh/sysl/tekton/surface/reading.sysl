@@ -1,0 +1,206 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.{MAX_FACE_WORK, MAX_FILE_BYTES, MAX_TRIANGLES, Words, corner_number, counted, is_word, past_limit, quoted, usable, without_mark}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.path.extension
+import sysl.slices.{contains, sort}
+import sysl.text.{from_utf8_lossy, to_lower}
+
+// The most different names a file may give, and the most places its faces may have in groups, counting a face once for
+// each group it is in.
+private const MAX_NAMES: usize = 100000
+private const MAX_MEMBERS: usize = 4 * MAX_TRIANGLES
+
+// The groups of a file while it is read.
+private struct Names
+    list: Buf[&Group]
+    index: Map[string, usize]
+
+    numbered(*self, name: string) -> usize
+        self.index.get(name) match
+            Some(i) -> return i
+            None -> ()
+
+        self.index.put(name, self.list.len())
+        self.list.push(Group(name, buf()))
+        self.list.len() - 1
+    end numbered
+end Names
+
+// The surface a model file holds as it was drawn, and a sentence for each thing in the file that was passed over; or one
+// sentence saying why there is none. **The file is not trusted**, and the limits are those of `models`.
+//
+// Only an OBJ can be read so. Its numbers, which count from 1, are those of the surface, which count from 0.
+//
+// A `g` line puts the faces after it in every group it names, until the next `g` line, and an `o` line in the one it names,
+// until the next `o` line: a face may be in groups of both. A line with no name ends what the one before it began.
+read_surface(file: string, bytes: []const u8) -> Result[(&Surface, Buf[string]), string]
+    if bytes.len > MAX_FILE_BYTES then return Err("The file is larger than 1 GB, which is more than Tekton reads")
+    if bytes.len == 0 then return Err("The file is empty")
+
+    if bytes.len >= 4 && bytes[0..<4] == "PK\x03\x04".bytes then return Err(unnumbered("A 3MF"))
+
+    to_lower(extension(file).unwrap_or("")) match
+        "obj" -> read_obj_surface(bytes)
+        "stl" -> Err(unnumbered("An STL"))
+        "3mf" -> Err(unnumbered("A 3MF"))
+        _ -> Err("Tekton reads a surface as it was drawn from an .obj file only")
+end read_surface
+
+private unnumbered(what: string) -> string =
+    s"${what} file cannot be read as it was drawn, since its corners and faces have no numbering to keep: use an .obj file, or read it as a solid"
+
+private read_obj_surface(bytes: []const u8) -> Result[(&Surface, Buf[string]), string]
+    var w = Words(without_mark(bytes), 0, 1, true)
+    val places: Buf[real] = buf()
+    val round: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+    val notes: Buf[string] = buf()
+    val face: Buf[u32] = buf()
+    val groups: Buf[usize] = buf()
+    var object: Option[usize] = None
+    var names = Names(buf(), map())
+    var total = 0usize
+    var work = 0usize
+    var members = 0usize
+    var farthest = 0usize
+    var farthest_line = 0
+    var small = 0usize
+    var small_line = 0
+    var materials = false
+    var curves = false
+    var lines = false
+
+    while !w.ended()
+        if w.line_ended() then
+            w.next_line()
+            continue
+
+        val line = w.line
+        val word = w.word()
+
+        if is_word(word, "v") then
+            val x = w.number()
+            val y = w.number()
+            val z = w.number()
+
+            if x.is_none() || y.is_none() || z.is_none() then return Err(s"Line ${line} should hold a corner's three numbers")
+
+            usable(x.unwrap(), y.unwrap(), z.unwrap()) match
+                Some(why) -> return Err(s"The corner on line ${line} ${why}")
+                None -> ()
+
+            places.extend([x.unwrap(), y.unwrap(), z.unwrap()])
+        elif is_word(word, "f") || is_word(word, "fo") then
+            face.clear()
+
+            while !w.line_ended()
+                val said = w.word()
+                val i = corner_number(said, places.len() / 3) match
+                    Some(i) -> i
+                    None -> return Err(s"Line ${line} has ${quoted(said)}, which is not the number of a corner")
+
+                if i >= farthest then
+                    farthest = i + 1
+                    farthest_line = line
+
+                // A corner given twice running is given once.
+                if face.is_empty() || face[face.len() - 1] != u32(i) then face.push(u32(i))
+
+            if face.len() > 1 && face[0] == face[face.len() - 1] then face.pop()
+
+            if face.len() < 3 then
+                if small == 0 then small_line = line
+
+                small += 1
+                w.next_line()
+                continue
+
+            total += face.len() - 2
+            work += if face.len() > 64 then face.len() * face.len() else 0
+            members += groups.len() + 1
+
+            if total > MAX_TRIANGLES then return Err(past_limit())
+            if work > MAX_FACE_WORK then return Err(s"Line ${line}: the file's faces have more corners than Tekton can fill")
+            if members > MAX_MEMBERS then return Err(s"Line ${line}: the file puts its faces in more groups than Tekton reads")
+
+            val number = u32(starts.len())
+
+            starts.push(u32(round.len()))
+            round.extend(face.view())
+
+            for g in groups.view() do names.list[g].members.push(number)
+
+            // An object may have the name of a group the face is in already.
+            object match
+                Some(o) -> if !contains(groups.view(), o) then names.list[o].members.push(number)
+                None -> ()
+        elif is_word(word, "o") then
+            val name = w.rest()
+
+            object = if name.is_empty() then None else Some(names.numbered(name))
+        elif is_word(word, "g") then
+            groups.clear()
+
+            while !w.line_ended()
+                groups.push(names.numbered(from_utf8_lossy(w.word())))
+
+                if names.list.len() > MAX_NAMES then return Err(too_many_names(line))
+
+                // A name given over and over takes no more room than this.
+                if groups.len() > 2 * MAX_NAMES then once_each(groups)
+
+            once_each(groups)
+        elif is_word(word, "usemtl") || is_word(word, "mtllib") then
+            materials = true
+        elif is_word(word, "curv") || is_word(word, "curv2") || is_word(word, "surf") then
+            curves = true
+        elif is_word(word, "l") || is_word(word, "p") then
+            lines = true
+
+        if names.list.len() > MAX_NAMES then return Err(too_many_names(line))
+
+        w.next_line()
+    end while
+
+    if total == 0 then
+        return Err(if curves then "The file holds curved surfaces and no faces, and Tekton reads only faces" else "The file holds no faces")
+
+    if farthest > places.len() / 3 then
+        return Err(s"Line ${farthest_line} names corner ${farthest}, and the file has ${places.len() / 3}")
+
+    if small > 0 then
+        notes.push(s"Left out ${counted(small, "face", "faces")} with fewer than three corners, the first on line ${small_line}")
+
+    if materials then notes.push("Materials were ignored")
+    if curves then notes.push("Curved surfaces were ignored; only faces are read")
+    if lines then notes.push("Loose lines and points were ignored")
+
+    starts.push(u32(round.len()))
+
+    val named: Buf[&Group] = buf()
+
+    for g in names.list.view() do if g.members.len() > 0 then named.push(g)
+
+    Ok((surface_from(places, round, starts, named), notes))
+end read_obj_surface
+
+private too_many_names(line: int) -> string =
+    s"Line ${line}: the file names more than ${MAX_NAMES} groups, which is the most Tekton reads"
+
+// Leave each number once, in rising order.
+private once_each(xs: Buf[usize])
+    if xs.len() < 2 then return
+
+    sort(xs.view_mut())
+
+    var n = 1usize
+
+    for i in 1..<xs.len()
+        if xs[i] != xs[n - 1] then
+            xs[n] = xs[i]
+            n += 1
+
+    xs.truncate(n)
+end once_each
