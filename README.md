@@ -7,7 +7,18 @@ So far: put shapes on a ground plane, orbit around them, select them, move, turn
 typed numbers, make them solids or holes, group them to join the solids and cut the holes, reshape any of them by its faces, edges and corners, and undo any of it.
 [DESIGN.md](DESIGN.md) says what it will be.
 
-## Running it
+## Installing it
+
+On a Mac with Apple silicon:
+
+```
+brew install sysl-lang/tap/tekton
+```
+
+`tekton` then opens the window, and `tekton --version` says which release it is. The examples are in
+`$(brew --prefix)/share/tekton/examples`. Below, `./tekton` is the program built from this repository; the installed one is `tekton`.
+
+## Building and running it
 
 It needs Manifold (`brew install manifold`) and a Mac: the shaders are Metal Shading Language. From a shell
 in the desktop session (`launchctl managername` says `Aqua`):
@@ -132,3 +143,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
 | `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--frames`, a picture of each step of a played parameter; `--save`; and `--import` of a model file | |
+
+## License
+
+[ISC](LICENSE)

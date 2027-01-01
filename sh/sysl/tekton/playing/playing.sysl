@@ -112,18 +112,34 @@ struct KeptSteps
     bytes: usize
     limit: usize
 
-    // Whether there is no room for more, and whether those there are then have to lie evenly.
+    // Whether there was no room for all, and whether those there are then have to lie evenly.
     full: bool
     even: bool
+
+    // Of how many slots one is kept: 1, and twice as many each time there is no room.
+    stride: int
     private meshes: Map[u64, &sync KeptMesh]
 
     at(&self, slot: int) -> Option[&sync Step] = self.steps[usize(slot)]
 
-    // Keep a step. A mesh that equals one of another step is kept once. Where it does not fit, it is not kept, and of the
-    // others only those that lie evenly are: every second, or fourth, and so on.
+    // Keep a step. Where there is no room, only every second slot is kept, or fourth, and so on, of those there are and of those
+    // still to come, so what is kept in the end does not go by the order they come in.
     put(&self, slot: int, step: &sync Step)
-        if self.full || self.at(slot).is_some() then return
+        if self.full && !self.even || slot % self.stride != 0 || self.at(slot).is_some() then return
 
+        while !self.add(slot, step)
+            self.full = true
+
+            if !self.even || self.stride >= self.pass.slots then return
+
+            self.stride *= 2
+            self.thin_out()
+
+            if slot % self.stride != 0 then return
+    end put
+
+    // Put a step in, or answer that there is no room for it. A mesh that equals one of another step is kept once.
+    private add(&self, slot: int, step: &sync Step) -> bool
         val pieces: Buf[&sync KeptMesh] = buf()
         var more = step.pieces.len() * sizeof(&sync KeptMesh)
 
@@ -138,22 +154,21 @@ struct KeptSteps
             pieces.push(piece)
         end for
 
-        if self.bytes + more > self.limit
-            self.full = true
-
-            return if self.even then self.thin_out()
+        if self.bytes + more > self.limit then return false
 
         self.bytes += more
         self.count += 1
         self.steps[usize(slot)] = Some(Step(pieces.freeze(), step.bounds))
-    end put
 
-    // Let go of the steps that were put between others that are only partly there.
+        true
+    end add
+
+    // How many slots are to be kept, and whether each of them has its step, or there is no room for even one.
+    wanted(&self) -> int = (self.pass.slots + self.stride - 1) / self.stride
+    settled(&self) -> bool = self.full && self.count == 0 || self.all_at(self.stride)
+
+    // Let go of the steps that are not in a slot that is kept.
     private thin_out(&self)
-        var stride = 1
-
-        while stride < self.pass.slots && !self.all_at(stride) do stride *= 2
-
         val kept = self.steps.copy()
 
         self.count = 0
@@ -163,7 +178,7 @@ struct KeptSteps
         for i in 0..<kept.len()
             self.steps[i] = None
 
-            if int(i) % stride == 0 && kept[i] is Some(step) then self.count_again(i, step)
+            if int(i) % self.stride == 0 && kept[i] is Some(step) then self.count_again(i, step)
     end thin_out
 
     private count_again(&self, i: usize, step: &sync Step)
@@ -208,5 +223,5 @@ new_kept_steps(pass: Pass, limit: usize = MAX_KEPT_BYTES, even: bool = true) -> 
 
     for _ in 0..<pass.slots do steps.push(None)
 
-    KeptSteps(pass, steps, 0, 0, limit, false, even, map())
+    KeptSteps(pass, steps, 0, 0, limit, false, even, 1, map())
 end new_kept_steps
