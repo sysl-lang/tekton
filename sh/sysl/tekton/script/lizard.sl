@@ -1,6 +1,6 @@
 // A lizard made as one solid, with joints put inside it, in three positions: as it was made, walking, and looking round with its tail curled.
 val stride = param("stride", 1, { min: 0, max: 1, step: 0.05, label: "Stride" })
-val curl = param("curl", 30, { min: 0, max: 45, step: 1, label: "Curl of the tail" })
+val curl = param("curl", 30, { min: 0, max: 35, step: 1, label: "Curl of the tail" })
 
 // It lies along y and faces the front, so its head is at -y. Its left side is made, and the right is the mirror image.
 val trunk = limb([[0, -30, 13, 13, 10], [0, -14, 13, 22, 14], [0, 14, 13, 22, 14], [0, 34, 12, 13, 11], [0, 70, 9, 8], [0, 112, 6, 4]])
