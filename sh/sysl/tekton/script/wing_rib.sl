@@ -13,4 +13,4 @@ val above = points.row(11)
 val below = points.row(points.rows - 1 - 11)
 val hole = circle(spar).at(above[0] * chord, (above[1] + below[1]) / 2 * chord)
 
-show((section - hole).pulled_up(thick))
+show((section - hole).at(-chord / 2, 0).pulled_up(thick))
