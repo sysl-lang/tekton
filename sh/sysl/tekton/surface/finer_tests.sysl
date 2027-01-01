@@ -1,0 +1,394 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+import sysl.time.monotonic
+
+// A cube two on a side about the origin, each face a group.
+private const CUBE: string = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n" +
+    "g below\nf 4 3 2 1\ng above\nf 5 6 7 8\ng front\nf 1 2 6 5\ng right\nf 2 3 7 6\ng back\nf 3 4 8 7\ng left\nf 4 1 5 8\n"
+
+private finer(text: string, times: int) -> &Surface = read(text).finer(times).unwrap()
+
+private volume_of(s: &Surface) -> real
+    val (shape, notes) = s.solid().unwrap()
+
+    assert_eq(notes.len(), 0)
+    shape.volume
+end volume_of
+
+// A prism of this many sides, 10 across its corners and from z = 0 to 8, with its two ends.
+private prism(sides: int) -> string
+    val b: &StrBuilder = str_builder()
+
+    for z in [0, 8] do for i in 0..<sides
+        val a = 6.283185307179586 * real(i) / real(sides)
+
+        b.push(s"v ${5.0 * a.cos()} ${5.0 * a.sin()} ${z}\n")
+
+    for i in 0..<sides do b.push(s"f ${i + 1} ${(i + 1) % sides + 1} ${(i + 1) % sides + 1 + sides} ${i + 1 + sides}\n")
+
+    b.push("f")
+    for i in 0..<sides do b.push(s" ${sides - i}")
+    b.push("\nf")
+    for i in 0..<sides do b.push(s" ${sides + i + 1}")
+
+    b.push("\n")
+    b.finish()
+end prism
+
+// Where a corner ends when the faces are divided for ever: with `n` faces of four sides, its place counts `n * n` times, each
+// corner next to it four times and each corner across a face once, out of `n * (n + 5)`.
+private settled(s: &Surface, corner: u32) -> Vec3
+    var near = Vec3(0.0, 0.0, 0.0)
+    var far = near
+    var n = 0.0
+
+    for f in 0..<s.face_count()
+        val own = s.face(f)
+
+        for i in 0..<own.len
+            if own[i] == corner
+                // Of its two neighbours in each face, the next: round a whole corner each is the next once.
+                near = near + s.corner(usize(own[(i + 1) % 4]))
+                far = far + s.corner(usize(own[(i + 2) % 4]))
+                n += 1.0
+    end for
+
+    (s.corner(usize(corner)) * (n * n) + near * 4.0 + far) * (1.0 / (n * (n + 5.0)))
+end settled
+
+// By the rule a corner P of n faces goes to (F + 2R + (n - 3)P) / n, F the mean of the faces' middles and R that of its
+// edges'. Here n is 3, F is a third of P and R two thirds, so P goes to (1/3 + 4/3) / 3, which is 5/9 of itself.
+@test
+a_cube_comes_as_near_a_ball_as_the_rule_says()
+    val s = read(CUBE)
+    val once = s.finer().unwrap()
+
+    assert_eq((once.corner_count(), once.face_count()), (26, 24))
+
+    for i in 0..<8 do near_to(once.corner(i), s.corner(i) * (5.0 / 9.0))
+
+    // The new corner of an edge is the mean of its ends and the middles of its two faces, and a face's is its middle.
+    for i in 8..<20 do assert_eq(once.corner(i).dot(once.corner(i)), 1.125)
+    for i in 20..<26 do assert_eq(once.corner(i).length(), 1.0)
+
+    near_to(once.corner(20), Vec3(0.0, 0.0, -1.0))
+
+    // And for ever it goes to one half, however many times have been.
+    for times in 1..4 do near_to(settled(finer(CUBE, times), 6), Vec3(0.5, 0.5, 0.5))
+end a_cube_comes_as_near_a_ball_as_the_rule_says
+
+@test
+a_ball_like_shape_settles_as_the_times_go_up()
+    var volumes: Buf[real] = buf()
+    var widths: Buf[real] = buf()
+
+    for times in 1..4
+        volumes.push(volume_of(finer(CUBE, times)))
+        widths.push(finer(CUBE, times).box().size().x)
+
+    for i in 2..<4
+        val step = (volumes[i] - volumes[i - 1]).abs() / (volumes[i - 1] - volumes[i - 2]).abs()
+        val narrowing = (widths[i] - widths[i - 1]).abs() / (widths[i - 1] - widths[i - 2]).abs()
+
+        assert(step < 0.35, s"the volume still changes: ${step}")
+        assert(narrowing < 0.35, s"the box still changes: ${narrowing}")
+
+    assert(volumes[3] > 2.0 && volumes[3] < 8.0, s"${volumes[3]}")
+end a_ball_like_shape_settles_as_the_times_go_up
+
+@test
+what_is_divided_twice_at_once_is_what_is_divided_twice()
+    val at_once = finer(CUBE + "v 7 7 7\nv 8 7 7\nv 8 8 7\ng loose\nf 9 10 11\n", 3)
+    val by_steps = finer(CUBE + "v 7 7 7\nv 8 7 7\nv 8 8 7\ng loose\nf 9 10 11\n", 1).finer(2).unwrap()
+
+    assert_eq(numbers(at_once.round.view()), numbers(by_steps.round.view()))
+    assert(at_once.places == by_steps.places)
+
+    for i in 0..<7 do assert_eq(numbers(at_once.groups()[i].faces()), numbers(by_steps.groups()[i].faces()))
+end what_is_divided_twice_at_once_is_what_is_divided_twice
+
+@test
+a_cube_with_every_edge_sharp_stays_a_cube()
+    for sharp in [0.0, 40.0, 89.9]
+        val s = read(CUBE).finer(3, Some(sharp)).unwrap()
+
+        assert_eq(s.face_count(), 6 * 64)
+        near_to(s.box().min, Vec3(-1.0, -1.0, -1.0))
+        near_to(s.corner(6), Vec3(1.0, 1.0, 1.0))
+        assert((volume_of(s) - 8.0).abs() < 1.0e-9)
+
+    // A turn of just the angle is not more than it.
+    assert(read(CUBE).finer(2, Some(90.0)).unwrap().places == finer(CUBE, 2).places)
+end a_cube_with_every_edge_sharp_stays_a_cube
+
+// The edges round the two ends turn by 90 degrees and those between the sides by 30.
+@test
+a_crease_is_a_smooth_curve_and_stays_one_every_time()
+    val s = read(prism(12)).finer(3, Some(60.0)).unwrap()
+    val b = s.box()
+
+    assert_eq((b.min.z, b.max.z), (0.0, 8.0))
+
+    // The ends stay flat and the walls upright, so what is between them has one section.
+    var least = 10.0
+    var most = 0.0
+
+    for i in 0..<s.corner_count()
+        val p = s.corner(i)
+        val out = p.x.hypot(p.y)
+
+        if p.z == 4.0
+            least = least.min(out)
+            most = most.max(out)
+
+    assert(most - least < 0.01, s"${least} to ${most}")
+
+    // A corner goes an eighth of the way to each of its neighbours on the crease, once a time.
+    val by = 5.0 * (0.75 + 0.25 * (30.0 * real.pi() / 180.0).cos())
+
+    near_to(read(prism(12)).finer(1, Some(60.0)).unwrap().corner(0), Vec3(by, 0.0, 0.0))
+
+    // Without creases the ends are drawn in.
+    assert(finer(prism(12), 3).box().max.z < 7.9)
+end a_crease_is_a_smooth_curve_and_stays_one_every_time
+
+@test
+a_flat_sheet_stays_flat_and_its_rim_straight()
+    val s = finer(sheet(3, 2, false), 3)
+    val f = s.facts()
+    val b = s.box()
+    val rim = f.rims[0].corners.view()
+
+    assert_eq((f.faces, f.corners, f.pieces, f.rims.len(), rim.len), (6 * 64, 25 * 17, 1, 1, 80))
+    assert_eq((b.min, b.max), (Vec3(0.0, 0.0, 0.0), Vec3(3.0, 2.0, 0.0)))
+
+    for c in rim
+        val p = s.corner(usize(c))
+
+        assert(p.x == 0.0 || p.x == 3.0 || p.y == 0.0 || p.y == 2.0, s"${p} is off the rim")
+
+    near_to(s.corner(0), Vec3(0.0, 0.0, 0.0))
+    near_to(s.corner(11), Vec3(3.0, 2.0, 0.0))
+end a_flat_sheet_stays_flat_and_its_rim_straight
+
+@test
+a_tube_open_at_both_ends_keeps_round_rims()
+    val s = finer(sheet(12, 3, true), 3)
+    val f = s.facts()
+
+    assert_eq((f.pieces, f.rims.len(), f.open_edges), (1, 2, 2 * 96))
+
+    for r in 0..<2
+        var least = 100.0
+        var most = 0.0
+
+        for c in f.rims[r].corners.view()
+            val p = s.corner(usize(c))
+
+            assert_eq(p.z, if r == 0 then 0.0 else 3.0)
+            least = least.min(p.x.hypot(p.y))
+            most = most.max(p.x.hypot(p.y))
+
+        assert(most < 20.0 && least > 18.9 && most - least < 0.04, s"${least} to ${most}")
+
+    // Nothing but the rim itself has a say in where it goes.
+    val short = finer(sheet(12, 1, true), 1)
+    val long = finer(sheet(12, 3, true), 1)
+
+    for i in 0..<12 do near_to(short.corner(i), long.corner(i))
+end a_tube_open_at_both_ends_keeps_round_rims
+
+@test
+an_open_strip_keeps_its_four_ends_and_bends_between()
+    val s = finer("v 0 0 0\nv 1 0 4\nv 2 0 0\nv 0 5 0\nv 1 5 4\nv 2 5 0\nf 1 2 5 4\nf 2 3 6 5\n", 1)
+
+    for (i, x, y) in [(0usize, 0.0, 0.0), (2usize, 2.0, 0.0), (3usize, 0.0, 5.0), (5usize, 2.0, 5.0)] do near_to(s.corner(i), Vec3(x, y, 0.0))
+
+    near_to(s.corner(1), Vec3(1.0, 0.0, 3.0))
+    near_to(s.corner(4), Vec3(1.0, 5.0, 3.0))
+    assert_eq((s.face_count(), s.corner_count(), s.facts().rims[0].corners.len()), (8, 15, 12))
+end an_open_strip_keeps_its_four_ends_and_bends_between
+
+// A pyramid over a face of five sides: a corner with five faces, 15 up, and that face below it.
+@test
+five_faces_at_a_corner_and_five_sides_to_a_face()
+    val b: &StrBuilder = str_builder()
+
+    b.push("v 0 0 15\n")
+
+    for i in 0..<5
+        val a = 6.283185307179586 * real(i) / 5.0
+
+        b.push(s"v ${6.0 * a.cos()} ${6.0 * a.sin()} 0\n")
+
+    for i in 0..<5 do b.push(s"f 1 ${i + 2} ${(i + 1) % 5 + 2}\n")
+    b.push("f 6 5 4 3 2\n")
+
+    val text = b.finish()
+    val s = finer(text, 1)
+
+    // The mean of the faces' middles is 5 up and the far ends of the edges are at 0: (5 + 0 + 3 * 15) / 5.
+    near_to(s.corner(0), Vec3(0.0, 0.0, 10.0))
+
+    // 6 corners, 10 edges, 6 faces; three pieces of each three-sided face and five of the other.
+    assert_eq((s.corner_count(), s.face_count()), (22, 20))
+    near_to(s.corner(21), Vec3(0.0, 0.0, 0.0))
+
+    for f in 15..<20 do assert_eq(s.face(f)[2], 21)
+
+    // Where the corner and the middle of the lower face end is the same whichever time it is worked out from.
+    for times in 2..4
+        near_to(settled(finer(text, times), 0), settled(s, 0))
+        near_to(settled(finer(text, times), 21), settled(s, 21))
+
+    assert(volume_of(finer(text, 3)) > 0.0)
+end five_faces_at_a_corner_and_five_sides_to_a_face
+
+@test
+two_boxes_that_share_a_corner_do_not_pull_at_each_other()
+    val s = read(CUBE.replace("g below", "g first below") + "v 3 1 1\nv 3 3 1\nv 1 3 1\nv 1 1 3\nv 3 1 3\nv 3 3 3\nv 1 3 3\n" +
+                 "g second\nf 11 10 9 7\nf 12 13 14 15\nf 7 9 13 12\nf 9 10 14 13\nf 10 11 15 14\nf 11 7 12 15\n")
+    val both = s.finer().unwrap()
+
+    near_to(both.corner(6), Vec3(1.0, 1.0, 1.0))
+    assert_eq((both.facts().pieces, both.facts().open_edges), (2, 0))
+
+    // All but that corner is where it is when the other box is not there.
+    val second = both.only(["second"]).unwrap()
+    val alone = s.only(["second"]).unwrap().finer().unwrap()
+
+    for f in 0..<24
+        for i in 0..<4
+            if second.face(f)[i] != 6 then near_to(second.corner(usize(second.face(f)[i])), alone.corner(usize(alone.face(f)[i])))
+
+    near_to(both.corner(0), Vec3(-1.0, -1.0, -1.0) * (5.0 / 9.0))
+end two_boxes_that_share_a_corner_do_not_pull_at_each_other
+
+// Three sheets, each of two faces, that meet along one bent line.
+@test
+an_edge_with_three_faces_is_a_crease()
+    val s = finer("v 0 0 0\nv 0 0.8 1\nv 0 0 2\nv 5 0 0\nv 5 0 1\nv 5 0 2\nv -5 3 0\nv -5 3 1\nv -5 3 2\nv -5 -3 0\nv -5 -3 1\nv -5 -3 2\n" +
+                  "f 1 2 5 4\nf 2 3 6 5\nf 1 2 8 7\nf 2 3 9 8\nf 1 2 11 10\nf 2 3 12 11\n", 1)
+
+    near_to(s.corner(0), Vec3(0.0, 0.0, 0.0))
+    near_to(s.corner(1), Vec3(0.0, 0.6, 1.0))
+    near_to(s.corner(2), Vec3(0.0, 0.0, 2.0))
+    assert_eq(s.facts().crowded.len(), 4)
+    assert_eq((s.facts().pieces, s.face_count()), (1, 24))
+end an_edge_with_three_faces_is_a_crease
+
+@test
+neighbours_that_face_against_each_other_are_not_sharp_where_they_are_level()
+    val corners = "v 0 0 0\nv 1 0 0\nv 4 0 0\nv 0 1 0\nv 1 1 0\nv 4 1 0\n"
+
+    for turned in ["f 2 3 6 5\n", "f 5 6 3 2\n"]
+        val s = read(corners + "f 1 2 5 4\n" + turned).finer(1, Some(10.0)).unwrap()
+        var found = false
+
+        // On a smooth edge the new corner is drawn to the middles of its faces, here to 1.25 from 1.
+        for i in 6..<s.corner_count() do if (s.corner(i) - Vec3(1.25, 0.5, 0.0)).length() < 1.0e-12 then found = true
+
+        assert(found, turned)
+end neighbours_that_face_against_each_other_are_not_sharp_where_they_are_level
+
+// Every corner is moved by the same, so what the old ones come to is the same whether the table is added before or after.
+@test
+the_old_numbers_name_the_same_corners()
+    val s = read(OPEN_BOX)
+    val by = Vec3(3.0, -2.0, 7.0)
+    val moved = (t: &Surface) ->
+        val places: Buf[real] = buf()
+
+        places.extend(t.positions())
+        for c in 0..<s.corner_count() do for axis in 0..<3 do places[3 * c + axis] += by.axis(int(axis))
+
+        t.with_corners(places.view()).unwrap()
+
+    for times in 1..4
+        val before = moved(s).finer(times).unwrap()
+        val after = moved(s.finer(times).unwrap())
+
+        for c in 0..<s.corner_count()
+            near_to(before.corner(c), after.corner(c))
+
+            // And each is nearer to where it was than any other old corner is.
+            for other in 0..<s.corner_count()
+                if other != c
+                    assert((before.corner(c) - by - s.corner(c)).length() < (before.corner(other) - by - s.corner(c)).length())
+end the_old_numbers_name_the_same_corners
+
+@test
+the_pieces_of_a_face_are_in_its_groups()
+    val s = read(CUBE + "g first below above\nf 1 2 3\n").finer(2).unwrap()
+
+    assert_eq(s.groups()[0].name, "below")
+    assert_eq(s.group("below").unwrap().faces().len, 16 + 12)
+    assert_eq(numbers(s.group("above").unwrap().faces()[0..<16]), "16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31")
+    assert_eq(s.group("first").unwrap().faces()[0], 96)
+    assert(s.middle_of("above").unwrap().z > 0.5)
+    assert_eq(s.groups().len, 7)
+end the_pieces_of_a_face_are_in_its_groups
+
+@test
+corners_no_face_uses_and_odd_faces_are_as_they_are()
+    val s = finer("v 9 9 9\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 5 5 5\nf 2 3 4\n", 2)
+
+    near_to(s.corner(0), Vec3(9.0, 9.0, 9.0))
+    near_to(s.corner(4), Vec3(5.0, 5.0, 5.0))
+
+    // A face by itself keeps its corners, and its sides stay straight.
+    near_to(s.corner(3), Vec3(1.0, 1.0, 0.0))
+    assert_eq(s.box().size(), Vec3(1.0, 1.0, 0.0))
+
+    // One that goes out to a corner and back the same way, and one with no area.
+    for text in ["v 0 0 0\nv 1 0 0\nv 2 0 0\nf 1 2 3 2\n", "v 1 1 1\nv 1 1 1\nv 1 1 1\nf 1 2 3\n"]
+        val t = read(text).finer(3, Some(5.0)).unwrap()
+
+        for x in t.positions() do assert(x.is_finite() && x >= 0.0 && x <= 2.0)
+end corners_no_face_uses_and_odd_faces_are_as_they_are
+
+@test
+what_cannot_be_made_finer_is_refused_with_the_reason()
+    val s = read(CUBE)
+
+    for times in [0, 5, -1] do says(why_not(s.finer(times)), s"1 to 4 times at once, and this is ${times}")
+    for sharp in [-1.0, 180.5, 0.0 / 0.0, 1.0 / 0.0] do says(why_not(s.finer(1, Some(sharp))), "from 0 to 180 degrees")
+
+    val large = read(sheet(500, 400, false))
+
+    says(why_not(large.finer(2)), "It would have 3200000 faces, and the most a surface is made finer to is 2500000")
+    assert(large.finer_counts(1).is_ok())
+
+    // A few faces in very many groups.
+    val b: &StrBuilder = str_builder()
+
+    b.push("v 0 0 0\nv 1 0 0\nv 0 1 0\ng")
+    for i in 0..<90000 do b.push(s" n${i}")
+    b.push("\nf 1 2 3\n")
+    says(why_not(read(b.finish()).finer(4)), "Its groups would have 17280000 faces")
+end what_cannot_be_made_finer_is_refused_with_the_reason
+
+@test
+what_is_to_come_out_is_counted_before()
+    for text in [CUBE, OPEN_BOX, sheet(5, 3, true), prism(7), "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 7 7 7\nf 1 2 3\n"]
+        for times in 1..4
+            val s = finer(text, times)
+
+            assert_eq(read(text).finer_counts(times).unwrap(), (s.corner_count(), s.face_count()))
+end what_is_to_come_out_is_counted_before
+
+@test
+thirteen_thousand_faces_are_made_finer_twice_at_once()
+    val s = read(sheet(130, 100, false))
+    val began = monotonic()
+    val out = s.finer(2).unwrap()
+    val told = monotonic()
+
+    s.finer(2, Some(30.0)).unwrap()
+    print(s"${s.face_count()} faces to ${out.face_count()} in ${told - began}, and with an angle in ${monotonic() - told}\n")
+    assert_eq(out.face_count(), 208000)
+end thirteen_thousand_faces_are_made_finer_twice_at_once

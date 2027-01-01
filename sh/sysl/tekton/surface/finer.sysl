@@ -1,0 +1,299 @@
+module sh.sysl.tekton.surface
+
+import sh.sysl.tekton.models.MAX_TRIANGLES
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A surface with more faces on a smooth curve, by the rule of Catmull and Clark.
+//
+// Each time, a face of `n` sides becomes `n` four-sided ones, one at each of its corners: they meet at the face's own new
+// corner, the mean of its corners, and at a new corner on each edge. **The corners there were keep their numbers** and are
+// moved to where the rule has them; after them come those on the edges and then those in the faces.
+//
+// **An edge is smooth where it has two faces** that turn from each other by no more than `sharp`. Every other edge is a
+// crease: one that is open, one with more than two faces, and one that turns by more. The corners on a crease are placed by
+// the crease alone, so a rim is a curve that depends on nothing beside it, and what is a crease at first is one to the end.
+
+// The most times the faces may be divided at once.
+const MAX_FINER_TIMES: int = 4
+
+// The most faces that may come out, whose triangles are as many as a solid may have.
+const MAX_FINER_FACES: usize = MAX_TRIANGLES / 2
+
+// How far the turn at an edge may be from `sharp`, in degrees, and still pass for it.
+private const SAME_TURN: real = 1.0e-9
+
+// A surface between one division and the next.
+private struct Cage
+    places: Buf[real]
+    round: Buf[u32]
+    starts: Buf[u32]
+
+    // Of each side, whether its edge is a crease. Open edges and those with more than two faces need not be said to be.
+    creased: []bool
+
+    corner(&self, i: usize) -> Vec3 = Vec3(self.places[3 * i], self.places[3 * i + 1], self.places[3 * i + 2])
+end Cage
+
+// What is known of a corner when its new place is worked out.
+private struct Around
+    // How many times a face comes to it, and how many of those are one run of faces that go from edge to edge.
+    faces: u32 = 0
+    runs: u32 = 0
+
+    // The creases that end at it, and whether one of them has more than two faces.
+    creases: u32 = 0
+    crowded: bool = false
+
+    // From the corner to the middles of its faces and the far ends of its edges, added up, and to those of its creases alone.
+    all: Vec3 = Vec3(0.0, 0.0, 0.0)
+    along: Vec3 = Vec3(0.0, 0.0, 0.0)
+
+    // How far the corner moves. **It stays** where it is no corner of a curve: where three or more creases meet, where one
+    // face has it to itself, and where runs of faces touch that share no edge there, which would each have it elsewhere.
+    shift(&self) -> Vec3
+        val still = Vec3(0.0, 0.0, 0.0)
+
+        if self.faces < 2 || self.runs > 1 || self.creases > 2 then return still
+        if self.creases == 2 then return self.along * 0.125
+        if self.crowded then return still
+
+        self.all * (1.0 / (real(self.faces) * real(self.faces)))
+    end shift
+end Around
+
+impl Surface
+    // How many corners and faces `finer` makes, or why it will not make them. Where a face goes along one edge twice there may
+    // be fewer corners than this.
+    finer_counts(&self, times: int) -> Result[(usize, usize), string]
+        if times < 1 || times > MAX_FINER_TIMES
+            return Err(s"A surface can be made finer 1 to ${MAX_FINER_TIMES} times at once, and this is ${times}")
+
+        var faces = self.round.len()
+        var members = 0usize
+
+        for g in self.named.view() do for f in g.faces() do members += self.face(usize(f)).len
+
+        for _ in 1..<times
+            faces *= 4
+            members *= 4
+
+        if faces > MAX_FINER_FACES
+            return Err(s"It would have ${faces} faces, and the most a surface is made finer to is ${MAX_FINER_FACES}")
+
+        if members > MAX_MEMBERS
+            return Err(s"Its groups would have ${members} faces, counting a face once for each group it is in, and the most is ${MAX_MEMBERS}")
+
+        // Each time the corners grow by the edges and the faces, and an edge becomes two and another for each side.
+        var corners = self.corner_count()
+        var edges = self.edge_count()
+        var sides = self.round.len()
+        var before = self.face_count()
+
+        for _ in 0..<times
+            corners += edges + before
+            edges = 2 * edges + sides
+            before = sides
+            sides *= 4
+
+        Ok((corners, faces))
+    end finer_counts
+
+    private edge_count(&self) -> usize
+        val sides = sides_of(self.round.view(), self.starts.view())
+        val (entries, buckets) = gathered(sides, self.corner_count())
+        var count = 0usize
+
+        for low in 0..<self.corner_count()
+            for i in usize(buckets[low])..<usize(buckets[low + 1])
+                if i == usize(buckets[low]) || entries[i] >> 32 != entries[i - 1] >> 32 then count += 1
+
+        count
+    end edge_count
+
+    // The surface with its faces divided `times` times, 1 to `MAX_FINER_TIMES`, and laid on a smooth curve. The faces a face
+    // becomes follow each other, in the order of the faces, and are in the groups it was in.
+    //
+    // `sharp` is an angle in degrees: an edge whose two faces turn from each other by more stays a crease. Without it none of
+    // those does. Two faces that face against each other are taken to turn as they would if one were turned over.
+    finer(&self, times: int = 1, sharp: Option[real] = None) -> Result[&Surface, string]
+        self.finer_counts(times)?
+
+        sharp match
+            Some(a) -> if !(a >= 0.0 && a <= 180.0) then return Err("The angle that stays sharp must be from 0 to 180 degrees")
+            None -> ()
+
+        var cage: &Cage = Cage(self.places, self.round, self.starts, [false; self.round.len()])
+        var each = 1usize
+
+        for i in 0..<times
+            cage = divided(cage, if i == 0 then sharp else None)
+            if i > 0 then each *= 4
+
+        val named: Buf[&Group] = buf()
+
+        for g in self.named.view()
+            val members: Buf[u32] = buf()
+
+            for f in g.faces() do for to in each * usize(self.starts[usize(f)])..<each * usize(self.starts[usize(f) + 1]) do members.push(u32(to))
+
+            named.push(Group(g.name, members))
+
+        Ok(surface_from(cage.places, cage.round, cage.starts, named))
+    end finer
+
+private sides_of(round: []const u32, starts: []const u32) -> &Sides
+    val sides: &Sides = Sides(round, starts, [0; round.len], [NONE; 0])
+
+    for f in 0..<starts.len - 1 do for h in usize(starts[f])..<usize(starts[f + 1]) do sides.owner[h] = u32(f)
+
+    sides
+end sides_of
+
+// Every face divided once. **The face at a side's first corner has the side's number**, and its corners are that one, the
+// new one on the side, the one in the middle of the face, and the new one on the side before.
+//
+// Places are added up as ways from a corner near by, so that what is flat and level along an axis stays exactly so.
+private divided(cage: &Cage, sharp: Option[real]) -> &Cage
+    val round = cage.round.view()
+    val count = cage.places.len() / 3
+    val faces = cage.starts.len() - 1
+    val sides = sides_of(round, cage.starts.view())
+    val (entries, buckets) = gathered(sides, count)
+    val middles: []Vec3 = [Vec3(0.0, 0.0, 0.0); faces]
+    val around: []Around = [Around(); count]
+
+    for f in 0..<faces
+        val own = round[usize(cage.starts[f])..<usize(cage.starts[f + 1])]
+        val p = cage.corner(usize(own[0]))
+        var sum = Vec3(0.0, 0.0, 0.0)
+
+        for c in own do sum = sum + (cage.corner(usize(c)) - p)
+
+        middles[f] = p + sum * (1.0 / real(own.len))
+
+        for c in own
+            around[usize(c)].faces += 1
+            around[usize(c)].all += middles[f] - cage.corner(usize(c))
+    end for
+
+    val places: Buf[real] = buf()
+    val edge: []u32 = [0; round.len]
+    val crease: Buf[bool] = buf()
+
+    // Which sides begin at one corner in faces that go from edge to edge there.
+    val run: []u32 = [0; round.len]
+
+    for h in 0..<round.len do run[h] = u32(h)
+
+    places.reserve(3 * (count + round.len + faces))
+    places.extend(cage.places.view())
+
+    for low in 0..<count
+        var at = usize(buckets[low])
+        val end = usize(buckets[low + 1])
+        val p = cage.corner(low)
+
+        while at < end
+            val high = usize(entries[at] >> 32)
+            val first = side_of(entries[at])
+            val way = cage.corner(high) - p
+            var past = at
+
+            while past < end && usize(entries[past] >> 32) == high
+                val h = side_of(entries[past])
+
+                edge[h] = u32(crease.len())
+                join(run, u32(beginning(sides, first, low)), u32(beginning(sides, h, low)))
+                join(run, u32(beginning(sides, first, high)), u32(beginning(sides, h, high)))
+                past += 1
+
+            val crowded = past - at > 2
+            var hard = past - at != 2 || cage.creased[first]
+            var on_edge = p + way * 0.5
+
+            if past - at == 2
+                val other = side_of(entries[at + 1])
+
+                sharp match
+                    Some(limit) -> if turn_between(cage, sides, first, other) > limit + SAME_TURN then hard = true
+                    None -> ()
+
+                if !hard
+                    on_edge = p + (way + (middles[usize(sides.owner[first])] - p) + (middles[usize(sides.owner[other])] - p)) * 0.25
+            end if
+
+            around[low].all += way
+            around[high].all += way * -1.0
+
+            if hard
+                around[low].creases += 1
+                around[high].creases += 1
+                around[low].along += way
+                around[high].along += way * -1.0
+
+            if crowded
+                around[low].crowded = true
+                around[high].crowded = true
+
+            crease.push(hard)
+            places.extend(on_edge.array())
+            at = past
+        end while
+    end for
+
+    for h in 0..<round.len do if run[h] == u32(h) then around[usize(round[h])].runs += 1
+
+    for i in 0..<count
+        val to = (cage.corner(i) + around[i].shift()).array()
+
+        for axis in 0..<3 do places[3 * i + axis] = to[axis]
+
+    for m in middles do places.extend(m.array())
+
+    val out: Buf[u32] = buf()
+    val starts: Buf[u32] = buf()
+    val creased: []bool = [false; 4 * round.len]
+    val in_face = count + crease.len()
+
+    out.reserve(4 * round.len)
+    starts.reserve(round.len + 1)
+
+    for h in 0..<round.len
+        val before = edge[sides.before(h)]
+
+        starts.push(u32(4 * h))
+        out.push(round[h])
+        out.push(u32(count) + edge[h])
+        out.push(u32(in_face) + sides.owner[h])
+        out.push(u32(count) + before)
+        creased[4 * h] = crease[usize(edge[h])]
+        creased[4 * h + 3] = crease[usize(before)]
+    end for
+
+    starts.push(u32(4 * round.len))
+    Cage(places, out, starts, creased)
+end divided
+
+// Of a side with this corner at one end, the side of the same face that begins there.
+private beginning(s: &Sides, h: usize, corner: usize) -> usize = if usize(s.round[h]) == corner then h else s.next(h)
+
+// By how many degrees the faces of two sides along one edge turn from each other: 0 where they are level. A face with no area
+// turns by nothing.
+private turn_between(cage: &Cage, sides: &Sides, a: usize, b: usize) -> real
+    val m = across(cage, usize(sides.owner[a]))
+    val n = across(cage, usize(sides.owner[b])) * (if sides.round[a] == sides.round[b] then -1.0 else 1.0)
+
+    m.cross(n).length().atan2(m.dot(n)) * 180.0 / real.pi()
+end turn_between
+
+// The direction a face looks in, of length one, or nothing for a face with no area: the sum of the triangles from its first corner.
+private across(cage: &Cage, f: usize) -> Vec3
+    val own = cage.round.view()[usize(cage.starts[f])..<usize(cage.starts[f + 1])]
+    val p = cage.corner(usize(own[0]))
+    var sum = Vec3(0.0, 0.0, 0.0)
+
+    for i in 2..<own.len do sum = sum + (cage.corner(usize(own[i - 1])) - p).cross(cage.corner(usize(own[i])) - p)
+
+    sum.unit()
+end across
