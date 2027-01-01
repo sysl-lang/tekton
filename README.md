@@ -45,7 +45,7 @@ sysl build . && ./tekton
 - **File > Add Script…** adds a part described by a [slate](https://github.com/slate-language/slate) script. Its parameters
   are sliders, fields, check boxes and options in the panel, and changing one runs the script again. **Reload script…**
   takes the script from its file again, keeping the values. A script may use model files that stand beside it
-  (`model("mount.stl")`), and the document keeps them, so it opens anywhere. `./tekton hook.sl` opens a new document that holds that script.
+  (`model("mount.stl")`), and files of text and numbers (`text("label.txt")`, `table("points.csv")`), and the document keeps them, so it opens anywhere. `./tekton hook.sl` opens a new document that holds that script.
 - **File > Import Model…** brings in an `.stl`, `.obj` or `.3mf` file another program wrote. The panel says what was mended
   or left out of it. An STL or OBJ does not say what unit it is in, so one that would be very small or very large in
   millimetres is asked about. `./tekton part.stl`, or File > Open, opens a new document that holds the model; saving asks
@@ -71,7 +71,7 @@ sysl build . && ./tekton
   describes a part and does the same with what it makes; all four options take a script. `--set width=40` sets one of its
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
-  script has are in [DESIGN.md](DESIGN.md#scripting): shapes, model files beside the script, outlines
+  script has are in [DESIGN.md](DESIGN.md#scripting): shapes, model and data files beside the script, outlines
   pulled up, spun or lofted, rows and rings, [soft shapes](DESIGN.md#soft-shapes) that melt into each other, and [people and machines with joints](DESIGN.md#figures-and-machines) to pose:
   `./tekton --picture curl.png sh/sysl/tekton/script/biceps_curl.sl` draws an exercise.
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
@@ -103,6 +103,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `document` | the tree of operations, its commands and undo, and the kernel's meshes cached per node, each in its node's own space. Nodes are replaced, not edited, so old roots are the history | Manifold |
 | `joints` | things with joints: hinges, sliders and balls, their ranges, positions and blends of them, and reaching for a point | quaternion |
 | `soft` | soft shapes: eggs and limbs that melt into one another, or are scooped out, as one smooth solid | Manifold, quaternion |
+| `data` | data files: a text, and the table of numbers in it | |
 | `forms` | one mesh in several forms, what other programs call shape keys: whether meshes are drawn alike, the blend of their forms by amounts, and what a blend comes to | |
 | `skinning` | any closed mesh bent by any tree of joints, loose layers over it, and a smooth seam onto another solid | Manifold, quaternion |
 | `figure` | a person on such joints: proportions, ranges, hands and feet put in place, positions with a name, and two bodies, a drawn mesh and one of soft shapes | Manifold, quaternion |

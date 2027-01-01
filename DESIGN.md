@@ -79,12 +79,12 @@ drag is one between `begin_step` and `end_step`, as a drag of a shape is.
 - **Through a new run the item keeps** its id, place, rotation, scale, colour, hole, mirror, hollow, name and
   selection. Parts take the ids of the parts they replace, in order. Equal parts keep their solids, so the kernel is
   asked only for what changed. A mirrored item is shifted so that what both runs have in common stays put.
-- **It holds the model files its script used** (`ScriptModel`), by the names the script gives them, so a document opens
+- **It holds the files its script used** (`ScriptFile`), models and data alike, by the names the script gives them, so a document opens
   anywhere without them. They are found when a script is added or reloaded and at no other time: a changed parameter is
   run with what the item holds, and a name asked for the first time then is refused with a sentence that says to have the
   script ask for it always and to reload it. **One no longer asked for is held all the same**, since a parameter may bring
   it back. Reloading finds every file afresh; one that waits for another value is found again and held as long as the new
-  source still has its name and the file is there, and is given up otherwise. Copies and the history hold the same models,
+  source still has its name and the file is there, and is given up otherwise. Copies and the history hold the same files,
   so undoing a reload brings the old ones back. The same source reloaded with the same files is no step.
 - **Everything done to a group works on it.** A copy has its own values and its own source. Its parts are not edited one
   by one, because the next run would replace them: a command on one is refused with a sentence, and so is making the
@@ -267,7 +267,7 @@ edge of an L, 180 where two faces lie in one plane. Numbers are told to 0.0001.
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -397,7 +397,22 @@ models = [
   solid of it again in every bit and prints the same: the format, since a 3MF says its unit; the notes; and of each part
   its shape among `meshes`, its name and colour, and where it stands. What a part has not is not written, nor a place that is
   the origin. A shape is stored once, whether a script, a mesh or both are made of it.
-- **Opening reads no model from the disk.** A name the document has nothing for is the script's failure, like any other.
+- **Where a script holds a data file the list is `files`**, in the document and in the script (`files = [1, 2]`), and holds models
+  and data alike. A data file is its `id`, its `name` and its `text`, byte for byte, in the three quotes a script's source has:
+
+  ```hocon
+  files = [
+    {
+      id = 1
+      name = "wing_rib.csv"
+      text = """x,y
+  1.00000,0.00126
+  """
+    }
+  ]
+  ```
+
+- **Opening reads no model and no data from the disk.** A name the document has nothing for is the script's failure, like any other.
 - A name no script could give (one with `..` in it), a model that is not there or that no script holds, two of one name in one
   script, a place that is none, and models that place more than 100 million triangles altogether are refused with their line.
 
@@ -779,6 +794,10 @@ measure.
 | `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
 | `.lofted(top, h)` | from this outline on the ground to another at that height |
 | `model(name)`, `model(name, { unit: "inch" })` | the solid in a model file beside the script |
+| `text(name)` | what a data file beside the script holds, as text |
+| `table(name)` | the numbers in one (Data files, below) |
+| `t.rows`, `t.columns`, `t.names` of a table | how many rows, how long the longest is, and the names of its columns, a list with nothing in it where the file gives none |
+| `t.at(row, column)`, `t.row(i)`, `t.column(c)` | a number, and a row or a column as a list; rows and columns go by number from 0, and columns by name too |
 | `forms(base, { open: other })` | one mesh in several forms (§ One mesh in several forms) |
 | `.blend({ open: 0.5 })` of forms | the solid between them, by how much of each |
 | `.facts()`, `.facts({ open: 0.5 })` of forms | what each form moves, and what a blend comes to, as records |
@@ -848,9 +867,9 @@ show(mount - holes)
 - **What was mended is printed**, a line each after the file's name, once a run.
 - `.rounded` and `.chamfered` are refused, and `.hollow` where the models in the solid have more than 5000 triangles.
 - **The models in what a script shows may come to 5 million triangles**, counting every copy, and those in what it has built
-  before it ends to as many. A run asks for at most 100 files.
-- **A script never reaches the disk.** `model` asks whoever runs the script (a `Finder`): for a script from a file that is
-  `files/beside.sysl`, which opens the file from the folder with no link left to follow, and for one in a document the models
+  before it ends to as many. A run asks for at most 100 files, models and data together.
+- **A script never reaches the disk.** `model`, `text` and `table` ask whoever runs the script (a `Finder`): for a script from a file that is
+  `files/beside.sysl`, which opens the file from the folder with no link left to follow, and for one in a document the files
   the document holds.
 - **A slider step reads and mends nothing**: every run is handed the shape the item holds, with its solid. Cutting a ball of
   a million triangles takes 0.4 seconds a step with its mesh, most of it the kernel's cut, and one of a hundred thousand 0.1.
@@ -863,6 +882,31 @@ show(mount - holes)
   ```
 
 `script/motor_mount.sl` is an example, with the motor it holds beside it.
+
+**A data file is text**, and `table` reads the numbers in it (`data/`, which knows nothing of slate; the words are
+`script/data_words.sysl`):
+
+```slate
+val points = table("wing_rib.csv")
+val section = outline(map(array(0..<points.rows), i -> [points.at(i, "x") * 150, points.at(i, "y") * 150]))
+show(section.pulled_up(4))
+```
+
+- **The name** goes by the rule of a model's, with any extension or none. A hidden file, one whose name or whose folder's
+  begins with a dot, is refused, and so is a link to one. The text is UTF-8, without the mark some editors begin it with.
+- **A row is a line**, its numbers parted by spaces, tabs, commas or semicolons. Blank lines and everything from a `#` on are
+  passed over. Rows may differ in length, and a column that some row is too short for is refused, with the row.
+- **The first line names the columns where no name in it is a number.** Names between commas, semicolons or tabs may hold
+  spaces, and may stand in double quotes.
+- **Anything else that is no finite number is refused with the file's line**, `nan` and `1e999` too, and so is a comma or a
+  semicolon with no number before or after it: the numbers after one left out would move a column. Any run of spaces and tabs is
+  one, so an empty cell between two tabs is not seen; and a comma always parts, so `1,5` is two numbers.
+- **A table stays outside slate**: the script holds its number, and only the rows and columns it asks for become lists. What
+  it takes out may come to 256 MB, a number counting for 16 bytes. A whole number is one in slate too, good to count by.
+- A file may be 16 MB, and those of one script 64 MB together. A table is read once, and a slider step reads none again.
+- `print(t)` says how many rows and columns there are, and the names.
+
+`script/wing_rib.sl` is an example, a rib of a wing whose outline is the file of points beside it.
 
 **Parameters** are numbers, true or false, or a choice from a list of texts. The options are `min`, `max`, `step`, `label`
 and, for a choice, `choices`. A value set outside the range is brought into it, and one of another kind is passed over
@@ -1102,8 +1146,8 @@ is then drawn with that diagonal too, its surface the same. Two forms that fold 
 | STL | it has no numbers: a corner is a place, numbered as the triangles first come to it. Two agree where they have the same triangles in the same order and the same corners meet in both |
 | mended | what closes, drops or joins something numbers anew. Two files mended alike still agree; where pieces that overlap were joined by the kernel they seldom do |
 
-So a list of moves by the corner numbers of an OBJ, such as a MakeHuman `.target`, is not read: nothing keeps those numbers. It would take the file's own number of each
-corner carried through the reading, the mending and a saved document, and a way for a script, and a document that holds it, to ask for a file that is no model.
+So a list of moves by the corner numbers of an OBJ, such as a MakeHuman `.target`, cannot be used: `table` or `text` reads the
+file, but nothing keeps those numbers. It would take the file's own number of each corner carried through the reading, the mending and a saved document.
 
 **What a blend can break is told.** One that encloses nothing, or is inside out, is refused at its line with the amounts. One that touches or passes through itself, or is folded
 over so that triangles lie back on those beside them, is made, and a line is printed saying so, as it is for a model file. `.facts` tells the same of any amounts without making anything,
