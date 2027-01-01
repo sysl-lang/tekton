@@ -3,6 +3,7 @@ module sh.sysl.tekton.skinning
 import sh.sysl.tekton.joints.{GROUND, Joint, Kind, Place, Tree}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 
 // Joints put inside a closed surface, which then bends with them as one skin.
 //
@@ -62,9 +63,9 @@ struct Bound
     bending: Buf[Vec3]
     finer: real
 
-    // Which of the followers each corner goes with most.
-    private leading: []u16
-    private known: Option[&Faces]
+    // Which of the followers each corner goes with most, and `NO_LEADER` for a corner that is in no triangle.
+    private[skinning] leading: []u16
+    private[skinning] known: Option[&Faces]
 
     // Its faces, to find the nearest of, kept once they are made.
     private[skinning] faces(&self) -> &Faces
@@ -92,62 +93,84 @@ struct Bound
     private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3 =
         mixed(motion, self.start, self.bones, self.shares, i, p, point)
 
-    // The box of the corners that go with a follower more than with any other, with the corners standing at `corners`.
-    box_of(&self, follower: usize, corners: Buf[Vec3]) -> Option[(Vec3, Vec3)]
-        var out: Option[(Vec3, Vec3)] = None
+    // For each follower the box of the corners that go with it more than with any other, with the corners standing at `corners`.
+    boxes(&self, corners: Buf[Vec3]) -> []Option[(Vec3, Vec3)]
+        val out: []Option[(Vec3, Vec3)] = [None; self.followers.len()]
 
         for i in 0..<corners.len()
-            if usize(self.leading[i]) != follower then continue
+            val follower = self.leading[i]
 
-            out = out match
+            if follower == NO_LEADER then continue
+
+            out[usize(follower)] = out[usize(follower)] match
                 Some((low, high)) -> Some((lower(low, corners[i]), upper(high, corners[i])))
                 None -> Some((corners[i], corners[i]))
 
         out
-    end box_of
+    end boxes
 
     // Where the surface goes through itself with its corners standing at `corners`, if it does and did not as it was made.
     crossed(&self, corners: Buf[Vec3]) -> Option[Crossed]
         val now = surface_of(corners, self.skin.triangles)
-        val n = self.followers.len()
-        val count: []int = [0; n * n]
-        val far = real.infinity()
-        val low: []Vec3 = [Vec3(far, far, far); n * n]
-        val high: []Vec3 = [Vec3(-far, -far, -far); n * n]
+
+        // The pairs of parts that cross, in the order they were found to, and where each is: few, however many parts there are.
+        val pairs: Buf[Pair] = buf()
+        var found: Map[usize, usize] = map()
         var most = 0usize
-        var any = false
+
+        val look = (a: u32, b: u32) ->
+            now.pierced(a, b) match
+                Some(t) ->
+                    if self.surface.pierced(a, b).is_some() then return
+
+                    val (p, q) = (usize(self.leading[usize(a)]), usize(self.leading[usize(now.triangles[3 * t])]))
+                    val key = p.min(q) * self.followers.len() + p.max(q)
+                    val at = (corners[usize(a)] + corners[usize(b)]) * 0.5
+                    val i = found.get(key) match
+                        Some(i) ->
+                            pairs[i] = pairs[i].with_another(at)
+                            i
+                        None ->
+                            found.put(key, pairs.len())
+                            pairs.push(Pair(p.min(q), p.max(q), 1, at, at))
+                            pairs.len() - 1
+
+                    if pairs[i].count > pairs[most].count then most = i
+                None -> ()
 
         for i in 0..<now.triangles.len()
             val (a, b) = (now.triangles[i], now.triangles[after(i)])
 
-            if a > b then continue
+            if a <= b then look(a, b)
 
-            now.pierced(a, b) match
-                Some(t) ->
-                    if self.surface.pierced(a, b).is_some() then continue
+        // Every other side is gone over the other way by another triangle, but not one on an open edge.
+        for rim in self.skin.rims.view()
+            for k in 0..<rim.len()
+                val (b, a) = (rim[k], rim[(k + 1) % rim.len()])
 
-                    val (p, q) = (usize(self.leading[usize(a)]), usize(self.leading[usize(now.triangles[3 * t])]))
-                    val pair = p.min(q) * n + p.max(q)
+                if a > b then look(a, b)
 
-                    any = true
-                    count[pair] += 1
+        if pairs.len() == 0 then return None
 
-                    val at = (corners[usize(a)] + corners[usize(b)]) * 0.5
+        val m = pairs[most]
 
-                    low[pair] = lower(low[pair], at)
-                    high[pair] = upper(high[pair], at)
-
-                    if count[pair] > count[most] then most = pair
-                None -> ()
-        end for
-
-        if !any then return None
-
-        val (p, q) = (self.followers[most / n].part, self.followers[most % n].part)
-
-        Some(Crossed(p, q, (low[most] + high[most]) * 0.5, (high[most] - low[most]).length()))
+        Some(Crossed(self.followers[m.p].part, self.followers[m.q].part, (m.low + m.high) * 0.5, (m.high - m.low).length()))
     end crossed
 end Bound
+
+// What `Bound.leading` has for a corner that is in no triangle. There are never so many followers.
+private[skinning] const NO_LEADER: u16 = 0xffff
+
+// Two followers whose skin crosses, how many sides do, and the box of the middles of those.
+private struct Pair
+    p: usize
+    q: usize
+    count: int
+    low: Vec3
+    high: Vec3
+
+    with_another(self, at: Vec3) -> Pair = Pair(self.p, self.q, self.count + 1, lower(self.low, at), upper(self.high, at))
+end Pair
 
 // Where the bones of corner `i`, which are from `start[i]` to `start[i + 1]` in `bones`, take a point or a direction together.
 private[skinning] mixed(motion: Motion, start: Buf[u32], bones: Buf[u16], shares: Buf[real], i: usize, p: Vec3, point: bool) -> Vec3
@@ -201,7 +224,14 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
     val leading: []u16 = [u16(0); corners]
     val follows: []real = [0.0; n + 1]
     val own: []real = [0.0; n + 1]
+    val halves: []int = [0; n + 1]
+    val wholes: []int = [0; n + 1]
     var whole = 0.0
+
+    // Of the ground and each part, its own bone and the one half way.
+    for k in 0..n
+        wholes[k] = rig.bone(int(k) - 1)
+        halves[k] = if k == 0 then 0 else rig.half(int(k) - 1)
 
     for v in 0..<corners
         for k in 0..n
@@ -213,7 +243,7 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
         whole += sharing.area[v]
 
         start.push(u32(of.len()))
-        share_out(rig, tree, own, of, shares)
+        share_out(wholes, halves, tree, own, of, shares)
     end for
 
     start.push(u32(of.len()))
@@ -333,11 +363,12 @@ end inside
 // The least share that is kept. Every share is made less by this, so that one comes to nothing with no step.
 private const LEAST_SHARE: real = 1.0e-4
 
-// Add the bones of a rig that a corner goes with, and its shares of them, where those of the ground and the parts are `own`.
+// Add the bones of a rig that a corner goes with, and its shares of them, where those of the ground and the parts are `own`. `wholes` is the bone of
+// each of those, and `halves` the one half way to it.
 //
 // Where two parts that are joined both have some of a corner, the bone half way between them takes as much from each, so that the corner
 // only ever goes between two that are nearly alike. What a part has is divided among those it is joined to by how much they have.
-private share_out(rig: &Rig, tree: &Tree, own: []real, bones: Buf[u16], shares: Buf[real])
+private share_out(wholes: []const int, halves: []const int, tree: &Tree, own: []real, bones: Buf[u16], shares: Buf[real])
     val n = own.len - 1
     val left: []real = [0.0; n + 1]
     val beside: []real = [0.0; n + 1]
@@ -368,10 +399,10 @@ private share_out(rig: &Rig, tree: &Tree, own: []real, bones: Buf[u16], shares: 
 
         left[k] -= both
         left[p] -= both
-        add(rig.half(int(i)), 2.0 * both)
+        add(halves[k], 2.0 * both)
     end for
 
-    for k in 0..n do add(rig.bone(int(k) - 1), left[k])
+    for k in 0..n do add(wholes[k], left[k])
 
     for i in first..<shares.len() do sum += shares[i]
     for i in first..<shares.len() do shares[i] /= sum

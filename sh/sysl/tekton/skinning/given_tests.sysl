@@ -1,0 +1,155 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.tekton.joints.{HERE, Place, Tree, hinge, new_tree}
+import sh.sysl.tekton.models.smooth_shape
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.time.monotonic
+
+// Surfaces bound by shares that were given.
+
+private val UP_AXIS: Vec3 = Vec3(0.0, 1.0, 0.0)
+
+// A tube `long` up z, open at both ends, of `rings` rings of `sides` corners.
+private tube(rings: int, sides: int, radius: real, long: real) -> (Buf[Vec3], Buf[u32])
+    val at: Buf[Vec3] = buf()
+    val triangles: Buf[u32] = buf()
+
+    for k in 0..<rings do for i in 0..<sides
+        val a = 6.283185307179586 * real(i) / real(sides)
+
+        at.push(Vec3(radius * a.cos(), radius * a.sin(), long * real(k) / real(rings - 1)))
+
+    for k in 0..<rings - 1 do for i in 0..<sides
+        val (a, b) = (u32(k * sides + i), u32(k * sides + (i + 1) % sides))
+        val (c, d) = (b + u32(sides), a + u32(sides))
+
+        triangles.extend([a, b, c, a, c, d])
+
+    (at, triangles)
+end tube
+
+private chain(joints: int, long: real) -> &Tree
+    val t = new_tree()
+
+    for i in 0..<joints do t.add(hinge(s"j${i}", i - 1, Place(Vec3(0.0, 0.0, if i == 0 then 0.0 else long / real(joints)), HERE.turn), UP_AXIS, -180.0, 180.0))
+
+    t
+end chain
+
+// Every joint of a chain turned by as much.
+private turned(t: &Tree, by: real) -> Buf[Place]
+    var pose = t.start()
+
+    for i in 0..<t.len() do pose = pose.with(i, [by, 0.0, 0.0])
+
+    t.places(pose)
+end turned
+
+private parted(rows: Buf[Buf[(int, real)]]) -> Parted
+    val (start, of, amounts) = (buf[u32](), buf[u16](), buf[real]())
+
+    for row in rows.view()
+        start.push(u32(of.len()))
+
+        for (part, amount) in row.view()
+            of.push(u16(part))
+            amounts.push(amount)
+
+    start.push(u32(of.len()))
+    Parted(start, of, amounts)
+end parted
+
+private one_row(given: []const (int, real)) -> Buf[(int, real)]
+    val out: Buf[(int, real)] = buf()
+
+    out.extend(given)
+    out
+end one_row
+
+@test
+shares_are_added_up_and_divided_by_their_sum()
+    val (at, triangles) = tube(2, 3, 5.0, 10.0)
+    val t = chain(2, 10.0)
+    val rows: Buf[Buf[(int, real)]] = buf()
+
+    for given in [[(1, 2.0), (2, 1.0), (1, 1.0)], [(0, 0.25), (2, 0.25), (2, 0.0)], [(1, 0.0), (1, 0.0), (1, 0.0)]] do rows.push(one_row(given[..]))
+    for _ in 0..<3 do rows.push(one_row([(2, 1.0e-300)]))
+
+    val b = bound_as_given(at, triangles, t, t.places(t.start()), parted(rows))
+    val told = (i: usize) ->
+        var out = ""
+
+        for k in usize(b.start[i])..<usize(b.start[i + 1]) do out = out + s"${b.bones[k]}:${b.shares[k]} "
+
+        out
+
+    assert_eq(told(0), "1:0.75 2:0.25 ", "a part that is there twice has both")
+    assert_eq(told(1), "0:0.5 2:0.5 ")
+    assert_eq(told(2), "0:1 ", "one with none stands still")
+    assert_eq(told(3), "2:1 ")
+    assert_eq(b.skin.rims.len(), 2, "its two ends are open")
+    assert((b.followers[0].follows + b.followers[1].follows + b.followers[2].follows - 1.0).abs() < 1.0e-12)
+end shares_are_added_up_and_divided_by_their_sum
+
+@test
+where_an_open_side_goes_through_the_surface_is_found()
+    // A wall, and a flap that stands before it. Turned, the flap's upper corner goes through close to the wall's side: of the flap only the side from
+    // its near corner to that one goes through the wall, and of the wall only its last side goes through the flap. That one goes from the larger number
+    // to the smaller, and the flap's does in the second turn.
+    val at: Buf[Vec3] = buf()
+    val triangles: Buf[u32] = buf()
+
+    at.extend([Vec3(0.0, -10.0, 1.8), Vec3(0.0, 10.0, -30.0), Vec3(0.0, 30.0, 1.8), Vec3(5.0, 1.0, 1.0), Vec3(1.0, 1.0, 1.0), Vec3(1.5, 1.0, 6.0)])
+
+    for (turn, name) in [([3u32, 4, 5], "one way round"), ([5u32, 4, 3], "the other")]
+        triangles.clear()
+        triangles.extend([0, 1, 2])
+        triangles.extend(turn)
+
+        val t = new_tree()
+
+        t.add(hinge("flap", -1, Place(Vec3(5.0, 1.0, 1.0), HERE.turn), UP_AXIS, -180.0, 180.0))
+
+        val rows: Buf[Buf[(int, real)]] = buf()
+
+        for i in 0..<6 do rows.push(one_row([(if i < 3 then 0 else 1, 1.0)]))
+
+        val b = bound_as_given(at, triangles, t, t.places(t.start()), parted(rows))
+
+        assert(b.crossed(b.bent(turned(t, 0.0))).is_none(), name)
+
+        // Turned by 40 degrees about its far corner, the upper corner is behind the wall.
+        assert(b.crossed(b.bent(turned(t, -40.0))).is_some(), name)
+end where_an_open_side_goes_through_the_surface_is_found
+
+@test
+fifty_five_thousand_triangles_with_a_hundred_and_sixty_joints_are_bent_at_once()
+    val (at, triangles) = tube(1376, 20, 10.0, 1000.0)
+    val t = chain(160, 1000.0)
+    val rows: Buf[Buf[(int, real)]] = buf()
+
+    for i in 0..<at.len()
+        val along = at[i].z / 1000.0 * 159.0
+        val k = int(along).min(158)
+
+        rows.push(one_row([(k + 1, 1.0 - along + real(k)), (k + 2, along - real(k))]))
+
+    val given = parted(rows)
+    val began = monotonic()
+    val b = bound_as_given(at, triangles, t, t.places(t.start()), given)
+    val bound_at = monotonic()
+    val corners = b.bent(turned(t, 0.5))
+    val bent_at = monotonic()
+    val solid = solid_of(b.skin, corners).unwrap()
+    val closed_at = monotonic()
+    val shape = smooth_shape(solid).unwrap()
+    val drawn_at = monotonic()
+
+    assert(b.crossed(corners).is_none())
+    print(s"${triangles.len() / 3} triangles: bound in ${bound_at - began}, bent in ${bent_at - bound_at}, closed in ${closed_at - bent_at}, made a shape in ${drawn_at - closed_at}, looked over in ${monotonic() - drawn_at}\n")
+    assert_near_to(shape.volume / 1.0e5 / 3.09, 1.0)
+end fifty_five_thousand_triangles_with_a_hundred_and_sixty_joints_are_bent_at_once
+
+private assert_near_to(a: real, b: real) = assert((a - b).abs() < 0.01, s"${a} should be ${b}")

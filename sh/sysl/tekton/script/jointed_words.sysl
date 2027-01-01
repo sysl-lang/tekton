@@ -7,15 +7,15 @@ import sh.sysl.tekton.joints.{DEGREE, ENDLESS, Fault, GROUND, HERE, Joint, Kind,
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 
-// The words for things with joints: making a machine of parts, and what a machine and a person have in common, which is to
-// be set by their joints, to reach, to be blended, moved and shown. A person's own words are in `figure_words.sysl`.
+// The words for things with joints: making a machine of parts, setting it by its joints, sending a part of it
+// to a point, and blending, moving and showing it.
 
 private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, string]
     define(s, session, "jointed", args ->
         val c = call(session, "`jointed`", args, 0, 0, 1, "the solid the rest stands on, or nothing", [])?
         val base = if c.count == 0 then None else part_solid(c, 0)?
 
-        session.kept_jointed(Jointed(Thing.Machine(Machine(new_tree(), new_tree().start(), buf(), base, None)), HERE)))?
+        session.kept_jointed(Jointed(Machine(new_tree(), new_tree().start(), buf(), base, None), HERE)))?
 
     define(s, session, "jointed_fixed", args ->
         val c = joint_call(session, "`.fixed`", args, ["on", "at", "turned"])?
@@ -53,23 +53,15 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
 
         session.charge(1, long(fields.len()))?
 
-        val set = j.thing match
-            Person(f, look) -> Thing.Person(set_figure(session, f, fields)?, look)
-            Machine(m) -> Thing.Machine(set_machine(session, m, fields)?)
-
-        session.kept_jointed(Jointed(set, j.place)))?
+        session.kept_jointed(Jointed(set_machine(session, j.machine, fields)?, j.place)))?
 
     define(s, session, "jointed_reach", args ->
-        val c = call(session, "`.reach`", args, 1, 2, 2, "the name of a part and the point it is to reach",
-                     ["point", "turn", "palm", "thumb", "fingers", "elbow", "grip", "toes", "heel", "knee"])?
+        val c = call(session, "`.reach`", args, 1, 2, 2, "the name of a part and the point it is to reach", ["point", "turn"])?
         val j = jointed_subject(c)?
         val name = c.at(0).as_text().ok_or(s"`.reach` takes the name of a part first, and this is ${c.given(0)}")?
         val to = vector(session, c.at(1), "the point `.reach` goes to")?
-        val set = j.thing match
-            Person(f, look) -> Thing.Person(reach_figure(c, f, name, to)?, look)
-            Machine(m) -> Thing.Machine(reach_machine(c, m, name, to)?)
 
-        session.kept_jointed(Jointed(set, j.place)))?
+        session.kept_jointed(Jointed(reach_machine(c, j.machine, name, to)?, j.place)))?
 
     define(s, session, "jointed_where", args ->
         val c = call(session, "`.where`", args, 1, 1, 1, "the name of a part", ["point"])?
@@ -83,9 +75,9 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
         Ok(place_value(place)))?
 
     define(s, session, "jointed_hold", args ->
-        val c = call(session, "`.hold`", args, 1, 2, 2, "the name of a hand or a part and a solid", [])?
+        val c = call(session, "`.hold`", args, 1, 2, 2, "the name of a part and a solid", [])?
         val j = jointed_subject(c)?
-        val name = c.at(0).as_text().ok_or(s"`.hold` takes the name of a hand or a part first, and this is ${c.given(0)}")?
+        val name = c.at(0).as_text().ok_or(s"`.hold` takes the name of a part first, and this is ${c.given(0)}")?
         val solid = session.solid_of(c.at(1)).ok_or(s"`.hold` takes a solid after the name, and this is ${c.given(1)}")?
 
         session.charge(1, solid.parts)?
@@ -104,53 +96,49 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
         val j = jointed_subject(c)?
         val by = Vec3(c.number(0, "x")?, c.number(1, "y")?, if c.count == 3 then c.number(2, "z")? else 0.0)
 
-        session.kept_jointed(Jointed(j.thing, Place(j.place.at + by, j.place.turn))))?
+        session.kept_jointed(Jointed(j.machine, Place(j.place.at + by, j.place.turn))))?
 
     define(s, session, "jointed_turned", args ->
         val c = call(session, "`.turned`", args, 1, 3, 3, "the degrees to turn about x, y and z", [])?
         val j = jointed_subject(c)?
         val turn = Place(HERE.at, turn_by(c.axes()?))
 
-        session.kept_jointed(Jointed(j.thing, turn.carrying(j.place))))?
+        session.kept_jointed(Jointed(j.machine, turn.carrying(j.place))))?
 
     define(s, session, "blend", args ->
-        val c = call(session, "`blend`", args, 0, 3, 3, "two figures or two settings of a machine, and how far from the first to the second", [])?
-        val a = session.jointed_of(c.at(0)).ok_or(s"`blend` goes from one figure or machine to another, and the first of these is ${c.given(0)}")?
-        val b = session.jointed_of(c.at(1)).ok_or(s"`blend` goes from one figure or machine to another, and the second of these is ${c.given(1)}")?
+        val c = call(session, "`blend`", args, 0, 3, 3, "two settings of a machine, and how far from the first to the second", [])?
+        val a = session.jointed_of(c.at(0)).ok_or(s"`blend` goes from one setting of a machine to another, and the first of these is ${c.given(0)}")?
+        val b = session.jointed_of(c.at(1)).ok_or(s"`blend` goes from one setting of a machine to another, and the second of these is ${c.given(1)}")?
         val t = c.number(2, "part")?
 
         if t < 0.0 || t > 1.0 then return Err(s"how far `blend` goes must be from 0 to 1, and this is ${plain(t)}")
 
-        val thing = (a.thing, b.thing) match
-            (Person(f, look), Person(g, _)) -> Thing.Person(blend_people(f, g, t)?, look)
-            (Machine(m), Machine(n)) ->
-                if !(m.tree === n.tree) then return Err("`blend` goes between two settings of one machine, and these are two machines")
+        val (m, n) = (a.machine, b.machine)
 
-                Thing.Machine(m.posed(m.tree.blend(m.pose, n.pose, t)))
-            _ -> return Err("`blend` goes between two figures or two settings of one machine, and these are one of each")
+        if !(m.tree === n.tree) then return Err("`blend` goes between two settings of one machine, and these are two machines")
 
-        session.charge(4, 0)?
-        session.kept_jointed(Jointed(thing, between_places(a.place, b.place, t))))?
+        session.charge(4, 3 * long(m.tree.len()))?
+        session.kept_jointed(Jointed(m.posed(m.tree.blend(m.pose, n.pose, t)), between_places(a.place, b.place, t))))?
 
     define(s, session, "jointed_described", args ->
         Ok(Text(session.jointed_of(args.at(0)) match
-            Some(j) -> j.thing match
-                Person(f, _) -> s"Figure ${plain(f.build.height)} mm high"
-                Machine(m) -> if m.skin.is_some() then s"Solid with ${m.solids.len()} joints in it" else s"Machine of ${m.solids.len()} joints"
-            None -> "a figure or a machine")))?
+            Some(j) ->
+                val count = j.machine.solids.len()
 
-    for word in ["in_row", "in_ring", "scaled", "colored", "rounded", "chamfered", "hollow", "turned_in_place"]
+                if j.machine.skin.is_some() then s"Solid with ${count} joints in it" else s"Machine of ${count} joints"
+            None -> "a machine")))?
+
+    for word in ["in_row", "in_ring", "scaled", "mirrored", "colored", "rounded", "chamfered", "hollow", "turned_in_place"]
         define(s, session, "jointed_" + word, _ ->
-            Err(s"`.${word}` is for a solid: a figure or a machine gives its solids as a list with `.parts()`"))?
+            Err(s"`.${word}` is for a solid: a machine gives its solids as a list with `.parts()`"))?
 
-    define(s, session, "jointed_joined", _ -> Err("a figure or a machine is no solid: it gives its solids as a list with `.parts()`"))?
+    define(s, session, "jointed_joined", _ -> Err("a machine is no solid: it gives its solids as a list with `.parts()`"))?
     define_skinned(s, session)?
-    define_carry(s, session)?
-    define_figure(s, session)
+    define_carry(s, session)
 end define_jointed
 
 private[script] jointed_subject(c: Call) -> Result[&Jointed, string] =
-    c.session.jointed_of(c.args.at(0)).ok_or(s"${c.spoken} belongs after a figure or a machine and a dot")
+    c.session.jointed_of(c.args.at(0)).ok_or(s"${c.spoken} belongs after a machine and a dot")
 
 // Three numbers in a list.
 private[script] vector(session: &Session, v: HostValue, what: string) -> Result[Vec3, string]
@@ -176,10 +164,7 @@ private place_value(p: Place) -> HostValue
     Record(fields)
 end place_value
 
-private place_of(j: &Jointed, name: string) -> Result[Place, string] =
-    j.thing match
-        Person(f, _) -> place_on_figure(f, name)
-        Machine(m) -> Ok(m.places()[usize(part_named(m, name)?)])
+private place_of(j: &Jointed, name: string) -> Result[Place, string] = Ok(j.machine.places()[usize(part_named(j.machine, name)?)])
 
 private[script] part_named(m: Machine, name: string) -> Result[int, string] =
     m.tree.find(name).ok_or(if m.tree.len() == 0 then "this machine has no joints yet: give it some with `.hinge`, `.slider`, `.ball` or `.fixed`"
@@ -204,9 +189,7 @@ private part_solid(c: Call, i: usize) -> Result[Option[&Solid], string] =
 // A call of a word that adds a joint: to a machine with the solid it carries, and to a solid without one.
 private joint_call(session: &Session, spoken: string, args: Args, options: []const string) -> Result[Call, string]
     val in_skin = session.jointed_of(args.at(0)) match
-        Some(j) -> j.thing match
-            Machine(m) -> m.skin.is_some()
-            _ -> false
+        Some(j) -> j.machine.skin.is_some()
         None -> false
 
     if !in_skin then return call(session, spoken, args, 1, 2, 2, "a name and a solid", options)
@@ -226,14 +209,12 @@ private with_end(c: Call, skin: &Covering) -> Result[&Covering, string]
         Some(v) -> Some(vector(c.session, v, s"`end` of ${c.spoken}")?)
         None -> None)
 
-    Ok(Covering(skin.solid, skin.soft, ends, skin.carried, None))
+    Ok(Covering(skin.body,skin.soft, ends, skin.carried, None))
 end with_end
 
 private with_joint(c: Call, make: (string, int, Place) -> Result[Joint, string]) -> Result[HostValue, string]
     val j = jointed_subject(c)?
-    val m = j.thing match
-        Machine(m) -> m
-        _ -> return Err(s"${c.spoken} adds a part to a machine, and a figure has all of its own")
+    val m = j.machine
     val name = c.at(0).as_text().ok_or(s"${c.spoken} takes the name of the joint first, and this is ${c.given(0)}")?
 
     if name == "" || name.len > MAX_LABEL then return Err(s"the name of a joint must have from 1 to ${MAX_LABEL} bytes")
@@ -264,13 +245,14 @@ private with_joint(c: Call, make: (string, int, Place) -> Result[Joint, string])
 
     tree.add(made)
     solids.push(solid)
-    c.session.charge(1, long(tree.len()))?
+    // The list of the joints and that of their solids are written again, and the numbers of the pose.
+    c.session.charge(1, 8 * long(tree.len()))?
 
     // What was set of the joints there already is kept.
     val pose = m.pose.values.copy()
 
     pose.extend(made.start[..])
-    c.session.kept_jointed(Jointed(Thing.Machine(Machine(tree, Pose(pose), solids, m.base, skin)), j.place))
+    c.session.kept_jointed(Jointed(Machine(tree, Pose(pose), solids, m.base, skin), j.place))
 end with_joint
 
 private axis_of(c: Call) -> Result[Vec3, string]
@@ -323,6 +305,8 @@ private angle_within(c: Call, name: string, usual: real) -> Result[real, string]
 // ## Setting a machine
 
 private set_machine(session: &Session, m: Machine, fields: Buf[Field]) -> Result[Machine, string]
+    session.charge(0, 3 * long(m.tree.len()))?
+
     var pose = m.pose
 
     for f in fields.view()
@@ -363,9 +347,6 @@ private[script] joint_value(session: &Session, j: Joint, name: string, v: HostVa
 end joint_value
 
 private reach_machine(c: Call, m: Machine, name: string, to: Vec3) -> Result[Machine, string]
-    for word in ["palm", "thumb", "fingers", "elbow", "grip", "toes", "heel", "knee"]
-        if c.option(word).is_some() then return Err(s"`${word}` is for a figure's hand or foot, and this is a machine")
-
     val part = part_named(m, name)?
     val tip = c.option("point") match
         Some(v) -> vector(c.session, v, "`point` of `.reach`")?

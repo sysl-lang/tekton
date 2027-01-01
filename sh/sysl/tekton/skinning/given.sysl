@@ -1,0 +1,110 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.joints.{Kind, Place, Tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A surface bound to a tree of joints by shares that somebody decided, and not by any that are worked out.
+//
+// **Such shares are made for plain linear blending**: a corner goes where its joints would each take it, averaged by its shares. So there is no bone
+// half way through a joint, no corner is added where the surface bends, and where the bones lie is not asked.
+
+// The shares of each corner of a surface in the parts of a tree: those of corner `i` are from `start[i]` to `start[i + 1]` in the other two. `of` is 0 for
+// what stands still and one more than its number for a part. A part may be there twice, and the shares need not come to one.
+struct Parted
+    start: Buf[u32]
+    of: Buf[u16]
+    amounts: Buf[real]
+end Parted
+
+// Bind a surface, open or closed, to a tree whose parts stand at `rest` in it. Each corner's shares are divided by their sum, and a corner that has none
+// stands still. `soft` is only how finely what lies on it is divided where it bends, as `bound` has it.
+bound_as_given(at: Buf[Vec3], triangles: Buf[u32], tree: &Tree, rest: Buf[Place], parted: Parted, soft: real = 1.0) -> &Bound
+    val corners = at.len()
+    val parts = rest.len() + 1
+    val start: Buf[u32] = buf()
+    val of: Buf[u16] = buf()
+    val shares: Buf[real] = buf()
+    val leading: []u16 = [NO_LEADER; corners]
+    val own: []real = [0.0; parts]
+    val some: Buf[u16] = buf()
+    val follows: []real = [0.0; parts]
+    val area = areas_of(at, triangles)
+    val used: []bool = [false; corners]
+    var whole = 0.0
+
+    for c in triangles.view() do used[usize(c)] = true
+
+    for v in 0..<corners
+        start.push(u32(of.len()))
+
+        var most = 0.0
+
+        for i in usize(parted.start[v])..<usize(parted.start[v + 1])
+            if parted.amounts[i] > most then most = parted.amounts[i]
+
+        // By their greatest first, so that the sum of the largest numbers there are is one still.
+        for i in usize(parted.start[v])..<usize(parted.start[v + 1])
+            val part = parted.of[i]
+            val amount = parted.amounts[i] / most
+
+            if !(amount > 0.0) then continue
+            if own[usize(part)] == 0.0 then some.push(part)
+
+            own[usize(part)] += amount
+        end for
+
+        if some.len() == 0
+            some.push(0)
+            own[0] = 1.0
+
+        var sum = 0.0
+
+        for part in some.view() do sum += own[usize(part)]
+
+        var leader = some[0]
+
+        for part in some.view()
+            val share = own[usize(part)] / sum
+
+            of.push(part)
+            shares.push(share)
+            follows[usize(part)] += share * area[v]
+
+            if own[usize(part)] > own[usize(leader)] || own[usize(part)] == own[usize(leader)] && part < leader then leader = part
+
+        whole += area[v]
+
+        if used[v] then leading[v] = leader
+
+        for part in some.view() do own[usize(part)] = 0.0
+
+        some.clear()
+    end for
+
+    start.push(u32(of.len()))
+
+    val followers: Buf[Follower] = buf()
+    val bending: Buf[Vec3] = buf()
+
+    for k in 0..<parts do followers.push(Follower(int(k) - 1, buf(), if whole > 0.0 then follows[k] / whole else 0.0, 0.0))
+    for i in 0..<rest.len() do if tree.joints[i].kind != Kind.Fixed then bending.push(rest[i].at)
+
+    // With one bone to a part, a bone's number is its part's here.
+    Bound(rig_of(tree, rest), new_skin(at, buf(), buf(), triangles), start, of, shares, surface_of(at, triangles), followers, bending, (1.0 / soft).max(1.0), leading, None)
+end bound_as_given
+
+// The part of a surface round each corner: a third of each triangle there.
+private areas_of(at: Buf[Vec3], triangles: Buf[u32]) -> []real
+    val out: []real = [0.0; at.len()]
+
+    for t in 0..<triangles.len() / 3
+        val (a, b, c) = (usize(triangles[3 * t]), usize(triangles[3 * t + 1]), usize(triangles[3 * t + 2]))
+        val third = (at[b] - at[a]).cross(at[c] - at[a]).length() / 6.0
+
+        out[a] += third
+        out[b] += third
+        out[c] += third
+
+    out
+end areas_of

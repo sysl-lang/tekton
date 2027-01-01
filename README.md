@@ -72,10 +72,11 @@ sysl build . && ./tekton
   parameters, as often as wanted, `--parameters` prints them as JSON, and `--save part.tekton` writes a document that
   holds the script and its values, to open in the window. What a script prints goes to standard error. The words a
   script has are in [DESIGN.md](DESIGN.md#scripting): shapes, model and data files beside the script, drawn surfaces measured by their groups, changed by tables of numbers, from a file or worked out in the script, or softly where an area is, covered with a layer of even thickness there, and made finer, outlines
-  pulled up, spun or lofted, rows and rings, [soft shapes](DESIGN.md#soft-shapes) that melt into each other, and [people and machines with joints](DESIGN.md#figures-and-machines) to pose:
-  `./tekton --picture curl.png sh/sysl/tekton/script/biceps_curl.sl` draws an exercise. Any solid, a model from a file among them,
+  pulled up, spun or lofted, rows and rings, [soft shapes](DESIGN.md#soft-shapes) that melt into each other, and [machines with joints](DESIGN.md#machines) to set and to send to a point:
+  `./tekton --picture arm.png sh/sysl/tekton/script/robot_arm.sl` draws a robot arm. Any solid, a model from a file among them,
   [bends by joints put inside it](DESIGN.md#one-solid-with-joints-in-it): `script/lizard.sl` walks and curls its tail. Other solids go with it, soft ones that bend as it does and stiff ones that do not:
-  `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle.
+  `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle. A model that comes with how much each corner follows each joint, its skin weights, is bent by those: `script/lamp.sl` reads
+  a lamp's from a JSON file beside it.
 - **A script's parameter can be played**, where the script says so: `param("angle", 30, { min: 0, max: 360, play: 3 })` goes from
   0 to 360 in three seconds, round and round. Press Play beside it, or Space, and turn the view with the mouse while it runs. Try
   `./tekton sh/sysl/tekton/script/crank_slider.sl`.
@@ -115,7 +116,6 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `data` | data files: a text, and the table of numbers in it | |
 | `forms` | one mesh in several forms, what other programs call shape keys: whether meshes are drawn alike, the blend of their forms by amounts, and what a blend comes to | |
 | `skinning` | any closed mesh bent by any tree of joints, loose layers over it, and a smooth seam onto another solid | Manifold, quaternion |
-| `figure` | a person on such joints: proportions, ranges, hands and feet put in place, positions with a name, and two bodies, a drawn mesh and one of soft shapes | Manifold, quaternion |
 | `skin` | a solid as a skin of flat faces: finding its faces, edges and corners by a question, and moving, turning, stretching and extruding them | Manifold, quaternion |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
 | `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
@@ -130,8 +130,3 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
 | `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--frames`, a picture of each step of a played parameter; `--save`; and `--import` of a model file | |
-
-## Thanks
-
-The mesh of a person comes from the base mesh and targets of [MakeHuman](https://github.com/makehumancommunity/makehuman), which its
-makers released under CC0 1.0. [`tools/person`](tools/person/README.md) makes it. Tekton is not affiliated with the MakeHuman project.

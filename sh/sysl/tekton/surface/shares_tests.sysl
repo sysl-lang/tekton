@@ -1,0 +1,183 @@
+module sh.sysl.tekton.surface
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.time.monotonic
+
+// Shares of the corners of a surface: how they are held, mixed where corners are made, and found for corners that have none.
+
+private given(name: string, pairs: []const (int, real)) -> Given
+    val (corners, amounts) = (buf[real](), buf[real]())
+
+    for (c, a) in pairs
+        corners.push(real(c))
+        amounts.push(a)
+
+    Given(name, corners, amounts)
+end given
+
+// How much corner `i` has of a name.
+private part(s: &Surface, rows: &ShareRows, name: string, i: int) -> real
+    val k = s.shares().unwrap().names().view().index_of(name).unwrap()
+
+    for n in usize(rows.start[usize(i)])..<usize(rows.start[usize(i) + 1]) do if usize(rows.of[n]) == k then return rows.amounts[n]
+
+    0.0
+end part
+
+@test
+shares_are_held_by_name_and_read_by_corner()
+    val s = read(OPEN_BOX)
+    val g = s.shared([given("a", [(3, 1.0), (0, 0.5), (1, 0.0)]), given("b", [(0, 2.0)])]).unwrap()
+    val rows = g.share_rows()
+
+    assert(s.shares().is_none() && s.share_rows().of.len() == 0, "the one it was made of is as it was")
+    assert_eq(s.share_rows().corner_count(), 8)
+    assert_eq(g.shares().unwrap().count, 3, "nothing is held for a share of 0")
+    assert_eq((part(g, rows, "a", 0), part(g, rows, "b", 0), part(g, rows, "a", 1), part(g, rows, "a", 3)), (0.5, 2.0, 0.0, 1.0))
+
+    // A name given again has the new ones and no others, and keeps its place among the names.
+    val again = g.shared([given("c", [(7, 1.0)]), given("a", [(2, 1.0)])]).unwrap()
+
+    assert(again.shares().unwrap().names().view() == ["a", "b", "c"])
+    assert_eq((part(again, again.share_rows(), "a", 0), part(again, again.share_rows(), "a", 2)), (0.0, 1.0))
+    assert(s.shared([]).unwrap().shares().is_none(), "nothing given is nothing held")
+end shares_are_held_by_name_and_read_by_corner
+
+@test
+what_is_no_share_is_refused()
+    val s = read(OPEN_BOX)
+    val why = (c: real, a: real) ->
+        val g = given("a", [])
+
+        g.corners.push(c)
+        g.amounts.push(a)
+        why_not(s.shared([g]))
+
+    for (c, a, what) in [(8.0, 1.0, "corners 0 to 7"), (-1.0, 1.0, "corner -1"), (1.5, 1.0, "no whole number"), (real.nan(), 1.0, "no whole number"), (real.infinity(), 1.0, "corners 0 to 7"),
+                         (1.0, -1.0e-300, "from 0 up"), (1.0, real.nan(), "from 0 up"), (1.0, real.infinity(), "from 0 up")]
+        says(why(c, a), what)
+
+    says(why_not(s.shared([given("a", [(1, 0.0), (1, 1.0)])])), "corner 1 a second time")
+
+    val many: Buf[Given] = buf()
+
+    for i in 0..1000 do many.push(given(s"n${i}", []))
+
+    says(why_not(s.shared(many.view())), "the most is 1000")
+    assert_eq(s.shared(many.view()[0..<1000]).unwrap().shares().unwrap().names().len(), 1000)
+end what_is_no_share_is_refused
+
+// The shares of three names are made the three numbers of each corner's place. Mixed by the same rule, they are its place still.
+private same_as_places(s: &Surface, times: int, sharp: Option[real])
+    val all: Buf[Given] = buf()
+
+    for axis in 0..<3
+        val (corners, amounts) = (buf[real](), buf[real]())
+
+        for i in 0..<s.corner_count()
+            corners.push(real(i))
+            amounts.push(s.corner(i).axis(axis))
+
+        all.push(Given(s"${axis}", corners, amounts))
+
+    val out = s.shared(all.view()).unwrap().finer(times, sharp).unwrap()
+    val rows = out.share_rows()
+
+    for i in 0..<out.corner_count()
+        val p = out.corner(i)
+
+        for axis in 0..<3 do assert((part(out, rows, s"${axis}", int(i)) - p.axis(axis)).abs() < 1.0e-9, s"axis ${axis} of corner ${i} at ${p}")
+end same_as_places
+
+@test
+dividing_the_faces_mixes_shares_as_it_mixes_places()
+    val shut = OPEN_BOX + "f 5 6 7 8\n"
+    val fan = "v 5 5 9\nv 0 0 0\nv 9 0 0\nv 9 9 0\nv 0 9 0\nf 1 2 3\nf 1 3 4\nf 1 4 5\n"
+    val crowded = "v 0 0 0\nv 0 0 5\nv 5 0 0\nv 5 0 5\nv 0 5 0\nv 0 5 5\nv 5 5 0\nv 5 5 5\nf 1 3 4 2\nf 1 5 6 2\nf 1 7 8 2\n"
+
+    for text in [OPEN_BOX, shut, fan, crowded]
+        for times in 1..3
+            same_as_places(read(text), times, None)
+            same_as_places(read(text), times, Some(40.0))
+end dividing_the_faces_mixes_shares_as_it_mixes_places
+
+@test
+old_corners_keep_their_numbers_and_new_ones_lie_between()
+    // Two squares side by side, flat: corners 0, 1 and 2 along the one side and 3, 4 and 5 along the other.
+    val s = read("v 0 0 0\nv 1 0 0\nv 2 0 0\nv 0 1 0\nv 1 1 0\nv 2 1 0\nf 1 2 5 4\nf 2 3 6 5\n")
+    val g = s.shared([given("a", [(0, 1.0), (3, 1.0)]), given("b", [(1, 1.0), (2, 1.0), (4, 1.0), (5, 1.0)])]).unwrap().finer().unwrap()
+    val rows = g.share_rows()
+
+    for i in 0..<int(g.corner_count())
+        val x = g.corner(usize(i)).x
+        val (a, b) = (part(g, rows, "a", i), part(g, rows, "b", i))
+
+        assert((a + b - 1.0).abs() < 1.0e-15, s"corner ${i} has ${a} and ${b}")
+        if x >= 1.5 then assert_eq(b, 1.0, "beyond the edge between them it is whole")
+
+    assert_eq(part(g, rows, "a", 0), 1.0, "the corner of the sheet stays where it is, and what it is")
+    assert_eq(part(g, rows, "a", 1), 0.125, "one on the rim has an eighth of each beside it")
+    assert_eq((part(g, rows, "a", 13), part(g, rows, "a", 14)), (0.5, 0.0), "and the middles of the faces the mean of theirs")
+end old_corners_keep_their_numbers_and_new_ones_lie_between
+
+@test
+a_cover_mixes_shares_along_the_edges_its_rim_cuts()
+    val s = read("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")
+    val g = s.shared([given("a", [(0, 1.0), (3, 1.0)]), given("b", [(1, 3.0), (2, 3.0)])]).unwrap()
+    val c = g.cover(g.area_from([1.0, 0.0, 0.0, 1.0]).unwrap(), 0.0, 0.1).unwrap()
+    val rows = c.surface.share_rows()
+
+    for i in 0..<c.surface.corner_count()
+        val x = c.surface.corner(i).x
+
+        assert((part(c.surface, rows, "a", int(i)) - (1.0 - x)).abs() < 1.0e-12 && (part(c.surface, rows, "b", int(i)) - 3.0 * x).abs() < 1.0e-12, s"corner ${i}")
+
+    assert_eq(c.surface.box().max.x, 0.5)
+    assert(s.cover(s.whole_area(), 0.0, 0.1).unwrap().surface.shares().is_none())
+end a_cover_mixes_shares_along_the_edges_its_rim_cuts
+
+@test
+a_corner_with_none_has_those_of_the_nearest_along_the_surface()
+    // A strip that goes along x and back above itself: corners 0 and 7 are 1 apart in the air and 7 along it.
+    val s = read("v 0 0 0\nv 3 0 0\nv 3 0 1\nv 0 0 1\nv 0 1 0\nv 3 1 0\nv 3 1 1\nv 0 1 1\nv 50 0 0\nv 60 0 0\nv 50 9 0\nv 7 7 7\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 9 10 11\n")
+    val g = s.shared([given("a", [(0, 1.0), (4, 1.0)]), given("b", [(2, 0.5), (6, 0.5)])]).unwrap()
+    val (rows, left, first) = g.shares_everywhere()
+
+    assert_eq((part(g, rows, "a", 1), part(g, rows, "b", 1)), (0.0, 0.5), "1 from corner 2 and 3 from corner 0")
+    assert_eq((part(g, rows, "a", 3), part(g, rows, "b", 3)), (0.0, 0.5), "right above corner 0, and farther from it than from corner 2")
+    assert_eq((part(g, rows, "a", 0), part(g, rows, "b", 2)), (1.0, 0.5), "and those that have some keep them")
+    assert_eq((left, first), (3, Some(8)), "a piece where none has any is told of, and a corner of no face is not")
+
+    val (all, none, _) = g.only([]).unwrap_or(g.shared([given("c", [(8, 1.0)])]).unwrap()).shares_everywhere()
+
+    assert_eq((none, all.has_some(10)), (0, true))
+end a_corner_with_none_has_those_of_the_nearest_along_the_surface
+
+@test
+two_hundred_thousand_faces_are_divided_with_their_shares()
+    val s = read(sheet(250, 200, false))
+    val all: Buf[Given] = buf()
+
+    for k in 0..<50
+        val g = given(s"n${k}", [])
+
+        for j in 4 * k..<4 * k + 6
+            for i in 0..250
+                if j <= 200
+                    g.corners.push(real(251 * j + i))
+                    g.amounts.push(1.0)
+
+        all.push(g)
+
+    val began = monotonic()
+    val g = s.shared(all.view()).unwrap()
+    val given_at = monotonic()
+    val fine = g.finer().unwrap()
+    val finer_at = monotonic()
+
+    s.finer().unwrap()
+    print(s"${g.shares().unwrap().count} shares given in ${given_at - began}, divided into ${fine.shares().unwrap().count} in ${finer_at - given_at}, and without them ${monotonic() - finer_at}\n")
+    assert_eq(fine.face_count(), 200000)
+end two_hundred_thousand_faces_are_divided_with_their_shares
