@@ -1,0 +1,215 @@
+module sh.sysl.tekton.renderer
+@tests
+
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GpuDevice, INIT_VIDEO, gpu_device, init}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.camera.{Camera, new_camera}
+import sh.sysl.tekton.document.{Document, Node, Setting, Transform, identity_transform, new_document}
+import sh.sysl.tekton.files.{document_from_text, document_text}
+import sh.sysl.tekton.script.{add_script, replace_source, run_script, script_document, set_parameter}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.Buf
+
+// A scripted item drawn in the colours its script gave its parts, on a real device and with no window.
+
+private real_device() -> &GpuDevice
+    assert(init(INIT_VIDEO), "SDL started")
+    gpu_device(GPU_SHADERFORMAT_MSL).unwrap()
+
+// Three boxes in a row, and a number that makes the first wider.
+private const ROW: string = """
+val w = param("w", 20, { min: 10, max: 30 })
+show(box(w, 20, 20).at(-30, 0, 0).colored("#d03020"))
+show(box(20, 20, 20).colored("#20a040"))
+show(box(20, 20, 20).at(30, 0, 0).colored("#2050d0"))
+"""
+
+private const RED: int = 0
+private const GREEN: int = 1
+private const BLUE: int = 2
+
+// Which channel is well above the others where a point of the model is seen, or -1.
+private hue_at(p: Buf[u8], camera: &Camera, at: Vec3) -> int
+    val (x, y) = camera.project(at, real(SIZE), real(SIZE)).unwrap()
+    val (r, g, b) = pixel_at(p, x, y)
+    val (ri, gi, bi) = (int(r), int(g), int(b))
+
+    if ri > gi + 30 && ri > bi + 30 then RED elif gi > ri + 30 && gi > bi + 30 then GREEN elif bi > ri + 30 && bi > gi + 30 then BLUE
+    else -1
+end hue_at
+
+// A point of an item's own space on the ground's.
+private on_ground(item: &Node, x: real, y: real, z: real) -> Vec3 = item.transform.apply(Vec3(x, y, z))
+
+// The hues on the tops of the three boxes of `ROW`, left to right.
+private hues(dev: &GpuDevice, r: &Renderer, doc: &Document) -> [3]int
+    val camera = new_camera()
+    val item = doc.items()[0]
+    val p = frame(dev, r, doc, camera = camera)
+    val top = doc.local_bounds(item)
+    val seen = (x: real) -> hue_at(p, camera, on_ground(item, x, 0.0, top.max.z))
+
+    [seen(-30.0), seen(0.0), seen(30.0)]
+end hues
+
+private made(source: string) -> &Document
+    val doc = new_document(rigid = false)
+
+    add_script(doc, "row.sl", source).map_err(why -> s"${why}").unwrap()
+    doc.select(None)
+    doc
+end made
+
+// How many pixels of one frame have no like in the other, there or next to there: an outline may fall a pixel to either side.
+private unlike(a: Buf[u8], b: Buf[u8]) -> int
+    val side = int(SIZE)
+    var wrong = 0
+
+    for y in 1..<side - 1
+        for x in 1..<side - 1
+            var found = false
+
+            for dy in -1..1
+                for dx in -1..1
+                    val (here, there) = (usize((y * side + x) * 4), usize(((y + dy) * side + x + dx) * 4))
+                    var far = 0
+
+                    for k in 0..<3 do far = far.max((int(a[here + k]) - int(b[there + k])).abs())
+
+                    if far <= 6 then found = true
+
+            if !found then wrong += 1
+
+    wrong
+end unlike
+
+// A script as an item in a document, standing where the script says, and its parts as things of their own, which is what
+// `--picture` draws of it.
+private both(source: string) -> (&Document, &Document)
+    val run = run_script(source, "a.sl").map_err(why -> s"${why}").unwrap()
+    val doc = made(source)
+
+    doc.set_transform(doc.items()[0].id, identity_transform())
+    (doc, script_document(run).unwrap())
+end both
+
+@test
+a_scripted_item_has_the_colours_of_its_parts_through_everything_done_to_it()
+    if !can_use_gpu("a_scripted_item_has_the_colours") then return
+
+    val dev = real_device()
+    val r = new_renderer()
+    val doc = made(ROW)
+    val id = doc.items()[0].id
+
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "as the script says")
+    set_parameter(doc, id, "w", Setting.Number(28.0)).map_err(why -> s"${why}").unwrap()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "after a slider")
+    replace_source(doc, id, ROW + "show(box(5, 5, 5).at(0, 40, 0))").map_err(why -> s"${why}").unwrap()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "after another source")
+    doc.undo()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "undone")
+    doc.undo()
+    doc.redo()
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "and done again")
+
+    val t = doc.items()[0].transform
+
+    doc.set_transform(id, Transform(t.translation + Vec3(10.0, -15.0, 0.0), Quaternion.from_axis_angle([0.0, 0.0, 1.0], 0.5), Vec3(1.2, 0.9, 1.1)))
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "moved, turned and sized")
+    doc.select(Some(id))
+    assert_eq(hues(dev, r, doc), [RED, GREEN, BLUE], "selected")
+
+    val again = document_from_text(document_text(doc)).unwrap()
+
+    assert_eq(hues(dev, new_renderer(), again), [RED, GREEN, BLUE], "saved and opened")
+end a_scripted_item_has_the_colours_of_its_parts_through_everything_done_to_it
+
+@test
+a_mirrored_copy_has_its_colours_the_other_way_round()
+    if !can_use_gpu("a_mirrored_copy") then return
+
+    val dev = real_device()
+    val doc = made(ROW)
+
+    doc.select(Some(doc.items()[0].id))
+    doc.mirror_selected(0).unwrap()
+    assert_eq(hues(dev, new_renderer(), doc), [BLUE, GREEN, RED], "the boxes change places")
+    doc.select(Some(doc.items()[0].id))
+    doc.duplicate_selected(0.0).unwrap()
+    assert_eq(doc.items().len, 2)
+    doc.select(Some(doc.items()[0].id))
+    doc.delete_selected().unwrap()
+    doc.select(None)
+    assert_eq(hues(dev, new_renderer(), doc), [BLUE, GREEN, RED], "and so have the copy's")
+end a_mirrored_copy_has_its_colours_the_other_way_round
+
+// What `--picture` draws of a script is its parts, each a thing of its own.
+@test
+an_item_is_the_same_picture_as_its_parts()
+    if !can_use_gpu("an_item_is_the_same_picture") then return
+
+    val dev = real_device()
+    val sources = [ROW,
+        // Equal solids in two colours, which the kernel holds as one.
+        "for i in 0..<4 do show(sphere(18).at(i * 22 - 33, 0, 0).colored(if i % 2 == 0 then \"#d03020\" else \"#2050d0\"))",
+        // Two parts that touch and were cut open by the same box, whose fronts lie in one plane.
+        "val front = box(200, 100, 200).at(0, -50, -50)\nshow((box(40, 40, 40) - box(20, 20, 60).at(0, 0, -10) - front).colored(\"#d03020\"))\nshow((box(20, 20, 40) - front).colored(\"#2050d0\"))",
+        // Two boxes that touch with one front.
+        "show(box(20, 20, 20).at(-10, 0, 0).colored(\"#d03020\"))\nshow(box(20, 20, 20).at(10, 0, 0).colored(\"#2050d0\"))",
+        // A solid cut out of one part that stands higher as another, and parts nobody coloured.
+        "val pin = cylinder(14, 60).at(0, 0, 5)\nshow(box(40, 40, 20).colored(\"#20a040\") - pin)\nshow(cylinder(14, 60).at(0, 0, 5))\nshow(box(8, 8, 8).at(40, 0, 0))"]
+
+    for source in sources
+        val (doc, parts) = both(source)
+        val wrong = unlike(frame(dev, new_renderer(), doc), frame(dev, new_renderer(), parts))
+
+        assert(wrong <= 2, s"${wrong} pixels of another colour with ${source}")
+end an_item_is_the_same_picture_as_its_parts
+
+// A piston in a cylinder, its rings, and the gas over it, each cut open by one box so that their fronts lie in one plane.
+private piston(height: int) -> string = s"val h = ${height}\n" + """
+val front = box(80, 40, 120).at(0, -20, -10)
+show(((cylinder(30, 20) - cylinder(22, 14).at(0, 0, -1)).at(0, 0, h) - front).colored("#d03020"))
+for i in 0..<3 do show(((cylinder(34, 3) - cylinder(30, 9).at(0, 0, -3)).at(0, 0, h + 3 + 6 * i) - front).colored("#20a040"))
+show((cylinder(46, 70) - cylinder(34, 90).at(0, 0, -10) - front).colored("#808080"))
+show((cylinder(34, 70 - h - 20).at(0, 0, h + 20) - front).colored("#2050d0"))
+"""
+
+@test
+fronts_in_one_plane_keep_their_colours_at_every_height()
+    if !can_use_gpu("fronts_in_one_plane") then return
+
+    val dev = real_device()
+    val r = new_renderer()
+    val camera = new_camera()
+
+    for height in [0, 1, 7, 12, 20, 29, 38, 45]
+        val (doc, parts) = both(piston(height))
+        val p = frame(dev, r, doc, camera = camera)
+        val h = real(height)
+
+        assert_eq(hue_at(p, camera, Vec3(0.0, 0.0, h + 17.0)), RED, s"the piston at ${height}")
+        assert_eq(hue_at(p, camera, Vec3(0.0, 0.0, (h + 90.0) / 2.0)), BLUE, s"the gas over it at ${height}")
+        assert_eq(hue_at(p, camera, Vec3(20.0, 0.0, 30.0)), -1, s"the cylinder at ${height}")
+
+        val wrong = unlike(p, frame(dev, new_renderer(), parts))
+
+        assert(wrong <= 2, s"${wrong} pixels of another colour at ${height}")
+    end for
+end fronts_in_one_plane_keep_their_colours_at_every_height
+
+// Where two parts take up the same room with one front, the front there is the first one's, whichever that is.
+@test
+where_parts_overlap_in_one_plane_the_first_is_seen()
+    if !can_use_gpu("where_parts_overlap") then return
+
+    val dev = real_device()
+    val shared = "val a = (box(40, 40, 40) - box(200, 100, 200).at(0, -50, -50)).colored(\"#d03020\")\nval b = (box(20, 40, 20) - box(200, 100, 200).at(0, -50, -50)).colored(\"#2050d0\")\n"
+    val camera = new_camera()
+
+    for (order, hue) in [("show(a)\nshow(b)", RED), ("show(b)\nshow(a)", BLUE)]
+        val (doc, _) = both(shared + order)
+
+        assert_eq(hue_at(frame(dev, new_renderer(), doc, camera = camera), camera, Vec3(0.0, 0.0, 10.0)), hue, order)
+end where_parts_overlap_in_one_plane_the_first_is_seen

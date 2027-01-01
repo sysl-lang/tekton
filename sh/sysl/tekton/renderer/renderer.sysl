@@ -6,7 +6,7 @@ import sh.sysl.sdl3.{GpuBuffer, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPip
                      GPU_INDEXELEMENTSIZE_32BIT, GPU_PRIMITIVETYPE_LINELIST, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT,
                      GPU_SHADERSTAGE_VERTEX, GPU_TRANSFERBUFFERUSAGE_UPLOAD, GPU_VERTEXELEMENTFORMAT_FLOAT3}
 import sh.sysl.tekton.camera.Camera
-import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Mesh, exact_color, identity_transform}
+import sh.sysl.tekton.document.{ColorRun, Document, FLOATS_PER_VERTEX, Mesh, color_runs, exact_color, identity_transform, tints_of}
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
@@ -80,6 +80,10 @@ struct GpuMesh
     indices: &GpuBuffer
     index_count: u32
     smooth: bool
+
+    // The runs of its triangles that are each in one colour, and the tints they were worked out for.
+    runs: Buf[ColorRun]
+    tints: Buf[int]
 
 struct Pipelines
     ground: &GpuPipeline
@@ -173,15 +177,12 @@ struct Renderer
 
         for m in self.meshes.view()
             if solid(m.id)
-                val base = if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id)
                 val lift: f32 = if edited.is_none() && doc.is_selected(m.id) then 0.14 else 0.0
 
-                u.color = [base[0] + (1.0 - base[0]) * lift, base[1] + (1.0 - base[1]) * lift,
-                           base[2] + (1.0 - base[2]) * lift, 1.0]
                 place(&u, doc, m.id)
                 u.size[3] = if m.smooth then 1.0 else 0.0
-                push(cmd, &u)
-                draw_mesh(pass, m)
+                draw_colored(pass, cmd, &u, doc, m, palette, base -> [base[0] + (1.0 - base[0]) * lift, base[1] + (1.0 - base[1]) * lift,
+                                                                      base[2] + (1.0 - base[2]) * lift, 1.0])
 
         u.size[3] = 0.0
 
@@ -224,12 +225,8 @@ struct Renderer
 
         for m in self.meshes.view()
             if edited.is_some() && !solid(m.id)
-                val c = if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id)
-
-                u.color = [c[0], c[1], c[2], GHOST_ALPHA]
                 place(&u, doc, m.id)
-                push(cmd, &u)
-                draw_mesh(pass, m)
+                draw_colored(pass, cmd, &u, doc, m, palette, c -> [c[0], c[1], c[2], GHOST_ALPHA])
 
         pass.bind_pipeline(p.outline)
 
@@ -337,22 +334,50 @@ private is_hole(doc: &Document, id: int) -> bool =
 // A colour with nothing showing through it.
 private opaque(c: [3]f32) -> [4]f32 = [c[0], c[1], c[2], 1.0]
 
-// The colour a node is drawn in.
-shape_color(doc: &Document, id: int) -> [3]f32 =
-    doc.find(id) match
-        Some(node) ->
-            exact_color(node.tint) match
-                Some(rgb) -> [f32(rgb >> 16) / 255.0, f32(rgb >> 8 & 0xFF) / 255.0, f32(rgb & 0xFF) / 255.0]
-                None -> SHAPE_COLORS[node.tint % int(SHAPE_COLORS.len)]
-        None -> SHAPE_COLORS[0]
+// The colour a node has, in which all of it is drawn unless its parts are drawn in theirs.
+shape_color(doc: &Document, id: int) -> [3]f32 = doc.find(id).map(node -> tint_color(node.tint)).unwrap_or(SHAPE_COLORS[0])
+
+// The colour a tint stands for.
+tint_color(tint: int) -> [3]f32 =
+    exact_color(tint) match
+        Some(rgb) -> [f32(rgb >> 16) / 255.0, f32(rgb >> 8 & 0xFF) / 255.0, f32(rgb & 0xFF) / 255.0]
+        None -> SHAPE_COLORS[tint % int(SHAPE_COLORS.len)]
 
 // The colour the next shape added to a document gets.
 next_color(doc: &Document) -> [3]f32 = SHAPE_COLORS[(doc.next_id - 1) % int(SHAPE_COLORS.len)]
 
 private draw_mesh(pass: GpuRenderPass, m: &GpuMesh)
+    bind_mesh(pass, m)
+    pass.draw_indexed(m.index_count)
+
+private bind_mesh(pass: GpuRenderPass, m: &GpuMesh)
     pass.bind_vertex_buffer(0, m.vertices)
     pass.bind_index_buffer(m.indices, GPU_INDEXELEMENTSIZE_32BIT)
-    pass.draw_indexed(m.index_count)
+
+// Draw a mesh in the colours of its node, or of the node's parts where it shows those, or of a hole, each made into what
+// reaches the shader by `toned`.
+private draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, m: &GpuMesh, palette: Palette,
+                     toned: &Fn([3]f32) -> [4]f32)
+    val parted = doc.find(m.id).filter(node -> node.own_colors && !node.hole)
+
+    if parted is Some(node)
+        val tints = tints_of(node)
+
+        if m.runs.len() == 0 || tints.view() != m.tints.view()
+            m.runs = color_runs(doc, node)
+            m.tints = tints
+
+        bind_mesh(pass, m)
+
+        for run in m.runs.view()
+            u.color = toned(tint_color(run.tint))
+            push(cmd, u)
+            pass.draw_indexed(run.count, first_index = run.first)
+    else
+        u.color = toned(if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id))
+        push(cmd, u)
+        draw_mesh(pass, m)
+end draw_colored
 
 // The faces of an edited mesh that are picked or under the pointer, its edges and corners, and over them those that are
 // picked, with a white line round each so that they read on any colour.
@@ -404,7 +429,7 @@ private upload_mesh(device: &GpuDevice, pass: GpuCopyPass, id: int, mesh: &Mesh)
     val vertices = upload_slice(device, pass, GPU_BUFFERUSAGE_VERTEX, mesh.vertices.view())
     val indices = upload_slice(device, pass, GPU_BUFFERUSAGE_INDEX, mesh.indices.view())
 
-    GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()), mesh.smooth)
+    GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()), mesh.smooth, buf(), buf())
 
 private[renderer] upload_slice[T](device: &GpuDevice, pass: GpuCopyPass, usage: u32, data: []const T) -> &GpuBuffer
     val size = u32(data.len * sizeof(T))

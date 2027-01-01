@@ -300,6 +300,10 @@ struct Derived
     // shell, reflection or size has the same, and a loft can take a second to join.
     drawn: Option[Result[&Manifold, string]]
 
+    // Which solids the faces of `local` came from, where somebody has asked.
+    sources: Option[&Sources] = None
+end Derived
+
 private[document] underived() -> &Derived = Derived(None, None, None)
 
 // Which of a node's own axes its solid is reflected along, through the middle of its own box, before its
@@ -380,6 +384,10 @@ struct Node
     // The solid in its parent's space, and the box of the triangles where they land.
     solid: Option[&Manifold]
     bounds: Option[Aabb]
+
+    // Whether a group is drawn in the colours of its parts, and not all of it in its own (`colors.sysl`). It says nothing
+    // of any other node, and the solid is the same either way.
+    own_colors: bool = false
 
     local = self.derived.local
 
@@ -484,7 +492,7 @@ struct Node
     // This node somewhere else: the same triangles, unless they were built at a size `t` changes.
     private with_transform(&self, t: Transform) -> &Node =
         Node(self.id, self.operation, t, self.mirror, self.tint, self.hole, self.clearance, self.shell, self.script,
-             self.children, self.derived_at(t), None, None)
+             self.children, self.derived_at(t), None, None, self.own_colors)
 
     // This node reflected otherwise and placed by `t`: its own solid is another, made of the same outline.
     //
@@ -497,21 +505,21 @@ struct Node
                      self.tint, self.hole, self.clearance, self.shell, None, self.children, underived(), None, None)
             _ ->
                 Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.script,
-                     self.children, self.only_drawn(), None, None)
+                     self.children, self.only_drawn(), None, None, self.own_colors)
 
     // This node as solid or as hole: the same triangles in the same place, but a clearance grows only a hole, so
     // a node with one cuts from somewhere else, and one built at its real size is built again at the new one.
     private with_hole(&self, hole: bool) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, hole, self.clearance, self.shell,
              self.script, self.children, if self.sized_by_scale && self.clearance != 0.0 then underived() else self.derived,
-             if self.clearance == 0.0 then self.solid else None, self.bounds)
+             if self.clearance == 0.0 then self.solid else None, self.bounds, self.own_colors)
 
     // This node with another clearance: the same triangles in the same place, cut from somewhere else; for a
     // hole built at its real size, built again at the size it now cuts.
     private with_clearance(&self, clearance: real) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, clearance, self.shell,
              self.script, self.children, if self.sized_by_scale && self.hole then underived() else self.derived, None,
-             self.bounds)
+             self.bounds, self.own_colors)
 
     // This shape with another number of sides, so nothing derived from the old one holds.
     private with_segments(&self, segments: int) -> &Node =
@@ -534,27 +542,27 @@ struct Node
 
     private with_operation(&self, operation: Operation) -> &Node =
         Node(self.id, operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             self.script, self.children, underived(), None, None)
+             self.script, self.children, underived(), None, None, self.own_colors)
 
     // This node hollowed otherwise: nothing derived from the old shell holds, and what a sketch's outline makes does.
     private with_shell(&self, shell: Shell) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, shell,
-             self.script, self.children, self.only_drawn(), None, None)
+             self.script, self.children, self.only_drawn(), None, None, self.own_colors)
 
     // This node made of other children, so nothing derived from the old ones holds.
     private with_children(&self, children: Buf[&Node]) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             self.script, children.freeze(), underived(), None, None)
+             self.script, children.freeze(), underived(), None, None, self.own_colors)
 
     // This scripted item with what another run of its script made in place of its parts.
     private with_run(&self, script: &Script, parts: Buf[&Node]) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             Some(script), parts.freeze(), underived(), None, None)
+             Some(script), parts.freeze(), underived(), None, None, self.own_colors)
 
     // This scripted item as a plain group of the same parts: the same solid, so all that was derived holds.
     private without_script(&self) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             None, self.children, self.derived, self.solid, self.bounds)
+             None, self.children, self.derived, self.solid, self.bounds, self.own_colors)
 
     // Why this scripted item has no parts, where its script failed when its file was opened.
     fault -> Option[string] = self.script.and_then(s -> s.fault).map(f -> s"${f}")
@@ -1748,7 +1756,7 @@ struct Document
         self.next_id += 1
 
         Node(id, Operation.Group(false), group.transform, group.mirror, part.tint, part.hole, 0.0, NO_SHELL, None,
-             inside.freeze(), underived(), None, None)
+             inside.freeze(), underived(), None, None, part.own_colors)
     end wrapped_part
 
     // Whether a mirror and a drop have something to work on.
@@ -2057,7 +2065,7 @@ struct Document
         self.next_id += 2
 
         Node(id, Operation.Group(false), moved_to(origin), NO_MIRROR, thing.tint, thing.hole, 0.0, NO_SHELL, None,
-             parts.freeze(), underived(), None, None)
+             parts.freeze(), underived(), None, None, thing.own_colors)
     end half
 
     // The command behind Duplicate: a copy of everything selected, a group with all of its parts, moved `step`
@@ -2257,7 +2265,7 @@ struct Document
 
         Node(id, node.operation, t, node.mirror, node.tint, node.hole, node.clearance, node.shell, node.script,
              parts.freeze(), node.derived_at(t),
-             if same then node.solid else None, if same then node.bounds else None)
+             if same then node.solid else None, if same then node.bounds else None, node.own_colors)
     end fresh_copy
 
     // The things on the ground that are selected, in the order they stand.
@@ -2485,7 +2493,7 @@ struct Document
     end blocker
 
     // A node's solid in its own space, computed once until something below it changes.
-    private local_of(&self, node: &Node) -> &Manifold
+    private[document] local_of(&self, node: &Node) -> &Manifold
         node.local match
             Some(s) -> return s
             None -> ()
@@ -2657,9 +2665,15 @@ struct Document
 
         self.builds += 1
 
-        val m = if node.skin.is_some() && !node.is_hollow then mesh_of_skin(node.skin.unwrap(), self.next_revision)
-                elif is_smooth(node) then smooth_mesh(local, bounds_of_solid(local), self.next_revision)
-                else mesh_from(local, self.next_revision)
+        val m = if node.skin.is_some() && !node.is_hollow
+            mesh_of_skin(node.skin.unwrap(), self.next_revision)
+        else
+            val out = local.to_mesh()
+
+            node.derived.sources = Some(sources_in(out))
+
+            if is_smooth(node) then smooth_mesh(out, bounds_of_solid(local), self.next_revision)
+            else mesh_of_triangles(out.vert_properties(), out.num_prop(), out.tri_verts(), bounds_of_solid(local), self.next_revision)
 
         self.next_revision += 1
         node.derived.mesh = Some(m)
@@ -2736,13 +2750,14 @@ restored_shape(id: int, p: Primitive, t: Transform, tint: int, hole: bool, segme
 
 // A group as a file says it.
 restored_group(id: int, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
-               intersect: bool = false, shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, None, parts.freeze(), underived(), None, None)
+               intersect: bool = false, shell: Shell = NO_SHELL, own_colors: bool = false) -> &Node =
+    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, None, parts.freeze(), underived(), None, None, own_colors)
 
-// A scripted item as a file says it, with what a run of its script made, which is nothing where the run failed.
+// A scripted item as a file says it, with what a run of its script made, which is nothing where the run failed. It is
+// drawn in the colours the script gave its parts unless it is said not to be.
 restored_script(id: int, script: &Script, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
-                shell: Shell = NO_SHELL) -> &Node =
-    Node(id, Operation.Group(false), t, mirror, tint, hole, 0.0, shell, Some(script), parts.freeze(), underived(), None, None)
+                shell: Shell = NO_SHELL, own_colors: bool = true) -> &Node =
+    Node(id, Operation.Group(false), t, mirror, tint, hole, 0.0, shell, Some(script), parts.freeze(), underived(), None, None, own_colors)
 
 // A sketch as a file says it.
 restored_sketch(id: int, profile: &Profile, making: Making, t: Transform, tint: int, hole: bool,
@@ -2768,7 +2783,7 @@ altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node
     val n = shelled.with_transform(t).with_hole(hole)
 
     Node(n.id, n.operation, n.transform, n.mirror, tint, n.hole, n.clearance, n.shell, n.script, n.children, n.derived,
-         n.solid, n.bounds)
+         n.solid, n.bounds, n.own_colors)
 end altered
 
 // This node reflected once more along its own y axis, through the middle of its own box, and placed by `t`.
@@ -2778,7 +2793,7 @@ turned_back(node: &Node, t: Transform) -> &Node = node.with_mirror(t, node.mirro
 // stands for. So all that was derived holds.
 relabeled(node: &Node, id: int, tint: int, parts: Buf[&Node]) -> &Node =
     Node(id, node.operation, node.transform, node.mirror, tint, node.hole, node.clearance, node.shell, node.script,
-         parts.freeze(), node.derived, node.solid, node.bounds)
+         parts.freeze(), node.derived, node.solid, node.bounds, node.own_colors)
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
 // pulled up and as wide as one reaches, and a mesh of either kind, which may be anything somebody drew, as far each way.
@@ -3299,13 +3314,7 @@ private transformed(m: &Manifold, t: Transform) -> &Manifold =
                 to_kernel(vec3(t.rotation.rotate([0.0, 0.0, t.scale.z]))),
                 to_kernel(t.translation))
 
-// A solid's triangles, with the normal at each vertex averaged over its faces by their areas.
-private mesh_from(solid: &Manifold, revision: int) -> &Mesh
-    val out = solid.to_mesh()
-
-    mesh_of_triangles(out.vert_properties(), out.num_prop(), out.tri_verts(), bounds_of_solid(solid), revision)
-
-// The triangles of an editable mesh, as `mesh_from` has a solid's.
+// The triangles of an editable mesh, as `mesh_of_triangles` has a solid's.
 private mesh_of_skin(skin: &Skin, revision: int) -> &Mesh
     val props: Buf[f32] = buf()
 
@@ -3314,6 +3323,7 @@ private mesh_of_skin(skin: &Skin, revision: int) -> &Mesh
     mesh_of_triangles(props, 3, skin.triangles, skin.bounds, revision)
 end mesh_of_skin
 
+// These triangles, with the normal at each vertex averaged over its faces by their areas.
 private mesh_of_triangles(props: Buf[f32], stride: usize, indices: Buf[u32], bounds: Aabb, revision: int) -> &Mesh
     val count = props.len() / stride
     var vertices: Buf[f32] = buf()
