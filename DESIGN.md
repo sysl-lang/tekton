@@ -1410,8 +1410,10 @@ belt and gears, of 17 parts, took on the machine this was measured on:
 | | ms |
 |---|---|
 | running the script, and its parts built and checked | 11 |
-| joining them into the item's solid, and its triangles | 35 to 55 |
-| copying those, 500 KB, to the graphics device | 1 |
+| joining them into the item's solid, and its triangles | 40 to 100, by what else the machine does |
+| which part's colour each triangle is drawn in, and the planes parts share | 5 to 6.5 |
+| taking the triangles apart into pieces | 1.4 |
+| copying those, 500 KB, to the graphics device, the first time it is shown | 1 |
 
 - **A pass is cut into 30 steps a second**, in eights, or into fewer: as many as there are whole values, for a parameter that is whole, or as
   many as can be made in a minute, which the second step tells. The panel says so.
@@ -1422,14 +1424,16 @@ belt and gears, of 17 parts, took on the machine this was measured on:
 - **A step is the item's own triangles at that value**, joined as the item's are and in its colours, so it looks as the item does standing still to the
   last pixel. To leave the joining out would take a fifth of the time, but then two parts with faces in one plane would each show
   through the other. The triangles are taken apart into the pieces that hang together, so that one which stands still is kept and sent
-  to the device once.
+  to the device once. That holds while the box round the whole item stays the same, since the kernel orders its triangles by it; and parts that
+  touch are one piece, so most of the engine is kept anew for each step.
+- **The colours are worked out once, with the step**, and never while it plays.
 - **What is kept comes to at most 1 GB**, the device's copy counted. Where the steps do not fit, every second or fourth of them is
   kept, which the panel says too.
 - **Any other change throws them away**: another parameter, the script, the item's place or size, or anything else in the document. This is seen
   by the document's root, once each frame.
 - **A step whose run fails stops it**, and the panel has the run's sentence, after the value it failed at.
 
-The engine's 120 steps are ready in about 3 seconds on a busy machine and hold HELD MB. They play at the display's 120 pictures a second, with
+The engine's 120 steps are ready in 2.5 to 5 seconds on a busy machine and hold about 120 MB, the device's copy counted. They play at the display's 120 pictures a second, with
 the view being turned or not.
 
 **`--frames <directory>`** writes the steps as pictures with no window, `0000.png` and on, for a film. `--steps` says how many, and otherwise it is as
