@@ -1547,7 +1547,18 @@ strength 4 / distance². Where two parts have some of a corner, the bone half wa
 - **Where a position crosses itself** every side is tried against every triangle that is near it, and a crossing that was there before the joints moved does not count.
 
 Times on an M5 Pro, for a solid with 8 joints: 10 ms for 1,000 triangles (which become 3,000), 40 ms for 10,000 and 1.1 s for 100,000, once; and then for each position 4 ms,
-15 ms and 0.11 s, three quarters of it to see whether it crosses itself. A script may ask for some seconds of it in one run.
+15 ms and 0.11 s, three quarters of it to see whether it crosses itself.
+
+More joints, for a long solid with one after another, which takes the longest, and for a ball with all of them round its middle:
+
+| triangles | 10 joints | 36 joints | 60 joints |
+|---|---|---|---|
+| 12,800 | 0.06 s, 0.04 s | 0.17 s, 0.09 s | 0.28 s, 0.12 s |
+| 49,928 | 0.40 s, 0.26 s | 1.2 s, 0.56 s | 2.0 s, 0.75 s |
+| 100,352 | 1.1 s, 0.69 s | 3.4 s, 1.5 s | 5.4 s, 1.9 s |
+
+That is 3 billionths of a second for each joint and each triangle, times the square root of the triangles, and some less for the ball. **One run may come to 10 s by that count**, in which the triangles
+are those there are once the solid is divided at its joints; it is asked before the shares are worked out, so what is too much is refused at once.
 
 **What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
 limb's thickness, and not along the whole limb. Skin has no weight and no muscle, so a limb does not bulge: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in
