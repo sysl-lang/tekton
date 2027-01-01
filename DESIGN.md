@@ -1545,7 +1545,6 @@ for j in file.joints do
 - **The surface is bent as it was drawn**, so every corner it had is there by its number. It must therefore be sound as it is: no edge with more than two faces, no faces against each other, and no two openings that meet at a corner. Corners drawn
   twice in one place, as some programs write them along a seam, make the surface fall into pieces there, each closed for itself.
 - **What bends is drawn smooth**, as any solid with joints in it, whatever `smooth` says. `soft` has only to do with how finely a layer carried on it is divided.
-
 - **It is made for many joints.** On an Apple silicon Mac, `.shared` takes 60 thousand pairs for 20 thousand corners in 10 ms. A surface of 55 thousand triangles with 160 joints is bound in 6 ms, and a position
   of it is bent, closed and made a shape in about 40 ms, with about as long again to look for where it goes through itself. `.reach` with a chain of 400 joints takes at most 60 ms.
 
