@@ -997,7 +997,7 @@ little off the neck of somebody who leans forward, a shirt clings to the seat in
 **The soft body is one soft shape for each colour** (§ Soft shapes). An arm or a leg is a limb for each of its bones, so there is no gap at a
 joint and no ring round a straight one. The trunk is one limb carried up the bending spine. Hulls and lofts were the alternative; a hull
 cannot be hollow behind a knee, and lofts joined at a shoulder show their seam in every position but one. **Edges are the
-kernel's**: a hem, a neckline and a sole are cut, as a grid rounds what is sharp. A position takes about three tenths of a second to
+kernel's**: a hem, a neckline and a sole are cut, as a grid rounds what is sharp. A position takes about half a second to
 rebuild on an M5 Pro.
 
 **What makes the soft shape** are the numbers in `figure/body.sysl`, all in millimetres of a person 1750 high:
