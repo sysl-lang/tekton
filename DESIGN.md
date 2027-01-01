@@ -864,7 +864,8 @@ system in complex numbers, `(1 + i t B) z = p`, whose real part it is.
 
 The surface meets what is outside the area in place, and bends there as it would if everything round it had been smoothed
 too, which is found first from as far out as the size. Filters as sharp as this overshoot a little: beside a step there is a
-faint wave, of a few parts in the hundred of its height.
+faint wave, of a few parts in the hundred of its height. **A limb that is less round than the size is detail too**: it is drawn
+out thin, as a spike, and at a size several times as large its triangles begin to turn over, which is told.
 
 **Filling** first puts every corner of the gap at the mean of those it shares an edge with, so how they lay before is
 forgotten and a crowded part makes no spikes. Then it lays the plate, which has the least sum of squared bends of all that go on from the rest in place
