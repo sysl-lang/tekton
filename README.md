@@ -76,7 +76,7 @@ sysl build . && ./tekton
 - `./tekton --views sheet.png part.tekton` opens no window: it writes six views to one picture,
   angled, front, right and top, and the part sliced both ways. `--size` sets the picture's size (1800x1200 unless given).
 - `./tekton --picture part.png part.tekton` writes a picture of the part alone, clear behind it, to print or put on a
-  page; `--shadow` keeps its shadow, `--contact` darkens the ground softly close under it, `--creases 0.5` says how dark creases and recesses are, from 0 to 1 (0.8 unless given), `--view` turns it and `--size` sets how large it is drawn (2400x1800 unless
+  page; `--shadow` keeps its shadow, `--contact` darkens the ground softly close under it, `--creases 0.5` says how dark creases and recesses are, from 0 to 1 (0.8 unless given), `--halo 0.6` puts a soft halo round [parts that glow](DESIGN.md#parts-that-glow), `--view` turns it and `--size` sets how large it is drawn (2400x1800 unless
   given) before it is trimmed to the part. File > Export Picture… does the same from the way the window looks.
 - `./tekton --report part.tekton` prints the part's measurements as JSON: size, volume, separate pieces and the gaps
   between them, holes that go through, and the thinnest wall. `--export`, `--views`, `--picture` and `--report` go together in one run.

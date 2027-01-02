@@ -1,0 +1,113 @@
+module sh.sysl.tekton.sheet
+
+import sysl.buf.{Buf, buf}
+
+// The halo round what glows in a finished picture, as an eye or a lens has it round a lamp.
+//
+// It is made of a second picture of the same scene, in which nothing is seen but the light that the parts have of their own (`Renderer.only_light`). That is spread
+// twice, a little way and far, and laid over the picture. **It is in the picture and not in the scene**: it lights no part, and goes over what stands before a lamp too.
+
+// How far the two spread, as parts of the picture's height, and how strong each is.
+private const NEAR_SPREAD: real = 0.012
+private const FAR_SPREAD: real = 0.05
+private const NEAR_SHARE: real = 0.9
+private const FAR_SHARE: real = 1.1
+
+// How many times the light in such a picture is less than it is, so that one brighter than its colour has room.
+private const LESS: real = 4.0
+
+// A picture with the halo of this light, four bytes a pixel as `p` has them. Where the picture is clear the halo is as solid as it is bright.
+private[sheet] with_halo(p: Picture, light: []const u8, strength: real) -> Picture
+    val count = usize(p.width * p.height)
+    val planes: Buf[Buf[f32]] = buf()
+    var any = false
+
+    for c in 0..<3usize
+        val plane: Buf[f32] = buf()
+
+        plane.reserve(count)
+
+        for i in 0..<count
+            val v = u32(light[4 * i + c]) * u32(light[4 * i + 3])
+
+            if v > 0 then any = true
+
+            plane.push(f32(v) * f32(LESS * strength / (255.0 * 255.0)))
+
+        planes.push(plane)
+    end for
+
+    if !any || strength <= 0.0 then return p
+
+    val out: Buf[u8] = buf()
+    val spread = (way: real) ->
+        val all: Buf[Buf[f32]] = buf()
+
+        for plane in planes.view() do all.push(blurred(plane, usize(p.width), usize(p.height), usize((way * real(p.height)).round().max(1.0))))
+
+        all
+    val (near, far) = (spread(NEAR_SPREAD), spread(FAR_SPREAD))
+
+    out.reserve(count * 4)
+
+    for i in 0..<count
+        val solid = f32(p.pixels[4 * i + 3]) / 255.0
+        var halo: [3]f32 = [0.0; 3]
+        var most: f32 = 0.0
+
+        for c in 0..<3
+            halo[c] = (near[c][i] * f32(NEAR_SHARE) + far[c][i] * f32(FAR_SHARE)).min(1.0)
+            most = most.max(halo[c])
+
+        val whole = 1.0 - (1.0 - solid) * (1.0 - most)
+
+        // What would not show is left as it was, to the bit.
+        if most < 1.0 / 512.0
+            for c in 0..<4usize do out.push(p.pixels[4 * i + c])
+
+            continue
+
+        for c in 0..<3usize
+            val own = f32(p.pixels[4 * i + c]) / 255.0 * solid
+
+            // Two lights one over the other are brighter than each, and never brighter than all.
+            out.push(u8(((1.0 - (1.0 - own) * (1.0 - halo[c])) / whole * 255.0 + 0.5).min(255.0)))
+
+        out.push(u8((whole * 255.0 + 0.5).min(255.0)))
+    end for
+
+    Picture(out, p.width, p.height)
+end with_halo
+
+// A plane of numbers spread three times over `reach` on each side, across and then down, which is very nearly a bell. What is past an edge is nothing.
+private blurred(from: Buf[f32], width: usize, height: usize, reach: usize) -> Buf[f32]
+    var now = from.copy()
+
+    for _ in 0..<3
+        now = boxed(now, width, height, 1, width, reach)
+        now = boxed(now, height, width, width, 1, reach)
+
+    now
+end blurred
+
+// Each of `lines` rows of `length` numbers, which are `step` apart and begin `next` apart, with each number the mean of those within `reach`.
+private boxed(from: Buf[f32], length: usize, lines: usize, step: usize, next: usize, reach: usize) -> Buf[f32]
+    val out = from.copy()
+    val (a, b) = (from.view(), out.view_mut())
+    val share = 1.0f32 / f32(2 * reach + 1)
+
+    for l in 0..<lines
+        val start = l * next
+        var sum: real = 0.0
+
+        for i in 0..<reach.min(length) do sum += real(a[start + i * step])
+
+        for i in 0..<length
+            if i + reach < length then sum += real(a[start + (i + reach) * step])
+            if i > reach then sum -= real(a[start + (i - reach - 1) * step])
+
+            b[start + i * step] = f32(sum.max(0.0)) * share
+    end for
+
+    out
+end boxed

@@ -331,6 +331,58 @@ A document holds the PNG as it was read (§ Files). The picture is unpacked once
 file, and once more by a thread that joins an item or works out the steps of a played parameter, since it reads the document for itself. A map of 4096 x 2048
 pixels in a file of 12 MB makes a `--picture` 0.7 seconds longer.
 
+### Parts that glow
+
+A script's solid may have light of its own (`.glowing`, `script/glow_words.sysl`; `Glow` in `document/glow.sysl`):
+
+```slate
+show(sphere(20).colored("#ffd080").glowing(1))
+show(sphere(20).glowing("#ff8a2a", if time % 1 < 0.5 then 1 else 0))
+```
+
+- **How much is from 0 to 10.** At 0 the solid looks as it always did; at 1 it shows its colour, or its picture, and no light, crease or shadow changes that;
+  between, it is a mixture of the two. Past 1 it is nearer to white, by 1 - 1/amount, as what is too bright for a photograph is. A colour given
+  first is what it glows in, in the place of its own; by itself it is a glow of 1.
+- **It goes with the solid as its colour does**: moved, turned, joined, cut, mirrored, on a joint, bent by joints, blended and played. In a combination each
+  solid has its own, and one on the combination is for those that say nothing; `.glowing(0)` says that a part has none.
+- **What a cut opens up glows as the solid does**, unless what cuts has a colour or a glow of its own. A hull glows as its first solid.
+- **A picture may have another beside it that says where it glows**: `.pictured("day.png", { wrap: "ball", glow: "night.png" })`. Where that one is black
+  the solid is lit as ever, and elsewhere it has light in that one's colour, as strong as that is bright. `.glowing(amount)` makes all of it
+  more or less. What a cut opens up has none of it.
+- **A part that does not glow is drawn as it was without any of this, byte for byte.** The shaders have one more test.
+
+**It can change**, which is how a lamp blinks:
+
+- **With a parameter that is played** (§ Playing a parameter), from which the script works out the glow or the colour. Each step runs the script, but **no solid is joined
+  again where only glow, colour or picture changed**: what a solid's triangles come from does not count them (`document/sharing.sysl`). What is done again is which colour each triangle has.
+  A step that differs from the others in that alone still holds its own copy of the pieces that changed.
+- **In a scene that runs**, at no cost in solids, triangles or runs: `glow?name=lamp&to=1` and `color?name=sign&to=c8553d` (§ A scene that runs).
+
+`script/signals.sl` has both: lamps at four rates and a beacon that fades, and `script/signals.txt` for the scene that runs.
+
+**A halo** round what glows makes it read as a lamp. `--halo 0.6` has one in pictures and films, from 0 to 1, and a script's camera takes `halo: 0.6`, which the command
+line goes before. Without either there is none. The scene is drawn a second time with nothing in it but that light, which is spread by 1.2 % and by 5 % of the picture's height and
+laid over (`sheet/halo.sysl`). It is in the picture and not in the scene: it lies over what stands before the lamp too. The window has none.
+
+What it does badly:
+
+- **It lights nothing.** What stands beside a lamp is as dark as before, a lamp casts a shadow on the ground as any part does, and it darkens the creases of what is near it.
+- Past 1 nothing but the whiteness and the halo say how bright it is, and a picture has no more than 255 to say it with.
+- A halo that reaches the edge of a film's picture, or of a camera's, ends there. In `--picture` the camera steps back until all of it is in, so the part is smaller.
+- The slices of `--views`, and every STL, 3MF and OBJ, know nothing of it. A halo is not for `--views`.
+- A hole with a colour of its own in a lamp counts as having said 0, so `glow` in a scene that runs lights its walls too.
+- The state of a scene that runs does not tell what glows.
+
+**Real lights**, what is around a lamp lit by it, would need:
+
+- **A strength apart from the whiteness**, since 1 is now only "its own colour": how much light a square millimetre gives, and how bright a picture is to be over all, or else every lamp burns out.
+- **For pictures, the rays that the creases already send.** Each pixel looks 128 ways (§ Creases) and asks only how near something is. Were it told which triangle it met, with that one's glow beside it in
+  the tree's texture, the light of all that glows near would come from the same looks, with its shadows. The reach would have to end for light, as creases end at theirs. A small or far lamp
+  is met by few of 128 looks, which shows as grain: those need looks sent at the lamp itself, some at each glowing part by its size and distance, and the two weighed.
+- **For the window**, which has no time for that, a few point lights: each glowing part as one at its middle with its mean colour, falling off with the square of the distance, without shadows.
+- The ground takes light where it is drawn, in `--shadow` and `--contact`, whose black has no place for brightness now. And a part should not darken the creases of another by
+  being near where it is itself the light: that is one test where a look meets something that glows.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
@@ -488,6 +540,8 @@ models = [
   no script makes, as after Ungroup, says its own: `picture = { id = 1, wrap = flat, axis = x, turn = 0.0, repeat = [2, 3], move = [0.5, 0.0],
   back = [false, true, false] }`, where `back` is the axes it is mirrored on, and the document has a list `pictures` of an `id` and its `bytes`, once
   for each picture however many parts have it. A picture that nothing has on it, one that is not there and one that is no PNG are refused.
+- **How a part glows** is the script's too. A part that no script makes any more has `glow = { amount = 0.3, color = "ffd080" }`, the colour only where it glows in
+  another than its own, and its picture a `glow = 2`, the `id` of the one that says where. Either makes the file format 14, as a picture does.
 - **Opening reads no model and no data from the disk.** A name the document has nothing for is the script's failure, like any other.
 - A name no script could give (one with `..` in it), a model that is not there or that no script holds, two of one name in one
   script, a place that is none, and models that place more than 100 million triangles altogether are refused with their line.
@@ -1096,7 +1150,7 @@ show(lid.at(0, 50, 0))
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
 made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
-(§ Soft shapes), `script/twist_vase.sl` is one mesh in several forms, and `script/globe.sl` has a picture round a ball. The tests run them all.
+(§ Soft shapes), `script/twist_vase.sl` is one mesh in several forms, and `script/globe.sl` has a picture round a ball, and `script/signals.sl` has lamps that blink. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -1126,7 +1180,8 @@ measure.
 | `.scaled(f)`, `.scaled(x, y, z)` | sized from the origin |
 | `.mirrored("x")` | reflected through the plane where that axis is 0 |
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
-| `.pictured("map.png", { wrap: "ball" })` | a PNG beside the script wrapped round the solid, `"ball"` or `"round"`, or laid on it, `"flat"`, with `axis`, `turn`, `repeat` and `move` (§ Pictures on parts) |
+| `.pictured("map.png", { wrap: "ball" })` | a PNG beside the script wrapped round the solid, `"ball"` or `"round"`, or laid on it, `"flat"`, with `axis`, `turn`, `repeat` and `move`, and with `glow`, another PNG, where it glows (§ Pictures on parts) |
+| `.glowing(0.5)`, `.glowing("#ffd080")`, `.glowing("#ffd080", 2)` | light of its own, from 0 for none to 10, where at 1 it shows its colour whatever the light; in another colour if one is given (§ Parts that glow) |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
 | `.find(question)` | a list of the faces, edges or corners that answer, each a record of its facts |
@@ -1597,7 +1652,7 @@ belt and gears, of 17 parts, took on the machine this was measured on:
   last pixel. The triangles are taken apart into the pieces that hang together, so that one which stands still is kept and sent
   to the device once. That holds while the box round the whole item stays the same, since the kernel orders its triangles by it; and parts that
   touch are one piece, so most of the engine is kept anew for each step.
-- **The colours are worked out once, with the step**, and never while it plays.
+- **The colours are worked out once, with the step**, and never while it plays. Where nothing but colour, picture and glow differs from the step before, no solid is joined.
 - **What is kept comes to at most 1 GB**, the device's copy counted. Where the steps do not fit, every second or fourth of them is
   kept, which the panel says too.
 - **Any other change throws them away**: another parameter, the script, the item's place or size, or anything else in the document. This is seen
@@ -1658,7 +1713,7 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.where(name, { point })` | `{ x, y, z, turn }` of a part, or of a point of it |
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
 | `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
-| `.camera(name, { on, at, to or along, up, fov, size, background, creases })` | a camera on the part `on` (§ Cameras in the scene) |
+| `.camera(name, { on, at, to or along, up, fov, size, background, creases, halo })` | a camera on the part `on` (§ Cameras in the scene) |
 | `.range_finder(name, { on, at, to or along, up, reach, rays, spread })` | a range finder on the part `on` (§ Range finders in the scene) |
 
 `script/robot_arm.sl` is an example, with its target on three sliders.
@@ -1785,13 +1840,13 @@ show(crane.camera("hook", { on: "trolley", at: [16, 0, -2], along: [0, 0, -1], u
 
 | word | what it does |
 |---|---|
-| `camera(name, { at, to or along, up, fov, size, background, creases })` | a camera that stands still in the scene. It needs no `show` |
+| `camera(name, { at, to or along, up, fov, size, background, creases, halo })` | a camera that stands still in the scene. It needs no `show` |
 | `.camera(name, { on, at, to or along, up, fov, size, background })` | one on a part of a machine or a joint of `skinned`, in the scene where that is shown. `on` and `at` are as for `.hinge`: the part added last if none is named |
 
 `at` and `to` are points, lists or what `.where` answers. `along`, in the place of `to`, is the way it looks, and `up` the way that is
 up in its picture: `"x"`, `"y"`, `"z"` or a list. Without `up` that is z, and for a camera that looks straight up or down, the way that has x
 to the right. `fov` is from the bottom of the picture to its top, 1 to 170 degrees, 50 if not said; `size` is in pixels, 16 to 4096 a
-side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. `creases` is how dark its creases are, 0 to 1 (§ Creases). A name has up to 60 bytes
+side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. `creases` is how dark its creases are, 0 to 1 (§ Creases), and `halo` how strong the halo round what glows is (§ Parts that glow). A name has up to 60 bytes
 and is for one camera; a script has up to 64.
 
 - **A camera is no solid.** It is no part, and the export, the sizes in the report and every other picture are as they were without it.
@@ -1950,6 +2005,21 @@ release?thing=crate
 - `release?joint=hand` lets go of all that the part holds, `release?name=arm` of all that the thing and its joints do, and `release` alone of everything. The answer has the names, `let_go`.
 - In the state each of the `things` has who it is `held_by`: the `id` and `name` of a thing and the `joint`, or `null`.
 - `reach` and `aim` refuse a thing that the very joints that would move carry. With `from` or `joints` without those, one arm reaches for what another holds.
+
+**What glows is switched, and a colour changed** (`running/shining`), and no solid or triangle is made for it:
+
+```
+glow?name=lamp&to=1
+glow?name=lamp&to=0.2&color=ff8a2a&in=0.5
+color?name=sign&to=c8553d&in=1
+```
+
+- `name`, `id` and `joint` say what, as for `move` and `joints`. A thing is taken with its joints and what goes with it, but for what has a name of its own.
+- **`glow`** takes `to`, from 0 to 10 (§ Parts that glow), or `color`, what it glows in, or both. **Where the script says of some faces how they glow, be it 0, those alone are switched**, so the cap of a lamp
+  that is one solid with its glass stays dark. Otherwise all of it is.
+- **`color`** takes `to`, six hexadecimal digits. It is the colour of all of it. A picture stays over it.
+- **`in`** is how many seconds it fades for, eased unless `ease=no`; without it it is there at once. A command for what is fading goes on from what is seen. `halt` leaves it as it stands.
+- A thing counts as at rest once it has faded, for `wait` and for the end of a film.
 
 **A program can be answered when something has arrived**, over the socket:
 
@@ -2314,7 +2384,7 @@ Everything runs without a window, so a test or an agent can use the application 
     the reason when nothing is solid.
   - **`GET /tekton/camera?name=hook`** answers the PNG through that camera in the scene, as large as it says or as `&size=WxH` does. The name may be left
     out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second, and has no creases
-    (§ Creases) unless `&creases=0.8` asks for them, which is slower. 404 for a
+    (§ Creases) unless `&creases=0.8` asks for them, which is slower, and no halo without `&halo=0.6`. 404 for a
     name that is not there, with those that are, and 400 for a size that cannot be.
   - **`GET /tekton/range_finder?name=front`** answers what that range finder finds in the scene as it is shown, or without a name what each does,
     as `{"range_finders":[...]}` (§ Range finders in the scene). No picture is made for it: in
@@ -2345,7 +2415,7 @@ Everything runs without a window, so a test or an agent can use the application 
   - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
     angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much;
     **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs);
-    **`/tekton/run/take?joint=hand&thing=crate&within=2`** has a part take hold of a thing that is near enough, and **`/tekton/run/release?thing=crate`** let it go; and
+    **`/tekton/run/take?joint=hand&thing=crate&within=2`** has a part take hold of a thing that is near enough, and **`/tekton/run/release?thing=crate`** let it go; **`/tekton/run/glow?name=lamp&to=1`** and **`/tekton/run/color?name=sign&to=c8553d`** change its light and colour; and
     **`/tekton/run/halt?name=crate`** stops a thing with its joints, `&joint=boom` one joint, and nothing named everything. `in` is the seconds it takes, 1 where nothing is said and 0 for at once, and `speed`
     the millimetres or degrees a second it goes at its fastest. A thing is named by `id`, by the `name` its script shows it by, or by both where two have one name.
   - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. **With `&wait=yes` it answers when that is there**, and
