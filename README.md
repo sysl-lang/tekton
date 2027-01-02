@@ -16,11 +16,11 @@ brew install sysl-lang/tap/tekton
 ```
 
 `tekton` then opens the window, and `tekton --version` says which release it is. The examples are in
-`$(brew --prefix)/share/tekton/examples`. The package carries Manifold itself, with its licence and those of Clipper2 and oneTBB in `share/tekton/licenses`. Below, `./tekton` is the program built from this repository; the installed one is `tekton`.
+`$(brew --prefix)/share/tekton/examples`. The package carries Manifold itself, with its licence and that of oneTBB in `share/tekton/licenses`. Below, `./tekton` is the program built from this repository; the installed one is `tekton`.
 
 ## Building and running it
 
-It needs Manifold 3.5 (Homebrew's `manifold` is now 4, which Tekton isn't ready for: point `PKG_CONFIG_PATH` at a 3.5) and a Mac: the shaders are Metal Shading Language. From a shell
+It needs Manifold 4 (Homebrew's `manifold`) and a Mac: the shaders are Metal Shading Language. From a shell
 in the desktop session (`launchctl managername` says `Aqua`):
 
 ```
@@ -123,6 +123,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | module | what | imports |
 |---|---|---|
 | `space` | vectors, rays, boxes, a matrix | nothing |
+| `kernel` | what Tekton asks of every solid: the finest precision for what is made of it, a solid of a mesh, and its closed surfaces one by one, hollows too | Manifold |
 | `document` | the tree of operations, its commands and undo, and the kernel's meshes cached per node, each in its node's own space. Nodes are replaced, not edited, so old roots are the history | Manifold |
 | `joints` | things with joints: hinges, sliders and balls, their ranges, positions and blends of them, and reaching for a point | quaternion |
 | `soft` | soft shapes: eggs and limbs that melt into one another, or are scooped out, as one smooth solid | Manifold, quaternion |

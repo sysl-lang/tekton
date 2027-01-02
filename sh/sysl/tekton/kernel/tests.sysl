@@ -1,0 +1,140 @@
+module sh.sysl.tekton.kernel
+@tests
+
+import sh.sysl.manifold.{MIN_PRECISION, Manifold, circle, cube, cylinder, empty}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+private volumes(solid: &Manifold) -> Buf[real]
+    val out: Buf[real] = buf()
+
+    for s in surfaces_of(solid).view() do out.push(s.volume())
+
+    out
+end volumes
+
+private block(side: real) -> &Manifold = exact(cube(side, side, side, center = true))
+
+private near(a: real, b: real) -> bool = (a - b).abs() < 1.0e-9 * b.abs().max(1.0)
+
+@test
+a_shape_is_as_exact_as_there_is_and_so_is_what_is_made_of_it()
+    val b = block(20.0)
+
+    assert_eq(b.precision(), MIN_PRECISION)
+    assert_eq(b.translate(5.0, 0.0, 0.0).rotate(0.0, 0.0, 30.0).scale(2.0, 1.0, 1.0).precision(), MIN_PRECISION, "moved")
+    assert_eq(b.difference(cylinder(40.0, 3.0, 3.0, 16)).precision(), MIN_PRECISION, "cut by one that is not")
+    assert_eq(b.as_original().precision(), MIN_PRECISION, "an original")
+    assert(exact(empty()).is_empty() && exact(empty()).status().ok(), "nothing stays nothing")
+end a_shape_is_as_exact_as_there_is_and_so_is_what_is_made_of_it
+
+@test
+a_thing_of_one_surface_is_itself()
+    val b = block(20.0)
+    val one = surfaces_of(b)
+
+    assert(one.len() == 1 && one[0] === b)
+
+    // A hole right through leaves one surface.
+    assert_eq(surfaces_of(b.difference(cylinder(40.0, 3.0, 3.0, 16, center = true))).len(), 1)
+end a_thing_of_one_surface_is_itself
+
+@test
+nothing_has_no_surface() = assert_eq(surfaces_of(empty()).len(), 0)
+
+@test
+a_hollow_shut_inside_is_a_surface_that_holds_less_than_nothing()
+    val shell = block(20.0).difference(block(10.0))
+    val all = volumes(shell)
+
+    assert_eq(all.len(), 2)
+    assert(near(all[0].max(all[1]), 8000.0) && near(all[0].min(all[1]), -1000.0), s"${all[0]} and ${all[1]}")
+    assert_eq(shell.decompose().len(), 1, "one piece to the kernel")
+
+    for s in surfaces_of(shell).view() do assert(s.status().ok() && s.genus() == 0 && s.precision() == MIN_PRECISION)
+end a_hollow_shut_inside_is_a_surface_that_holds_less_than_nothing
+
+@test
+what_is_loose_in_a_hollow_and_every_hollow_has_its_own()
+    // A block in a hollow in a block, beside a block with two hollows, one of them a ring.
+    val ring = exact(circle(1.0, 12).translate(4.0, 0.0).revolve(24))
+    val one = block(20.0).difference(block(10.0)).union(block(4.0))
+    val other = block(20.0).difference(ring.translate(0.0, 0.0, 5.0)).difference(block(4.0).translate(0.0, 0.0, -5.0)).translate(50.0, 0.0, 0.0)
+    val both = one.union(other)
+    var (outside, hollow, total) = (0, 0, 0.0)
+
+    for s in surfaces_of(both).view()
+        if s.volume() > 0.0 then outside += 1 else hollow += 1
+
+        total += s.volume()
+
+    assert_eq((outside, hollow), (3, 3))
+    assert(near(total, both.volume()), "and all of them hold what the whole does")
+    assert_eq(surfaces_of(both).view().filter(s -> s.volume() < 0.0 && s.genus() != 0).len, 1, "the ring is one still")
+end what_is_loose_in_a_hollow_and_every_hollow_has_its_own
+
+@test
+surfaces_that_meet_at_an_edge_or_a_corner_stay_apart()
+    val a = exact(cube(10.0, 10.0, 10.0))
+
+    for at in [(10.0, 10.0, 0.0), (10.0, 10.0, 10.0)]
+        val both = a.union(a.translate(at.0, at.1, at.2))
+
+        assert_eq(surfaces_of(both).len(), both.decompose().len())
+end surfaces_that_meet_at_an_edge_or_a_corner_stay_apart
+
+@test
+a_surface_whose_corners_have_more_than_a_place_is_still_closed()
+    // Two originals side by side, and normals that differ across every edge, have a mesh whose corners lie apart in one place.
+    val shell = block(20.0).as_original().difference(block(10.0).as_original()).calculate_normals(10.0)
+
+    assert(shell.to_mesh64().merge_from_vert().len() > 0, "apart")
+    assert_eq(volumes(shell).len(), 2)
+end a_surface_whose_corners_have_more_than_a_place_is_still_closed
+
+// A box of side 10 whose front has one edge along the bottom where the bottom has two, and a triangle with no width between them.
+private val BOX: [24]real = [0, 0, 0, 10, 0, 0, 0, 10, 0, 10, 10, 0, 0, 0, 10, 10, 0, 10, 0, 10, 10, 10, 10, 10]
+private val SIDES: [30]u64 = [0, 2, 3, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3, 7]
+
+private box_with_a_sliver(x: real) -> (Buf[real], Buf[u64])
+    val points: Buf[real] = buf()
+    val corners: Buf[u64] = buf()
+
+    points.extend(BOX)
+    points.extend([x, 0.0, 0.0])
+    corners.extend(SIDES)
+    corners.extend([1, 7, 5, 0, 3, 8, 3, 1, 8, 0, 8, 1])
+    (points, corners)
+end box_with_a_sliver
+
+@test
+a_triangle_with_no_width_is_folded_away_and_nothing_moves()
+    for x in [5.0, 10.0 / 3.0, 9.99]
+        val (points, corners) = box_with_a_sliver(x)
+        val solid = solid_of_mesh(points.view(), corners.view()).unwrap()
+        val mesh = solid.to_mesh64()
+        val (at, step) = (mesh.vert_properties(), mesh.num_prop())
+        val spot = (c: u64) -> Vec3(at[usize(c) * step], at[usize(c) * step + 1], at[usize(c) * step + 2])
+        val sides = mesh.tri_verts()
+
+        assert(near(solid.volume(), 1000.0) && near(solid.surface_area(), 600.0), s"${solid.volume()}")
+
+        for t in 0..<sides.len() / 3
+            val (a, b, c) = (spot(sides[3 * t]), spot(sides[3 * t + 1]), spot(sides[3 * t + 2]))
+
+            assert((b - a).cross(c - a).length() > 1.0e-3, s"triangle ${t} of ${sides.len() / 3} with the corner at ${x}")
+    end for
+end a_triangle_with_no_width_is_folded_away_and_nothing_moves
+
+@test
+a_finely_divided_face_is_kept_as_it_is_given()
+    val fine = cube(10.0, 10.0, 10.0).refine(4).to_mesh64()
+
+    assert_eq(solid_of_mesh(fine.vert_properties().view(), fine.tri_verts().view()).unwrap().num_tri(), 12usize * 16)
+end a_finely_divided_face_is_kept_as_it_is_given
+
+@test
+what_is_no_closed_surface_is_refused()
+    assert(solid_of_mesh(BOX, SIDES).is_err(), "two triangles short")
+    assert(solid_of_mesh(BOX, [0, 1, 99]).is_err(), "a corner there is not")
+end what_is_no_closed_surface_is_refused

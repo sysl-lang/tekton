@@ -2,7 +2,7 @@
 # Builds Tekton's release tarball and tries the unpacked copy: tekton-<version>-darwin-arm64.tar.gz, a prefix holding
 # bin/tekton, libexec/*.dylib and share/tekton/{README.md,LICENSE,licenses,examples}.
 #
-# The package carries Manifold and what Manifold needs (Clipper2, oneTBB), because a new major version of any of them
+# The package carries Manifold and what Manifold needs (oneTBB), because a new major version of either of them
 # takes away the file the program is linked with. They come from where pkg-config finds them, so PKG_CONFIG_PATH chooses
 # the version. libuv and SDL3 stay Homebrew's.
 #
@@ -23,10 +23,10 @@ mkdir -p $out $work/$name/bin $work/$name/share/tekton/examples $work/try
 cp $root/README.md $root/LICENSE $work/$name/share/tekton/
 
 # The libraries the package carries, each with its licence, and every reference to one turned to the carried copy.
-carried='/lib(manifoldc?|Clipper2|tbb)\.[0-9.]*dylib$'
+carried='/lib(manifoldc?|tbb)\.[0-9.]*dylib$'
 mkdir -p $work/$name/libexec $work/$name/share/tekton/licenses
 places=()
-for library in manifold Clipper2 tbb
+for library in manifold tbb
 do
     prefix=$(pkg-config --variable=prefix $library)
     places+=$(pkg-config --variable=libdir $library)

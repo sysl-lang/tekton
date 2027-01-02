@@ -1,0 +1,128 @@
+module sh.sysl.tekton.kernel
+
+import sh.sysl.manifold.{MIN_PRECISION, Manifold, Status, mesh64, of_mesh64}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// What Tekton asks of every solid, and the kernel gives only where it is asked.
+
+// A shape the kernel made, with the finest precision there is for all that is done with it.
+//
+// **Every shape of the kernel's own goes through here where it is made**: left alone it has the precision of a short number,
+// and what is cut out of a shape 30 mm across may then be out by several millionths of a millimetre. A solid read from a mesh of long
+// numbers has the finest already, and what is made from several solids has that of the finest of them.
+exact(shape: &Manifold) -> &Manifold = shape.with_precision(MIN_PRECISION)
+
+// The solid of a closed surface, three numbers to a corner and three corners to a triangle, or why it is none.
+//
+// Triangles with no width, which a file may have to hold two sides of an edge together, are folded away without moving the others:
+// the kernel keeps those it is given. A surface with none is kept as it is, however finely its flat faces are divided.
+solid_of_mesh(positions: []const real, corners: []const u64) -> Result[&Manifold, Status]
+    val solid = of_mesh64(mesh64(3, positions, corners)?)?
+
+    Ok(if has_slivers(positions, corners) then solid.remove_degenerates() else solid)
+end solid_of_mesh
+
+// Whether any triangle is no wider than the kernel's finest rounding at this size.
+private has_slivers(positions: []const real, corners: []const u64) -> bool
+    val at = (c: u64) -> Vec3(positions[3 * usize(c)], positions[3 * usize(c) + 1], positions[3 * usize(c) + 2])
+    var reach = 0.0
+
+    for x in positions do reach = reach.max(x.abs())
+
+    for t in 0..<corners.len / 3
+        val (a, b, c) = (at(corners[3 * t]), at(corners[3 * t + 1]), at(corners[3 * t + 2]))
+        val longest = (b - a).length().max((c - b).length()).max((a - c).length())
+
+        if (b - a).cross(c - a).length() <= MIN_PRECISION * reach * longest then return true
+
+    false
+end has_slivers
+
+// The closed surfaces of a solid, each as a solid of its own, in the order of their first corners: the outside of every piece, and one
+// that faces inward, which holds less than nothing, for every hollow shut inside a piece. None for the empty solid.
+//
+// The kernel takes a solid apart into pieces, and leaves each hollow in the piece around it.
+surfaces_of(solid: &Manifold) -> Buf[&Manifold]
+    val mesh = solid.to_mesh64()
+    val (at, corners, step) = (mesh.vert_properties(), mesh.tri_verts(), mesh.num_prop())
+    val out: Buf[&Manifold] = buf()
+    var joined: Buf[u32] = buf()
+
+    for v in 0..<mesh.num_vert() do joined.push(u32(v))
+
+    val (from, to) = (mesh.merge_from_vert(), mesh.merge_to_vert())
+
+    for i in 0..<from.len() do join(joined.view_mut(), u32(from[i]), u32(to[i]))
+
+    for t in 0..<corners.len() / 3
+        join(joined.view_mut(), u32(corners[3 * t]), u32(corners[3 * t + 1]))
+        join(joined.view_mut(), u32(corners[3 * t]), u32(corners[3 * t + 2]))
+
+    // Which surface the corners that are joined to this one are in, and which corner of it each is.
+    val none = ~0u32
+    val surface: Buf[u32] = buf()
+    val number: Buf[u32] = buf()
+    val surfaces: Buf[Buf[u64]] = buf()
+
+    for v in 0..<joined.len()
+        number.push(none)
+
+        // The first corner of a surface stands for all of it.
+        if root_of(joined.view_mut(), u32(v)) == u32(v)
+            surface.push(u32(surfaces.len()))
+            surfaces.push(buf())
+        else
+            surface.push(none)
+
+    for t in 0..<corners.len() / 3
+        val root = usize(root_of(joined.view_mut(), u32(corners[3 * t])))
+
+        surfaces[usize(surface[root])].extend([corners[3 * t], corners[3 * t + 1], corners[3 * t + 2]])
+    end for
+
+    if surfaces.len() == 1
+        out.push(solid)
+        return out
+
+    // Corners in one place that the mesh has apart are one again.
+    val same: Buf[u32] = buf()
+
+    for v in 0..<joined.len() do same.push(u32(v))
+    for i in 0..<from.len() do same[usize(from[i])] = u32(to[i])
+
+    for own in surfaces.view()
+        val points: Buf[real] = buf()
+        val triangles: Buf[u64] = buf()
+
+        for c in own.view()
+            val v = usize(same[usize(c)])
+
+            if number[v] == none
+                number[v] = u32(points.len() / 3)
+                points.extend([at[v * step], at[v * step + 1], at[v * step + 2]])
+
+            triangles.push(u64(number[v]))
+
+        // A closed surface of a solid is closed by itself too.
+        out.push(solid_of_mesh(points.view(), triangles.view()).unwrap())
+    end for
+
+    out
+end surfaces_of
+
+// The corner that stands for all those joined to this one.
+private root_of(joined: []u32, corner: u32) -> u32
+    var c = corner
+
+    while joined[usize(c)] != c
+        joined[usize(c)] = joined[usize(joined[usize(c)])]
+        c = joined[usize(c)]
+
+    c
+end root_of
+
+private join(joined: []u32, a: u32, b: u32)
+    val (p, q) = (root_of(joined, a), root_of(joined, b))
+
+    if p < q then joined[usize(q)] = p else joined[usize(p)] = q
