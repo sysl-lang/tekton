@@ -13,12 +13,8 @@ val grip = 14
 val arm = hull(circle(hub), circle(grip + 2).at(reach, 0)).pulled_up(thick)
 val boss = cylinder(hub, thick + 8)
 
-// A foot that stands in the arm, and a ball and a wider one above it.
-val handle = hull(
-    cylinder(grip, 1),
-    sphere(grip - 2).at(0, 0, thick + 4),
-    sphere(grip + 4).at(0, 0, tall - grip - 4)
-).at(reach, 0, 0)
+// A foot that stands in the arm, and a wider ball above it.
+val handle = hull(cylinder(grip, 1), sphere(grip + 4).at(0, 0, tall - grip - 4)).at(reach, 0, 0)
 
 // The shaft is round but for a flat an eighth of the way in.
 val across = shaft + 2 * fit
