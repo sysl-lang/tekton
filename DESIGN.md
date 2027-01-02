@@ -987,6 +987,7 @@ build on an Apple silicon Mac.
 |---|---|
 | kernel | `sysl-lang/manifold`: watertight booleans and primitives |
 | viewport | SDL_GPU through `sysl-lang/sdl3`, with a depth buffer |
+| cameras | `lens`: a camera in the scene as plain numbers, under `script`, `document` and `renderer` (§ Cameras in the scene) |
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
 | model files | `models`: other programs' files into closed solids (§ Reading model files) |
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
@@ -1485,6 +1486,7 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.where(name, { point })` | `{ x, y, z, turn }` of a part, or of a point of it |
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
 | `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
+| `.camera(name, { on, at, to or along, up, fov, size, background })` | a camera on the part `on` (§ Cameras in the scene) |
 
 `script/robot_arm.sl` is an example, with its target on three sliders.
 
@@ -1597,6 +1599,44 @@ show(k.set({ low: 30, high: 40 }))
 `script/hose.sl` is the example: a hose with three joints, a ribbed sleeve, a bellows, a clamp and a nozzle.
 
 **In a running Tekton** a script item's state (`GET /tekton/state`) has `printed`, so the facts and the warnings are read there too.
+
+## Cameras in the scene
+
+A script can put cameras in its scene and pictures are taken through them. What they are made of is in the module `lens`, apart from
+`camera`, which is the window's own view.
+
+```slate
+camera("front", { at: [0, -300, 100], to: [0, 0, 40], fov: 40, size: [800, 600] })
+show(crane.camera("hook", { on: "trolley", at: [16, 0, -2], along: [0, 0, -1], up: "x" }).set({ boom: 40 }))
+```
+
+| word | what it does |
+|---|---|
+| `camera(name, { at, to or along, up, fov, size, background })` | a camera that stands still in the scene. It needs no `show` |
+| `.camera(name, { on, at, to or along, up, fov, size, background })` | one on a part of a machine or a joint of `skinned`, in the scene where that is shown. `on` and `at` are as for `.hinge`: the part added last if none is named |
+
+`at` and `to` are points, lists or what `.where` answers. `along`, in the place of `to`, is the way it looks, and `up` the way that is
+up in its picture: `"x"`, `"y"`, `"z"` or a list. Without `up` that is z, and for a camera that looks straight up or down, the way that has x
+to the right. `fov` is from the bottom of the picture to its top, 1 to 170 degrees, 50 if not said; `size` is in pixels, 16 to 4096 a
+side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. A name has up to 60 bytes
+and is for one camera; a script has up to 64.
+
+- **A camera is no solid.** It is no part, and the export, the sizes in the report and every other picture are as they were without it.
+- **It goes with what carries it**: a joint, the machine's `.at` and `.turned`, and in a document the item its script made, whether that is moved by
+  hand, turned, stretched, mirrored, grouped or played. A stretch takes it where it takes the point it stands at, and it looks at what it looked at; its
+  field of view stays. **Its picture is never a mirror image**: mirrored, it stands on the other side and sees what an eye there would. Nothing is kept of it in a file but the script, so Ungroup and Edit Mesh, which drop the script,
+  drop its cameras. `.parts()` gives solids only.
+- **What is seen** is every solid in its own colours, the one that carries the camera too, and no bed, loose hole or selection. The back of a
+  face is not drawn, so a camera inside a solid sees out of it.
+- **The near limit is 0.1 mm and there is no far one.** Depth is 1 at the near limit and goes down to 0 at no end of distance, in 32 bit
+  floats, which tells apart two faces at a like part of their distance wherever they are, so a small near limit costs nothing.
+- **Two items with a camera of one name**, a copy among them, have `eye` and `eye 2`.
+
+`./tekton --camera hook --picture down.png crane_camera.sl` takes a picture as large as the camera says, or as `--size` does, never trimmed;
+with `--frames`, one of each step from where the camera is in it. `--report` ends with the `cameras`, where there are any: `name`, `item`
+(`null` for a script), `at`, `along`, `up`, `fov`, `size` and `background`. A name that is not there is refused with those that are. In the
+window **View > Camera hook** looks through it, with a line where its picture ends, and choosing it again, Escape, Frame All or a named view goes back; nothing is picked or turned
+meanwhile. `script/crane_camera.sl` is an example.
 
 ## Skins on joints
 
@@ -1900,9 +1940,13 @@ Everything runs without a window, so a test or an agent can use the application 
     `scale` in points a millimetre, the `center` of the view in millimetres and the outline's `origin` in the window, so
     (x, y) is at `origin` + (x, -y) times `scale`. `editing` is `null`, or the object whose mesh is being edited: its `id`,
     what is `picked` (`faces`, `edges`, each as its two corners, and `corners`) by their numbers in its skin, the `place` in the middle of them on
-    the board and whether the next drag is `extruding`. A number JSON cannot spell is `null`.
+    the board and whether the next drag is `extruding`. `cameras` are those in the scene, as `--report` has them, and `through` the
+    name of the one the window looks through, or `null`. A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
+  - **`GET /tekton/camera?name=hook`** answers the PNG through that camera in the scene, as large as it says or as `&size=WxH` does. The name may be left
+    out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second. 404 for a
+    name that is not there, with those that are, and 400 for a size that cannot be.
   - **`GET /tekton/mesh`** answers which parts of an object answer the question `find`, `faces` where there is none, and changes
     nothing: the object need not be an editable mesh. `id` is the object, or else the one being edited or the only one selected.
     `POST /tekton/mesh/edit` begins to edit it as Edit Mesh does; `/pick` picks what `find` asks for; `/move` (`by` one number, out, or
@@ -1932,7 +1976,7 @@ Everything runs without a window, so a test or an agent can use the application 
   `/shot` reads it back, and nothing appears on the screen. It still needs a desktop session (Aqua) to
   open at all; there is no headless mode below that.
 - **Work with no window at all** is `batch`: `--export`, `--views`, `--picture` and `--report` for a document, and those with
-  `--set`, `--parameters`, `--frames` and `--save` for a script (§ Modelling with an AI). **A model file is taken as a document is**:
+  `--set`, `--parameters`, `--frames` and `--save` for a script (§ Modelling with an AI). `--camera` has a picture seen through a camera in the scene. **A model file is taken as a document is**:
   `--picture part.png part.stl`. `--save part.tekton part.stl` writes a document that holds it, and `--import lid.3mf`, as
   often as wanted, brings a model into the document that is named, or into a new one. `--unit cm`, or `mm`, `inch` or `m`,
   says what the numbers of the STL and OBJ files named are in; without it they are millimetres, and a size that looks wrong

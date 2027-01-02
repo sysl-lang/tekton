@@ -1,0 +1,98 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.cameras_in
+import sh.sysl.tekton.handles.Stroke
+import sh.sysl.tekton.lens.{Lens, NamedLens}
+import sh.sysl.tekton.sheet.{Darkroom, lens_png, new_darkroom}
+import sh.sysl.ui.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.write_bytes_atomic
+
+// Looking through a camera that a script put in the scene, and back.
+//
+// **The window's own view stays where it was** meanwhile, and the camera goes on going with what carries it: a parameter that is set or
+// played, or an item that is moved by its numbers, moves what is seen.
+
+// The cameras in the scene as it is shown, where an item that is played has them at the step it is at.
+cameras_now(w: &Workspace) -> Buf[NamedLens] = cameras_in(w.doc, shown_step(w).map(s -> (s.id, s.step)))
+
+// The camera the view is through, if it is through one. Nobody looks through one while one thing is worked on by itself.
+looked_through(w: &Workspace) -> Option[NamedLens]
+    val (item, own) = w.looking?
+
+    if w.is_apart() then return None
+
+    for c in cameras_now(w).view() do if c.item == item && c.own == own then return Some(c)
+
+    None
+end looked_through
+
+// Look through this camera, or back where that is what the view is through already.
+look_through(w: &Workspace, c: NamedLens)
+    if w.is_busy() then return
+
+    w.looking = if looked_through(w).map(now -> now.item == c.item && now.own == c.own).unwrap_or(false) then None else Some((c.item, c.own))
+    w.changed()
+end look_through
+
+// Back to the window's own view.
+look_back(w: &Workspace)
+    w.looking = None
+    w.changed()
+
+// How many cameras the View menu has room for.
+private const MENU_CAMERAS: usize = 12
+
+// The cameras as rows of the View menu, after a rule, or nothing where there is none.
+private[interface] camera_rows(w: &Workspace, enabled: bool) -> Buf[MenuItem]
+    val all = cameras_now(w)
+    val out: Buf[MenuItem] = buf()
+
+    if all.len() == 0 then return out
+
+    val now = looked_through(w)
+
+    out.push(separator())
+
+    for i in 0..<all.len().min(MENU_CAMERAS)
+        val c = all[i]
+
+        out.push(toggle(s"Camera ${c.name}", () -> look_through(w, c), now.map(n -> n.item == c.item && n.own == c.own).unwrap_or(false), enabled = enabled))
+
+    if all.len() > MENU_CAMERAS then out.push(item(s"${all.len() - MENU_CAMERAS} more cameras", () -> (), enabled = false))
+
+    out
+end camera_rows
+
+private val EDGE_INK: [4]f32 = [0.45, 0.5, 0.58, 1.0]
+private const EDGE_RADIUS: real = 0.5
+
+// Where a camera's picture ends in a view of another shape, as two lines.
+private[interface] picture_edges(lens: Lens, w: real, h: real) -> Buf[Stroke]
+    val out: Buf[Stroke] = buf()
+
+    if w <= 0.0 || h <= 0.0 then return out
+
+    val aspect = real(lens.width) / real(lens.height)
+    val (across, down) = (w.min(h * aspect), h.min(w / aspect))
+
+    if w - across >= 2.0
+        for x in [(w - across) / 2.0, (w + across) / 2.0] do out.push(Stroke(x, 0.0, x, h, EDGE_RADIUS, EDGE_INK))
+    elif h - down >= 2.0
+        for y in [(h - down) / 2.0, (h + down) / 2.0] do out.push(Stroke(0.0, y, w, y, EDGE_RADIUS, EDGE_INK))
+
+    out
+end picture_edges
+
+// What draws pictures through cameras: the window's own device and meshes, or others where it has drawn nothing yet.
+darkroom_of(w: &Workspace) -> Result[Darkroom, string] =
+    w.device match
+        Some(dev) -> Ok(Darkroom(dev, w.renderer))
+        None -> new_darkroom()
+
+// Write the picture through this camera, as large as it says.
+private[interface] write_lens_picture(w: &Workspace, c: NamedLens, file: string) -> Result[unit, string]
+    val png = lens_png(darkroom_of(w)?, w.doc, c.lens, c.lens.width, c.lens.height, shown_step(w))?
+
+    write_bytes_atomic(file, png.view()).map_err(why -> s"Could not write ${file}: ${why}")
+end write_lens_picture

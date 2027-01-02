@@ -1,0 +1,91 @@
+module sh.sysl.tekton.sheet
+
+import sh.sysl.sdl3.{GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                     GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, GpuDevice}
+import sh.sysl.sdl3.control.rgba_png
+import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.lens.{CLEAR, Lens, lens_size_problem}
+import sh.sysl.tekton.renderer.{Renderer, Shown, draw_through, new_renderer}
+import sysl.buf.{Buf, buf}
+
+// Pictures through a camera that stands in the scene. Each is of the size asked for and never trimmed, since where its edges are is
+// part of what the camera sees; it is clear where there is nothing, unless the camera has a background.
+
+// What draws pictures through cameras, one after another: a device, and the renderer whose meshes stay on it from one to the next.
+struct Darkroom
+    dev: &GpuDevice
+    renderer: &Renderer
+
+// One of its own, for work with no window; or why there is none.
+new_darkroom() -> Result[Darkroom, string] = Ok(Darkroom(drawing_device()?, new_renderer()))
+
+// The document as this lens sees it, as a PNG of this size, with `shown` in the place of one of its things.
+lens_png(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, shown: Option[Shown] = None) -> Result[Buf[u8], string]
+    val p = lens_picture(d, doc, lens, width, height, shown)?
+
+    rgba_png(p.width, p.height, p.pixels.view(), keep_alpha = lens.ground == CLEAR)
+end lens_png
+
+// The same as pixels.
+lens_picture(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, shown: Option[Shown] = None) -> Result[Picture, string]
+    if lens_size_problem(width, height) is Some(why) then return Err(why)
+
+    val w = u32(width * OVERSAMPLE)
+    val h = u32(height * OVERSAMPLE)
+    val color = d.dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, w, h).ok().ok_or("No room for a picture")?
+    val depth = d.dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, w, h).ok().ok_or("No room for a picture")?
+    val readback = d.dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, w * h * 4).ok().ok_or("No room for a picture")?
+    val cmd = d.dev.command_buffer().ok_or("The graphics device took no commands")?
+
+    draw_through(d.renderer, d.dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, lens,
+                 lens.half_height_in(real(width), real(height)), real(w), real(h), ground_of(lens), shown)
+
+    val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
+
+    pass.download_texture(color, readback)
+    pass.finish()
+
+    val fence = cmd.submit_with_fence(d.dev).ok_or("The graphics device took no commands")?
+
+    if !fence.wait() then return Err("The graphics device did not finish a picture")
+
+    val bytes: *u8 = readback.map()
+    val pixels = averaged(bytes[0..<usize(w * h * 4)], usize(width), usize(height))
+
+    readback.unmap()
+    Ok(Picture(pixels, width, height))
+end lens_picture
+
+// What a lens's picture has where there is nothing, as a target is cleared to it.
+ground_of(lens: Lens) -> [4]f32 =
+    if lens.ground == CLEAR then [0.0, 0.0, 0.0, 0.0]
+    else [f32(lens.ground >> 16 & 255) / 255.0, f32(lens.ground >> 8 & 255) / 255.0, f32(lens.ground & 255) / 255.0, 1.0]
+
+// Each `OVERSAMPLE` by `OVERSAMPLE` pixels as one. Each of them is wholly there or not at all, so the colour is the mean of those
+// that are there and how opaque it is says how many they were.
+private averaged(from: []const u8, width: usize, height: usize) -> Buf[u8]
+    val n = usize(OVERSAMPLE)
+    val wide = width * n * 4
+    val out: Buf[u8] = buf()
+
+    out.reserve(width * height * 4)
+
+    for y in 0..<height
+        for x in 0..<width
+            var sum: [3]u32 = [0, 0, 0]
+            var there = 0u32
+
+            for dy in 0..<n
+                for dx in 0..<n
+                    val at = (y * n + dy) * wide + (x * n + dx) * 4
+
+                    if from[at + 3] != 0u8
+                        there += 1
+                        for c in 0..<3usize do sum[c] += u32(from[at + c])
+
+            for c in 0..<3 do out.push(if there == 0 then 0u8 else u8(sum[c] / there))
+
+            out.push(u8(there * 255 / u32(n * n)))
+
+    out
+end averaged

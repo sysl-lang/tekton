@@ -1,0 +1,195 @@
+module sh.sysl.tekton.lens
+
+import sh.sysl.tekton.space.{Mat4, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.math.pi
+
+// A camera that stands in a scene, as a lens: where it is, which way it looks, which way is up in its picture, and how wide and
+// fine the picture is. What the window's own view is seen through is another thing (`camera`).
+//
+// **It is plain numbers**, so it may be kept with the steps of something that moves and read by any thread.
+//
+// **Its picture is never a mirror image.** Right is worked out from ahead and up, so a lens carried by something reflected
+// stands and looks where the reflection puts it, and shows what an eye there would see.
+
+// The nearest thing a lens shows, in millimetres from it. There is no farthest: a depth is kept as the near limit divided by how
+// far away it is, which a float holds to about the same part of any distance, so that nothing is bought by a larger limit.
+const NEAR_LIMIT: real = 0.1
+
+// The field of view from the bottom of the picture to its top, in degrees.
+const LEAST_FOV: real = 1.0
+const MOST_FOV: real = 170.0
+const USUAL_FOV: real = 50.0
+
+// The sides of a picture, in pixels.
+const LEAST_LENS_SIDE: int = 16
+const MOST_LENS_SIDE: int = 4096
+const USUAL_LENS_WIDTH: int = 640
+const USUAL_LENS_HEIGHT: int = 480
+
+// The `ground` of a lens whose picture is clear where there is nothing.
+const CLEAR: int = -1
+
+// How much of `up` must lie across the way a lens looks for it to say anything, as a part of its length.
+private const LEAST_ACROSS: real = 1.0e-6
+
+struct Lens derives Eq
+    at: Vec3
+
+    // Which way it looks and which way is up in its picture, each of length one and square to the other.
+    ahead: Vec3
+    up: Vec3
+    fov: real
+    width: int
+    height: int
+
+    // What its picture has where there is nothing, 0xRRGGBB, or `CLEAR`.
+    ground: int
+
+    right(self) -> Vec3 = self.ahead.cross(self.up)
+
+    // The same lens standing here and looking this way. What is given need be neither of length one nor square.
+    standing(self, at: Vec3, ahead: Vec3, up: Vec3) -> Lens
+        val way = ahead.unit()
+
+        Lens(at, way, upright(way, up).unwrap_or(usual_up(way)), self.fov, self.width, self.height, self.ground)
+    end standing
+
+    // Half the height of the picture at a distance of one.
+    half_height(self) -> real = (self.fov * pi / 360.0).tan()
+
+    // The same for a view of these sides that has the whole picture in it, in its middle.
+    half_height_in(self, width: real, height: real) -> real =
+        self.half_height() * (real(self.width) / real(self.height) * height / width).max(1.0)
+
+    // The matrix a shader takes positions through that are told from the lens, `half` being half the height of the view at a
+    // distance of one. Depth runs from 1 at the near limit to 0 at no end of distance.
+    projection(self, half: real, aspect: real) -> Mat4
+        val r = self.right() * (1.0 / (half * aspect))
+        val u = self.up * (1.0 / half)
+        val f = self.ahead
+
+        Mat4([r.x, u.x, 0.0, f.x,
+              r.y, u.y, 0.0, f.y,
+              r.z, u.z, 0.0, f.z,
+              0.0, 0.0, NEAR_LIMIT, 0.0])
+    end projection
+
+    // Where a point is in the lens's own picture, in pixels from its top left, or nothing for one that is not in front of it.
+    project(self, p: Vec3) -> Option[(real, real)]
+        val (clip, w) = self.projection(self.half_height(), real(self.width) / real(self.height)).apply(p - self.at)
+
+        if w < NEAR_LIMIT then return None
+
+        Some(((clip.x / w + 1.0) * 0.5 * real(self.width), (1.0 - clip.y / w) * 0.5 * real(self.height)))
+    end project
+end Lens
+
+// `up` made square to `way`, which has length one; or nothing where it points that way too, or the other way, or nowhere.
+upright(way: Vec3, up: Vec3) -> Option[Vec3]
+    val along = up.unit()
+    val across = along - way * along.dot(way)
+
+    if across.length() < LEAST_ACROSS then None else Some(across.unit())
+end upright
+
+// Which way is up in a picture where nobody said: the z axis, or for a lens that looks straight up or down, whichever way has the x
+// axis going to the right.
+usual_up(way: Vec3) -> Vec3 = upright(way, Vec3(0.0, 0.0, 1.0)).unwrap_or(Vec3(1.0, 0.0, 0.0).cross(way).unit())
+
+// A camera by its name.
+struct NamedLens
+    name: string
+    lens: Lens
+
+    // The scripted item of the document it belongs to, and what its script calls it, which another item's may be called too; 0
+    // for one that is in no document.
+    item: int
+    own: string
+end NamedLens
+
+// The same camera standing otherwise.
+with_lens(c: NamedLens, lens: Lens) -> NamedLens = NamedLens(c.name, lens, c.item, c.own)
+
+// The camera of this name, or which there are.
+lens_named(all: []const NamedLens, name: string) -> Result[NamedLens, string]
+    for c in all do if c.name == name then return Ok(c)
+
+    if all.len == 0 then return Err(s"There is no camera ${quoted(name)}, nor any other: a script makes one with `camera`")
+
+    var names = ""
+
+    for c in all do names = s"${names}${if names == "" then "" else ", "}${quoted(c.name)}"
+
+    Err(s"There is no camera ${quoted(name)}: ${if all.len == 1 then "the only one is" else "there are"} ${names}")
+end lens_named
+
+// Why a picture cannot be of this size, where it cannot.
+lens_size_problem(width: int, height: int) -> Option[string] =
+    if width < LEAST_LENS_SIDE || height < LEAST_LENS_SIDE || width > MOST_LENS_SIDE || height > MOST_LENS_SIDE then
+        Some(s"A camera's picture is from ${LEAST_LENS_SIDE} to ${MOST_LENS_SIDE} pixels a side")
+    else None
+
+// `#rrggbb`.
+private color_text(rgb: int) -> string
+    var digits = ""
+
+    for k in 0..<6
+        val d = rgb >> (20 - 4 * k) & 15
+
+        digits = digits + "0123456789abcdef"[d..<d + 1]
+
+    s"#${digits}"
+end color_text
+
+// A length or a part of a direction, without the last digits a turn leaves in it.
+private near(x: real) -> string = s"${(x * 1.0e6).round() / 1.0e6 + 0.0}"
+
+private vector(v: Vec3) -> string = s"[${near(v.x)},${near(v.y)},${near(v.z)}]"
+
+// The cameras as a JSON list, each with its `name`, the `item` it belongs to or `null`, and what a script gives `camera`: where it
+// is `at` and the way it looks `along` and has `up`, both of length one, its `fov` in degrees, its `size` in pixels and its
+// `background` or `null`.
+lenses_json(all: []const NamedLens) -> string
+    var out = ""
+
+    for c in all
+        val l = c.lens
+
+        out = out + s"${if out == "" then "" else ","}{\"name\":${quoted(c.name)},\"item\":${if c.item == 0 then "null" else s"${c.item}"}," +
+              s"\"at\":${vector(l.at)},\"along\":${vector(l.ahead)},\"up\":${vector(l.up)},\"fov\":${near(l.fov)}," +
+              s"\"size\":[${l.width},${l.height}],\"background\":${if l.ground == CLEAR then "null" else quoted(color_text(l.ground))}}"
+    end for
+
+    s"[${out}]"
+end lenses_json
+
+// These cameras with no name twice: the first keeps its own, and another with the same is `eye 2`, or the next number that is
+// nobody's.
+distinct(all: []const NamedLens) -> Buf[NamedLens]
+    val out: Buf[NamedLens] = buf()
+    val taken = (name: string) ->
+        var found = false
+
+        for c in all do if c.own == name then found = true
+        for c in out.view() do if c.name == name then found = true
+
+        found
+
+    for c in all
+        var name = c.own
+        var n = 2
+
+        for before in out.view() do if before.name == name then name = ""
+
+        while name == ""
+            if !taken(s"${c.own} ${n}") then name = s"${c.own} ${n}"
+
+            n += 1
+
+        out.push(NamedLens(name, c.lens, c.item, c.own))
+    end for
+
+    out
+end distinct

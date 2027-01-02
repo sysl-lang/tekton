@@ -49,7 +49,7 @@ const SELECTED_G: f32 = 0.48
 const SELECTED_B: f32 = 1.0
 
 // Laid out as the shaders' `Uniforms`.
-private struct Uniforms
+private[renderer] struct Uniforms
     view_projection: [16]f32
     model: [16]f32
     normals: [16]f32
@@ -130,6 +130,20 @@ struct Renderer
     // The lines of the mesh being edited, as of the last frame that had one.
     skin: Option[GpuSkin]
 
+    // What a camera in the scene draws with (`draw_through`).
+    lens: Option[LensPipeline]
+
+    // What the document is otherwise drawn with, for these formats, made when it is first needed.
+    private[renderer] ordinary(&self, device: &GpuDevice, color_format: i32, depth_format: i32) -> Pipelines
+        self.pipelines match
+            Some(have) -> have
+            None ->
+                val made = make_pipelines(device, color_format, depth_format)
+
+                self.pipelines = Some(made)
+                made
+    end ordinary
+
     // Everything in the document, as this camera sees it, on this printer's bed and inside the outline of its
     // build volume where `volume` asks for it, then these strokes over it, whose points are `scale` pixels
     // each, all in the scene colours of `palette`. Records into `cmd` and leaves it open.
@@ -142,13 +156,7 @@ struct Renderer
          color_format: i32, doc: &Document, camera: &Camera, width: real, height: real, scale: real,
          strokes: []const Stroke = [], printer: Printer = CORE_ONE, volume: bool = true,
          palette: Palette = LIGHT_PALETTE, editing: Option[EditScene] = None, shown: Option[Shown] = None)
-        val p = self.pipelines match
-            Some(have) -> have
-            None ->
-                val made = make_pipelines(device, color_format, depth_format)
-
-                self.pipelines = Some(made)
-                made
+        val p = self.ordinary(device, color_format, depth_format)
 
         self.upload(device, cmd, doc, shown)
 
@@ -258,23 +266,14 @@ struct Renderer
                 push(cmd, &u)
                 draw_mesh(pass, m)
 
-        if strokes.len > 0
-            pass.bind_pipeline(p.stroke)
-
-            for s in strokes
-                var mark = StrokeUniforms([f32(s.ax * scale), f32(s.ay * scale), f32(s.bx * scale), f32(s.by * scale)],
-                                          s.color, [f32(width), f32(height), f32(s.radius * scale), 0.0])
-
-                cmd.push_vertex_uniforms(0, ptr_cast(&mark), u32(sizeof(StrokeUniforms)))
-                cmd.push_fragment_uniforms(0, ptr_cast(&mark), u32(sizeof(StrokeUniforms)))
-                pass.draw(6)
+        if strokes.len > 0 then draw_strokes(pass, cmd, p.stroke, strokes, width, height, scale)
 
         pass.finish()
     end draw
 
     // Bring the GPU's copies up to the document: a new revision goes up, an unchanged one stays, and one
     // whose node has gone is let go. A mesh with nothing in it has nothing to send or draw.
-    private upload(&self, device: &GpuDevice, cmd: GpuCommandBuffer, doc: &Document, shown: Option[Shown])
+    private[renderer] upload(&self, device: &GpuDevice, cmd: GpuCommandBuffer, doc: &Document, shown: Option[Shown])
         var kept: Buf[&GpuMesh] = buf()
         var copy: Option[GpuCopyPass] = None
 
@@ -337,7 +336,7 @@ struct Renderer
     end upload
 
     // The meshes to draw: the document's, with those of the step that is shown in the place of its item's.
-    private drawn(&self, shown: Option[Shown]) -> Buf[&GpuMesh]
+    private[renderer] drawn(&self, shown: Option[Shown]) -> Buf[&GpuMesh]
         val s = shown match
             Some(one) -> one
             None -> return self.meshes
@@ -380,7 +379,7 @@ struct Renderer
     end volume_buffer
 end Renderer
 
-new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, map(), None)
+new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, map(), None, None)
 
 // How many vertices the build volume's outline is drawn with: two for each of its twelve edges.
 const VOLUME_VERTICES: usize = 24
@@ -423,6 +422,19 @@ tint_color(tint: int) -> [3]f32 =
 // The colour the next shape added to a document gets.
 next_color(doc: &Document) -> [3]f32 = SHAPE_COLORS[(doc.next_id - 1) % int(SHAPE_COLORS.len)]
 
+// Strokes over a target of these sides, whose points are `scale` pixels each.
+private[renderer] draw_strokes(pass: GpuRenderPass, cmd: GpuCommandBuffer, pipeline: &GpuPipeline, strokes: []const Stroke, width: real, height: real, scale: real)
+    pass.bind_pipeline(pipeline)
+
+    for s in strokes
+        var mark = StrokeUniforms([f32(s.ax * scale), f32(s.ay * scale), f32(s.bx * scale), f32(s.by * scale)],
+                                  s.color, [f32(width), f32(height), f32(s.radius * scale), 0.0])
+
+        cmd.push_vertex_uniforms(0, ptr_cast(&mark), u32(sizeof(StrokeUniforms)))
+        cmd.push_fragment_uniforms(0, ptr_cast(&mark), u32(sizeof(StrokeUniforms)))
+        pass.draw(6)
+end draw_strokes
+
 private draw_mesh(pass: GpuRenderPass, m: &GpuMesh)
     bind_mesh(pass, m)
     pass.draw_indexed(m.index_count)
@@ -449,9 +461,10 @@ private color(m: &GpuMesh, doc: &Document, node: &Node) -> bool
 end color
 
 // Draw a mesh in the colours of its node, or of the node's parts where it shows those, or of a hole, each made into what
-// reaches the shader by `toned`.
-private draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, m: &GpuMesh, palette: Palette,
-                     toned: &Fn([3]f32) -> [4]f32)
+// reaches the shader by `toned`. Where depth runs backwards from a `near` limit, a face that covers another is drawn nearer by
+// that limit being farther off for it.
+private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, m: &GpuMesh, palette: Palette,
+                     toned: &Fn([3]f32) -> [4]f32, near: Option[f32] = None)
     val parted = doc.find(m.id).map(node -> node.own_colors && !node.hole).unwrap_or(false)
 
     if (parted, m.colors) is (true, Some(colors))
@@ -463,16 +476,25 @@ private draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, d
             pass.draw_indexed(run.count, first_index = run.first)
 
         if m.covering is Some(faces)
+            var lift: f32 = 0.0
+
             pass.bind_vertex_buffer(0, faces)
 
             for run in colors.covers.view()
                 // Each a little nearer than the last, which it may cover too.
-                u.eye[3] = (u.eye[3] + COVER_LIFT).min(MOST_LIFT)
+                lift = (lift + COVER_LIFT).min(MOST_LIFT)
+
+                near match
+                    Some(limit) -> u.view_projection[14] = limit / (1.0 - lift)
+                    None -> u.eye[3] = lift
+
                 u.color = toned(tint_color(run.tint))
                 push(cmd, u)
                 pass.draw(run.count, first_vertex = run.first)
 
             u.eye[3] = 0.0
+
+            if near is Some(limit) then u.view_projection[14] = limit
     else
         u.color = toned(if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id))
         push(cmd, u)

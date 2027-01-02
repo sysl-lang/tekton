@@ -1,0 +1,264 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Setting, Transform, cameras_in, new_document}
+import sh.sysl.tekton.lens.{CLEAR, NamedLens, lenses_json}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.Buf
+import sysl.text.{from_utf8, repeat}
+
+// Cameras in a script, on joints and by themselves, and in a document where what carries them is moved.
+
+private val CRANE_CAMERA = from_utf8(embed("crane_camera.sl")).unwrap()
+
+private val ARM = "val m = jointed(box(40, 40, 10)).hinge(\"low\", box(10, 10, 100), { axis: \"y\" }).hinge(\"high\", box(8, 8, 50), { at: [0, 0, 100], axis: \"y\" })" +
+                  ".camera(\"eye\", { at: [5, 0, 50], along: \"z\", up: \"x\" })\n"
+
+private ran(source: string) -> Buf[NamedLens] = run_script(source, "test.sl").unwrap().cameras
+
+private lenses(source: string) -> string = lenses_json(ran(source).view())
+
+private near(a: Vec3, b: Vec3, why: string) = assert((a - b).length() < 1.0e-6, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+private stands(c: NamedLens, at: Vec3, ahead: Vec3, up: Vec3, why: string)
+    near(c.lens.at, at, s"${why}, where it is")
+    near(c.lens.ahead, ahead, s"${why}, the way it looks")
+    near(c.lens.up, up, s"${why}, what is up")
+end stands
+
+private refused(source: string, wanted: string, line: int = 2)
+    val why = failure("show(box(1, 1, 1))\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(line), s"the line of ${source}")
+end refused
+
+@test
+a_camera_has_what_it_is_given_or_what_is_usual()
+    val two = ran("camera(\"a\", { at: [0, -100, 50], to: [0, 0, 50] })\n" +
+                  "camera(\"b\", { along: [0, 0, -2], up: [3, 0, 0], fov: 20, size: [64, 48], background: \"#102030\" })\nshow(box(1, 1, 1))")
+
+    assert_eq(two.len(), 2)
+    stands(two[0], Vec3(0.0, -100.0, 50.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0), "the first")
+    assert_eq((two[0].lens.fov, two[0].lens.width, two[0].lens.height, two[0].lens.ground), (50.0, 640, 480, CLEAR))
+    stands(two[1], Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0), Vec3(1.0, 0.0, 0.0), "the second")
+    assert_eq((two[1].lens.fov, two[1].lens.width, two[1].lens.height, two[1].lens.ground), (20.0, 64, 48, 0x102030))
+end a_camera_has_what_it_is_given_or_what_is_usual
+
+@test
+a_place_may_be_what_where_answers()
+    val one = ran(ARM + "show(m)\ncamera(\"b\", { at: m.where(\"high\", { point: [0, -80, 0] }), to: m.where(\"high\") })")
+
+    stands(one[1], Vec3(0.0, -80.0, 100.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0), "by places")
+
+@test
+what_a_camera_cannot_be_is_told_at_its_line()
+    refused("camera(\"a\")", "`camera` needs `to`, a point to look at, or `along`, the way to look")
+    refused("camera(\"a\", { to: [0, 0, 1], along: \"x\" })", "`camera` takes `to`, a point to look at, or `along`, the way to look, and this gives it both")
+    refused("camera(\"a\", { at: [1, 2, 3], to: [1, 2, 3] })", "`to` of `camera` is where the camera stands, so it says no way to look")
+    refused("camera(\"a\", { along: [0, 0, 0] })", "`along` of `camera` must point somewhere, and this is [0, 0, 0]")
+    refused("camera(\"a\", { along: \"z\", up: [0, 0, -4] })", "`up` of `camera` must not be along the way the camera looks")
+    refused("camera(\"a\", { along: \"w\" })", "`along` of `camera` must be \"x\", \"y\", \"z\" or a list of three numbers, and this is the text \"w\"")
+    refused("camera(\"a\", { along: \"x\", fov: 0.5 })", "`fov` of `camera` must be from 1 to 170 degrees, and this is 0.5")
+    refused("camera(\"a\", { along: \"x\", fov: 171 })", "`fov` of `camera` must be from 1 to 170 degrees, and this is 171")
+    refused("camera(\"a\", { along: \"x\", fov: 1 / 0.0 })", "`fov` of `camera` must be a finite number, and this is infinite")
+    refused("camera(\"a\", { along: \"x\", size: [15, 100] })", "the width in `size` of `camera` must be a whole number from 16 to 4096, and this is 15")
+    refused("camera(\"a\", { along: \"x\", size: [100, 4097] })", "the height in `size` of `camera` must be a whole number from 16 to 4096, and this is 4097")
+    refused("camera(\"a\", { along: \"x\", size: 100 })", "`size` of `camera` must be written `[width, height]`, in pixels, and this is 100")
+    refused("camera(\"a\", { along: \"x\", background: \"blue\" })", "`background` of `camera` must be a colour such as \"#ff8800\", and this is the text \"blue\"")
+    refused("camera(\"a\", { along: \"x\", at: [0, 0, 100001] })", "`at` of `camera` may be at most 100000 mm from the origin along each axis")
+    refused("camera(\"a\", { along: \"x\", zoom: 2 })", "`camera` has no option `zoom`: it has `at`, `to`, `along`, `up`, `fov`, `size` and `background`")
+    refused("camera(5, { along: \"x\" })", "`camera` takes the name of the camera first, and this is 5")
+
+    for name in ["", "  ", repeat("a", 61)]
+        refused(s"camera(\"${name}\", { along: \"x\" })", "the name of a camera must have from 1 to 60 bytes and not be blank")
+
+    refused("camera(\"a\\nb\", { along: \"x\" })", "the name of a camera must be on one line, with no tabs in it")
+end what_a_camera_cannot_be_is_told_at_its_line
+
+@test
+the_limits_themselves_are_taken()
+    val longest = repeat("a", 60)
+
+    assert_eq(ran(s"camera(\"${longest}\", { along: \"x\", fov: 1, size: [16, 4096] })\ncamera(\"b\", { along: \"x\", fov: 170, size: [4096, 16] })\nshow(box(1, 1, 1))").len(), 2)
+    assert_eq(ran("for i in 1..64 do camera(s\"c${i}\", { along: \"x\" })\nshow(box(1, 1, 1))").len(), 64)
+    refused("for i in 1..65 do camera(s\"c${i}\", { along: \"x\" })", "a script may have at most 64 cameras")
+
+@test
+a_name_is_for_one_camera()
+    val taken = "there is already a camera called `eye`"
+
+    refused("camera(\"eye\", { along: \"x\" })\ncamera(\"eye\", { along: \"y\" })", taken + " in the scene: each needs a name of its own", 3)
+    refused(ARM + "m.camera(\"eye\", { along: \"x\" })", taken, 3)
+    refused(ARM + "show(m)\nshow(m.at(100, 0))", taken + " in the scene: each needs a name of its own", 4)
+
+@test
+a_camera_goes_with_its_joint()
+    val x = Vec3(1.0, 0.0, 0.0)
+    val z = Vec3(0.0, 0.0, 1.0)
+
+    assert_eq(lenses(ARM + "show(box(1, 1, 1))"), "[]", "it is in the scene where what carries it is")
+    stands(ran(ARM + "show(m)")[0], Vec3(5.0, 0.0, 150.0), z, x, "at rest")
+    stands(ran(ARM + "show(m.set({ high: 90 }))")[0], Vec3(50.0, 0.0, 95.0), x, z * -1.0, "one joint set")
+    stands(ran(ARM + "show(m.set({ low: 90, high: 90 }))")[0], Vec3(95.0, 0.0, -50.0), z * -1.0, x * -1.0, "and the one under it")
+    stands(ran(ARM + "show(m.set({ high: 90 }).at(10, 20, 30))")[0], Vec3(60.0, 20.0, 125.0), x, z * -1.0, "moved")
+    stands(ran(ARM + "show(m.set({ high: 90 }).turned(0, 0, 90))")[0], Vec3(0.0, 50.0, 95.0), Vec3(0.0, 1.0, 0.0), z * -1.0, "turned")
+    stands(ran(ARM + "show(blend(m, m.set({ high: 90 }), 1))")[0], Vec3(50.0, 0.0, 95.0), x, z * -1.0, "blended")
+end a_camera_goes_with_its_joint
+
+@test
+a_camera_is_on_the_joint_it_names_of_the_machine_it_is_given_to()
+    val arm = "jointed(box(9, 9, 9)).hinge(\"joint\", box(5, 5, 50), { axis: \"y\" })"
+    val two = ran(s"show(${arm}.camera(\"a\", { on: \"joint\", at: [0, 0, 50], along: \"z\" }).set({ joint: 90 }))\n" +
+                  s"show(${arm}.camera(\"b\", { at: [0, 0, 50], along: \"z\" }).set({ joint: -90 }).at(0, 100))")
+
+    near(two[0].lens.at, Vec3(50.0, 0.0, 0.0), "the first machine's")
+    near(two[1].lens.at, Vec3(-50.0, 100.0, 0.0), "the second's, whose joint has the same name")
+
+    refused(s"${arm}.camera(\"a\", { on: \"arm\", along: \"x\" })", "this machine has no joint `arm`: it has `joint`")
+    refused(s"${arm}.camera(\"a\", { on: 3, along: \"x\" })", "`on` of `.camera` must be the name of a joint, and this is 3")
+    near(ran("show(jointed(box(9, 9, 9)).camera(\"still\", { at: [1, 2, 3], along: \"x\" }).hinge(\"j\", box(1, 1, 9), { axis: \"y\" }).set({ j: 50 }).at(10, 0))")[0].lens.at,
+         Vec3(11.0, 2.0, 3.0), "before there are joints it is on what stands still")
+end a_camera_is_on_the_joint_it_names_of_the_machine_it_is_given_to
+
+@test
+in_a_solid_that_bends_a_camera_is_placed_in_the_solid_as_it_stands()
+    val rod = "val rod = skinned(cylinder(20, 200)).hinge(\"low\", { at: [0, 0, 70], end: [0, 0, 200], axis: \"y\" }).camera(\"tip\", { at: [0, 0, 200], along: \"z\", up: \"x\" })\n"
+
+    stands(ran(rod + "show(rod)")[0], Vec3(0.0, 0.0, 200.0), Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0), "at rest")
+    stands(ran(rod + "show(rod.set({ low: 90 }))")[0], Vec3(130.0, 0.0, 70.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0), "bent")
+
+@test
+a_camera_changes_nothing_else_of_a_run()
+    val without = run_script(ARM.trim() + "\nval n = jointed(box(5, 5, 5))\nshow(n)", "test.sl").unwrap()
+    val with_one = run_script(ARM.trim() + "\nval n = jointed(box(5, 5, 5)).camera(\"b\", { along: \"x\" })\nshow(n)\ncamera(\"c\", { along: \"x\" })", "test.sl").unwrap()
+
+    assert_eq(without.parts.len(), with_one.parts.len())
+    assert_eq(without.next_id, with_one.next_id)
+
+    for i in 0..<without.parts.len()
+        val (a, b) = (without.parts[i], with_one.parts[i])
+
+        assert(a.id == b.id && a.transform == b.transform && a.tint == b.tint, "the same part in the same place")
+    assert_eq(failure("camera(\"a\", { along: \"x\" })").sentence, "This script shows nothing: call `show` with a solid to make it a part", "a camera is no part")
+end a_camera_changes_nothing_else_of_a_run
+
+// ## In a document
+
+private val LONG = "val s = param(\"s\", 50, { min: 10, max: 200 })\nshow(box(100, 20, 10).at(50, 0, 0))\ncamera(\"eye\", { at: [s, -50, 5], to: [s, 0, 5], up: [0, 0, 1] })"
+
+private with_long() -> (&Document, int)
+    val doc = new_document()
+    val id = add_script(doc, "long.sl", LONG).unwrap()
+
+    (doc, id)
+
+private eye(doc: &Document) -> NamedLens = cameras_in(doc)[0]
+
+private val AHEAD: Vec3 = Vec3(0.0, 1.0, 0.0)
+private val UP: Vec3 = Vec3(0.0, 0.0, 1.0)
+
+@test
+a_camera_goes_with_the_item_wherever_it_is_moved()
+    val (doc, id) = with_long()
+    val t = doc.find(id).unwrap().transform
+
+    near(eye(doc).lens.at, t.translation + Vec3(50.0, -50.0, 5.0), "where the item was put down")
+    doc.move_to(id, Vec3(7.0, 8.0, 9.0)).unwrap()
+    stands(eye(doc), Vec3(57.0, -42.0, 14.0), AHEAD, UP, "moved by hand")
+    doc.undo()
+    near(eye(doc).lens.at, t.translation + Vec3(50.0, -50.0, 5.0), "and back")
+
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), t.rotation, Vec3(2.0, 3.0, 4.0)))
+    stands(eye(doc), Vec3(100.0, -150.0, 20.0), AHEAD, UP, "stretched")
+    assert_eq(eye(doc).item, id)
+end a_camera_goes_with_the_item_wherever_it_is_moved
+
+@test
+a_stretched_carrier_leaves_a_camera_looking_at_what_it_looked_at()
+    val doc = new_document()
+    val id = add_script(doc, "slant.sl", "show(box(100, 100, 100))\ncamera(\"eye\", { at: [100, -100, 100], to: [0, 0, 0] })").unwrap()
+
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), doc.find(id).unwrap().transform.rotation, Vec3(3.0, 1.0, 1.0)))
+
+    val l = eye(doc).lens
+
+    near(l.at, Vec3(300.0, -100.0, 100.0), "where it is")
+    near(l.ahead, Vec3(-300.0, 100.0, -100.0).unit(), "at the origin")
+    assert(l.up.dot(l.ahead).abs() < 1.0e-9 && (l.up.length() - 1.0).abs() < 1.0e-9, "up is square to that")
+end a_stretched_carrier_leaves_a_camera_looking_at_what_it_looked_at
+
+@test
+a_mirrored_carrier_mirrors_where_a_camera_is_and_not_its_picture()
+    val (doc, id) = with_long()
+
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), doc.find(id).unwrap().transform.rotation, Vec3(1.0, 1.0, 1.0)))
+    set_parameter(doc, id, "s", Setting.Number(20.0)).unwrap()
+    doc.select(Some(id))
+    doc.mirror_selected(0).unwrap()
+    stands(eye(doc), Vec3(80.0, -50.0, 5.0), AHEAD, UP, "along x, through the middle of the item's box")
+    near(eye(doc).lens.right(), Vec3(1.0, 0.0, 0.0), "what is to its right is still that")
+    doc.mirror_selected(1).unwrap()
+    stands(eye(doc), Vec3(80.0, 50.0, 5.0), AHEAD * -1.0, UP, "and along y")
+end a_mirrored_carrier_mirrors_where_a_camera_is_and_not_its_picture
+
+@test
+a_group_carries_the_cameras_in_it()
+    val (doc, id) = with_long()
+
+    doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+
+    val before = eye(doc).lens.at
+    val other = add_script(doc, "other.sl", "show(box(5, 5, 5))").unwrap()
+
+    doc.select(Some(id))
+    doc.toggle_selected(other)
+    doc.group_selected().unwrap()
+    near(eye(doc).lens.at, before, "grouped, it is where it was")
+
+    val group = doc.items()[0].id
+    val t = doc.find(group).unwrap().transform
+
+    doc.set_transform(group, Transform(t.translation + Vec3(0.0, 0.0, 40.0), t.rotation, t.scale))
+    near(eye(doc).lens.at, before + Vec3(0.0, 0.0, 40.0), "moved with the group")
+    assert_eq(eye(doc).item, id, "and still the item's")
+end a_group_carries_the_cameras_in_it
+
+@test
+another_run_has_its_own_cameras()
+    val (doc, id) = with_long()
+
+    doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+    set_parameter(doc, id, "s", Setting.Number(120.0)).unwrap()
+    near(eye(doc).lens.at, Vec3(120.0, -50.0, 5.0), "where the parameter has it")
+    replace_source(doc, id, "show(box(9, 9, 9))").unwrap()
+    assert_eq(cameras_in(doc).len(), 0, "a script with none")
+    doc.undo()
+    assert_eq(cameras_in(doc).len(), 1, "and undone")
+    doc.release_script(id).unwrap()
+    assert_eq(cameras_in(doc).len(), 0, "a group that has no script any more has none")
+end another_run_has_its_own_cameras
+
+@test
+a_copy_of_an_item_has_cameras_of_its_own()
+    val (doc, id) = with_long()
+
+    doc.select(Some(id))
+    doc.duplicate_selected(10.0).unwrap()
+
+    val all = cameras_in(doc)
+
+    assert_eq((all.len(), all[0].name, all[1].name), (2, "eye", "eye 2"))
+    assert(all[0].item != all[1].item && (all[0].lens.at - all[1].lens.at).length() > 1.0, "where each item is")
+
+@test
+the_example_sees_from_its_trolley()
+    val all = ran(CRANE_CAMERA)
+
+    assert_eq((all.len(), all[0].name, all[1].name), (2, "hook", "side"))
+    near(all[0].lens.ahead, Vec3(0.0, 0.0, -1.0), "straight down")
+
+    val turned = run_script(CRANE_CAMERA, "crane_camera.sl", [("swing", Setting.Number(0.0)), ("reach", Setting.Number(100.0))]).unwrap().cameras[0]
+
+    stands(turned, Vec3(116.0, 0.0, 190.0), Vec3(0.0, 0.0, -1.0), Vec3(1.0, 0.0, 0.0), "with its joints set")
+end the_example_sees_from_its_trolley

@@ -1,0 +1,86 @@
+module sh.sysl.tekton.live
+@tests
+
+import sh.sysl.png
+import sh.sysl.sdl3.control.{Request, Respond, Response}
+import sh.sysl.tekton.document.cameras_in
+import sh.sysl.tekton.interface.{Workspace, look_through, new_workspace}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.sheet.in_desktop_session
+import sysl.buf.buf
+import sysl.encoding.json.parse
+import sysl.text.from_utf8_lossy
+
+// `GET /tekton/camera`, and the cameras in the state.
+
+private const ONE: string = "show(box(10, 10, 10).colored(\"#ff0000\"))\ncamera(\"eye\", { at: [0, -50, 5], along: \"y\", size: [40, 30] })"
+
+private asked(w: &Workspace, path: string, query: string = "", method: string = "GET") -> Response =
+    routes(w, Request(method, path, query, buf(), buf())) match
+        Respond(r) -> r
+        _ -> panic("expected an answer")
+
+private told(w: &Workspace, query: string, method: string = "GET") -> (int, string)
+    val r = asked(w, "/tekton/camera", query, method)
+
+    (r.status, from_utf8_lossy(r.body.view()))
+
+private with_scene(source: string = ONE) -> &Workspace
+    val w = new_workspace()
+
+    add_script(w.doc, "a.sl", source).unwrap()
+    w
+
+@test
+private the_state_and_the_report_have_the_cameras_and_which_is_looked_through()
+    val w = with_scene()
+    val before = told_state(w)
+
+    assert(parse(before).is_ok(), before)
+    assert(before.contains("\"cameras\":[{\"name\":\"eye\",\"item\":1,\"at\":["), before)
+    assert(before.contains("\"size\":[40,30],\"background\":null}],\"through\":null"), before)
+    look_through(w, cameras_in(w.doc)[0])
+    assert(told_state(w).contains("\"through\":\"eye\""), "and the one that is looked through")
+    assert(from_utf8_lossy(asked(w, "/tekton/report").body.view()).contains("\"cameras\":[{\"name\":\"eye\""), "the report")
+end the_state_and_the_report_have_the_cameras_and_which_is_looked_through
+
+private told_state(w: &Workspace) -> string = from_utf8_lossy(asked(w, "/tekton/state").body.view())
+
+@test
+private what_the_camera_route_cannot_answer_says_why()
+    val none = with_scene("show(box(5, 5, 5))")
+    val w = with_scene(ONE + "\ncamera(\"top\", { at: [0, 0, 90], along: [0, 0, -1] })")
+
+    assert(told(none, "").0 == 404 && told(none, "").1.contains("There is no camera in the scene"))
+    assert(told(w, "").0 == 400 && told(w, "").1.contains("Say which camera"), "two of them")
+
+    val (status, body) = told(w, "name=ear")
+
+    assert_eq(status, 404)
+    assert(body.contains("\\\"eye\\\", \\\"top\\\""), body)
+
+    for size in ["size=big", "size=15x40", "size=40x5000", "size=0x0"]
+        assert_eq(told(w, s"name=eye&${size}").0, 400, size)
+
+    assert_eq(told(w, "name=eye", "POST").0, 405)
+end what_the_camera_route_cannot_answer_says_why
+
+@test
+private the_picture_comes_without_moving_the_windows_view()
+    if !in_desktop_session() then return
+
+    val w = with_scene()
+    val before = told_state(w)
+
+    for (query, wide, high) in [("", 40, 30), ("name=eye", 40, 30), ("name=eye&size=64x20", 64, 20)]
+        val r = asked(w, "/tekton/camera", query)
+        val p = png.decode(r.body.view()).unwrap()
+
+        assert_eq((r.status, int(p.width), int(p.height)), (200, wide, high), query)
+
+        val i = usize(high / 2 * wide + wide / 2) * 4
+
+        assert_eq((p.data[i + 1], p.data[i + 2], p.data[i + 3], p.data[3]), (0u8, 0u8, 255u8, 0u8), "the red box in the middle, and nothing in the corner")
+
+    assert_eq(told_state(w), before, "nothing of the window has changed")
+end the_picture_comes_without_moving_the_windows_view

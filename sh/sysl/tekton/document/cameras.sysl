@@ -1,0 +1,99 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.tekton.lens.{Lens, NamedLens, distinct, with_lens}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The cameras the scripts of a document made, where they are now.
+//
+// **They belong to the scripted item**, in the space its parts are in, and go wherever it goes: with its place, turn, size and
+// reflection, and those of any group it is in. A stretch takes a camera to where it takes the point it stands at, and has it look at
+// what it looked at. Nothing of a document's solid is made of them.
+
+// A camera as a step keeps it: `key` stands for its name.
+struct KeptLens derives Eq
+    key: u64
+    lens: Lens
+
+private key_of(name: string) -> u64
+    var key = 0xcbf29ce484222325u64
+
+    for b in name.bytes do key = (key ^ u64(b)) *% 0x100000001b3
+
+    key
+end key_of
+
+// Every camera in the document, in the order of its items, no two by one name. `shown` is an item that is seen as a step has it.
+cameras_in(doc: &Document, shown: Option[(int, &sync Step)] = None) -> Buf[NamedLens]
+    val all: Buf[NamedLens] = buf()
+
+    for item in doc.items() do all.extend(cameras_of(doc, item, shown).view())
+
+    distinct(all.view())
+end cameras_in
+
+// The cameras under a node, in the space the node stands in.
+private cameras_of(doc: &Document, node: &Node, shown: Option[(int, &sync Step)]) -> Buf[NamedLens]
+    val own = own_cameras(doc, node, shown)
+    val out: Buf[NamedLens] = buf()
+    val t = node.transform
+
+    for c in own.view()
+        val l = c.lens
+
+        out.push(with_lens(c, if t == identity_transform() then l
+                              else l.standing(t.apply(l.at), t.turned(l.ahead.times(t.scale)), t.turned(l.up.times(t.scale)))))
+
+    out
+end cameras_of
+
+// The same in the node's own space.
+private own_cameras(doc: &Document, node: &Node, shown: Option[(int, &sync Step)]) -> Buf[NamedLens]
+    val out: Buf[NamedLens] = buf()
+
+    if node.script is Some(script)
+        for c in script.cameras.view() do out.push(NamedLens(c.own, c.lens, node.id, c.own))
+
+        if shown is Some((id, step)) && id == node.id
+            val stepped: Buf[NamedLens] = buf()
+
+            for c in out.view()
+                for kept in step.lenses.view() do if kept.key == key_of(c.own) then stepped.push(with_lens(c, kept.lens))
+
+            return stepped
+    else
+        for child in node.children.view() do out.extend(cameras_of(doc, child, shown).view())
+
+    reflected_cameras(doc, node, out)
+end own_cameras
+
+// These as the node's reflection has them, which is through the middle of its own box.
+private reflected_cameras(doc: &Document, node: &Node, all: Buf[NamedLens]) -> Buf[NamedLens]
+    if !node.mirror.any || all.len() == 0 then return all
+
+    val middle = doc.local_bounds(node).center()
+    val out: Buf[NamedLens] = buf()
+
+    for c in all.view()
+        var (at, ahead, up) = (c.lens.at, c.lens.ahead, c.lens.up)
+
+        for axis in 0..<3
+            if node.mirror.on(axis)
+                at = at.with_axis(axis, 2.0 * middle.axis(axis) - at.axis(axis))
+                ahead = ahead.with_axis(axis, -ahead.axis(axis))
+                up = up.with_axis(axis, -up.axis(axis))
+
+        out.push(with_lens(c, c.lens.standing(at, ahead, up)))
+    end for
+
+    out
+end reflected_cameras
+
+// What a step of this item keeps of its cameras, in the space its triangles are in.
+private[document] kept_lenses(doc: &Document, item: &Node) -> Buf[KeptLens]
+    val out: Buf[KeptLens] = buf()
+
+    for c in own_cameras(doc, item, None).view() do out.push(KeptLens(key_of(c.own), c.lens))
+
+    out
+end kept_lenses

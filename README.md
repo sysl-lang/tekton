@@ -97,6 +97,9 @@ sysl build . && ./tekton
   `0000.png` and on, all of one size and seen from one place; `--steps` sets how many, and `--view`, `--size`, `--shadow` and `--set` are as
   for `--picture`. [ffmpeg](https://ffmpeg.org) joins them into a film, here on white:
   `ffmpeg -framerate 30 -i film/%04d.png -vf "split[a][b];[a]drawbox=c=white:t=fill:replace=1[w];[w][b]overlay,format=yuv420p" film.mp4`
+- **A script can put [cameras](DESIGN.md#cameras-in-the-scene) in its scene**, standing still or carried by a joint:
+  `./tekton --camera hook --picture down.png sh/sysl/tekton/script/crane_camera.sl` draws what the one beside a crane's hook sees. The window looks
+  through them from the View menu, and a program asks for `GET /tekton/camera?name=hook`.
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
   `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
   window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.
@@ -132,6 +135,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `skinning` | any closed mesh bent by any tree of joints, loose layers over it, and a smooth seam onto another solid | Manifold, quaternion |
 | `skin` | a solid as a skin of flat faces: finding its faces, edges and corners by a question, and moving, turning, stretching and extruding them | Manifold, quaternion |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
+| `lens` | cameras in the scene: where one stands and looks, its limits, its matrix, and a list of them as JSON | |
 | `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does; the same for what is picked of an editable mesh | quaternion |
 | `draft` | the rules of drawing and editing an outline: what a drag of a corner, a handle or an arc does, snapping, measures and undo | |

@@ -1,0 +1,172 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.camera.NamedView
+import sh.sysl.tekton.document.Setting
+import sh.sysl.tekton.lens.NamedLens
+import sh.sysl.tekton.script.{add_script, replace_source, set_parameter}
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.ui.*
+
+// Looking through a camera in the scene from the View menu, and back.
+
+private val WHOLE: Rect = Rect(0, 0, 1280, 800)
+private val PORT: Rect = Rect(0, 0, 900, 600)
+
+private const PART: string = "val s = param(\"s\", 20, { min: 0, max: 80, play: 1 })\nshow(box(30, 30, 30))\ncamera(\"eye\", { at: [s, -90, 15], along: \"y\", size: [300, 300] })\n" +
+                             "camera(\"top\", { at: [0, 0, 200], along: [0, 0, -1] })"
+
+private with_part() -> (&Workspace, int)
+    val w = new_workspace()
+    val id = add_script(w.doc, "part.sl", PART).unwrap()
+
+    (w, id)
+
+private press_row(w: &Workspace, c: *Recorder, label: string)
+    for name in ["menu.View", s"menu.View.${label}"]
+        c.taps.reset()
+        render(w.tree(), c, WHOLE)
+
+        val (x, y) = snapshot(w.tree(), c, WHOLE).click_point(name).unwrap()
+
+        c.point(x, y, true)
+        render(w.tree(), c, WHOLE)
+        c.release(x, y)
+        render(w.tree(), c, WHOLE)
+end press_row
+
+private has_row(w: &Workspace, c: *Recorder, label: string) -> bool
+    assert(w.show_menu("View"), "a View menu")
+
+    val v = w.tree()
+
+    render(v, c, WHOLE)
+
+    val found = snapshot(v, c, WHOLE).find(s"menu.View.${label}").is_ok()
+
+    w.open_menu.set(NO_MENU)
+    found
+end has_row
+
+private frame_port(w: &Workspace, c: *Recorder) = render(w.viewport(), c, PORT)
+
+private named(w: &Workspace) -> string = looked_through(w).map(c -> c.name).unwrap_or("none")
+
+private eye(w: &Workspace) -> NamedLens = cameras_now(w)[0]
+
+@test
+a_camera_is_chosen_in_the_view_menu_and_chosen_again_to_come_back()
+    val (w, _) = with_part()
+    var c = recorder()
+    val before = w.camera.eye()
+
+    press_row(w, &c, "Camera eye")
+    assert_eq(named(w), "eye")
+    assert_eq(w.status(), "Looking through the camera eye. Escape goes back.")
+    press_row(w, &c, "Camera top")
+    assert_eq(named(w), "top", "from one to the other")
+    press_row(w, &c, "Camera top")
+    assert_eq(named(w), "none")
+    assert(w.camera.eye() == before, "the window's own view is where it was")
+end a_camera_is_chosen_in_the_view_menu_and_chosen_again_to_come_back
+
+@test
+there_is_no_row_where_there_is_no_camera()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    assert(has_row(w, &c, "Camera eye"))
+    replace_source(w.doc, id, "show(box(5, 5, 5))").unwrap()
+    assert(!has_row(w, &c, "Camera eye"))
+
+@test
+escape_a_named_view_and_frame_all_go_back()
+    val (w, _) = with_part()
+    var c = recorder()
+
+    look_through(w, eye(w))
+    frame_port(w, &c)
+    c.key(press(Key.Escape))
+    frame_port(w, &c)
+    assert_eq(named(w), "none", "Escape")
+    look_through(w, eye(w))
+    w.look_from(NamedView.Top)
+    assert_eq(named(w), "none", "a named view")
+    look_through(w, eye(w))
+    w.frame_all()
+    assert_eq(named(w), "none", "Frame All")
+end escape_a_named_view_and_frame_all_go_back
+
+@test
+nothing_is_picked_or_turned_while_looking_through_one()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    w.doc.select(None)
+    look_through(w, eye(w))
+
+    val before = w.camera.eye()
+
+    frame_port(w, &c)
+    c.point(450, 300, true)
+    frame_port(w, &c)
+    c.point(600, 380, true)
+    frame_port(w, &c)
+    c.release(600, 380)
+    frame_port(w, &c)
+    c.point(450, 300, true)
+    frame_port(w, &c)
+    c.release(450, 300)
+    frame_port(w, &c)
+    w.next_frame(1.0)
+    assert(w.doc.selection.len() == 0 && w.camera.eye() == before, "neither")
+    assert_eq(w.overlay.strokes.len(), 2, "only where the square picture ends")
+    look_back(w)
+    frame_port(w, &c)
+    c.point(5, 5, true)
+    frame_port(w, &c)
+    c.point(45, 5, true)
+    frame_port(w, &c)
+    c.release(45, 5)
+    assert(w.camera.eye() != before, "and as ever once back")
+end nothing_is_picked_or_turned_while_looking_through_one
+
+@test
+what_is_seen_goes_with_the_item_and_its_parameters()
+    val (w, id) = with_part()
+
+    w.doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+    look_through(w, eye(w))
+    assert(looked_through(w).unwrap().lens.at == Vec3(20.0, -90.0, 15.0))
+    w.doc.move_to(id, Vec3(0.0, 0.0, 9.0)).unwrap()
+    assert(looked_through(w).unwrap().lens.at == Vec3(20.0, -90.0, 24.0), "moved by its numbers")
+    set_parameter(w.doc, id, "s", Setting.Number(70.0)).unwrap()
+    assert(looked_through(w).unwrap().lens.at == Vec3(70.0, -90.0, 24.0), "a parameter set")
+    w.doc.select(Some(id))
+    w.doc.delete_selected().unwrap()
+    assert_eq(named(w), "none", "gone with it")
+    w.doc.undo()
+    assert_eq(named(w), "eye", "and there again with it")
+end what_is_seen_goes_with_the_item_and_its_parameters
+
+@test
+another_document_is_seen_by_the_windows_own_view()
+    val (w, _) = with_part()
+
+    look_through(w, eye(w))
+    w.doc.mark_saved()
+    w.new_file()
+    add_script(w.doc, "part.sl", PART).unwrap()
+    assert_eq(named(w), "none")
+
+@test
+the_lines_are_where_the_picture_ends()
+    val (w, _) = with_part()
+    val lens = eye(w).lens
+    val sides = picture_edges(lens, 900.0, 600.0)
+    val ends = picture_edges(lens, 200.0, 600.0)
+
+    assert_eq((sides[0].ax, sides[0].ay, sides[0].bx, sides[0].by, sides[1].ax), (150.0, 0.0, 150.0, 600.0, 750.0), "left and right of a wide view")
+    assert_eq((ends[0].ay, ends[0].bx, ends[1].ay), (200.0, 200.0, 400.0), "over and under in a tall one")
+    assert_eq(picture_edges(lens, 400.0, 400.0).len(), 0, "and none where it fits")
+end the_lines_are_where_the_picture_ends

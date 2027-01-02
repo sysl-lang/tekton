@@ -1,0 +1,196 @@
+module sh.sysl.tekton.sheet
+@tests
+
+import sh.sysl.png
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Primitive, Transform, cameras_in, new_document}
+import sh.sysl.tekton.lens.{CLEAR, Lens, MOST_LENS_SIDE, NEAR_LIMIT, lens_named, usual_up}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.Vec3
+import sysl.text.replace_all
+
+// What a camera in the scene sees, pixel by pixel. Where there is no screen to draw with there is nothing to look at.
+
+private const RED: string = "red"
+private const GREEN: string = "green"
+private const BLUE: string = "blue"
+private const NOTHING: string = "nothing"
+
+// Four blocks that no turn or reflection takes into each other: red to the left, green to the right, blue above, seen from the front.
+private const BLOCKS: string = "show(box(10, 10, 10).colored(\"#ff0000\").at(-20, 0, 0))\nshow(box(10, 10, 10).colored(\"#00ff00\").at(20, 0, 0))\n" +
+                               "show(box(10, 10, 10).colored(\"#0000ff\").at(0, 0, 20))\n"
+
+private scene(source: string) -> &Document
+    val doc = new_document()
+    val id = add_script(doc, "scene.sl", source).unwrap()
+
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+    doc
+end scene
+
+private through(doc: &Document, name: string) -> Picture
+    val l = lens_named(cameras_in(doc).view(), name).unwrap().lens
+
+    lens_picture(new_darkroom().unwrap(), doc, l, l.width, l.height).unwrap()
+
+// What is at this part of the way across and down a picture.
+private at(p: Picture, across: real, down: real) -> string
+    val i = (usize(real(p.height) * down) * usize(p.width) + usize(real(p.width) * across)) * 4
+    val (r, g, b) = (p.pixels[i], p.pixels[i + 1], p.pixels[i + 2])
+
+    if p.pixels[i + 3] == 0 then NOTHING elif r > g && r > b then RED elif g > r && g > b then GREEN elif b > r && b > g then BLUE else "grey"
+end at
+
+private opaque(p: Picture) -> int
+    var n = 0
+
+    for i in 0..<p.pixels.len() / 4 do if p.pixels[i * 4 + 3] != 0 then n += 1
+
+    n
+end opaque
+
+@test
+private left_is_left_and_up_is_up_from_every_side()
+    if !in_desktop_session() then return
+
+    val doc = scene(BLOCKS + "camera(\"front\", { at: [0, -60, 5], to: [0, 0, 5], fov: 60, size: [200, 200] })\n" +
+                    "camera(\"back\", { at: [0, 60, 5], to: [0, 0, 5], fov: 60, size: [200, 200] })\n" +
+                    "camera(\"over\", { at: [0, -60, 5], to: [0, 0, 5], up: [0, 0, -1], fov: 60, size: [200, 200] })\n" +
+                    "camera(\"down\", { at: [0, 0, 90], along: [0, 0, -1], fov: 60, size: [200, 200] })\n" +
+                    "camera(\"up\", { at: [0, 0, -60], along: \"z\", fov: 60, size: [200, 200] })")
+    val front = through(doc, "front")
+
+    assert_eq((at(front, 0.18, 0.5), at(front, 0.82, 0.5), at(front, 0.5, 0.18), at(front, 0.5, 0.82)), (RED, GREEN, BLUE, NOTHING), "from the front")
+
+    val back = through(doc, "back")
+
+    assert_eq((at(back, 0.18, 0.5), at(back, 0.82, 0.5), at(back, 0.5, 0.18)), (GREEN, RED, BLUE), "from the back")
+
+    val over = through(doc, "over")
+
+    assert_eq((at(over, 0.18, 0.5), at(over, 0.82, 0.5), at(over, 0.5, 0.82)), (GREEN, RED, BLUE), "upside down")
+
+    for name in ["down", "up"]
+        val p = through(doc, name)
+
+        assert_eq((at(p, 0.27, 0.5), at(p, 0.73, 0.5), at(p, 0.5, 0.5)), (RED, GREEN, BLUE), s"x to the right, looking ${name}")
+end left_is_left_and_up_is_up_from_every_side
+
+@test
+private a_camera_on_a_joint_sees_what_is_before_it_there()
+    if !in_desktop_session() then return
+
+    // A camera at the end of an arm that looks outward: at 0 it sees the red wall, at 90 the green one and its blue mark to the right.
+    val source = "val turn = param(\"turn\", 0, { min: 0, max: 90 })\n" +
+                 "val m = jointed(cylinder(4, 2)).hinge(\"arm\", box(20, 2, 2).at(10, 0, 0), { axis: \"z\", at: [0, 0, 2] }).camera(\"eye\", { at: [22, 0, 1], along: \"x\", size: [100, 100] })\n" +
+                 "show(m.set({ arm: turn }))\nshow(box(2, 60, 60).colored(\"#ff0000\").at(60, 0, -30))\n" +
+                 "show(box(60, 2, 60).colored(\"#00ff00\").at(0, 60, -30))\nshow(box(8, 2, 8).colored(\"#0000ff\").at(12, 57, 8))"
+
+    val rest = through(scene(source), "eye")
+
+    assert_eq((at(rest, 0.5, 0.5), at(rest, 0.8, 0.2)), (RED, RED), "at rest")
+
+    val turned = through(scene(replace_all(source, "\"turn\", 0", "\"turn\", 90")), "eye")
+
+    assert_eq(at(turned, 0.4, 0.5), GREEN, "a quarter round")
+    assert_eq((at(turned, 0.84, 0.18), at(turned, 0.16, 0.18), at(turned, 0.84, 0.82)), (BLUE, GREEN, GREEN), "its mark is to the right and above")
+end a_camera_on_a_joint_sees_what_is_before_it_there
+
+@test
+private what_carries_a_camera_is_in_its_picture()
+    if !in_desktop_session() then return
+
+    val doc = scene("show(jointed(box(10, 10, 10).colored(\"#ff0000\")).camera(\"eye\", { at: [0, -5, 12], along: \"y\", up: \"z\", fov: 90, size: [100, 100] }))")
+    val p = through(doc, "eye")
+
+    assert_eq((at(p, 0.5, 0.95), at(p, 0.5, 0.3)), (RED, NOTHING), "the top of it, below")
+end what_carries_a_camera_is_in_its_picture
+
+@test
+private things_close_to_a_lens_are_there_and_far_ones_are_told_apart()
+    if !in_desktop_session() then return
+
+    // A wall half a millimetre off, seen past a red one that ends at the middle.
+    val near = scene("show(box(4, 1, 8).colored(\"#ff0000\").at(-2, 1, -4))\nshow(box(8, 1, 8).colored(\"#00ff00\").at(0, 3, -4))\n" +
+                     "camera(\"eye\", { at: [0, 0, 0], along: \"y\", size: [60, 60] })")
+    val p = through(near, "eye")
+
+    assert_eq((at(p, 0.3, 0.5), at(p, 0.7, 0.5)), (RED, GREEN), "one before the other")
+    assert(NEAR_LIMIT < 0.5)
+
+    // Two faces a part in five thousand of their distance apart, three metres off: the nearer is seen all over.
+    val far = scene("show(box(2000, 1, 2000).colored(\"#00ff00\").at(0, 3001.6, -1000))\nshow(box(2000, 1, 2000).colored(\"#ff0000\").at(0, 3001, -1000))\n" +
+                    "camera(\"eye\", { at: [0, 0, 0], along: \"y\", fov: 20, size: [60, 60] })")
+    val q = through(far, "eye")
+
+    for y in 0..<60 do for x in 0..<60 do assert_eq(at(q, (real(x) + 0.5) / 60.0, (real(y) + 0.5) / 60.0), RED, s"at ${x}, ${y}")
+end things_close_to_a_lens_are_there_and_far_ones_are_told_apart
+
+@test
+private from_inside_a_solid_what_is_outside_is_seen()
+    if !in_desktop_session() then return
+
+    val doc = scene("show(box(30, 30, 30).colored(\"#ff0000\"))\nshow(box(10, 10, 10).colored(\"#0000ff\").at(0, 40, 10))\n" +
+                    "camera(\"eye\", { at: [0, 0, 15], along: \"y\", size: [60, 60] })")
+
+    assert_eq(at(through(doc, "eye"), 0.5, 0.5), BLUE)
+end from_inside_a_solid_what_is_outside_is_seen
+
+@test
+private a_mirrored_carrier_gives_no_mirrored_picture()
+    if !in_desktop_session() then return
+
+    val doc = scene(BLOCKS + "camera(\"eye\", { at: [0, -60, 5], to: [0, 0, 5], fov: 60, size: [200, 200] })")
+
+    doc.select(Some(doc.items()[0].id))
+    doc.mirror_selected(0).unwrap()
+
+    // The blocks change sides, as anyone standing there would see.
+    val p = through(doc, "eye")
+
+    assert_eq((at(p, 0.18, 0.5), at(p, 0.82, 0.5), at(p, 0.5, 0.18)), (GREEN, RED, BLUE))
+end a_mirrored_carrier_gives_no_mirrored_picture
+
+@test
+private the_background_is_clear_or_the_one_it_asks_for_and_holes_are_not_drawn()
+    if !in_desktop_session() then return
+
+    val doc = scene("show(box(10, 10, 10).colored(\"#ff0000\"))\ncamera(\"a\", { at: [0, -60, 5], along: \"y\", size: [64, 48] })\n" +
+                    "camera(\"b\", { at: [0, -60, 5], along: \"y\", size: [64, 48], background: \"#204060\" })")
+    val (a, b) = (through(doc, "a"), through(doc, "b"))
+
+    assert_eq((a.width, a.height, at(a, 0.1, 0.1)), (64, 48, NOTHING))
+    for i in 0..<64 * 48 do assert_eq(b.pixels[usize(i) * 4 + 3], 255u8, "nothing of it is clear")
+    assert_eq((b.pixels[0], b.pixels[1], b.pixels[2]), (0x20u8, 0x40u8, 0x60u8))
+
+    val before = opaque(a)
+    val hole = doc.add_shape(Primitive.Box)
+
+    doc.set_transform(hole, Transform(Vec3(15.0, 0.0, 0.0), Quaternion.identity(), Vec3(0.5, 0.5, 0.5)))
+    doc.select(Some(hole))
+    assert(opaque(through(doc, "a")) > before, "another thing in the scene is seen")
+    doc.set_hole(true).unwrap()
+    assert_eq(opaque(through(doc, "a")), before, "and a loose hole is not")
+end the_background_is_clear_or_the_one_it_asks_for_and_holes_are_not_drawn
+
+@test
+private pictures_are_made_at_the_limits_and_refused_past_them()
+    if !in_desktop_session() then return
+
+    val doc = scene(BLOCKS)
+    val room = new_darkroom().unwrap()
+    val way = Vec3(0.0, 1.0, 0.0)
+    val lens = (fov: real) -> Lens(Vec3(0.0, -60.0, 5.0), way, usual_up(way), fov, 64, 64, CLEAR)
+
+    assert_eq(at(lens_picture(room, doc, lens(1.0), 64, 64).unwrap(), 0.5, 0.5), NOTHING, "a narrow one sees between the blocks")
+    assert(opaque(lens_picture(room, doc, lens(170.0), 200, 200).unwrap()) > 0, "a wide one has them small")
+    assert_eq(lens_picture(room, doc, lens(50.0), 4096, 16).unwrap().width, 4096)
+    assert_eq(lens_picture(room, doc, lens(50.0), 16, 4096).unwrap().height, 4096)
+
+    for (w, h) in [(15, 64), (64, MOST_LENS_SIDE + 1)]
+        assert_eq(lens_picture(room, doc, lens(50.0), w, h).map(_ -> ()).unwrap_err(), "A camera's picture is from 16 to 4096 pixels a side")
+
+    val file = png.decode(lens_png(room, doc, lens(60.0), 40, 30).unwrap().view()).unwrap()
+
+    assert_eq((file.width, file.height, file.data[3]), (40usize, 30usize, 0u8))
+end pictures_are_made_at_the_limits_and_refused_past_them

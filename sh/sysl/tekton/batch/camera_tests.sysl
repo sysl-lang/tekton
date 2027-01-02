@@ -1,0 +1,97 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.png
+import sh.sysl.tekton.options.parse_options
+import sh.sysl.tekton.sheet.in_desktop_session
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.parse
+import sysl.fs.{make_temp_dir, read_bytes, remove_dir_all, write_text}
+
+// `--camera`: pictures through a camera a script put in its scene, of a script and of a document, and their names in the report.
+
+// A camera that slides past a red post and a blue one.
+private const PART: string =
+    raw"""
+    val s = param("s", 0, { min: 0, max: 40, play: 2 })
+    show(box(6, 6, 40).colored("#ff0000"))
+    show(box(6, 6, 40).colored("#0000ff").at(20, 0, 0))
+    camera("eye", { at: [s, -50, 20], along: "y", size: [80, 60], fov: 30 })
+    camera("top", { at: [20, 0, 200], along: [0, 0, -1] })
+    """
+
+private told(args: []const string) -> Result[string, string]
+    val all: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+    batch_command(parse_options(all.view())?, text -> ())
+
+private with_part(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-camera").unwrap()
+    val file = s"${dir}/part.sl"
+
+    write_text(file, PART).unwrap()
+    body(dir, file)
+    remove_dir_all(dir).unwrap()
+
+private middle(file: string, width: usize, height: usize) -> string
+    val p = png.decode(read_bytes(file).unwrap().view()).unwrap()
+
+    assert_eq((p.width, p.height), (width, height), file)
+
+    val i = (height / 2 * width + width / 2) * 4
+
+    if p.data[i + 3] == 0 then "nothing" elif p.data[i] > p.data[i + 2] then "red" else "blue"
+end middle
+
+@test
+private the_report_names_the_cameras_and_nothing_where_there_is_none()
+    with_part((dir, file) ->
+        val said = told(["--report", file]).unwrap()
+
+        assert(parse(said).is_ok(), said)
+        assert(said.contains("\"cameras\":[{\"name\":\"eye\",\"item\":null,\"at\":[0,-50,20],\"along\":[0,1,0],\"up\":[0,0,1],\"fov\":30,\"size\":[80,60],\"background\":null},{\"name\":\"top\""), said)
+        assert(told(["--report", "--set", "s=7", file]).unwrap().contains("\"at\":[7,-50,20]"), "where the setting has it")
+        assert(told(["--report", "--save", s"${dir}/part.tekton", file]).unwrap().contains("\"name\":\"eye\""), "and when a document is saved of it")
+
+        write_text(s"${dir}/none.sl", "show(box(5, 5, 5))").unwrap()
+        assert(!told(["--report", s"${dir}/none.sl"]).unwrap().contains("cameras")))
+end the_report_names_the_cameras_and_nothing_where_there_is_none
+
+@test
+private a_name_that_is_not_there_is_refused_with_those_that_are()
+    with_part((dir, file) ->
+        val why = "There is no camera \"ear\": there are \"eye\", \"top\""
+
+        assert_eq(told(["--camera", "ear", "--picture", s"${dir}/a.png", file]), Err(why))
+        assert_eq(told(["--camera", "ear", "--frames", s"${dir}/out", file]), Err(why))
+        assert_eq(told(["--save", s"${dir}/part.tekton", file]).map(_ -> ()), Ok(()))
+        assert_eq(told(["--camera", "ear", "--picture", s"${dir}/a.png", s"${dir}/part.tekton"]), Err(why), "a document"))
+end a_name_that_is_not_there_is_refused_with_those_that_are
+
+@test
+private a_picture_is_through_the_camera_of_a_script_or_a_document()
+    if !in_desktop_session() then return
+
+    with_part((dir, file) ->
+        val out = s"${dir}/eye.png"
+
+        told(["--camera", "eye", "--picture", out, file]).unwrap()
+        assert_eq(middle(out, 80, 60), "red")
+        told(["--camera", "eye", "--picture", out, "--set", "s=20", "--size", "50x40", file]).unwrap()
+        assert_eq(middle(out, 50, 40), "blue", "at another value and size")
+        told(["--save", s"${dir}/part.tekton", file]).unwrap()
+        told(["--camera", "eye", "--picture", out, s"${dir}/part.tekton"]).unwrap()
+        assert_eq(middle(out, 80, 60), "red", "of a document that was saved"))
+end a_picture_is_through_the_camera_of_a_script_or_a_document
+
+@test
+private frames_through_a_camera_are_seen_from_where_it_is_in_each()
+    if !in_desktop_session() then return
+
+    with_part((dir, file) ->
+        told(["--camera", "eye", "--frames", s"${dir}/out", "--steps", "4", file]).unwrap()
+        assert_eq((middle(s"${dir}/out/0000.png", 80, 60), middle(s"${dir}/out/0001.png", 80, 60), middle(s"${dir}/out/0002.png", 80, 60)),
+                  ("red", "nothing", "blue")))
+end frames_through_a_camera_are_seen_from_where_it_is_in_each

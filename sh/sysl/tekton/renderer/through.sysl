@@ -1,0 +1,88 @@
+module sh.sysl.tekton.renderer
+
+import sh.sysl.sdl3.{GPU_COMPAREOP_GREATER, GPU_CULLMODE_BACK, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, GPU_SHADERSTAGE_VERTEX,
+                     GPU_VERTEXELEMENTFORMAT_FLOAT3, GpuCommandBuffer, GpuDevice, GpuPipeline, GpuTexture, color_target_clear, depth_target_clear,
+                     vertex_attribute, vertex_buffer}
+import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, identity_transform}
+import sh.sysl.tekton.handles.Stroke
+import sh.sysl.tekton.lens.{Lens, NEAR_LIMIT}
+import sh.sysl.tekton.palette.LIGHT_PALETTE
+
+// Drawing what a camera in the scene sees: the solids in their own colours, over one plain colour or nothing, with no bed, no
+// shadow, no holes and no selection.
+//
+// **Everything is told from the lens before it reaches the shader**, which has seven digits: a thing a few millimetres before a lens
+// that is far from the origin is as steady as one at the origin.
+//
+// **Depth runs backwards**, from 1 at the near limit to 0 at no end of distance. A float has as many digits near 0 as near 1, and the
+// most of them are wanted far away, so two faces are told apart at a like part of their distance however near the near limit is.
+
+// The pipeline a lens draws with, and the formats it was made for.
+struct LensPipeline
+    color_format: i32
+    depth_format: i32
+    surface: &GpuPipeline
+
+// Draw the document as this lens sees it into targets of these sides, where `half` is half the height of the view at a distance of
+// one, over a ground of this colour, which may be clear. `strokes` go over it, whose points are `scale` pixels each. Records into
+// `cmd` and leaves it open. The meshes that are on the device already stay and are not sent again.
+draw_through(r: &Renderer, device: &GpuDevice, cmd: GpuCommandBuffer, color: &GpuTexture, depth: &GpuTexture, depth_format: i32, color_format: i32,
+             doc: &Document, lens: Lens, half: real, width: real, height: real, ground: [4]f32, shown: Option[Shown] = None,
+             strokes: []const Stroke = [], scale: real = 1.0)
+    val pipeline = r.lens.filter(p -> p.color_format == color_format && p.depth_format == depth_format) match
+        Some(have) -> have
+        None ->
+            val made = LensPipeline(color_format, depth_format, lens_surface(device, color_format, depth_format))
+
+            r.lens = Some(made)
+            made
+
+    r.upload(device, cmd, doc, shown)
+
+    val pass = cmd.render_pass_depth([color_target_clear(color, ground[0], ground[1], ground[2], ground[3])],
+                                     depth_target_clear(depth, 0.0)).expect("a render pass")
+    val none: [4]f32 = [0.0; 4]
+    val unmoved = identity_transform()
+    var u = Uniforms(lens.projection(half, width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
+                     none, [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none, none, [f32(width), f32(height), 0.0, 0.0],
+                     none, none, none, none, none, none, none, none)
+
+    pass.bind_pipeline(pipeline.surface)
+
+    for m in r.drawn(shown).view()
+        if doc.find(m.id) is Some(node)
+            if !node.hole
+                val t = node.transform
+
+                u.model = moved_back(t.matrix().m, lens)
+                u.normals = t.normal_matrix().floats()
+                u.size[3] = if m.smooth then 1.0 else 0.0
+                draw_colored(pass, cmd, &u, doc, m, LIGHT_PALETTE, c -> [c[0], c[1], c[2], 1.0], Some(f32(NEAR_LIMIT)))
+
+    if strokes.len > 0 then draw_strokes(pass, cmd, r.ordinary(device, color_format, depth_format).stroke, strokes, width, height, scale)
+
+    pass.finish()
+end draw_through
+
+// A matrix that puts a mesh in the world, putting it where the lens is the origin instead.
+private moved_back(m: [16]real, lens: Lens) -> [16]f32
+    var out: [16]f32 = [0.0; 16]
+
+    for i in 0..<16 do out[i] = f32(m[i])
+
+    out[12] = f32(m[12] - lens.at.x)
+    out[13] = f32(m[13] - lens.at.y)
+    out[14] = f32(m[14] - lens.at.z)
+    out
+end moved_back
+
+private lens_surface(dev: &GpuDevice, color_format: i32, depth_format: i32) -> &GpuPipeline
+    val buffers = [vertex_buffer(0, u32(FLOATS_PER_VERTEX * sizeof(f32)))]
+    val attributes = [vertex_attribute(0, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
+                      vertex_attribute(1, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 12)]
+    val shape = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "surface_vertex", uniform_buffers = 1).expect("the surface's vertex shader")
+    val shaded = dev.shader(SHADERS, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, "surface_fragment", uniform_buffers = 1).expect("the surface's fragment shader")
+
+    dev.pipeline(shape, shaded, buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,
+                 depth_compare = GPU_COMPAREOP_GREATER).expect("a lens's pipeline")
+end lens_surface

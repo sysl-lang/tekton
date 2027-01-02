@@ -1,11 +1,14 @@
 module sh.sysl.tekton.batch
 
 import sh.sysl.tekton.camera.new_camera
-import sh.sysl.tekton.document.{Document, Node, Parameter, Step, step_of}
+import sh.sysl.tekton.document.{Document, Node, Parameter, Step, cameras_in, step_of}
+import sh.sysl.tekton.lens.lens_named
 import sh.sysl.tekton.options.Options
 import sh.sysl.tekton.playing.{Preparing, prepare_all}
+import sh.sysl.tekton.renderer.Shown
 import sh.sysl.tekton.script.{Run, plain, played_item}
-import sh.sysl.tekton.sheet.{PICTURE_HEIGHT, PICTURE_WIDTH, new_film, new_framing, picture_png}
+import sh.sysl.tekton.sheet.{PICTURE_HEIGHT, PICTURE_WIDTH, lens_png, new_darkroom, new_film, new_framing, picture_png}
+import sysl.buf.Buf
 import sysl.encoding.json.quoted
 import sysl.fs.{entries, make_dir_all, metadata, write_bytes_atomic}
 import sysl.path.join
@@ -30,6 +33,8 @@ end check_frames_directory
 //
 // **Every step is worked out before the first picture is drawn**, since only then is it known what the camera has to hold. Those
 // that do not fit in the memory kept for them are worked out again when they are drawn.
+//
+// Through a camera in the scene each step is seen from where that is in it.
 private[batch] draw_frames(o: Options, run: &Run, source: string, say: string -> unit) -> Result[unit, string]
     val doc = saved_item(o, run, source).map_err(why -> s"${o.file}: ${why}")?
     val item = doc.items()[0]
@@ -59,9 +64,24 @@ private[batch] draw_frames(o: Options, run: &Run, source: string, say: string ->
 
     if steps.failure is Some(why) then return Err(s"At ${quoted(p.name)} ${plain(steps.failed_at)}, ${why}")
 
-    val camera = framing.found().ok_or("There is nothing solid to draw")?
-    val film = new_film(doc, camera, width, height, o.shadow)?
     val kept = steps.steps.unwrap()
+    val picture: &Fn(&sync Step, real) -> Result[Buf[u8], string] =
+        if o.camera != ""
+            val room = new_darkroom()?
+            val lens = lens_named(run.cameras.view(), o.camera)?.lens
+            val (across, down) = if o.sized then (o.width, o.height) else (lens.width, lens.height)
+
+            (step, value) ->
+                val now = lens_named(cameras_in(doc, Some((item.id, step))).view(), o.camera).map_err(why -> s"At ${quoted(p.name)} ${plain(value)}: ${why}")?
+                val png = lens_png(room, doc, now.lens, across, down, Some(Shown(item.id, step, bare = true)))
+
+                room.renderer.forget_steps()
+                png
+        else
+            val camera = framing.found().ok_or("There is nothing solid to draw")?
+            val film = new_film(doc, camera, width, height, o.shadow)?
+
+            (step, _) -> picture_png(film.picture(step)?)
 
     make_dir_all(o.frames).map_err(why -> s"Could not make ${o.frames}: ${why}")?
 
@@ -76,7 +96,7 @@ private[batch] draw_frames(o: Options, run: &Run, source: string, say: string ->
 
                 like = made
                 step_of(doc, made)
-        val png = picture_png(film.picture(step)?)?
+        val png = picture(step, kept.pass.value(slot))?
         val file = join(o.frames, s"${numbered(i)}.png")
 
         write_bytes_atomic(file, png.view()).map_err(why -> s"Could not write ${file}: ${why}")?

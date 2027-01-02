@@ -1,0 +1,99 @@
+module sh.sysl.tekton.lens
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.parse
+
+// Where a lens shows a point, which way is up in it, and what its name is.
+
+private val X: Vec3 = Vec3(1.0, 0.0, 0.0)
+private val Y: Vec3 = Vec3(0.0, 1.0, 0.0)
+private val Z: Vec3 = Vec3(0.0, 0.0, 1.0)
+
+private looking(at: Vec3, way: Vec3, up: Option[Vec3] = None) -> Lens = Lens(at, way, up.unwrap_or(usual_up(way)), 90.0, 200, 100, CLEAR)
+
+private seen(l: Lens, p: Vec3) -> (int, int)
+    val (x, y) = l.project(p).unwrap()
+
+    (int(x.round()), int(y.round()))
+
+private near(a: Vec3, b: Vec3, why: string) = assert((a - b).length() < 1.0e-12, why)
+
+@test
+what_is_to_the_right_and_above_is_drawn_there()
+    val l = looking(Vec3(5.0, -10.0, 3.0), Y)
+
+    assert_eq(seen(l, Vec3(5.0, 0.0, 3.0)), (100, 50), "straight ahead is the middle")
+    assert_eq(seen(l, Vec3(10.0, 0.0, 3.0)), (125, 50), "x is to the right, seen from the front")
+    assert_eq(seen(l, Vec3(5.0, 0.0, 8.0)), (100, 25), "and z up")
+    assert_eq(seen(l, Vec3(5.0, 0.0, 13.0)), (100, 0), "half the field of view is the picture's edge")
+    assert(l.project(Vec3(5.0, -20.0, 3.0)).is_none(), "what is behind it is not in it")
+    near(l.right(), X, "right of y with z up")
+end what_is_to_the_right_and_above_is_drawn_there
+
+@test
+straight_up_and_down_have_x_to_the_right()
+    for way in [Z, Z * -1.0]
+        val l = looking(Vec3(0.0, 0.0, 0.0), way)
+
+        near(l.right(), X, "right")
+        assert(l.up.dot(l.ahead).abs() < 1.0e-12 && (l.up.length() - 1.0).abs() < 1.0e-12, "square, and of length one")
+
+    near(usual_up(Z * -1.0), Y, "up is y, looking down")
+    near(usual_up(Z), Y * -1.0, "and the other way, looking up")
+
+    // All but straight down is as it was, and turns into it without a jump.
+    near(usual_up(Vec3(0.0, 1.0e-3, -1.0).unit()).unit(), Vec3(0.0, 1.0, 1.0e-3).unit(), "a little before it")
+end straight_up_and_down_have_x_to_the_right
+
+@test
+up_that_says_nothing_is_none()
+    assert(upright(Y, Y).is_none(), "the way it looks")
+    assert(upright(Y, Y * -3.0).is_none(), "the other way")
+    assert(upright(Y, Vec3(0.0, 0.0, 0.0)).is_none(), "nowhere")
+    near(upright(Y, Vec3(0.0, 5.0, 2.0)).unwrap(), Z, "what is across is taken")
+
+@test
+a_lens_that_is_carried_is_never_a_mirror()
+    val l = looking(Vec3(0.0, 0.0, 0.0), Y)
+    val m = l.standing(l.at, Vec3(0.0, -4.0, 0.0), Z * 2.0)
+
+    near(m.right(), X * -1.0, "turned to the front, its right is the other way")
+    near(m.ahead, Y * -1.0, "of length one")
+    near(l.standing(l.at, Y, Y).up, Z, "an up that is lost is the usual one")
+end a_lens_that_is_carried_is_never_a_mirror
+
+@test
+a_view_of_another_shape_has_all_of_the_picture()
+    val l = looking(Vec3(0.0, 0.0, 0.0), Y)
+
+    assert((l.half_height() - 1.0).abs() < 1.0e-12, "90 degrees")
+    assert((l.half_height_in(400.0, 100.0) - 1.0).abs() < 1.0e-12, "wider: as high")
+    assert((l.half_height_in(100.0, 100.0) - 2.0).abs() < 1.0e-12, "narrower: as wide, so twice as high")
+
+@test
+names_are_told_apart()
+    val one = (own: string, item: int) -> NamedLens(own, looking(Vec3(0.0, 0.0, 0.0), Y), item, own)
+    val all = distinct([one("eye", 1), one("eye", 5), one("eye 2", 7), one("top", 8), one("eye", 9)])
+    var names = ""
+
+    for c in all.view() do names = names + s"${c.name}:${c.own}:${c.item} "
+
+    assert_eq(names, "eye:eye:1 eye 3:eye:5 eye 2:eye 2:7 top:top:8 eye 4:eye:9 ")
+    assert_eq(lens_named(all.view(), "top").unwrap().item, 8)
+    assert_eq(lens_named(all.view()[3..<4], "x").unwrap_err(), "There is no camera \"x\": the only one is \"top\"")
+    assert_eq(lens_named(all.view()[2..<4], "x").unwrap_err(), "There is no camera \"x\": there are \"eye 2\", \"top\"")
+    assert_eq(lens_named([], "x").unwrap_err(), "There is no camera \"x\", nor any other: a script makes one with `camera`")
+end names_are_told_apart
+
+@test
+the_list_says_what_a_script_gives()
+    val l = Lens(Vec3(1.5, -2.0, 1.0e-12), Y, Z, 45.0, 320, 240, 0x0a8fC0)
+    val text = lenses_json([NamedLens("the \"eye\"", l, 4, "eye"), NamedLens("b", Lens(l.at, l.ahead, l.up, 45.0, 16, 16, CLEAR), 0, "b")])
+
+    assert_eq(text, "[{\"name\":\"the \\\"eye\\\"\",\"item\":4,\"at\":[1.5,-2,0],\"along\":[0,1,0],\"up\":[0,0,1],\"fov\":45,\"size\":[320,240],\"background\":\"#0a8fc0\"}," +
+                    "{\"name\":\"b\",\"item\":null,\"at\":[1.5,-2,0],\"along\":[0,1,0],\"up\":[0,0,1],\"fov\":45,\"size\":[16,16],\"background\":null}]")
+    assert(parse(text).is_ok(), "JSON")
+    assert_eq(lenses_json([]), "[]")
+end the_list_says_what_a_script_gives

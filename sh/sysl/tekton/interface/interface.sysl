@@ -4,7 +4,7 @@ import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.board.{Board, End, Inks, Tool, blank_board, new_board, new_end_board, tool_key}
 import sh.sysl.tekton.camera.{Camera, NamedView, new_camera}
 import sh.sysl.tekton.cube.view_cube
-import sh.sysl.sdl3.{DialogResult, FileFilter, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
+import sh.sysl.sdl3.{DialogResult, FileFilter, GpuDevice, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP, KMOD_ALT, KMOD_CTRL, KMOD_GUI, KMOD_SHIFT, MessageButton, MessageKind, Window, ask, ask_open_file,
                      ask_save_file, message_button}
 import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL, MIN_HEIGHT, MIN_WALL, Making, Node, PRIMITIVES, Pattern, Primitive, Transform, has_outline,
                                 making_key, making_name, new_document, outline_of, primitive_key, primitive_name, top_outline_of, unit_hint,
@@ -12,6 +12,7 @@ import sh.sysl.tekton.document.{Document, Edge, FULL_TURN, MAX_HEIGHT, MAX_WALL,
 import sh.sysl.tekton.draft.Part
 import sh.sysl.tekton.export.{export_3mf, export_stl}
 import sh.sysl.tekton.files.{document_text, export_answer, load_file, files_beside, open_answer, save_answer, save_file}
+import sh.sysl.tekton.lens.CLEAR
 import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Pull, Stroke, drag_body, drag_grip, layout}
 import sh.sysl.tekton.measure.{Mark, Measures, measures}
 import sh.sysl.tekton.picking.{box_pick, pick, pick_hit}
@@ -22,11 +23,11 @@ import sh.sysl.tekton.playing.MAX_KEPT_BYTES
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.profile.{Loop, MAX_REACH, Profile, read_profile}
 import sh.sysl.tekton.glyphs.*
-import sh.sysl.tekton.renderer.{Renderer, SHAPE_COLORS, new_renderer, next_color, shape_color, tint_color}
+import sh.sysl.tekton.renderer.{Renderer, SHAPE_COLORS, draw_through, new_renderer, next_color, shape_color, tint_color}
 import sh.sysl.tekton.script.{add_script, run_script, script_item_document}
 import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJECTS_HEIGHT, MIN_INSPECTOR_WIDTH, MIN_LIBRARY_WIDTH,
                                 MIN_OBJECTS_HEIGHT, Scheme, Settings, default_settings, save_settings}
-import sh.sysl.tekton.sheet.write_picture
+import sh.sysl.tekton.sheet.{ground_of, write_picture}
 import sh.sysl.tekton.space.{Vec2, Vec3}
 import sh.sysl.ui.*
 import sh.sysl.ui.Size as Room
@@ -454,6 +455,13 @@ struct Workspace
     // Whether the last `pace` let the window sleep.
     rested: bool
 
+    // The camera in the scene that the view is through, by its item and what the script of that calls it, or nothing for the
+    // window's own. One that is gone is no camera to look through, and the own view is there as it was.
+    looking: Option[(int, string)]
+
+    // The device the view is drawn with, once it has been.
+    device: Option[&GpuDevice]
+
     private[interface] changed(&self) = self.changes.set(self.changes.read() + 1)
 
     // Whether something is over the viewport that the pointer belongs to instead.
@@ -683,6 +691,7 @@ struct Workspace
     // Everything about the old document goes with it: what it held, what was being typed about it, and an outline being
     // drawn.
     private take_document(&self, doc: &Document, file: string)
+        self.looking = None
         self.close_board()
         close_reshaping(self)
         forget_scripts(self)
@@ -798,7 +807,10 @@ struct Workspace
     end export_picture_file
 
     private export_picture_to(&self, file: string, shadow: bool)
-        document_shown(self).and_then(doc -> write_picture(doc, file, self.camera, shadow)) match
+        val made = if looked_through(self) is Some(c) then write_lens_picture(self, c, file)
+                   else document_shown(self).and_then(doc -> write_picture(doc, file, self.camera, shadow))
+
+        made match
             Ok(_) -> self.problem.set("")
             Err(why) -> self.problem.set(s"Could not export ${name_of(file)}: ${why}")
 
@@ -1166,7 +1178,9 @@ struct Workspace
     frame_all(&self)
         self.board match
             Some(b) -> b.frame()
-            None -> self.camera.frame(self.doc)
+            None ->
+                self.looking = None
+                self.camera.frame(self.doc)
 
         self.changed()
 
@@ -1175,12 +1189,13 @@ struct Workspace
     look_from(&self, v: NamedView)
         if self.is_editing() || self.is_drawing() then return
 
+        self.looking = None
         self.camera.go_to(v)
         self.changed()
 
     // Switch between perspective and orthographic, under the same rule.
     toggle_orthographic(&self)
-        if self.is_editing() || self.is_drawing() then return
+        if self.is_editing() || self.is_drawing() || looked_through(self).is_some() then return
 
         self.camera.toggle_orthographic()
         self.changed()
@@ -1208,7 +1223,7 @@ struct Workspace
     is_reshaping(&self) -> bool = self.reshaping.is_some()
 
     // Whether one thing is being worked on and the rest is left alone: an outline, or the faces of an object.
-    private is_apart(&self) -> bool = self.is_drawing() || self.is_reshaping()
+    private[interface] is_apart(&self) -> bool = self.is_drawing() || self.is_reshaping()
 
     // Whether the document is to be left alone: something is being dragged, or one thing is worked on by itself.
     private[interface] is_busy(&self) -> bool = self.is_editing() || self.is_apart()
@@ -1424,6 +1439,14 @@ struct Workspace
     // across: the handles, with the gaps' lines added to their strokes where dimensions show. `hot` is the
     // handle under the pointer.
     private lay_out(&self, w: real, h: real, hot: Option[Grip] = None)
+        if looked_through(self) is Some(c)
+            self.overlay = layout(new_document(), self.camera, w, h)
+            self.measured = Measures(buf(), buf())
+
+            for s in picture_edges(c.lens, w, h).view() do self.overlay.strokes.push(s)
+
+            return
+
         self.overlay = self.handles(w, h, hot)
         self.measured = if self.show_dimensions && !self.is_reshaping() && !plays_selection(self) then measures(self.doc, self.camera, w, h) else Measures(buf(), buf())
 
@@ -1736,6 +1759,8 @@ struct Workspace
 
             return
 
+        if looked_through(self).is_some() then return self.looking_input(c, r)
+
         val (ox, oy) = c.drag_by(r, 1, PointerButton.Primary, CLICK_SLOP, CLICK_SLOP)
 
         if ox != 0 || oy != 0
@@ -1812,6 +1837,19 @@ struct Workspace
         self.lay_out(real(r.w), real(r.h), hot)
     end input
 
+    // The same while the view is through a camera in the scene, which stands where its script put it: nothing is taken hold of, picked or
+    // turned, and Escape goes back to the window's own view.
+    private looking_input(&self, c: *Canvas, r: Rect)
+        self.tap_waiting = false
+        self.gesture = Gesture.Idle
+        c.hit(r, () -> ())
+        self.typing = c.focus() != NOBODY
+
+        if !self.typing then for p in c.keys() do if p.key == Key.Escape then look_back(self)
+
+        self.lay_out(real(r.w), real(r.h))
+    end looking_input
+
     // Escape while a mesh is edited gives up the drag in progress, whose press is then over though the button is held, or
     // else goes a step back.
     private escape(&self, e: &Reshaping)
@@ -1849,6 +1887,17 @@ struct Workspace
 
         val v = viewport(f ->
             val scale = if self.height > 0 then real(f.rect.h) / real(self.height) else 1.0
+
+            self.device = Some(f.device)
+
+            if looked_through(self) is Some(c)
+                val (w, h) = (real(f.rect.w), real(f.rect.h))
+                val back = self.look().palette.background
+
+                return draw_through(self.renderer, f.device, f.cmd, f.color, f.depth, viewport_depth_format(f.device), VIEWPORT_COLOR_FORMAT,
+                                    self.doc, c.lens, c.lens.half_height_in(w, h), w, h,
+                                    if c.lens.ground == CLEAR then [back[0], back[1], back[2], 1.0] else ground_of(c.lens),
+                                    shown_step(self), self.overlay.strokes.view(), scale)
 
             self.renderer.draw(f.device, f.cmd, f.color, f.depth, viewport_depth_format(f.device), VIEWPORT_COLOR_FORMAT,
                                self.doc, self.camera, real(f.rect.w), real(f.rect.h), scale, self.overlay.strokes.view(),
@@ -1967,6 +2016,7 @@ struct Workspace
         val free = !self.is_apart()
         val sees = !self.is_drawing()
         val pulls = self.reshaping.map(e -> can_extrude(e)).unwrap_or(false)
+        val through = looked_through(self).is_some()
         var all: Buf[Menu] = buf()
 
         all.push(menu("File", [item("New", () -> self.new_file(), "Cmd+N"),
@@ -1980,7 +2030,7 @@ struct Workspace
                                item("Export STL…", () -> self.export_stl_file()),
                                item("Export 3MF…", () -> self.export_3mf_file()),
                                item("Export Picture…", () -> self.export_picture_file(false)),
-                               item("Export Picture with Shadow…", () -> self.export_picture_file(true)),
+                               item("Export Picture with Shadow…", () -> self.export_picture_file(true), enabled = !through),
                                separator(),
                                item("Quit", () -> self.request_quit())]))
         all.push(menu("Edit", [item("Undo", () -> self.undo(), "Cmd+Z", enabled = self.can_undo()),
@@ -2027,7 +2077,9 @@ struct Workspace
                                   item("Split Z", () -> self.split(2), enabled = free && doc.can_arrange),
                                   separator(),
                                   toggle("Rigid", () -> self.toggle_rigid(), doc.rigid, enabled = sees)]))
-        all.push(menu("View", [item("Frame All", () -> self.frame_all(), enabled = !sees || doc.items().len > 0),
+        val views: Buf[MenuItem] = buf()
+
+        views.extend([item("Frame All", () -> self.frame_all(), enabled = !sees || doc.items().len > 0),
                                separator(),
                                item("Home", () -> self.look_from(NamedView.Home), "Cmd+0", enabled = sees),
                                item("Top", () -> self.look_from(NamedView.Top), "Cmd+1", enabled = sees),
@@ -2035,15 +2087,17 @@ struct Workspace
                                item("Right", () -> self.look_from(NamedView.Right), "Cmd+3", enabled = sees),
                                item("Back", () -> self.look_from(NamedView.Back), "Cmd+4", enabled = sees),
                                item("Left", () -> self.look_from(NamedView.Left), "Cmd+5", enabled = sees),
-                               toggle("Orthographic", () -> self.toggle_orthographic(), self.camera.orthographic, "Cmd+P", enabled = sees),
-                               separator(),
+                               toggle("Orthographic", () -> self.toggle_orthographic(), self.camera.orthographic, "Cmd+P", enabled = sees && !through)])
+        views.extend(camera_rows(self, free && !self.is_editing()).view())
+        views.extend([separator(),
                                toggle("Build Volume", () -> self.toggle_volume(), self.show_volume, enabled = sees),
                                toggle("Dimensions", () -> self.toggle_dimensions(), self.show_dimensions, enabled = sees),
                                separator(),
                                toggle("System Appearance", () -> self.choose_scheme(Scheme.System),
                                       self.scheme == Scheme.System),
                                toggle("Light Appearance", () -> self.choose_scheme(Scheme.Light), self.scheme == Scheme.Light),
-                               toggle("Dark Appearance", () -> self.choose_scheme(Scheme.Dark), self.scheme == Scheme.Dark)]))
+                               toggle("Dark Appearance", () -> self.choose_scheme(Scheme.Dark), self.scheme == Scheme.Dark)])
+        all.push(menu("View", views.view()))
         all
     end menus
 
@@ -2449,6 +2503,7 @@ struct Workspace
         if self.problem.read() != "" then self.problem.read()
         elif self.board_word() != "" then self.board_word()
         elif self.outline_problem() != "" then self.outline_problem()
+        elif looked_through(self) is Some(c) then s"Looking through the camera ${c.name}. Escape goes back."
         else
             self.board match
                 Some(b) -> tool_hints(b)
@@ -3027,6 +3082,9 @@ impl View for Dimensioned
 
     paint(&self, c: *Canvas, r: Rect)
         self.inner.paint(c, r)
+
+        if looked_through(self.owner).is_some() then return
+
         c.clip(r)
         c.push_font_size(CUBE_FONT)
         c.ink(self.owner.look().palette.cube_ink)
@@ -3458,4 +3516,4 @@ new_workspace() -> &Workspace =
               () -> appearance(),
               signal(true), signal(true), signal(true), signal(0), signal(0), signal(0),
               signal(false), signal(false), signal(false), signal(false),
-              no_modifiers(), false)
+              no_modifiers(), false, None, None)
