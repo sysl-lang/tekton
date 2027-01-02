@@ -1,0 +1,111 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.png
+import sh.sysl.tekton.options.parse_options
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, make_temp_dir, read_bytes, remove_dir_all, remove_file, write_bytes, write_text}
+
+// Pictures on parts with no window: in `--picture`, through a script's camera, in `--frames` and `--views`, in a scene that runs, and from a document alone.
+
+// A box whose front shows the left half of the picture, red, or the right half, blue, by a setting, seen by a camera.
+private const PART: string =
+    raw"""
+    val s = param("s", 0, { min: 0, max: 0.5, play: 2 })
+    show(box(40, 40, 40).colored("#00ff00").pictured("map.png", { wrap: "round", repeat: 1, move: [s, 0] }))
+    camera("eye", { at: [0, -200, 20], along: "y", size: [60, 60], fov: 30 })
+    """
+
+private told(args: []const string) -> Result[string, string]
+    val all: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+    batch_command(parse_options(all.view())?, text -> ())
+
+// `map.png` is four pixels, each a quarter of the way round: the front, at longitude -90, is between the first, red, and the second, which is red too.
+private with_part(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-pictured").unwrap()
+    val file = s"${dir}/part.sl"
+    val map_ = png.encode(png.image(4, 1, 2, 8, [u8(255), 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255]).unwrap()).unwrap()
+
+    write_bytes(s"${dir}/map.png", map_.view()).unwrap()
+    write_text(file, PART).unwrap()
+    body(dir, file)
+    remove_dir_all(dir).unwrap()
+end with_part
+
+private middle(file: string) -> string
+    val p = png.decode(read_bytes(file).unwrap().view()).unwrap()
+    val i = (p.height / 2 * p.width + p.width / 2) * 4
+    val (r, g, b) = (p.data[i], p.data[i + 1], p.data[i + 2])
+
+    if r > g && r > b then "red" elif b > g && b > r then "blue" elif g > r && g > b then "green" else s"${r} ${g} ${b}"
+end middle
+
+@test
+private a_picture_is_drawn_through_a_camera_and_from_a_document_with_its_file_gone()
+    with_part((dir, file) ->
+        val out = s"${dir}/out.png"
+        val seen = (args: []const string) ->
+            val all: Buf[string] = buf()
+
+            all.extend(["--camera", "eye", "--picture", out])
+            all.extend(args)
+            told(all.view()).unwrap()
+            middle(out)
+
+        assert_eq(seen([file]), "red")
+        assert_eq(seen(["--set", "s=0.5", file]), "blue")
+
+        val saved = s"${dir}/part.tekton"
+
+        told(["--save", saved, file]).unwrap()
+        remove_file(s"${dir}/map.png").unwrap()
+        assert_eq(seen([saved]), "red", "the document has it")
+        assert_eq(told(["--report", file]), Err(s"${file}:2: there is no \"map.png\" in the script's folder")))
+end a_picture_is_drawn_through_a_camera_and_from_a_document_with_its_file_gone
+
+@test
+private each_frame_of_a_played_parameter_has_it()
+    with_part((dir, file) ->
+        val out = s"${dir}/frames"
+
+        told(["--camera", "eye", "--fps", "4", "--frames", out, file]).unwrap()
+
+        val names = entries(out).unwrap()
+        var (red, blue) = (0, 0)
+
+        for e in names
+            middle(s"${out}/${e.name}") match
+                "red" -> red += 1
+                "blue" -> blue += 1
+                other -> panic(s"${e.name}: ${other}")
+
+        assert(red > 1 && blue > 1, s"${red} red and ${blue} blue of ${names.len()}"))
+end each_frame_of_a_played_parameter_has_it
+
+@test
+private the_views_have_it_and_an_export_is_as_without_one()
+    with_part((dir, file) ->
+        val out = s"${dir}/views.png"
+
+        told(["--views", out, file]).unwrap()
+
+        val p = png.decode(read_bytes(out).unwrap().view()).unwrap()
+        var (red, blue) = (0, 0)
+
+        for i in 0..<p.width * p.height
+            val (r, g, b) = (int(p.data[i * 4]), int(p.data[i * 4 + 1]), int(p.data[i * 4 + 2]))
+
+            if r > 2 * g && r > 2 * b then red += 1
+
+            if b > 2 * g && b > 2 * r then blue += 1
+
+        assert(red > 500 && blue > 500, s"${red} red and ${blue} blue")
+
+        told(["--export", s"${dir}/with.stl", file]).unwrap()
+        write_text(file, "show(box(40, 40, 40))").unwrap()
+        told(["--export", s"${dir}/without.stl", file]).unwrap()
+        assert(read_bytes(s"${dir}/with.stl").unwrap().view() == read_bytes(s"${dir}/without.stl").unwrap().view()))
+end the_views_have_it_and_an_export_is_as_without_one

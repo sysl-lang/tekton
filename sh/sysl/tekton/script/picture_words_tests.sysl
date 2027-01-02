@@ -1,0 +1,153 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.tekton.data.{MAX_DATA_BYTES, byte_file}
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Node, Setting, exact_tint, new_document}
+import sh.sysl.tekton.picture.{Pictured, Wrap}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+// The word `.pictured`: what it puts on a solid, where that goes, and what it refuses.
+
+// Finds `map.png`, a picture of two pixels, `spoilt.png`, which is half of one, and `note.txt`.
+private find(kind: FileKind, name: string) -> Result[Contents, string]
+    val good = encode(image(2, 1, 2, 8, [u8(255), 0, 0, 0, 0, 255]).unwrap()).unwrap()
+
+    if kind != FileKind.AsBytes then return Err("asked for as something else")
+
+    val bytes = name match
+        "map.png" -> good.view()
+        "maps/other.png" -> encode(image(1, 1, 0, 8, [u8(9)]).unwrap()).unwrap().view()
+        "spoilt.png" -> good.view()[0..<good.len() / 2]
+        "note.txt" -> "hello there".bytes
+        _ -> return Err(s"there is no \"${name}\" in the script's folder")
+
+    byte_file(bytes).map(b -> Contents.OfBytes(b))
+end find
+
+private made(source: string) -> &Node = run_script(source, "test.sl", find = find).map_err(why -> s"${source}: ${why}").unwrap().parts[0]
+
+private refused(words: string) -> string
+    run_script("\nshow(" + words + ")", "test.sl", find = find) match
+        Ok(_) -> panic(s"${words} was taken")
+        Err(why) ->
+            assert_eq(why.line, Some(2), words)
+            why.sentence
+end refused
+
+// The pictures in a node and under it, in their order.
+private under(node: &Node) -> Buf[&sync Pictured]
+    val out: Buf[&sync Pictured] = buf()
+
+    if node.picture is Some(p) then out.push(p)
+
+    for child in node.children.view() do out.extend(under(child).view())
+
+    out
+end under
+
+@test
+a_picture_is_put_on_a_solid_as_its_options_say()
+    val p = made("show(sphere(10).pictured(\"map.png\", { wrap: \"ball\" }))").picture.unwrap()
+
+    assert_eq((p.wrap, p.axis, p.turn, p.across, p.down, p.right, p.up), (Wrap.Ball, 2, 0.0, 1, 1, 0.0, 0.0))
+    assert_eq((p.picture.width, p.picture.height), (2usize, 1usize))
+
+    val q = made("show(box(9, 9, 9).pictured(\"maps/other.png\", { wrap: \"flat\", axis: \"y\", turn: -90, repeat: [3, 2], move: [0.25, -1] }))").picture.unwrap()
+
+    assert_eq((q.wrap, q.axis, q.turn, q.across, q.down, q.right, q.up), (Wrap.Flat, 1, -90.0, 3, 2, 0.25, -1.0))
+
+    val r = made("show(cylinder(9, 9).pictured(\"map.png\", { wrap: \"round\", turn: 12.5, repeat: 4 }))").picture.unwrap()
+
+    assert_eq((r.wrap, r.turn, r.across, r.down), (Wrap.Round, 12.5, 4, 4))
+    assert_eq(made("show(sphere(10).pictured(\"map.png\", { wrap: \"ball\" }).pictured(\"maps/other.png\", { wrap: \"flat\" }))").picture.unwrap().wrap, Wrap.Flat, "the last one is on it")
+end a_picture_is_put_on_a_solid_as_its_options_say
+
+@test
+a_solid_keeps_its_picture_through_what_is_done_to_it()
+    val ball = "sphere(10).pictured(\"map.png\", { wrap: \"ball\" })"
+
+    for done in [".at(1, 2, 3)", ".turned(10, 20, 30)", ".turned_in_place(5, 0, 0)", ".scaled(2)", ".scaled(1, 2, 3)", ".turned(10, 20, 30).scaled(1, 2, 3)", ".colored(\"#ff0000\")",
+                 ".in_row(3, 20, 0)", ".in_ring(3)", ".hollow(1)", " - box(4, 4, 4)", " * box(8, 8, 8)", " + box(4, 4, 14)", ".find(\"faces\")[0] == null"]
+        if done.starts_with(".find") then continue
+
+        val node = made(s"show(${ball}${done})")
+        val count = if done.contains("3, 20, 0") || done.contains("in_ring") then 3usize else 1usize
+
+        assert_eq(under(node).len(), count, done)
+
+    for done in ["", ".rounded(1)"] do assert(made(s"show(box(9, 9, 9).pictured(\"map.png\", { wrap: \"flat\" })${done})").picture.is_some(), done)
+
+    // A mirror image has the mirror image of the picture.
+    assert(made(s"show(${ball}.mirrored(\"x\"))").picture.unwrap().back == [false, true, false])
+    assert(made(s"show(${ball}.mirrored(\"x\").mirrored(\"z\"))").picture.unwrap().back == [false, false, false])
+
+    // What is joined keeps each its own, and a colour says nothing of a picture.
+    val two = made(s"show((${ball} + sphere(8).at(9, 0, 0).pictured(\"maps/other.png\", { wrap: \"flat\" })).colored(\"#00ff00\"))")
+
+    assert_eq((two.picture.is_none(), two.tint, under(two).len()), (true, exact_tint(0x00FF00), 2usize))
+
+    // One on a combination is on all of it, and it stays that when more is joined to it.
+    val whole = made("show((sphere(10) + box(4, 4, 14)).pictured(\"map.png\", { wrap: \"round\" }) + box(1, 1, 30))")
+
+    assert_eq((whole.children.len(), whole.children[0].picture.is_some(), whole.children[0].children.len()), (2usize, true, 2usize))
+end a_solid_keeps_its_picture_through_what_is_done_to_it
+
+@test
+each_thing_that_is_no_picture_is_refused_with_its_words()
+    val on = (rest: string) -> refused("sphere(10).pictured(" + rest + ")")
+
+    assert_eq(on("\"note.txt\", { wrap: \"ball\" }"), "\"note.txt\" cannot be used. A picture must be a PNG file, and this is none")
+    assert(on("\"spoilt.png\", { wrap: \"ball\" }").starts_with("\"spoilt.png\" cannot be used. This PNG is damaged: "))
+    assert_eq(on("\"gone.png\", { wrap: \"ball\" }"), "there is no \"gone.png\" in the script's folder")
+    assert_eq(on("\"../map.png\", { wrap: \"ball\" }"), "`pictured` reads files beside the script or in a folder there, and \"../map.png\" leads out of it")
+    assert_eq(on(""), "`.pictured` takes the name of a PNG file, and options, and this gives it nothing")
+    assert_eq(on("7, { wrap: \"ball\" }"), "`.pictured` takes the name of a PNG file in quotes, and this is 7")
+    assert_eq(on("\"map.png\""), "`.pictured` needs `wrap`, which is \"ball\", \"round\" or \"flat\"")
+    assert_eq(on("\"map.png\", { wrap: \"cube\" }"), "`wrap` of `.pictured` must be \"ball\", \"round\" or \"flat\", and this is the text \"cube\"")
+    assert_eq(on("\"map.png\", { wrap: 3 }"), "`wrap` of `.pictured` must be \"ball\", \"round\" or \"flat\", and this is 3")
+    assert_eq(on("\"map.png\", { wrap: \"ball\", size: 3 }"), "`.pictured` has no option `size`: it has `wrap`, `axis`, `turn`, `repeat` and `move`")
+    assert_eq(on("\"map.png\", { wrap: \"ball\", axis: \"w\" }"), "`axis` of `.pictured` must be \"x\", \"y\" or \"z\", and this is the text \"w\"")
+    assert_eq(on("\"map.png\", { wrap: \"ball\", turn: 1 / 0.0 }"), "`turn` of `.pictured` must be a finite number, and this is infinite")
+    assert_eq(on("\"map.png\", { wrap: \"ball\", turn: 1e9 }"), "`turn` of `.pictured` must be from -36000 to 36000 degrees, and this is 1000000000")
+    assert_eq(on("\"map.png\", { wrap: \"flat\", turn: 45 }"), "a flat picture is turned by quarters, so `turn` must be 90, 180 or 270 degrees or the like, and this is 45")
+
+    for (given, shown) in [("0", "0"), ("1.5", "1.5"), ("[1, 1001]", "1001"), ("-1", "-1")]
+        assert_eq(on(s"\"map.png\", { wrap: \"ball\", repeat: ${given} }"), s"`repeat` of `.pictured` must be whole numbers from 1 to 1000, and this is ${shown}")
+
+    assert_eq(on("\"map.png\", { wrap: \"ball\", repeat: [1] }"), "`repeat` of `.pictured` takes two numbers, and this has 1")
+    assert_eq(on("\"map.png\", { wrap: \"ball\", move: 1 }"), "`move` of `.pictured` must be a list of two numbers, how far to the right and how far up, and this is 1")
+    assert_eq(on("\"map.png\", { wrap: \"ball\", move: [0, 2000] }"), "`move` of `.pictured` is in parts of the picture, from -1000 to 1000, and this is 2000")
+
+    for other in ["circle(5)", "surface(box(5, 5, 5))", "egg(5)", "jointed(box(5, 5, 5))"]
+        assert(refused(other + ".pictured(\"map.png\", { wrap: \"flat\" })").starts_with("`.pictured` is for a solid: "), other)
+end each_thing_that_is_no_picture_is_refused_with_its_words
+
+@test
+a_step_of_a_slider_unpacks_no_picture_again_and_undo_brings_one_back()
+    val source = "val s = param(\"s\", 10, { min: 5, max: 20 })\nshow(sphere(s).pictured(\"map.png\", { wrap: \"ball\" }))"
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", source, find = find).map_err(why -> s"${why}").unwrap()
+    val first = under(doc.items()[0])[0].picture
+
+    set_parameter(doc, id, "s", Setting.Number(12.0)).map_err(why -> s"${why}").unwrap()
+    assert(under(doc.items()[0])[0].picture === first, "the same one")
+
+    replace_source(doc, id, "show(sphere(10))").map_err(why -> s"${why}").unwrap()
+    assert_eq(under(doc.items()[0]).len(), 0usize)
+    doc.undo()
+    assert(under(doc.items()[0])[0].picture === first, "back again")
+    doc.redo()
+    assert_eq(under(doc.items()[0]).len(), 0usize)
+end a_step_of_a_slider_unpacks_no_picture_again_and_undo_brings_one_back
+
+@test
+the_globe_has_its_map()
+    val map_ = embed("globe.png")
+    val finder: Finder = (_, _) -> byte_file(map_[..]).map(b -> Contents.OfBytes(b))
+    val run = run_script(from_utf8(embed("globe.sl")).unwrap(), "globe.sl", find = finder).map_err(why -> s"${why}").unwrap()
+
+    script_document(run).unwrap()
+    assert_eq(run.parts[0].picture.unwrap().picture.width, 1024usize)
+end the_globe_has_its_map

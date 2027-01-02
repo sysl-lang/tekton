@@ -1,0 +1,107 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.tekton.data.byte_file
+import sh.sysl.tekton.document.{Contents, Document, Node, new_document}
+import sh.sysl.tekton.picture.Pictured
+import sh.sysl.tekton.script.{Finder, add_script}
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+
+// The pictures of a document in its file: those a script puts on its parts, which its files are held for, and those of parts that no script makes any more.
+
+private const PART: string = "show(sphere(10).colored(\"#808080\").pictured(\"map.png\", { wrap: \"ball\", turn: 30 }) + box(2, 2, 20))\n" +
+                             "show(box(9, 9, 9).at(20, 0, 0).pictured(\"map.png\", { wrap: \"flat\", axis: \"x\", repeat: [2, 3], move: [0.5, 0] }).mirrored(\"y\"))"
+
+private png() -> Buf[u8] = encode(image(2, 1, 2, 8, [u8(255), 0, 0, 0, 0, 255]).unwrap()).unwrap()
+
+private document() -> &Document
+    val doc = new_document()
+    val find: Finder = (_, _) -> byte_file(png().view()).map(b -> Contents.OfBytes(b))
+
+    add_script(doc, "part.sl", PART, find = find).map_err(why -> s"${why}").unwrap()
+    doc
+end document
+
+private keys(node: &Node) -> string = s"${node.picture.map(p -> s"[${p.key()}]").unwrap_or("-")}${keys_under(node)}"
+
+private keys_under(node: &Node) -> string
+    var out = ""
+
+    for child in node.children.view() do out = s"${out}(${keys(child)})"
+
+    out
+end keys_under
+
+private wrong(text: string) -> string = document_from_text(text).err().expect("refused")
+
+@test
+a_scripts_pictures_open_with_no_file_to_find()
+    val doc = document()
+    val text = document_text(doc)
+
+    assert(text.starts_with("tekton = 14\n") && !text.contains("pictures = ") && !text.contains("picture = "), text)
+
+    val back = document_from_text(text).unwrap()
+
+    assert_eq(keys_under(back.root), keys_under(doc.root))
+    assert(keys_under(doc.root).contains("ball") && keys_under(doc.root).contains("flat"))
+    assert_eq(document_text(back), text)
+end a_scripts_pictures_open_with_no_file_to_find
+
+private ungrouped() -> &Document
+    val doc = document()
+
+    doc.select(Some(doc.items()[0].id))
+    doc.ungroup_selected().unwrap()
+    doc
+end ungrouped
+
+@test
+what_was_a_scripts_part_has_its_picture_by_itself()
+    val doc = ungrouped()
+    val text = document_text(doc)
+
+    assert_eq((doc.items().len, doc.items()[0].script.is_none()), (2usize, true))
+    assert(text.starts_with("tekton = 14\n"), text)
+    assert(text.contains("    picture = { id = 1, wrap = flat, axis = x, turn = 0.0, repeat = [2, 3], move = [0.5, 0.0], back = [false, true, false] }\n"), text)
+    assert_eq(replace_all(text, "    bytes = ", "").len, text.len - 12, "once, though two parts have it")
+
+    val back = document_from_text(text).unwrap()
+
+    assert_eq(keys_under(back.root), keys_under(doc.root))
+    assert_eq(document_text(back), text)
+    doc.undo()
+    assert(doc.items()[0].script.is_some() && keys_under(doc.root).contains("ball"))
+end what_was_a_scripts_part_has_its_picture_by_itself
+
+@test
+what_a_file_says_of_its_pictures_is_not_taken_on_trust()
+    val good = document_text(ungrouped())
+    val bad = (from: string, to: string, why: string) ->
+        val text = replace_all(good, from, to)
+
+        assert(text != good, from)
+        assert(wrong(text).ends_with(why), s"${to}: ${wrong(text)}")
+
+    bad("wrap = flat", "wrap = cube", ": `wrap` must be ball, round or flat")
+    bad("axis = x", "axis = w", ": `axis` must be x, y or z")
+    bad("repeat = [2, 3]", "repeat = [2, 0]", ": `repeat` must be two whole numbers from 1 to 1000")
+    bad("repeat = [2, 3]", "repeat = [2]", ": `repeat` must be a list of two finite numbers")
+    bad("move = [0.5, 0.0]", "move = [0.5, 1e999]", ": `move` must be a list of two finite numbers")
+    bad("back = [false, true, false]", "back = [false, true]", ": `back` must be a list of three of true or false")
+    bad("wrap = flat, axis = x, turn = 0.0", "wrap = flat, axis = x, turn = 10.0", ": a flat picture is turned by quarters")
+    bad("wrap = flat, ", "", ": a picture has no `wrap`")
+    bad("wrap = flat, ", "wrap = flat, size = 3, ", ": unknown key `size`")
+    bad("{ id = 1, wrap = flat", "{ id = 9, wrap = flat", ": there is no such picture")
+    bad("    bytes = \"iVBOR", "    bytes = \"jVBOR", ": picture 1 cannot be used. A picture must be a PNG file, and this is none")
+    bad("    bytes = \"", "    bytes = \"*", ": `bytes` is not base64")
+    bad("pictures = [\n", "pictures = [\n  { id = 7, bytes = \"iVBORw0KGgo=\" }\n", "")
+    bad("    id = 1\n    bytes", "    id = 0\n    bytes", ": the `id` of a picture must be a whole number above zero")
+    bad("tekton = 14", "tekton = 15", "from a newer Tekton; this one reads up to format 14")
+
+    val none = replace_all(good, "    picture = {", "    # {")
+
+    assert(wrong(none).ends_with(": nothing has picture 1 on it"), wrong(none))
+end what_a_file_says_of_its_pictures_is_not_taken_on_trust
