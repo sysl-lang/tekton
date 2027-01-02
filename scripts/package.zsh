@@ -22,9 +22,10 @@ mkdir -p $out $work/$name/bin $work/$name/share/tekton/examples $work/try
 ( cd $root && sysl build . -o $work/$name/bin/tekton )
 cp $root/README.md $root/LICENSE $work/$name/share/tekton/
 
-# The libraries the package carries, each with its licence, and every reference to one turned to the carried copy.
+# The libraries the package carries, each with its licence, as the font inside the program has, and every reference to one turned to the carried copy.
 carried='/lib(manifoldc?|tbb)\.[0-9.]*dylib$'
 mkdir -p $work/$name/libexec $work/$name/share/tekton/licenses
+cp $root/sh/sysl/tekton/lettering/barlow/OFL.txt $work/$name/share/tekton/licenses/barlow.txt
 places=()
 for library in manifold tbb
 do

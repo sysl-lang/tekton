@@ -1,0 +1,183 @@
+module sh.sysl.tekton.files
+
+import sh.sysl.hocon.Value
+import sh.sysl.parsing.Source
+import sh.sysl.tekton.document.Node
+import sh.sysl.tekton.picture.{MAX_REPEAT, Picture, Pictured, Wrap, read_picture, wrap_called, wrap_name}
+import sysl.buf.{Buf, buf}
+import sysl.text.StrBuilder
+
+// The pictures of a document's nodes, in its file.
+//
+// A node says what is on it in one line, and the pictures stand after the nodes, each once however many have it on them:
+//
+//         picture = { id = 1, wrap = round, axis = z, turn = 0.0, repeat = [1, 1], move = [0.0, 0.0], back = [false, false, false] }
+//
+//     pictures = [
+//       {
+//         id = 1
+//         bytes = "iVBORw0KGgo..."
+//       }
+//     ]
+//
+// The `bytes` are those of the PNG file it came from, in base64. **What a script puts on its parts is not among these**: its files are held with it
+// (`held.sysl`), and it puts them there again. So only what was once a script's part and is a thing of its own now says this.
+
+private const A_PICTURE: string = "a picture"
+
+private[files] struct Pictures
+    all: Buf[&sync Picture]
+
+    any(&self) -> bool = self.all.len() > 0
+
+    private place_of(&self, p: &sync Picture) -> Option[usize]
+        for i in 0..<self.all.len() do if self.all[i].mark == p.mark then return Some(i)
+
+        None
+    end place_of
+
+    private take(&self, node: &Node)
+        if node.picture is Some(p) then if self.place_of(p.picture).is_none() then self.all.push(p.picture)
+
+        // What a script made is not written.
+        if node.script.is_none() then for child in node.children.view() do self.take(child)
+    end take
+
+    // What a node says of its picture.
+    text_of(&self, p: &sync Pictured) -> string =
+        s"{ id = ${self.place_of(p.picture).unwrap() + 1}, wrap = ${wrap_name(p.wrap)}, axis = ${AXES[p.axis]}, turn = ${real_text(p.turn)}, repeat = [${p.across}, ${p.down}], " +
+        s"move = ${numbers_text([p.right, p.up])}, back = [${p.back[0]}, ${p.back[1]}, ${p.back[2]}] }"
+
+    write(&self, b: &StrBuilder)
+        b.push("pictures = [\n")
+
+        for i in 0..<self.all.len()
+            b.push(s"  {\n    id = ${i + 1}\n")
+            write_base64(b, "bytes", self.all[i].bytes.view())
+            b.push("  }\n")
+
+        b.push("]\n")
+    end write
+end Pictures
+
+private val AXES: []string = ["x", "y", "z"]
+
+private[files] pictures_under(root: &Node) -> &Pictures
+    val out: &Pictures = Pictures(buf())
+
+    out.take(root)
+    out
+end pictures_under
+
+// A picture of a file being read, the line it stands on, and whether a node has it on it.
+private[files] struct KeptPicture
+    id: long
+    line: usize
+    picture: &sync Picture
+    used: bool
+end KeptPicture
+
+private[files] struct KeptPictures
+    all: Buf[&KeptPicture]
+
+    // What a node says is on it, or the line and the problem.
+    on_node(&self, v: Value, src: Source) -> Result[&sync Pictured, string]
+        if !v.is_obj() then return refused(src, v.span, "`picture` must be an object")
+
+        for f in v.fields().view()
+            if !["id", "wrap", "axis", "turn", "repeat", "move", "back"].contains(f.key) then return refused(src, f.key_span, s"unknown key `${f.key}`")
+
+        val given = needed_of(v, src, "id", A_PICTURE)?
+        var found: Option[&KeptPicture] = None
+
+        for k in self.all.view() do if given.as_long() == Some(k.id) then found = Some(k)
+
+        val kept = found match
+            Some(k) -> k
+            None -> return refused(src, given.span, "there is no such picture")
+        val wrap_given = needed_of(v, src, "wrap", A_PICTURE)?
+        val wrap = wrap_given.as_text().and_then(t -> wrap_called(t)) match
+            Some(w) -> w
+            None -> return refused(src, wrap_given.span, "`wrap` must be ball, round or flat")
+        val axis_given = needed_of(v, src, "axis", A_PICTURE)?
+        val axis = axis_given.as_text().and_then(t -> AXES[..].index_of(t)) match
+            Some(a) -> a
+            None -> return refused(src, axis_given.span, "`axis` must be x, y or z")
+        val turn_given = needed_of(v, src, "turn", A_PICTURE)?
+        val turn = turn_given.as_real().filter(x -> x.is_finite()) match
+            Some(x) -> x
+            None -> return refused(src, turn_given.span, "`turn` must be a finite number")
+
+        if wrap == Wrap.Flat && turn / 90.0 != (turn / 90.0).round() then return refused(src, turn_given.span, "a flat picture is turned by quarters")
+
+        val repeat = self.two(v, src, "repeat")?
+        val move = self.two(v, src, "move")?
+
+        for n in [repeat.0, repeat.1]
+            if n != n.round() || n < 1.0 || n > real(MAX_REPEAT)
+                return refused(src, v.get("repeat").unwrap().span, s"`repeat` must be two whole numbers from 1 to ${MAX_REPEAT}")
+
+        val back_given = needed_of(v, src, "back", A_PICTURE)?
+        val back: Buf[bool] = buf()
+
+        if back_given.is_arr() then for item in back_given.items().view() do if item.as_bool() is Some(on) then back.push(on)
+
+        if back.len() != 3 || back_given.items().len() != 3 then return refused(src, back_given.span, "`back` must be a list of three of true or false")
+
+        kept.used = true
+        Ok(Pictured(kept.picture, wrap, int(axis), turn, int(repeat.0), int(repeat.1), move.0, move.1, [back[0], back[1], back[2]]))
+    end on_node
+
+    private two(&self, v: Value, src: Source, key: string) -> Result[(real, real), string]
+        val given = needed_of(v, src, key, A_PICTURE)?
+        val out: Buf[real] = buf()
+
+        if given.is_arr() then for item in given.items().view() do if item.as_real() is Some(x) && x.is_finite() then out.push(x)
+
+        if out.len() != 2 || given.items().len() != 2 then return refused(src, given.span, s"`${key}` must be a list of two finite numbers")
+
+        Ok((out[0], out[1]))
+    end two
+
+    // The first picture nothing has on it, and its line.
+    unused(&self) -> Option[(long, usize)]
+        for k in self.all.view() do if !k.used then return Some((k.id, k.line))
+
+        None
+    end unused
+end KeptPictures
+
+// The pictures a file says its nodes have, or the line and the problem. None is taken on trust: each is unpacked once.
+private[files] kept_pictures(root: Value, src: Source) -> Result[&KeptPictures, string]
+    val out: &KeptPictures = KeptPictures(buf())
+    val listed = root.get("pictures") match
+        Some(v) -> v
+        None -> return Ok(out)
+
+    if !listed.is_arr() then return refused(src, listed.span, "`pictures` must be a list")
+
+    for v in listed.items().view()
+        if !v.is_obj() then return refused(src, v.span, "a picture must be an object")
+
+        for f in v.fields().view() do if f.key != "id" && f.key != "bytes" then return refused(src, f.key_span, s"unknown key `${f.key}`")
+
+        val given = needed_of(v, src, "id", A_PICTURE)?
+        val id = given.as_long().unwrap_or(0)
+
+        if id < 1 || id > NUMBER_LIMIT then return refused(src, given.span, "the `id` of a picture must be a whole number above zero")
+
+        for k in out.all.view() do if k.id == id then return refused(src, given.span, s"picture ${id} is there twice")
+
+        val bytes: Buf[u8] = buf()
+
+        bytes.extend(unpacked(v, src, "bytes", 1, A_PICTURE)?)
+
+        val picture = read_picture(bytes.freeze()) match
+            Ok(p) -> p
+            Err(why) -> return refused(src, v.span, s"picture ${id} cannot be used. ${why}")
+
+        out.all.push(KeptPicture(id, src.locate(v.span.start).line, picture, false))
+    end for
+
+    Ok(out)
+end kept_pictures

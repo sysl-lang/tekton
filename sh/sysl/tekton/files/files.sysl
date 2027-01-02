@@ -4,7 +4,7 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, EDITABLE_KIND, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptFile, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, file_called, held_shapes, is_round, making_key, new_script, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, restored_skin, shared_items, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, EDITABLE_KIND, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptFile, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, file_called, held_shapes, is_round, making_key, new_script, pictured, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, restored_skin, shared_items, takes_edges}
 import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.script.run_items
 import sh.sysl.tekton.space.Vec3
@@ -118,10 +118,15 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 
 // Format 13 added a third `mode` of a group, `mode = hull`: its solid is the smallest without dents that holds all of its parts.
 
+// Format 14 added the files of any bytes of a script, as a font is. Where there is one, the list is called `files` as in
+// format 11, and it stands there with its `bytes` in base64 (`held.sysl`). It added the `picture` of a node, too, which says by its id which of the
+// document's `pictures` is on it and how (`pictures.sysl`).
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 13
+const FORMAT_VERSION: long = 14
+const HULL_FORMAT: long = 13
 const PART_COLORS_FORMAT: long = 12
 const DATA_FORMAT: long = 11
 const EDITABLE_FORMAT: long = 10
@@ -224,7 +229,7 @@ private val READ_DEPTH: usize = usize(BRACKET_LIMIT) + 1
 
 // A real as the shortest text that reads back as the same value, with a point or an exponent always, so that
 // negative zero stays itself.
-private real_text(x: real) -> string
+private[files] real_text(x: real) -> string
     var sink = byte_sink()
 
     display_real_shortest(x, &sink, FormatSpec(0, -1, false))
@@ -251,7 +256,7 @@ private[files] numbers_text(values: []const real) -> string
     b.finish()
 end numbers_text
 
-private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes, files: &Files, skins: &Skins)
+private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes, files: &Files, skins: &Skins, pictures: &Pictures)
     val inner = indent + "  "
     val t = node.transform
     val q = t.rotation
@@ -269,6 +274,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
         None -> b.push(s"${inner}tint = ${node.tint}\n")
 
     if says_own_colors(node) then b.push(s"${inner}own_colors = ${node.own_colors}\n")
+    if node.picture is Some(p) then b.push(s"${inner}picture = ${pictures.text_of(p)}\n")
 
     b.push(s"${inner}hole = ${node.hole}\n")
     b.push(s"${inner}at = ${numbers_text([t.translation.x, t.translation.y, t.translation.z])}\n")
@@ -336,7 +342,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
             if node.is_group
                 b.push(s"${inner}parts = [\n")
 
-                for child in node.children.view() do write_node(b, child, inner + "  ", shapes, files, skins)
+                for child in node.children.view() do write_node(b, child, inner + "  ", shapes, files, skins, pictures)
 
                 b.push(s"${inner}]\n")
 
@@ -380,7 +386,9 @@ document_text(doc: &Document) -> string
     val shapes = shapes_under(doc.root)
     val files = files_under(doc.root)
     val skins = skins_under(doc.root)
-    val format = if needs_format_13(doc.root) then FORMAT_VERSION
+    val pictures = pictures_under(doc.root)
+    val format = if files.any_bytes() || pictures.any() then FORMAT_VERSION
+                 elif needs_format_13(doc.root) then HULL_FORMAT
                  elif needs_format_12(doc.root) then PART_COLORS_FORMAT
                  elif files.any_data() then DATA_FORMAT
                  elif skins.any() then EDITABLE_FORMAT
@@ -406,13 +414,14 @@ document_text(doc: &Document) -> string
     else
         b.push("nodes = [\n")
 
-        for item in doc.items() do write_node(b, item, "  ", shapes, files, skins)
+        for item in doc.items() do write_node(b, item, "  ", shapes, files, skins, pictures)
 
         b.push("]\n")
 
     if files.any() then files.write(b, shapes)
     if shapes.any() then shapes.write(b)
     if skins.any() then skins.write(b)
+    if pictures.any() then pictures.write(b)
 
     b.finish()
 end document_text
@@ -434,6 +443,9 @@ private struct Reading
 
     // What the file's editable meshes are.
     skins: &KeptSkins
+
+    // The pictures its nodes have on them, but for those a script puts there.
+    pictures: &KeptPictures
 
     line_of(&self, s: Span) -> usize = self.src.locate(s.start).line
 
@@ -514,6 +526,17 @@ private struct Reading
 
     // One node and everything under it.
     node(&self, v: Value) -> Result[&Node, string]
+        val made = self.without_picture(v)?
+
+        v.get("picture") match
+            None -> Ok(made)
+            Some(given) ->
+                if made.script.is_some() then return Err(self.refusal(given.span, "a script has no `picture`: its parts have those it gives them"))
+
+                Ok(pictured(made, Some(self.pictures.on_node(given, self.src)?)))
+    end node
+
+    private without_picture(&self, v: Value) -> Result[&Node, string]
         if !v.is_obj() then return Err(self.refusal(v.span, "a node must be an object"))
 
         for f in v.fields().view()
@@ -634,7 +657,7 @@ private struct Reading
             None -> 0.0
 
         Ok(restored_shape(id, primitive, t, tint, hole, sides, mirror, clearance, edges, tube_wall, shell))
-    end node
+    end without_picture
 
     // How many sides a round shape says it has.
     private segments(&self, given: Value) -> Result[int, string]
@@ -870,7 +893,7 @@ private kind_phrase(kind: string) -> string = if kind == "extrude" || kind == ED
 
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "own_colors", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models", "files", "skin"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models", "files", "skin", "picture"]
         if k == key then return true
 
     false
@@ -1052,7 +1075,7 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
 
     for f in root.fields().view()
         if f.key != "tekton" && f.key != "next" && f.key != "last" && f.key != "rigid" && f.key != "nodes" && f.key != "meshes" && f.key != "models" &&
-            f.key != "files" && f.key != "skins"
+            f.key != "files" && f.key != "skins" && f.key != "pictures"
             return Err(s"line ${src.locate(f.key_span.start).line}: unknown key `${f.key}`")
 
     val next_value = root.get("next").ok_or("line 1: this document has no `next`")?
@@ -1064,7 +1087,7 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
 
     val replaced = like.map(d -> d.root)
     val shapes = kept_shapes(root, src, replaced.map(r -> held_shapes(r)))?
-    val reading: &Reading = Reading(src, buf(), set[int](), next_id, shapes, kept_files(root, src, shapes)?, kept_skins(root, src)?)
+    val reading: &Reading = Reading(src, buf(), set[int](), next_id, shapes, kept_files(root, src, shapes)?, kept_skins(root, src)?, kept_pictures(root, src)?)
 
     if !nodes.is_arr() then return Err(reading.refusal(nodes.span, "`nodes` must be a list"))
 
@@ -1082,6 +1105,10 @@ document_from_text(text: string, next_revision: int = 1, like: Option[&Document]
 
     reading.skins.unused() match
         Some((id, line)) -> return Err(s"line ${line}: nothing is made of skin ${id}")
+        None -> ()
+
+    reading.pictures.unused() match
+        Some((id, line)) -> return Err(s"line ${line}: nothing has picture ${id} on it")
         None -> ()
 
     var last: Option[int] = None

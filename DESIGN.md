@@ -290,12 +290,53 @@ nothing else about it is different: selecting, moving, snapping, contact, measur
   where it is a part of another group that does not show its parts'; where it is made an editable mesh; and where the
   kernel names a solid that no part has. A hole is drawn as every hole is. In the slices of `--views` the whole is one solid.
 
+### Pictures on parts
+
+A script's solid may carry a picture, a PNG wrapped round it or laid on it (`.pictured`, `script/picture_words.sysl`). `picture` reads
+the file and says how one lies, `document/pictures.sysl` says which triangles show which, and `renderer/pictures.sysl` draws them.
+
+```slate
+show(sphere(120).pictured("globe.png", { wrap: "ball" }).turned(0, 23.4, 0))
+```
+
+| `wrap` | where the picture is |
+|---|---|
+| `"ball"` | by longitude and latitude about the solid's z axis, once round and from pole to pole: the left side is at longitude -180, which is -x, the middle at +x, a quarter further at +y, and the top is the north pole |
+| `"round"` | once round the z axis, from the same place, and once up the height. The ends show the colour |
+| `"flat"` | laid on from above, filling the width and the depth, with its right side at +x and its top at +y. Only what faces up shows it |
+
+- **Options**: `axis`, `"x"`, `"y"` or `"z"`, for another axis than z, where a flat picture on `"y"` is seen from the front and one on `"x"` from
+  the right; `turn`, degrees about the axis, a flat picture by quarters only; `repeat`, a whole number or two, across and down, up to 1000;
+  and `move`, `[right, up]` in parts of the picture.
+- **The place is the solid's own**, in the box it has before anything is cut from it. So the picture is moved, turned, scaled, mirrored and
+  jointed with it, in a scene that runs and a film too, and it makes no difference whether the solid is turned before `.pictured` or after.
+  A ball stretched into an egg has its map stretched with it.
+- **The place in the picture is worked out for every pixel**, from where on the solid the pixel is, and not at the corners. So nothing goes
+  through the kernel's joining, a picture does not pinch at the poles or bend with the facets, and a cut leaves the rest of it where it was.
+- **Large pictures do not shimmer**: each is kept at half the size, a quarter and so on. How much of the picture a pixel covers is worked out from
+  the solid's own place, which has no jump at longitude 180 where the two sides meet, so no line shows there.
+- **Clear places show the solid's colour**, and half clear ones a mixture. The light, the creases and the shadow are as they are without a picture.
+- **What a cut opens up is plain**, in the colour it would have had: the inside of a solid has no picture. So are the walls of `.hollow`
+  and a solid that is used as a hole.
+- **In a combination each solid keeps its own picture.** One on a combination is over all of it, in the box of the whole, and hides those
+  below it. A picture shows on a group that is drawn in one colour too.
+- **A solid that is bent, pulled, made soft or made an editable mesh has no picture any more**, since it is another shape: a picture
+  is put on after that. Parts of a hull show none. The slices of `--views` and every exported STL and 3MF have no pictures.
+- **Only PNG is read**, up to 16384 pixels on a side and 40 million altogether. Every bit depth and kind is shown as 8 bits a channel.
+- **Model files' own places in a picture** (`vt` in an OBJ) are passed over. They belong to corners, where these are worked out from
+  the solid, so they would be another kind of `Wrap`, with numbers beside the corners.
+- **A solid without a picture is drawn by the shaders it always was**, and every solid without one costs one test.
+
+A document holds the PNG as it was read (§ Files). The picture is unpacked once for as long as the document holds the
+file, and once more by a thread that joins an item or works out the steps of a played parameter, since it reads the document for itself. A map of 4096 x 2048
+pixels in a file of 12 MB makes a `--picture` 0.7 seconds longer.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts, `14` when a script holds a file of any bytes or a part has a picture), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -440,6 +481,13 @@ models = [
   ]
   ```
 
+- **A file of any bytes stands in that list too**, for a word that reads what is neither a model nor text, a font for one. It has
+  its `bytes` in base64 where a data file has its `text`, goes by the same rule for its name, and counts against the same limits:
+  16 MB for one, and 64 MB for a script with its data files.
+- **A picture a script puts on a part** is such a file, and nothing is written of it but the file, since the script puts it on again. A part that
+  no script makes, as after Ungroup, says its own: `picture = { id = 1, wrap = flat, axis = x, turn = 0.0, repeat = [2, 3], move = [0.5, 0.0],
+  back = [false, true, false] }`, where `back` is the axes it is mirrored on, and the document has a list `pictures` of an `id` and its `bytes`, once
+  for each picture however many parts have it. A picture that nothing has on it, one that is not there and one that is no PNG are refused.
 - **Opening reads no model and no data from the disk.** A name the document has nothing for is the script's failure, like any other.
 - A name no script could give (one with `..` in it), a model that is not there or that no script holds, two of one name in one
   script, a place that is none, and models that place more than 100 million triangles altogether are refused with their line.
@@ -1016,6 +1064,7 @@ build on an Apple silicon Mac.
 | cameras | `lens`: a camera or a range finder in the scene as plain numbers, under `script`, `document`, `facts` and `renderer` (§ Cameras in the scene) |
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
 | model files | `models`: other programs' files into closed solids (§ Reading model files) |
+| pictures | `picture`: a PNG, and how it lies on a solid, under `data`, `document` and `renderer` (§ Pictures on parts) |
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
 | scripting | slate, embedded in the application (§ Scripting) |
@@ -1046,8 +1095,8 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
-(§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
+made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+(§ Soft shapes), `script/twist_vase.sl` is one mesh in several forms, and `script/globe.sl` has a picture round a ball. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -1077,6 +1126,7 @@ measure.
 | `.scaled(f)`, `.scaled(x, y, z)` | sized from the origin |
 | `.mirrored("x")` | reflected through the plane where that axis is 0 |
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
+| `.pictured("map.png", { wrap: "ball" })` | a PNG beside the script wrapped round the solid, `"ball"` or `"round"`, or laid on it, `"flat"`, with `axis`, `turn`, `repeat` and `move` (§ Pictures on parts) |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
 | `.find(question)` | a list of the faces, edges or corners that answer, each a record of its facts |
@@ -1090,6 +1140,7 @@ measure.
 | `hull(a, b, ...)`, `hull(list)` | the smallest solid without dents that holds them all, a tight skin round them; of outlines, an outline (A hull, below) |
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
 | `circle(d)` | a round outline about the origin |
+| `lettering("words")`, `lettering("words", { size, font, align, spacing, line })` | words as an outline, in Tekton's font or one beside the script (Lettering, below) |
 | `.at(x, y)` of an outline, `a - b` of two | moved by that much; an opening cut in it |
 | `.pulled_up(h)` | a solid of an outline, straight up |
 | `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
@@ -1201,6 +1252,47 @@ val arm = hull(circle(22), circle(16).at(60, 0)).pulled_up(7)
 - What leaves no volume is refused: a part of which a cut left nothing, by its own reason, and parts in one plane.
 
 `script/crank_handle.sl` has both kinds.
+
+**Lettering** is words as an outline, to pull up, cut in or do anything else with that an outline is good for (`lettering/`, which knows
+nothing of slate; the word is `script/lettering_words.sysl`):
+
+```slate
+val name = lettering("WORKSHOP\nshelf 3", { size: 8, align: "middle" })
+
+show(box(70, 30, 3) + name.pulled_up(1.8).at(0, 2, 2))
+```
+
+| option | what, and what it is without it |
+|---|---|
+| `size` | how high a capital H is, in mm, since that is what a ruler finds on a label: 0.5 to 1000, or 10. A round letter reaches a little past it, and `g` below the line |
+| `font` | a font file beside the script, or Tekton's own font |
+| `align` | `"start"`, `"middle"` or `"end"`: which point of each line stands where x is 0. It goes by what is drawn, so the first letter begins exactly there, and spaces at the ends of a line do nothing |
+| `spacing` | how many times as far as the font has it each letter is from the one before: 0.1 to 10, or 1 |
+| `line` | from one baseline to the next, in times the font's own size (its em, which is 1.43 times the capitals of Tekton's own font): 0.1 to 10, or 1.2 |
+
+- **The letters of the first line stand on y = 0**, and the other lines, one after each `\n`, are below it.
+- **A letter's curves are kept as the font has them**, so `sides` cuts them where they are pulled up. Letters that touch or overlap are one
+  piece. Only the contours that meet are cut into straight sides for that, as many as keep each within 0.01 mm of its curve, whatever the size.
+  Two letters that touch at a single point are neither joined nor apart, and are refused.
+- **A longer text has all its curves cut so.** An outline may come to 5000 points, its curves counted at 64 sides to a whole turn, which is some
+  30 letters of Tekton's font: a round letter is many short curves. Cut to 0.01 mm they need fewer sides the smaller they are. An English sentence of
+  some 100 characters fits at a size of 5 mm, 74 at 12 mm and 32 at 100 mm, and a third more of it in capitals. What is longer still is refused, and
+  is made in several pieces. `sides` does nothing to curves that are cut.
+- **What is inside goes by the font's rule**: where its contours go round a point other than 0 times. An outline is filled where an odd number of loops
+  go round, so a contour with the inside on both its sides is left out.
+- **Pairs such as AV stand closer where the font says so**, as far as `stb` reads it: all of a font's `kern` table, or where the font has a GPOS
+  table the plain pairs in that. It reads no Extension lookups, in which many newer fonts keep most of their pairs, and only the first part of the table that has the left letter.
+  Of the 812 pairs Tekton's own font has among the letters, figures and signs of a plain keyboard it reads 748 right. A font without what it reads is set by its widths alone.
+- **One character is one shape, from left to right.** There are no ligatures, no joined scripts such as Arabic, and no accents put on letters: `é` has to be
+  one character, which it is as keyboards type it. Of a collection (`.ttc`) the first font is used, and of a variable font its usual weight.
+- **A font file is TrueType or OpenType**, and is checked in every table before a letter is read of it. It goes by a data file's rule for its name, and the document holds it
+  as bytes (§ Files), so a script opens the same elsewhere.
+- **Tekton's own font is Barlow Medium, and it never changes.** It is in the program, and a document that uses it holds no font and does not name it; with another in its place
+  old documents would come out otherwise. A second font would need a name of its own.
+- Refused at their line: no words, only spaces, a character the font lacks, by name and number, what is no font or a broken one, and a font with no H to measure
+  by.
+
+`script/name_tag.sl` has a name that stands up from a tag and a line cut into it.
 
 **A model file is a solid like any other** (`script/model.sysl`):
 

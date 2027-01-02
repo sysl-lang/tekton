@@ -1,0 +1,418 @@
+module sh.sysl.tekton.lettering
+
+import sh.sysl.manifold.{FillRule, Vec2 as KernelPoint, cross_section}
+import sh.sysl.stb.truetype.{Font, FontError, load_font}
+import sh.sysl.tekton.draft.area_of
+import sh.sysl.tekton.loft.crosses_itself
+import sh.sysl.tekton.profile.{DEFAULT_SEGMENTS, Edge, Extent, Loop, MAX_REACH, Profile, curve_at, edge_bounds, encloses, flattened, from_loops}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+import sysl.text.split
+
+// Words as an outline: the letters of a font, laid out in lines and joined where they meet.
+//
+// This touches no disk and knows nothing of scripts. It is handed the bytes of a font, and answers an outline or one plain
+// sentence saying why there is none.
+//
+// **A font fills its letters by which way their contours go round**, and a point is inside where they go round it other than
+// 0 times. An outline is filled where an odd number of loops go round. So only the contours with the inside on one side of
+// them become loops, and what is inside is the same by either rule.
+//
+// **A contour that meets no other is kept with the font's own curves.** Those that touch, cross each other or cross themselves
+// are cut into short straight sides, and the kernel joins them. In a text with too many points for an outline all are cut, which
+// takes fewer.
+
+// The font letters are made in where no other is named, which every Tekton has. **It never changes**: a document that is
+// lettered in it says no more than that, so with another one here old documents would come out otherwise.
+// Barlow Medium, by The Barlow Project Authors, under the SIL Open Font License 1.1, which is in `barlow/OFL.txt`.
+private val OWN_FONT = embed("barlow/Barlow-Medium.ttf")
+
+// How high a capital may be, in millimetres, and what there may be of the other two numbers.
+const MIN_SIZE: real = 0.5
+const MAX_SIZE: real = 1000.0
+const MIN_TIMES: real = 0.1
+const MAX_TIMES: real = 10.0
+
+// The most characters, spaces and line ends among them.
+const MAX_CHARACTERS: usize = 5000
+
+// How far a side may be off the curve it was cut from, in millimetres.
+private const OFF_CURVE: real = 0.01
+
+// Which point of a line stands where x is 0: the left end of what is drawn, its middle or its right end.
+enum Align
+    Start
+    Middle
+    End
+
+struct Style
+    // The height of a capital H.
+    size: real
+    align: Align
+
+    // How many times as far apart as the font has them the letters stand.
+    spacing: real
+
+    // From one baseline to the next, in times the font's own size (its em).
+    line: real
+end Style
+
+// A font and what a sentence calls it.
+struct Face
+    font: &Font
+    called: string
+
+// Tekton's own font.
+own_face() -> Result[&Face, string] =
+    load_font(OWN_FONT).map(font -> new_face(font, "Tekton's own font")).map_err(why -> s"Tekton's own font cannot be used: ${why.message()}")
+
+// The font in these bytes, or the first of a collection, by the name of its file.
+read_face(bytes: []const u8, name: string) -> Result[&Face, string] =
+    load_font(bytes) match
+        Ok(font) -> Ok(new_face(font, s"\"${name}\""))
+        Err(NotAFont) -> Err(s"\"${name}\" is no font: a TrueType or OpenType file (.ttf, .otf or .ttc) is wanted")
+        Err(why) -> Err(s"\"${name}\" cannot be used: ${why.message()}")
+
+private new_face(font: &Font, called: string) -> &Face = Face(font, called)
+
+// A contour of a letter as it is laid out.
+private[lettering] struct Contour
+    loop_: Loop
+
+    // Its corners with its curves cut.
+    points: Buf[Vec2]
+    box: Extent
+
+private[lettering] contour_of(l: Loop) -> Contour = Contour(l, flattened(l), box_of([l]))
+
+private points_of(contours: Buf[Contour]) -> usize
+    var n = 0usize
+
+    for c in contours.view() do n += c.points.len()
+
+    n
+end points_of
+
+// The outline of these words, which may come to `most` points with its curves cut, or why there is none. The baseline of the
+// first line is where y is 0, and the other lines are below it.
+lettered(face: &Face, words: string, style: Style, most: usize) -> Result[&Profile, string]
+    if words == "" then return Err("`lettering` was given no words")
+
+    val scale = style.size / capital_height(face)?
+    val line = style.line * style.size / capital_height(face)? * real(face.font.units_per_em)
+    val contours: Buf[Contour] = buf()
+    var characters = 0usize
+    var down = 0.0
+
+    for words_of_line in split(words, "\n")
+        val loops: Buf[Loop] = buf()
+        var pen = 0.0
+        var before: Option[int] = None
+
+        for ch in words_of_line.chars
+            characters += 1
+
+            if characters > MAX_CHARACTERS then return Err(s"`lettering` takes at most ${MAX_CHARACTERS} characters")
+
+            val glyph = face.font.glyph(ch)
+
+            if glyph == 0 then return Err(s"${face.called} has no ${character(ch)}")
+
+            before match
+                Some(last) -> pen += real(said_by(face, ch, face.font.kern(last, glyph))?) * style.spacing
+                None -> ()
+
+            draw(face, ch, glyph, scale, Vec2(pen * scale, down), loops)?
+            pen += real(said_by(face, ch, face.font.hmetrics(glyph))?.advance) * style.spacing
+            before = Some(glyph)
+        end for
+
+        characters += 1
+
+        contours.extend(aligned(loops, style.align)?.view())
+        down -= line
+    end for
+
+    if contours.len() == 0 then return Err("`lettering` was given only spaces, which draw nothing")
+
+    // A text too long for its curves as they are is drawn in no finer sides than its size needs.
+    if points_of(contours) > most
+        for i in 0..<contours.len() do contours[i] = contour_of(cut(contours[i].loop_))
+
+        if points_of(contours) > most
+            return Err(s"these words come to more than the ${most} points an outline may have, its curves cut: make them in several pieces")
+    end if
+
+    val made = from_loops(boundary(contours)?.view()).map_err(why -> s"`lettering` cannot be drawn: ${why}")?
+
+    if crosses_itself(made, DEFAULT_SEGMENTS)
+        return Err("two of these letters, or two parts of one, touch only at a point, so they are neither joined nor apart: change `spacing` or `line` a little")
+
+    Ok(made)
+end lettered
+
+// How high the font's H is, in its units.
+private capital_height(face: &Face) -> Result[real, string]
+    val glyph = face.font.glyph('H')
+    val none = s"${face.called} has no capital H, whose height `size` is"
+
+    if glyph == 0 then return Err(none)
+
+    val box = said_by(face, 'H', face.font.glyph_box(glyph))?.ok_or(none)?
+
+    if box.y1 > 0 then Ok(real(box.y1)) else Err(none)
+end capital_height
+
+private said_by[T](face: &Face, ch: char, answer: Result[T, FontError]) -> Result[T, string] =
+    answer.map_err(why -> s"the ${character(ch)} of ${face.called} cannot be drawn: ${why.message()}")
+
+// A character in a sentence, with its number, since not every one can be seen.
+private character(ch: char) -> string
+    val number = f"U+${int(ch)}%04X"
+
+    if int(ch) < 32 || int(ch) == 127 then s"character ${number}" else s"character \"${ch}\" (${number})"
+end character
+
+// A point to the nearest millionth of a thousandth of a millimetre, as the points a script draws are.
+private settled(p: Vec2) -> Vec2 = Vec2((p.x * 1.0e9).round() / 1.0e9 + 0.0, (p.y * 1.0e9).round() / 1.0e9 + 0.0)
+
+// Add the contours of a letter that stands `at`, without those that go round nothing.
+private draw(face: &Face, ch: char, glyph: int, scale: real, at: Vec2, out: Buf[Loop]) -> Result[unit, string]
+    val place = (x: int, y: int) -> at + Vec2(real(x) * scale, real(y) * scale)
+    var start = at
+    var from = at
+    var edges: Buf[Edge] = buf()
+
+    for step in said_by(face, ch, face.font.shape(glyph))?.view()
+        step match
+            MoveTo(x, y) ->
+                finish(start, edges, out)
+                edges = buf()
+                start = place(x, y)
+                from = start
+            LineTo(x, y) ->
+                from = place(x, y)
+                edges.push(Edge.Line(from))
+            QuadTo(cx, cy, x, y) ->
+                // The same curve with the two handles an outline's curves have.
+                val (c, to) = (place(cx, cy), place(x, y))
+
+                edges.push(Edge.Curve(from + (c - from) * (2.0 / 3.0), to + (c - to) * (2.0 / 3.0), to))
+                from = to
+            CubicTo(ax, ay, bx, by, x, y) ->
+                from = place(x, y)
+                edges.push(Edge.Curve(place(ax, ay), place(bx, by), from))
+    end for
+
+    finish(start, edges, out)
+    Ok(())
+end draw
+
+private finish(start: Vec2, edges: Buf[Edge], out: Buf[Loop])
+    if edges.len() == 0 then return
+
+    val made = Loop(start, edges.freeze())
+
+    if encloses(made) then out.push(made)
+end finish
+
+// A line of letters moved to where it is to stand.
+private aligned(loops: Buf[Loop], align: Align) -> Result[Buf[Contour], string]
+    val out: Buf[Contour] = buf()
+
+    if loops.len() == 0 then return Ok(out)
+
+    val box = box_of(loops.view())
+    val by = align match
+        Start -> -box.min.x
+        Middle -> -(box.min.x + box.max.x) / 2.0
+        End -> -box.max.x
+
+    for l in loops.view()
+        val moved = moved_by(l, Vec2(by, 0.0))
+        val at = box_of([moved])
+
+        if at.min.x < -MAX_REACH || at.max.x > MAX_REACH || at.min.y < -MAX_REACH || at.max.y > MAX_REACH
+            return Err(s"these words reach more than ${long(MAX_REACH)} mm from the origin")
+
+        out.push(contour_of(moved))
+    end for
+
+    Ok(out)
+end aligned
+
+private moved_by(l: Loop, by: Vec2) -> Loop
+    val edges: Buf[Edge] = buf()
+
+    for edge in l.edges.view()
+        edges.push(edge match
+            Line(to) -> Edge.Line(settled(to + by))
+            Arc(to, radius, large, ccw) -> Edge.Arc(settled(to + by), radius, large, ccw)
+            Curve(c1, c2, to) -> Edge.Curve(settled(c1 + by), settled(c2 + by), settled(to + by)))
+
+    Loop(settled(l.start + by), edges.freeze())
+end moved_by
+
+// The box of what is drawn, its curves as they are.
+private[lettering] box_of(loops: []const Loop) -> Extent
+    var box = Extent(loops[0].start, loops[0].start)
+
+    for l in loops
+        var from = l.start
+
+        for edge in l.edges.view()
+            val e = edge_bounds(from, edge)
+
+            box = Extent(Vec2(box.min.x.min(e.min.x), box.min.y.min(e.min.y)), Vec2(box.max.x.max(e.max.x), box.max.y.max(e.max.y)))
+            from = edge.end_point()
+
+    box
+end box_of
+
+// A loop with each of its curves cut into as few sides of equal steps as stay within `OFF_CURVE` of it.
+private[lettering] cut(l: Loop) -> Loop
+    val edges: Buf[Edge] = buf()
+    var from = l.start
+
+    for edge in l.edges.view()
+        edge match
+            Curve(c1, c2, to) ->
+                // A curve bends no more than its handles do: this is the most its second derivative can be, over 6.
+                val bend = (from - c1 * 2.0 + c2).length().max((c1 - c2 * 2.0 + to).length())
+                val n = int((0.75 * bend / OFF_CURVE).sqrt().ceil().max(1.0))
+
+                for i in 1..<n do edges.push(Edge.Line(settled(curve_at(from, c1, c2, to, real(i) / real(n)))))
+
+                edges.push(Edge.Line(to))
+            _ -> edges.push(edge)
+
+        from = edge.end_point()
+    end for
+
+    Loop(l.start, edges.freeze())
+end cut
+
+// The loops that bound what these contours fill.
+private[lettering] boundary(contours: Buf[Contour]) -> Result[Buf[Loop], string]
+    val out: Buf[Loop] = buf()
+    val groups = meeting(contours)?
+
+    for i in 0..<contours.len()
+        if groups[i] != i then continue
+
+        val members: Buf[usize] = buf()
+
+        for j in i..<contours.len() do if groups[j] == i then members.push(j)
+
+        // No other contour passes between these, so the others go round all of them equally often.
+        val p = contours[i].points[0]
+        var around = 0
+
+        for j in 0..<contours.len() do if groups[j] != i then around += winding(contours[j].points, p)
+
+        if members.len() == 1 && !meets(contours[i], None)?
+            val inside = around + (if area_of(contours[i].points) > 0.0 then 1 else -1)
+
+            if (around == 0) != (inside == 0) then out.push(contours[i].loop_)
+        else joined(contours, members, around, out)
+    end for
+
+    Ok(out)
+end boundary
+
+// For each contour the first of those it meets, directly or through others: itself where it is the first.
+private meeting(contours: Buf[Contour]) -> Result[Buf[usize], string]
+    val groups: Buf[usize] = buf()
+
+    for i in 0..<contours.len() do groups.push(i)
+
+    for i in 0..<contours.len()
+        for j in i + 1..<contours.len()
+            val (a, b) = (groups[i], groups[j])
+
+            if a != b && near(contours[i].box, contours[j].box) && meets(contours[i], Some(contours[j]))?
+                val (first, other) = (a.min(b), a.max(b))
+
+                for k in 0..<groups.len() do if groups[k] == other then groups[k] = first
+    end for
+
+    Ok(groups)
+end meeting
+
+private near(a: Extent, b: Extent) -> bool =
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
+
+// Whether a contour touches or crosses another, or itself.
+private meets(a: Contour, b: Option[Contour]) -> Result[bool, string]
+    val loops: Buf[Loop] = buf()
+
+    loops.push(a.loop_)
+    b match
+        Some(other) -> loops.push(other.loop_)
+        None -> ()
+
+    Ok(crosses_itself(from_loops(loops.view()).map_err(why -> s"`lettering` cannot be drawn: ${why}")?, DEFAULT_SEGMENTS))
+end meets
+
+// How many times a polygon goes round a point, counter-clockwise above zero.
+private winding(points: Buf[Vec2], p: Vec2) -> int
+    var times = 0
+    var from = points[points.len() - 1]
+
+    for to in points.view()
+        if (from.y > p.y) != (to.y > p.y)
+            val side = (to - from).cross(p - from)
+
+            if to.y > from.y && side > 0.0 then times += 1
+            elif to.y < from.y && side < 0.0 then times -= 1
+
+        from = to
+
+    times
+end winding
+
+// Add the loops round what these contours fill together, where the others go round them `around` times.
+private joined(contours: Buf[Contour], members: Buf[usize], around: int, out: Buf[Loop])
+    val rings: Buf[Buf[KernelPoint]] = buf()
+    var box = contours[members[0]].box
+
+    for m in members.view()
+        val ring: Buf[KernelPoint] = buf()
+        val b = contours[m].box
+
+        for p in flattened(cut(contours[m].loop_)).view() do ring.push(KernelPoint(p.x, p.y))
+
+        rings.push(ring)
+        box = Extent(Vec2(box.min.x.min(b.min.x), box.min.y.min(b.min.y)), Vec2(box.max.x.max(b.max.x), box.max.y.max(b.max.y)))
+    end for
+
+    // What goes round them from outside is stood for by as many squares round them, which are left out again below.
+    for _ in 0..<around.abs()
+        val (l, b, r, t) = (box.min.x - 1.0, box.min.y - 1.0, box.max.x + 1.0, box.max.y + 1.0)
+        val square: Buf[KernelPoint] = buf()
+
+        square.push(KernelPoint(l, b))
+        square.push(if around > 0 then KernelPoint(r, b) else KernelPoint(l, t))
+        square.push(KernelPoint(r, t))
+        square.push(if around > 0 then KernelPoint(l, t) else KernelPoint(r, b))
+        rings.push(square)
+    end for
+
+    val views: Buf[[]const KernelPoint] = buf()
+
+    for ring in rings.view() do views.push(ring.view())
+
+    for ring in cross_section(views.view(), FillRule.NonZero).simplify().to_polygons().view()
+        val edges: Buf[Edge] = buf()
+        var is_square = around != 0
+
+        for p in ring.view()
+            if p.x > box.min.x - 0.5 && p.x < box.max.x + 0.5 then is_square = false
+
+            edges.push(Edge.Line(settled(Vec2(p.x, p.y))))
+
+        val made = Loop(edges[edges.len() - 1].end_point(), edges.freeze())
+
+        if !is_square && encloses(made) then out.push(made)
+    end for
+end joined
