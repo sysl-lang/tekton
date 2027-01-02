@@ -1,0 +1,259 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Affine, POSITION_LIMIT, affine_at}
+import sh.sysl.tekton.facts.{TOUCHING, Tree as Surface, distance_between, tree_of_corners}
+import sh.sysl.tekton.joints.{DEGREE, GROUND, Kind, Place, Pose, about, turn_to, turning}
+import sh.sysl.tekton.script.plain
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+
+// `take` and `release`: a part on a joint, or a thing, takes hold of another thing, which goes with it from then on as it stood at that moment, and lets go of it again.
+//
+// **Nothing pulls or falls.** What is held simply goes along, through whatever is in its way, and what is let go stays where it is. It is not sent anywhere by itself
+// meanwhile.
+//
+// What holds may be stretched, slanted or a mirror image of itself. What is held never is: the place of its origin goes with the part as a point of that does, and it turns
+// as the part's own axes do.
+
+// By what a thing is held: a body, or the part on a joint of a jointed thing that goes with that body.
+struct Grip derives Eq
+    body: int
+    figure: Option[int]
+    joint: int
+end Grip
+
+struct Hold
+    by: Grip
+
+    // Where the origin of the thing is in the part's own space, and how it is turned from the part's axes.
+    at: Vec3
+    turn: Quaternion[real]
+end Hold
+
+// Where the space of a part is in the scene, when its body stands there and its joints are set to these.
+private part_space(r: &Running, by: Grip, stands: Place, values: Buf[real]) -> Affine =
+    by.figure match
+        Some(i) ->
+            val f = r.figures[usize(i)]
+
+            affine_at(stands).after(f.within).after(affine_at(f.at(f.tree.places(Pose(values)), by.joint)))
+        None -> affine_at(stands)
+
+private values_of(r: &Running, by: Grip) -> Buf[real] = by.figure.map(i -> r.figures[usize(i)].values).unwrap_or(buf())
+
+private[running] space_now(r: &Running, by: Grip) -> Affine = part_space(r, by, r.place_of(by.body), values_of(r, by))
+
+// The turn of axes that may be stretched, slanted and reflected, made square and right-handed the same way always.
+private turn_of(a: Affine) -> Quaternion[real]
+    val x = a.x.unit()
+    val y = (a.y - x * a.y.dot(x)).unit()
+
+    turn_to(x, y, x.cross(y))
+end turn_of
+
+private place_in(space: Affine, h: Hold) -> Place = Place(space.apply(h.at), (turn_of(space) * h.turn).normalize())
+
+// Where a thing stands that is held so.
+private[running] held_place(r: &Running, h: Hold) -> Place = place_in(space_now(r, h.by), h)
+
+// Half of the time in which the speed of what is held is taken, in seconds.
+private const INSTANT: real = 1.0e-5
+
+// How fast it goes and turns, from where it is a moment before and a moment after, as what carries it goes now.
+private[running] held_motion(r: &Running, h: Hold) -> Motion
+    val m = r.motion_of(h.by.body)
+    val values = values_of(r, h.by)
+    val rates = h.by.figure.map(i -> r.figures[usize(i)].rates).unwrap_or(buf())
+    val still_ = Vec3(0.0, 0.0, 0.0)
+
+    if m.speed == still_ && m.spin == still_ && rates.view().all(x -> x == 0.0) then return still(held_place(r, h))
+
+    val at = (time: real) ->
+        val spin = m.spin.length()
+        val turned = if spin == 0.0 then m.place.turn else about(m.spin * (1.0 / spin), spin * time / DEGREE) * m.place.turn
+        val then_: Buf[real] = buf()
+
+        for i in 0..<values.len() do then_.push(values[i] + rates[i] * time)
+
+        place_in(part_space(r, h.by, Place(m.place.at + m.speed * time, turned), then_), h)
+    val (before, after) = (at(-INSTANT), at(INSTANT))
+    val each = 1.0 / (2.0 * INSTANT)
+
+    Motion(held_place(r, h), (after.at - before.at) * each, turning(after.turn * before.turn.conjugate()) * each)
+end held_motion
+
+// What a body goes with now: what holds it, or else what carries it.
+private[running] carrier_of(r: &Running, body: int) -> Option[int]
+    val b = r.bodies[usize(body)]
+
+    if b.held is Some(h) then Some(h.by.body) else b.on
+end carrier_of
+
+// Whether a body goes with another, or would if something were let go: what may not take hold of that, since each would carry the other.
+private would_go_with(r: &Running, body: int, under: int) -> bool
+    val b = r.bodies[usize(body)]
+
+    body == under || b.on.map(i -> would_go_with(r, i, under)).unwrap_or(false) || b.held.map(h -> would_go_with(r, h.by.body, under)).unwrap_or(false)
+end would_go_with
+
+// Whether any of these joints of a jointed thing carries a body, which is held then by a part on one of them.
+private[running] carried_by(r: &Running, body: int, figure: int, movable: Buf[int]) -> bool
+    var at = Some(body)
+
+    while at is Some(i)
+        if r.bodies[usize(i)].held is Some(h)
+            if h.by.figure == Some(figure) && r.figures[usize(figure)].tree.chain(h.by.joint).view().any(k -> movable.view().contains(k)) then return true
+
+        at = carrier_of(r, i)
+
+    false
+end carried_by
+
+// Why something cannot be sent anywhere by itself, if it is held.
+private[running] refuse_held(r: &Running, body: int) -> Result[unit, Declined] =
+    r.bodies[usize(body)].held match
+        Some(h) -> Err(Declined(409, s"${quoted(r.bodies[usize(body)].name)} is held by ${said_grip(r, h.by)} and goes with that: let it go with `release` first"))
+        None -> Ok(())
+
+private said_grip(r: &Running, by: Grip) -> string
+    val name = quoted(r.bodies[usize(by.body)].name)
+
+    by.figure.map(i -> s"`${r.figures[usize(i)].tree.joints[usize(by.joint)].name}` of ${name}").unwrap_or(name)
+end said_grip
+
+// What holds something, as JSON: the `id` and the `name` of the thing and the `joint`, `null` where it is the thing itself.
+private[running] grip_json(r: &Running, by: Grip) -> string
+    val b = r.bodies[usize(by.body)]
+    val joint = by.figure.map(i -> quoted(r.figures[usize(i)].tree.joints[usize(by.joint)].name)).unwrap_or("null")
+
+    s"{\"id\":${b.item},\"name\":${quoted(b.name)},\"joint\":${joint}}"
+end grip_json
+
+// The part or the thing that `joint`, `id` and `name` say, if they say any.
+private grip_meant(r: &Running, g: &Given) -> Result[Option[Grip], Declined]
+    val whose = if g.of("id").is_some() || g.of("name").is_some() then Some(body_meant(r, g)?) else None
+
+    if g.of("joint") is Some(name)
+        val (i, k) = joint_meant(r, whose, name, part = true)?
+
+        return Ok(Some(Grip(r.figures[usize(i)].body, Some(i), k)))
+
+    Ok(whose.map(body -> Grip(body, None, GROUND)))
+end grip_meant
+
+private names_thing(g: &Given) -> bool = g.of("thing").is_some() || g.of("thing_id").is_some()
+
+// It answers where the thing is held, `at`, which is its origin in the part's own coordinates and so a `point` that `reach` takes, how far apart the two were, `distance`, where
+// `within` asked for that, and what held it before, `taken_from`, or `null`.
+private[running] take_thing(r: &Running, g: &Given) -> Result[Told, Declined]
+    if !names_thing(g) then return bad("Say what is taken hold of with `thing`, its name, or `thing_id`")
+
+    val thing = body_meant(r, g, "thing_id", "thing")?
+    val by = grip_meant(r, g)?.ok_or(Declined(400, "Say what takes hold with `joint`, whose part it is, or with `name` or `id`, a thing"))?
+    val b = r.bodies[usize(thing)]
+
+    if by.body == thing then return Err(Declined(409, s"${said_grip(r, by)} cannot take hold of itself"))
+
+    if would_go_with(r, by.body, thing) then
+        return Err(Declined(409, s"${said_grip(r, by)} cannot take hold of ${quoted(b.name)}, which carries it"))
+
+    val distance = g.number("within")? match
+        Some(most) ->
+            if !(most >= 0.0 && most <= POSITION_LIMIT) then return bad(s"`within` is from 0 to ${plain(POSITION_LIMIT)} mm, and this is ${plain(most)}")
+
+            val off = distance_to(r, by, thing)?
+
+            if off > most + TOUCHING then
+                return Err(Declined(409, s"${quoted(b.name)} is ${plain((off * 1000.0).round() / 1000.0)} mm from ${said_grip(r, by)}, and `within` is ${plain(most)}"))
+
+            number(off)
+        None -> "null"
+    val before = b.held.map(h -> h.by).filter(was -> was != by).map(was -> grip_json(r, was)).unwrap_or("null")
+    val (space, stands) = (space_now(r, by), r.place_of(thing))
+    val hold = Hold(by, space.undone().apply(stands.at), turn_of(space).conjugate() * stands.turn)
+
+    b.glide = None
+    b.turning = None
+    b.held = Some(hold)
+    r.touched()
+    Ok(Told(0, s"\"at\":${vector(hold.at)},\"distance\":${distance},\"taken_from\":${before}"))
+end take_thing
+
+// It answers what was `let_go`.
+private[running] release_thing(r: &Running, g: &Given) -> Result[Told, Declined]
+    val by = grip_meant(r, g)?
+    val which: Buf[int] = buf()
+
+    if names_thing(g)
+        if by.is_some() then return bad("`thing` is what is let go, and `joint`, `name` and `id` say what lets go of all it holds: give one of them")
+
+        val thing = body_meant(r, g, "thing_id", "thing")?
+
+        if r.bodies[usize(thing)].held.is_none() then return Err(Declined(409, s"${quoted(r.bodies[usize(thing)].name)} is not held"))
+
+        which.push(thing)
+    else
+        for i in 0..<int(r.bodies.len())
+            if r.bodies[usize(i)].held is Some(h)
+                if by.map(one -> h.by.body == one.body && (one.figure.is_none() || h.by == one)).unwrap_or(true) then which.push(i)
+
+        if which.len() == 0 then return Err(Declined(409, by.map(one -> s"${said_grip(r, one)} holds nothing").unwrap_or("Nothing is held")))
+    end if
+
+    // Where each is on what carried it before, found before any is let go that another goes with.
+    val places: Buf[Place] = buf()
+    var names = ""
+
+    for i in which.view()
+        val stands = r.place_of(i)
+
+        places.push(r.bodies[usize(i)].on.map(under -> r.place_of(under).undone().carrying(stands)).unwrap_or(stands))
+
+    for n in 0..<which.len()
+        val b = r.bodies[usize(which[n])]
+
+        b.held = None
+        b.now = still(places[n])
+        names = s"${names}${if names == "" then "" else ","}${quoted(b.name)}"
+
+    r.touched()
+    Ok(Told(0, s"\"let_go\":[${names}]"))
+end release_thing
+
+// How far the surface of a thing with all that goes with it is from that of a part, which is what is on its joint and on any that are fixed to it.
+private distance_to(r: &Running, by: Grip, thing: int) -> Result[real, Declined]
+    val root = (figure: Option[int], joint: int) -> figure match
+        Some(i) ->
+            val tree = r.figures[usize(i)].tree
+            var at = joint
+
+            while at != GROUND && tree.joints[usize(at)].kind == Kind.Fixed do at = tree.joints[usize(at)].parent
+
+            at
+        None -> GROUND
+    val own = root(by.figure, by.joint)
+    val part = surface_of(r, m -> m.body == by.body && root(m.figure, m.joint) == own && (own == GROUND || m.figure == by.figure))
+    val other = surface_of(r, m -> r.is_on(m.body, thing))
+
+    if part.triangles.len() == 0 then return Err(Declined(409, s"There is nothing solid on ${said_grip(r, by)} to measure from"))
+
+    distance_between(part, other).ok_or(Declined(409, s"There is nothing solid in ${quoted(r.bodies[usize(thing)].name)}"))
+end distance_to
+
+// The triangles of what stands so, where they are in the scene now, holes left out.
+private surface_of(r: &Running, wanted: Mount -> bool) -> &Surface
+    val things = r.scene().items()
+    val corners: Buf[Vec3] = buf()
+
+    for i in 0..<r.parts.len()
+        if !wanted(r.parts[i].mount) || things[i].hole then continue
+
+        val mesh = r.stage.mesh_of(things[i])
+        val at = r.stage.stands.unwrap().at[i]
+
+        for k in mesh.indices.view() do corners.push(at.apply(mesh.position(k)))
+
+    tree_of_corners(corners.view())
+end surface_of

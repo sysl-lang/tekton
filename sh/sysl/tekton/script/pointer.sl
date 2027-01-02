@@ -1,4 +1,4 @@
-// An arm that is told what to point at and what to come to, among three things on a board. It is set in no way here: the scene is run, and the
+// An arm that is told what to point at, what to come to and what to fetch, among three things on a board. It is set in no way here: the scene is run, and the
 // arm works out for itself what its joints have to be.
 //
 //     tekton --run pointer.txt --frames film pointer.sl

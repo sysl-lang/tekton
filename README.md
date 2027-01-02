@@ -106,7 +106,7 @@ sysl build . && ./tekton
 - **A scene can [run](DESIGN.md#a-scene-that-runs)**: things are sent to places and joints set while its cameras and range finders go on answering, and the document
   stays as it was. Press Run beside the script and send `POST /tekton/run/move?name=cart&to=100,0,0&in=2` over the control socket, or write the commands in a file:
   `./tekton --run sh/sysl/tekton/script/yard.txt --frames film sh/sysl/tekton/script/yard.sl`. An arm told `reach?joint=hand&thing=cart` or `aim?camera=eye&thing=cart` works out
-  its own joints: `script/pointer.sl` and `script/pointer.txt`.
+  its own joints, `take?joint=hand&thing=cart` has it take hold of that and `release` let it go: `script/pointer.sl` and `script/pointer.txt`. With `&wait=yes` a request is answered when what it sent is there.
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
   `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
   window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.

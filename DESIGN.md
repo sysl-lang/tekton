@@ -1734,6 +1734,27 @@ aim?range_finder=tip&thing=crate&in=1
 - **Nothing is avoided**: the chain goes through what is in its way, itself too.
 - A straight line is refused where the joints cannot follow it from the setting they are in, though the end of it could be reached another way.
 
+**A part takes hold of a thing and lets it go** (`running/holding`):
+
+```
+take?joint=hand&thing=crate&within=2
+release?thing=crate
+```
+
+- **What is held goes with the part as it stood at that moment**, without a jump, and its joints, cameras and what it holds itself go with it. Nothing pulls or falls, and nothing is in its
+  way: it simply goes along. Let go, it stays where it is, goes again with what carried it before, and may be sent about.
+- `joint`, with `id` or `name` where two have one, is the part that holds; `name` or `id` alone is a thing that does, which needs no joints. `thing` or `thing_id` is what it takes.
+- **`within` takes it only if the surfaces are that near**, and refuses with the distance there is otherwise. That is between the triangles as they stand, those of the part with what is fixed to it
+  and those of the thing with what goes with it: 0 where they touch or cross, and for one wholly inside the other the way to the surface round it.
+- **The answer** has where it is held, `at`: its origin in the part's own coordinates, which is a `point` that `reach` takes, so `reach?joint=hand&point=<at>&to=50,0,20` sets it down there. And the
+  `distance` where `within` was given, and `taken_from`.
+- **What another holds is handed over**, and `taken_from` names who had it. **Nothing takes itself or what carries it**, or would carry it again once let go.
+- **What is held is not sent anywhere**: `move` and `turn` are refused, naming who holds it. One that is moving when it is taken is taken where it is, and that movement is over.
+- **A part that is stretched or a mirror image of itself** holds as well. What it holds is never stretched: its origin goes with the part as a point of it, and it turns as the part's axes do.
+- `release?joint=hand` lets go of all that the part holds, `release?name=arm` of all that the thing and its joints do, and `release` alone of everything. The answer has the names, `let_go`.
+- In the state each of the `things` has who it is `held_by`: the `id` and `name` of a thing and the `joint`, or `null`.
+- `reach` and `aim` refuse a thing that the very joints that would move carry. With `from` or `joints` without those, one arm reaches for what another holds.
+
 **A program can be answered when something has arrived**, over the socket:
 
 ```
@@ -1750,7 +1771,7 @@ wait?name=crane&limit=20
 `script/pointer.sl` and `script/pointer.txt` are an example. A command takes 1 to 3 ms on a chain of 7 joints and 3 to 11 on one of 20, a straight line among them.
 
 What it does not do: the joints of `skinned` bend one solid, which would have to be made again, so they stand as the script set them and a command for one is
-refused. What is in a group that cuts, or an item that is hollowed or is a hole, moves as one thing. A thing turns about its own origin. Nothing can be taken hold of or let go.
+refused. What is in a group that cuts, or an item that is hollowed or is a hole, moves as one thing. A thing turns about its own origin.
 Parts that touch are drawn each by itself, so two faces in one place may show through one another.
 
 **Without a window** a file has the commands, each line the seconds and then what is asked over the socket:
@@ -2097,10 +2118,11 @@ Everything runs without a window, so a test or an agent can use the application 
     mesh being edited as above. With nothing to undo it is a 409.
   - **`POST /tekton/run`** runs the scene (§ A scene that runs), or goes on with one that is paused; `/tekton/run/pause` holds it and `/tekton/run/stop` ends it. Each
     answers what `GET /tekton/run` does: the `time`, whether all has `arrived` and in how many seconds it will, `arrives_in`; the `things`, each with its
-    `position`, `rotation`, `velocity`, `spin` and `target`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`.
+    `position`, `rotation`, `velocity`, `spin`, `target` and who it is `held_by`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`.
   - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
     angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much;
-    **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs); and
+    **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs);
+    **`/tekton/run/take?joint=hand&thing=crate&within=2`** has a part take hold of a thing that is near enough, and **`/tekton/run/release?thing=crate`** let it go; and
     **`/tekton/run/halt?name=crate`** stops a thing with its joints, `&joint=boom` one joint, and nothing named everything. `in` is the seconds it takes, 1 where nothing is said and 0 for at once, and `speed`
     the millimetres or degrees a second it goes at its fastest. A thing is named by `id`, by the `name` its script shows it by, or by both where two have one name.
   - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. **With `&wait=yes` it answers when that is there**, and

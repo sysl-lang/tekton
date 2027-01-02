@@ -1,0 +1,119 @@
+module sh.sysl.tekton.facts
+
+import sh.sysl.tekton.skin.nearest_on
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// How far apart two surfaces are: the shortest way from a point of any triangle of one to a point of any triangle of the other.
+//
+// It is that of the surfaces and not of what they enclose. So where they cross it is nothing, and where one solid is wholly inside another it is the way from
+// its surface to the inside of the other's.
+
+// A tree of triangles by their corners, three after another, those of no area left out.
+tree_of_corners(corners: []const Vec3) -> &Tree
+    val out: &Tree = Tree(buf(), buf(), 0)
+    var i = 0usize
+
+    while i + 2 < corners.len
+        out.add(corners[i], corners[i + 1], corners[i + 2])
+        i += 3
+
+    out.finish()
+    out
+end tree_of_corners
+
+// The distance between the surfaces in two trees, or nothing where one of them has none.
+distance_between(a: &Tree, b: &Tree) -> Option[real]
+    if a.triangles.len() == 0 || b.triangles.len() == 0 then return None
+
+    val search: &Search = Search(a, b, real.infinity())
+
+    search.look(0, 0)
+    Some(search.least)
+end distance_between
+
+private struct Search
+    a: &Tree
+    b: &Tree
+    least: real
+
+    // Look at what is under two boxes, unless they are farther apart than what was found already. The larger of the two is opened, and of what is in it the nearer
+    // is looked at first, since what is found there mostly rules out the other.
+    private look(&self, i: int, j: int)
+        val (x, y) = (self.a.branches[usize(i)], self.b.branches[usize(j)])
+
+        if between_boxes(x.box, y.box) >= self.least then return
+
+        if x.count > 0 && y.count > 0
+            for m in x.first..<x.first + x.count
+                val s = self.a.triangles[usize(m)]
+                val own = box_over(s)
+
+                for n in y.first..<y.first + y.count
+                    val t = self.b.triangles[usize(n)]
+
+                    if between_boxes(own, box_over(t)) < self.least then self.least = self.least.min(between_triangles(s, t))
+
+            return
+        end if
+
+        if y.count > 0 || x.count == 0 && x.box.size().length() >= y.box.size().length()
+            val (left, right) = (between_boxes(self.a.branches[usize(x.left)].box, y.box), between_boxes(self.a.branches[usize(x.right)].box, y.box))
+
+            self.look(if left <= right then x.left else x.right, j)
+            self.look(if left <= right then x.right else x.left, j)
+        else
+            val (left, right) = (between_boxes(x.box, self.b.branches[usize(y.left)].box), between_boxes(x.box, self.b.branches[usize(y.right)].box))
+
+            self.look(i, if left <= right then y.left else y.right)
+            self.look(i, if left <= right then y.right else y.left)
+    end look
+end Search
+
+private between_boxes(a: Aabb, b: Aabb) -> real
+    val off = (k: int) -> (a.min.axis(k) - b.max.axis(k)).max(b.min.axis(k) - a.max.axis(k)).max(0.0)
+
+    Vec3(off(0), off(1), off(2)).length()
+end between_boxes
+
+// Two triangles are nearest at a corner of one of them, or at an edge of each, unless one goes through the other.
+private between_triangles(s: Triangle, t: Triangle) -> real
+    val p = [s.a, s.a + s.ab, s.a + s.ac]
+    val q = [t.a, t.a + t.ab, t.a + t.ac]
+    var least = real.infinity()
+
+    for i in 0..<3
+        if goes_through(p[i], p[(i + 1) % 3], t) || goes_through(q[i], q[(i + 1) % 3], s) then return 0.0
+
+        least = least.min((nearest_on(q[0], q[1], q[2], p[i]) - p[i]).length()).min((nearest_on(p[0], p[1], p[2], q[i]) - q[i]).length())
+
+        for k in 0..<3 do least = least.min(between_lines(p[i], p[(i + 1) % 3], q[k], q[(k + 1) % 3]))
+
+    least
+end between_triangles
+
+private goes_through(from: Vec3, to: Vec3, t: Triangle) -> bool
+    val (u, v) = ((from - t.a).dot(t.normal), (to - t.a).dot(t.normal))
+
+    if u * v >= 0.0 then return false
+
+    val on = from + (to - from) * (u / (u - v)) - t.a
+    val whole = t.ab.cross(t.ac).dot(t.normal)
+    val (y, z) = (on.cross(t.ac).dot(t.normal), t.ab.cross(on).dot(t.normal))
+
+    y >= 0.0 && z >= 0.0 && y + z <= whole
+end goes_through
+
+// The distance between two straight lines with ends.
+private between_lines(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> real
+    val (u, v, w) = (b - a, d - c, a - c)
+    val (uu, uv, vv, uw, vw) = (u.dot(u), u.dot(v), v.dot(v), u.dot(w), v.dot(w))
+    val square = uu * vv - uv * uv
+
+    // Where they run side by side any point of the first will do to begin with.
+    val s = if square > 1.0e-12 * uu * vv then ((uv * vw - vv * uw) / square).clamp(0.0, 1.0) else 0.0
+    val t = ((uv * s + vw) / vv).clamp(0.0, 1.0)
+    val back = ((uv * t - uw) / uu).clamp(0.0, 1.0)
+
+    (w + u * back - v * t).length()
+end between_lines

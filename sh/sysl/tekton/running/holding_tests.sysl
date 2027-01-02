@@ -1,0 +1,415 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Mirror, NO_MIRROR, Transform, new_document}
+import sh.sysl.tekton.joints.{DEGREE, Place, about, turning}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.encoding.json.parse
+
+// Things that are held: that they go along as they stood, stay where they are let go, and what is refused.
+
+// An arm of every kind of joint with a jaw fixed at its end, a second one, and things for them to take.
+private const SCENE: string =
+    raw"""
+    val arm = jointed(box(40, 30, 10)).
+        hinge("low", box(10, 8, 60), { at: [3, 2, 10], axis: [1, 2, 0], from: -90, to: 90 }).
+        slider("out", box(6, 6, 40), { on: "low", at: [0, 0, 60], from: 0, to: 30 }).
+        ball("nod", box(8, 8, 10), { on: "out", at: [0, 0, 40], cone: 70, twist: 60 }).
+        fixed("jaw", box(20, 4, 4), { on: "nod", at: [0, 0, 10] }).
+        range_finder("tip", { on: "jaw", at: [0, 0, 4], along: "z" })
+    show(arm.at(5, 5, 0), { name: "arm" })
+    show(jointed(box(20, 20, 10)).hinge("bar", box(5, 5, 50), { at: [0, 0, 10], axis: "x", from: -90, to: 90 }).at(-80, 0, 0), { name: "post" })
+    show(box(12, 9, 6).turned(10, 20, 30).at(20, 10, 130), { name: "crate" })
+    show(box(30, 20, 5).at(60, 0, 0), { name: "cart" })
+    show(box(10, 10, 10).at(60, 0, 5), { name: "load" })
+    """
+
+private scene() -> &Document
+    val doc = new_document()
+
+    add_script(doc, "a.sl", SCENE).unwrap()
+    doc
+end scene
+
+private runs() -> &Running = start_running(scene()).unwrap()
+
+private split_at(text: string) -> (string, string)
+    val at = text.index_of("?").unwrap_or(text.len)
+
+    (text[0..<at], if at < text.len then text[at + 1..] else "")
+end split_at
+
+private told(r: &Running, text: string) -> string
+    val (word, parameters) = split_at(text)
+
+    command(r, word, parameters).map_err(why -> s"${text}: ${why.why}").unwrap().more
+end told
+
+private refused(r: &Running, text: string) -> string
+    val before = running_json(r)
+    val (word, parameters) = split_at(text)
+    val why = command(r, word, parameters).map(_ -> text).unwrap_err().why
+
+    assert_eq(running_json(r), before, s"${text} is refused and has changed something")
+    why
+end refused
+
+private body(r: &Running, name: string) -> int
+    for i in 0..<int(r.bodies.len()) do if r.bodies[usize(i)].name == name && r.bodies[usize(i)].named then return i
+
+    panic(s"no ${name}")
+end body
+
+private stands(r: &Running, name: string) -> Place = r.place_of(body(r, name))
+
+private same_place(a: Place, b: Place, why: string, within: real = 1.0e-9)
+    assert((a.at - b.at).length() <= within, s"${why}: at (${a.at.x}, ${a.at.y}, ${a.at.z}) and not (${b.at.x}, ${b.at.y}, ${b.at.z})")
+    assert(turning(a.turn * b.turn.conjugate()).length() <= within, s"${why}: turned otherwise")
+end same_place
+
+private const AWAY: string = "joints?to={\"low\":-35,\"out\":22,\"nod\":{\"bend\":40,\"out\":-20,\"turn\":33}}"
+
+@test
+what_is_taken_goes_with_the_part_and_stays_where_it_is_let_go()
+    val r = runs()
+    val before = stands(r, "crate")
+
+    told(r, "take?joint=jaw&thing=crate")
+    same_place(stands(r, "crate"), before, "taken without a jump")
+    told(r, AWAY + "&in=1")
+
+    // Each corner of the thing stays as far as it was from each place on the part, all the way.
+    val grip = r.bodies[usize(body(r, "crate"))].held.unwrap().by
+    val spots = [Vec3(0.0, 0.0, 0.0), Vec3(10.0, 0.0, 0.0), Vec3(0.0, 20.0, 0.0), Vec3(0.0, 0.0, 30.0)]
+    val far = (i: usize, k: usize) -> (space_now(r, grip).apply(spots[i]) - stands(r, "crate").apply(spots[k])).length()
+    val first = [far(0, 0), far(1, 1), far(2, 2), far(3, 3), far(1, 3), far(2, 0)]
+
+    for _ in 0..<12
+        r.run(10)
+
+        val now = [far(0, 0), far(1, 1), far(2, 2), far(3, 3), far(1, 3), far(2, 0)]
+
+        for i in 0..<6 do assert((now[i] - first[i]).abs() < 1.0e-9, "it goes as one with the part")
+
+    val there = stands(r, "crate")
+
+    assert((there.at - before.at).length() > 50.0, "and it has gone somewhere")
+    assert_eq(told(r, "release?thing=crate"), "\"let_go\":[\"crate\"]")
+    same_place(stands(r, "crate"), there, "let go")
+    told(r, "joints?to={\"low\":60}&in=0")
+    same_place(stands(r, "crate"), there, "it stays when the part goes on")
+    told(r, "move?name=crate&to=1,2,3&in=0")
+    assert((stands(r, "crate").at - Vec3(1.0, 2.0, 3.0)).length() < 1.0e-9, "and may be sent about again")
+
+    // What carried it before does again.
+    told(r, "move?id=1&by=100,0,0&in=0")
+    assert((stands(r, "crate").at - Vec3(101.0, 2.0, 3.0)).length() < 1.0e-9, "with what it is in")
+end what_is_taken_goes_with_the_part_and_stays_where_it_is_let_go
+
+@test
+a_part_that_is_stretched_turned_or_reflected_holds_without_a_jump()
+    for (stretch, mirror) in [(Vec3(1.0, 1.0, 1.0), Mirror(true, false, false)), (Vec3(1.5, 0.7, 2.0), NO_MIRROR), (Vec3(2.0, 2.0, 2.0), Mirror(false, true, false)),
+                              (Vec3(0.8, 1.1, 1.3), Mirror(true, true, true))]
+        val doc = scene()
+        val id = doc.items()[0].id
+        val why = s"stretched ${stretch.x}, ${stretch.y}, ${stretch.z}, reflected ${mirror.x}, ${mirror.y}, ${mirror.z}"
+
+        doc.rigid = false
+        doc.set_transform(id, Transform(Vec3(20.0, 10.0, 5.0), about(Vec3(1.0, 2.0, 3.0).unit(), 50.0), stretch))
+        doc.select(Some(id))
+
+        if mirror.x then doc.mirror_selected(0).unwrap()
+        if mirror.y then doc.mirror_selected(1).unwrap()
+        if mirror.z then doc.mirror_selected(2).unwrap()
+
+        val r = start_running(doc).unwrap()
+        val before = stands(r, "crate")
+        val box = whole(r)
+
+        told(r, "take?joint=jaw&thing=crate")
+        same_place(stands(r, "crate"), before, why)
+
+        val now = whole(r)
+
+        assert((now.min - box.min).length() < 1.0e-6 && (now.max - box.max).length() < 1.0e-6, s"${why}: what is drawn has not moved")
+
+        val hold = r.bodies[usize(body(r, "crate"))].held.unwrap()
+
+        told(r, AWAY + "&in=0")
+
+        val space = space_now(r, hold.by)
+
+        assert((stands(r, "crate").at - space.apply(hold.at)).length() < 1.0e-9, s"${why}: its origin goes with the part")
+        assert((stands(r, "crate").at - before.at).length() > 20.0, why)
+
+        // Where it is stretched evenly or not at all it is as one with the part.
+        if stretch.x == stretch.y && stretch.y == stretch.z
+            told(r, "release?joint=jaw")
+
+            val let_go = stands(r, "crate")
+
+            told(r, "take?joint=jaw&thing=crate")
+            told(r, "joints?to={\"low\":0,\"out\":0,\"nod\":{\"bend\":0,\"out\":0,\"turn\":0}}&in=0")
+            same_place(stands(r, "crate"), before, s"${why}: there and back", 1.0e-7)
+            assert((let_go.at - before.at).length() > 20.0)
+    end for
+end a_part_that_is_stretched_turned_or_reflected_holds_without_a_jump
+
+private whole(r: &Running) -> Aabb
+    val doc = r.scene()
+    var box = doc.bounds_of(doc.items()[0])
+
+    for item in doc.items() do box = box.joined(doc.bounds_of(item))
+
+    box
+end whole
+
+@test
+what_is_held_is_told_as_fast_as_it_goes()
+    val r = runs()
+
+    told(r, "take?joint=jaw&thing=crate")
+
+    val rest = r.motion_of(body(r, "crate"))
+
+    assert(rest.speed == Vec3(0.0, 0.0, 0.0) && rest.spin == Vec3(0.0, 0.0, 0.0), "at rest")
+    told(r, AWAY + "&in=1")
+    told(r, "move?id=1&by=50,20,0&in=1")
+    told(r, "turn?name=arm&by=90&in=1")
+    r.run(49)
+
+    val before = stands(r, "crate")
+
+    r.run(1)
+
+    val m = r.motion_of(body(r, "crate"))
+
+    r.run(1)
+
+    val after = stands(r, "crate")
+    val speed = (after.at - before.at) * 60.0
+    val spin = turning(after.turn * before.turn.conjugate()) * 60.0
+
+    assert(m.speed.length() > 50.0 && (m.speed - speed).length() < 0.01 * speed.length(), s"${m.speed.length()} and not ${speed.length()}")
+    assert(m.spin.length() > 1.0 && (m.spin - spin).length() < 0.01 * spin.length(), s"${m.spin.length()} and not ${spin.length()}")
+end what_is_held_is_told_as_fast_as_it_goes
+
+@test
+a_thing_holds_another_and_one_that_is_held_holds_too()
+    val r = runs()
+
+    // A thing takes another, and is taken with it.
+    told(r, "take?name=cart&thing=load")
+    told(r, "move?name=cart&by=0,0,40&in=0")
+    assert_eq(stands(r, "load").at.z, 45.0)
+    told(r, "take?joint=jaw&thing=cart")
+    told(r, "take?joint=jaw&thing=crate")
+
+    val (load, cart) = (stands(r, "load"), stands(r, "cart"))
+
+    told(r, AWAY + "&in=0")
+    assert(((stands(r, "load").at - stands(r, "cart").at).length() - (load.at - cart.at).length()).abs() < 1.0e-9, "they stay together")
+    assert((stands(r, "load").at - load.at).length() > 10.0)
+
+    // All at once, each from what it goes with.
+    val (now, under, crate) = (stands(r, "load"), stands(r, "cart"), stands(r, "crate"))
+
+    assert_eq(told(r, "release"), "\"let_go\":[\"crate\",\"cart\",\"load\"]")
+    same_place(stands(r, "load"), now, "the load")
+    same_place(stands(r, "cart"), under, "the cart")
+    same_place(stands(r, "crate"), crate, "the crate")
+    assert_eq(refused(r, "release"), "Nothing is held")
+
+    // What is let go alone leaves with what it holds.
+    told(r, "take?name=cart&thing=load")
+    told(r, "take?joint=jaw&thing=cart")
+    assert_eq(told(r, "release?name=arm"), "\"let_go\":[\"cart\"]")
+    told(r, "move?name=cart&by=0,0,7&in=0")
+    assert((stands(r, "load").at - now.at - Vec3(0.0, 0.0, 7.0)).length() < 1.0e-9)
+end a_thing_holds_another_and_one_that_is_held_holds_too
+
+@test
+nothing_takes_hold_of_itself_or_of_what_carries_it()
+    val r = runs()
+
+    assert_eq(refused(r, "take?joint=jaw&thing=arm"), "`jaw` of \"arm\" cannot take hold of itself")
+    assert_eq(refused(r, "take?name=cart&thing=cart"), "\"cart\" cannot take hold of itself")
+    assert_eq(refused(r, "take?joint=jaw&thing_id=1"), "`jaw` of \"arm\" cannot take hold of \"a\", which carries it")
+    told(r, "take?joint=jaw&thing=post")
+    told(r, "take?joint=bar&thing=crate")
+    assert_eq(refused(r, "take?joint=bar&thing=arm"), "`bar` of \"post\" cannot take hold of \"arm\", which carries it")
+    assert_eq(refused(r, "take?name=crate&thing=arm"), "\"crate\" cannot take hold of \"arm\", which carries it")
+    assert_eq(refused(r, "take?name=crate&thing_id=1"), "\"crate\" cannot take hold of \"a\", which carries it")
+end nothing_takes_hold_of_itself_or_of_what_carries_it
+
+// What carried a thing would again once that is let go, so what a thing in an item holds can never be that item, whoever holds the thing.
+@test
+what_would_go_round_once_something_is_let_go_is_refused_too()
+    val doc = scene()
+
+    add_script(doc, "b.sl", "show(box(5, 5, 5).at(300, 0, 0))").unwrap()
+
+    val r = start_running(doc).unwrap()
+    val (first, other) = (doc.items()[0].id, doc.items()[1].id)
+
+    told(r, s"take?id=${other}&thing=crate")
+    assert(refused(r, s"take?name=crate&thing_id=${first}").contains("which carries it"), "the crate is in the first though the other holds it")
+    told(r, s"move?id=${other}&by=0,0,5&in=0")
+    told(r, "release?thing=crate")
+    told(r, s"move?id=${first}&by=0,0,5&in=0")
+    assert((stands(r, "crate").at.z - 140.0).abs() < 1.0e-9, "carried by the one and then by the other")
+end what_would_go_round_once_something_is_let_go_is_refused_too
+
+@test
+what_is_held_is_handed_over_and_is_sent_nowhere_by_itself()
+    val r = runs()
+
+    assert(told(r, "take?joint=jaw&thing=crate").ends_with("\"distance\":null,\"taken_from\":null"))
+    assert(told(r, "take?joint=jaw&thing=crate").ends_with("\"taken_from\":null"), "taken again by the same")
+    assert_eq(refused(r, "move?name=crate&by=1,0,0"), "\"crate\" is held by `jaw` of \"arm\" and goes with that: let it go with `release` first")
+    assert(refused(r, "turn?name=crate&by=10").contains("is held by"))
+
+    val at = stands(r, "crate")
+
+    assert(told(r, "take?joint=bar&thing=crate").ends_with("\"taken_from\":{\"id\":1,\"name\":\"arm\",\"joint\":\"jaw\"}"))
+    told(r, AWAY + "&in=0")
+    same_place(stands(r, "crate"), at, "the first has let it go")
+    told(r, "joints?to={\"bar\":50}&in=0")
+    assert((stands(r, "crate").at - at.at).length() > 20.0, "and the second carries it")
+    assert_eq(refused(r, "release?joint=jaw"), "`jaw` of \"arm\" holds nothing")
+    assert_eq(refused(r, "release?thing=cart"), "\"cart\" is not held")
+    assert(refused(r, "release?thing=crate&joint=bar").contains("give one of them"))
+end what_is_held_is_handed_over_and_is_sent_nowhere_by_itself
+
+@test
+what_is_moving_is_taken_where_it_is_and_goes_no_further_by_itself()
+    val r = runs()
+
+    told(r, "move?name=crate&by=0,0,60&in=1")
+    told(r, "turn?name=crate&by=90&in=1")
+
+    val wait = command_awaited(r, "move", "name=crate&by=0,0,60&in=1&wait=yes").unwrap().1.unwrap().wait
+
+    r.run(60)
+
+    val at = stands(r, "crate")
+
+    told(r, "take?joint=jaw&thing=crate")
+    assert(wait.how_it_ended() == Some(Ended.TakenOver), "who waited for it is told")
+    r.run(60)
+    same_place(stands(r, "crate"), at, "held still")
+    told(r, "release?thing=crate")
+    r.run(60)
+    same_place(stands(r, "crate"), at, "and let go at rest")
+
+    // Its own joints go on.
+    told(r, "joints?to={\"bar\":50}&in=1")
+    told(r, "take?joint=jaw&thing=post")
+    r.run(120)
+    assert(r.figures[1].of(0)[0] == 50.0, "a jointed thing that is held has its joints")
+end what_is_moving_is_taken_where_it_is_and_goes_no_further_by_itself
+
+@test
+it_is_taken_only_if_it_is_near_enough()
+    val r = runs()
+
+    // The jaw is a box whose top is 124 above the ground, and it is fixed to the part that the crate is measured from too.
+    told(r, "move?name=load&to=8,7,130&in=0")
+
+    val why = refused(r, "take?joint=nod&thing=load&within=5.9")
+
+    assert_eq(why, "\"load\" is 6 mm from `nod` of \"arm\", and `within` is 5.9")
+    assert(told(r, "take?joint=nod&thing=load&within=6").contains("\"distance\":6,"))
+    told(r, "release")
+    told(r, "move?name=load&to=8,7,124&in=0")
+    assert(told(r, "take?joint=jaw&thing=load&within=0").contains("\"distance\":0,"), "they touch")
+    told(r, "release")
+    told(r, "move?name=load&to=8,7,121&in=0")
+    assert(told(r, "take?joint=jaw&thing=load&within=0").contains("\"distance\":0,"), "one in the other")
+
+    // What goes with the thing is a part of it, and what the other holds is none of that.
+    told(r, "release")
+    told(r, "move?name=load&to=60,0,5&in=0")
+    told(r, "take?name=cart&thing=load")
+    assert(refused(r, "take?joint=bar&thing=cart&within=1").contains("is 1"), "farther than that")
+    assert(refused(r, "take?joint=jaw&thing=cart&within=-1").contains("`within` is from 0"))
+    assert(refused(r, "take?joint=jaw&thing=cart&within=near").contains("must be a number"))
+end it_is_taken_only_if_it_is_near_enough
+
+@test
+cameras_finders_and_chains_work_with_what_is_held()
+    val r = runs()
+
+    // The finder in the jaw looks at what the jaw holds.
+    told(r, "move?name=load&to=8,7,134&in=0")
+    told(r, "take?joint=jaw&thing=load")
+    told(r, AWAY + "&in=0")
+
+    val met = r.ranges_now()[0].met.unwrap()
+
+    assert((met.distance - 10.0).abs() < 1.0e-3, s"it finds it ${met.distance} away")
+
+    // The place it is held at is one that a chain can bring to another.
+    val told_ = told(r, "take?joint=jaw&thing=load")
+    val at = parse(s"{${told_}}").unwrap().get("at").unwrap()
+    val n = (i: usize) -> at.at(i).and_then(v -> v.as_real()).unwrap()
+
+    val goal = stands(r, "load").at
+
+    told(r, "joints?to={\"low\":10,\"out\":5,\"nod\":0}&in=0")
+    assert((stands(r, "load").at - goal).length() > 20.0)
+    told(r, s"reach?joint=jaw&point=${n(0)},${n(1)},${n(2)}&to=${goal.x},${goal.y},${goal.z}&in=0.5")
+    r.run(60)
+    assert((stands(r, "load").at - goal).length() < 0.01, "set down where it was wanted")
+
+    // What these joints carry is no place for them to go to, and for others it is.
+    assert(refused(r, "reach?joint=jaw&thing=load").contains("is carried by these joints themselves"))
+    assert(refused(r, "aim?range_finder=tip&thing=load").contains("is carried by these joints themselves"))
+    assert(told(r, "aim?joint=bar&along=z&thing=load&near=yes").contains("\"moving\":[]"))
+
+    // It is told as moving while the joints that carry it do.
+    told(r, "joints?to={\"out\":0}&in=1")
+    assert(told(r, "aim?joint=bar&along=z&thing=load&near=yes").contains("\"moving\":[\"out\"]"))
+
+    // A jointed thing that is held reaches from where it is.
+    told(r, "release")
+    told(r, "take?joint=jaw&thing=post")
+    r.run(120)
+    told(r, AWAY + "&in=0")
+
+    val top = told(r, "aim?joint=bar&along=z&thing=cart&near=yes&in=0")
+
+    assert(parse(s"{${top}}").is_ok())
+end cameras_finders_and_chains_work_with_what_is_held
+
+@test
+the_state_tells_who_holds_what_and_a_scene_begun_again_has_all_back()
+    val doc = scene()
+    val r = start_running(doc).unwrap()
+    val before = running_json(r)
+
+    assert(!before.contains("\"held_by\":{"))
+    told(r, "take?joint=jaw&thing=crate")
+    told(r, "take?name=cart&thing=load")
+
+    val state = running_json(r)
+
+    assert(parse(state).is_ok())
+    assert(state.contains("\"held_by\":{\"id\":1,\"name\":\"arm\",\"joint\":\"jaw\"}") && state.contains("\"held_by\":{\"id\":1,\"name\":\"cart\",\"joint\":null}"), state)
+    told(r, AWAY + "&in=0")
+    assert_eq(running_json(start_running(doc).unwrap()), before)
+end the_state_tells_who_holds_what_and_a_scene_begun_again_has_all_back
+
+@test
+what_take_and_release_cannot_read_is_told()
+    val r = runs()
+
+    assert(refused(r, "take?joint=jaw").contains("with `thing`"))
+    assert(refused(r, "take?thing=crate").contains("Say what takes hold"))
+    assert(refused(r, "take?joint=claw&thing=crate").contains("There is no joint `claw`"))
+    assert(refused(r, "take?joint=jaw&thing=boat").contains("is called \"boat\""))
+    assert(refused(r, "take?joint=jaw&thing=crate&in=1").contains("has no parameter \"in\""))
+    assert(refused(r, "release?thing=boat").contains("is called \"boat\""))
+end what_take_and_release_cannot_read_is_told
