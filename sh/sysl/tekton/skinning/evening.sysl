@@ -1,0 +1,307 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Heap, Map, heap, map}
+
+// The places that the corners of a layer lie over, made to go evenly over the surface where two that are side by side lie over places far apart.
+//
+// **In the hollow between two parts of a surface a layer goes across**, and where it does one corner lies over the one part and the next over the
+// other. When the parts move away from each other, the side between the two would be drawn out to the whole way between them, and the faces there fold over.
+//
+// Such a side is a gap. The surface goes on between its ends, down into the hollow and up again, and the layer's corners round the gap are laid along that
+// way: those at the gap itself over the middle of it, and the others less far from their own place the farther off they are, as far off as
+// the way is long. So every corner still goes with a place of the surface, and what the layer is drawn out by is shared among all of them.
+//
+// **All the other corners keep their places**, and a layer without a gap has every one of them.
+
+// How many times as far apart as the ends of a side their places are in a gap.
+private const STEEP: real = 3.0
+
+// And by how much their shares differ, as a part of all: places that go alike are as good as one.
+private const UNLIKE: real = 0.02
+
+// How many times as long as straight across the way over the surface may be. In a gap as deep as that the layer does not belong to the bottom of it.
+private const DEEPEST: real = 5.0
+
+// How often the corners that were moved are laid evenly among those round them. It takes out the unevenness of ways that go from corner to corner of the
+// surface. Many more would draw an open edge that goes across a hollow down into it.
+private const ROUNDS: int = 30
+
+// The corner in the middle of the way between the places of a side, and how long that is.
+private struct Gap
+    middle: u32
+    long: real
+end Gap
+
+// The sides of a surface at each of its corners, and the shortest way over them from one corner to those that were reached.
+private struct Roads
+    // The corners beside corner `v`, each with a triangle that has both, are from `from[v]` to `from[v + 1]` in these.
+    from: []u32
+    beside: []u32
+    within: []u32
+
+    // How far each corner is from the first, and the next one on the way back with the triangle that has both.
+    far: []real
+    back: []u32
+    by: []u32
+    reached: Buf[u32]
+
+    // Go from `first` until all of `to` are reached, or what is left is farther than `most`.
+    go(self, s: &Surface, first: u32, to: []const u32, most: real)
+        for v in self.reached.view() do self.far[usize(v)] = real.infinity()
+
+        self.reached.clear()
+
+        val wanted: Map[u32, bool] = map()
+        var left = 0usize
+
+        for v in to
+            if wanted.get(v).is_none()
+                wanted.put(v, true)
+                left += 1
+
+        val waiting: Heap[Next] = heap()
+
+        self.far[usize(first)] = 0.0
+        self.reached.push(first)
+        waiting.push(Next(0.0, first))
+
+        while waiting.pop() is Some(next)
+            val v = usize(next.corner)
+
+            // It was reached by a shorter way since.
+            if next.sure > self.far[v] then continue
+            if next.sure > most then return
+
+            if wanted.get(next.corner).is_some()
+                left -= 1
+                if left == 0 then return
+
+            for k in usize(self.from[v])..<usize(self.from[v + 1])
+                val w = usize(self.beside[k])
+                val far = next.sure + (s.at[w] - s.at[v]).length()
+
+                if far >= self.far[w] then continue
+                if self.far[w] == real.infinity() then self.reached.push(u32(w))
+
+                self.far[w] = far
+                self.back[w] = next.corner
+                self.by[w] = self.within[k]
+                waiting.push(Next(far, u32(w)))
+        end while
+    end go
+end Roads
+
+private roads_of(s: &Surface) -> Roads
+    val n = s.at.len()
+    val from: []u32 = [u32(0); n + 1]
+
+    // Both ways along every side of every triangle, as a surface may be open.
+    for v in s.triangles.view() do from[usize(v) + 1] += 2
+    for v in 0..<n do from[v + 1] += from[v]
+
+    val used: []u32 = [u32(0); n]
+    val beside: []u32 = [u32(0); 2 * s.triangles.len()]
+    val within: []u32 = [u32(0); beside.len]
+
+    for i in 0..<s.triangles.len()
+        val (a, b) = (s.triangles[i], s.triangles[after(i)])
+
+        for (one, other) in [(a, b), (b, a)]
+            val k = usize(from[usize(one)] + used[usize(one)])
+
+            beside[k] = other
+            within[k] = u32(i / 3)
+            used[usize(one)] += 1
+    end for
+
+    Roads(from, beside, within, [real.infinity(); n], [u32(0); n], [u32(0); n], buf())
+end roads_of
+
+// The places with those round each gap moved, or nothing where there is no gap. The shares are those of the places as they are.
+private[skinning] evened_places(faces: &Faces, s: &Surface, spots: Buf[Spot], start: Buf[u32], bones: Buf[u16], shares: Buf[real], count: int) -> Option[Buf[Spot]]
+    val under = faces.surface
+    val n = s.at.len()
+    val own: []real = [0.0; usize(count)]
+    val gaps: Buf[Gap] = buf()
+    var known: Option[Roads] = None
+
+    // How much of the way round its gap is left at each corner, more than nothing for those that are to be moved, and which gap that is.
+    val left: []real = [0.0; n]
+    val which: []u32 = [u32(0); n]
+    val waiting: Buf[u32] = buf()
+
+    for i in 0..<s.triangles.len()
+        val (a, b) = (usize(s.triangles[i]), usize(s.triangles[after(i)]))
+
+        // Every side is in two triangles, once each way.
+        if a > b then continue
+
+        val far = (spots[a].at - spots[b].at).length()
+
+        if far <= STEEP * (s.at[a] - s.at[b]).length() || unlike(own, start, bones, shares, a, b) <= UNLIKE then continue
+        if known.is_none() then known = Some(roads_of(under))
+
+        val roads = known.unwrap()
+        val (first, last) = (near_corner(under, spots[a]), near_corner(under, spots[b]))
+
+        roads.go(under, first, [last], far * DEEPEST)
+
+        val long = roads.far[usize(last)]
+
+        if !long.is_finite() || long > far * DEEPEST || first == last then continue
+
+        var middle = last
+
+        while roads.far[usize(middle)] > long / 2.0 do middle = roads.back[usize(middle)]
+
+        for v in [a, b]
+            if long > left[v]
+                left[v] = long
+                which[v] = u32(gaps.len())
+                waiting.push(u32(v))
+
+        gaps.push(Gap(middle, long))
+    end for
+
+    if gaps.len() == 0 then return None
+
+    val (from, beside) = neighbours_of(s)
+    var next = 0usize
+
+    while next < waiting.len()
+        val v = usize(waiting[next])
+
+        next += 1
+
+        for k in usize(from[v])..<usize(from[v + 1])
+            val w = usize(beside[k])
+            val rest = left[v] - (s.at[w] - s.at[v]).length()
+
+            // By a thousandth more at least, so that it comes to an end soon.
+            if rest > left[w] * 1.001
+                left[w] = rest
+                which[w] = which[v]
+                waiting.push(u32(w))
+    end while
+
+    val round: Buf[Buf[u32]] = buf()
+    val loose: Buf[u32] = buf()
+    val out = spots.copy()
+
+    for _ in 0..<gaps.len() do round.push(buf())
+
+    for v in 0..<n
+        if left[v] > 0.0
+            loose.push(u32(v))
+            round[usize(which[v])].push(u32(v))
+
+    for g in 0..<gaps.len() do if round[g].len() > 0 then along(known.unwrap(), under, gaps[g], round[g], left, spots, out)
+
+    lay_evenly(faces, s, from, beside, loose, out)
+    Some(out)
+end evened_places
+
+// How much of what moves them two corners do not have alike, from 0 to 1. `own` is nothing for every bone, before and after.
+private unlike(own: []real, start: Buf[u32], bones: Buf[u16], shares: Buf[real], a: usize, b: usize) -> real
+    var out = 0.0
+
+    for k in usize(start[a])..<usize(start[a + 1]) do own[usize(bones[k])] = shares[k]
+    for k in usize(start[b])..<usize(start[b + 1]) do out += (shares[k] - own[usize(bones[k])]).max(0.0)
+    for k in usize(start[a])..<usize(start[a + 1]) do own[usize(bones[k])] = 0.0
+
+    out
+end unlike
+
+// Move the places of the corners round a gap along the surface to the middle of it, each by as much of its way as is left at it.
+private along(roads: Roads, under: &Surface, gap: Gap, round: Buf[u32], left: []real, spots: Buf[Spot], out: Buf[Spot])
+    val to: Buf[u32] = buf()
+
+    for v in round.view() do to.push(near_corner(under, spots[usize(v)]))
+
+    // A corner at the far end of what is to be moved lies as far from its gap as the gap is long, and its place may lie some times as far.
+    roads.go(under, gap.middle, to.view(), gap.long * DEEPEST)
+
+    for i in 0..<to.len()
+        val v = usize(round[i])
+        val spot = spots[v]
+        val first = (under.at[usize(to[i])] - spot.at).length()
+        val whole = first + roads.far[usize(to[i])]
+
+        if !whole.is_finite() then continue
+
+        var go = (left[v] / gap.long).min(1.0) * whole
+
+        if go <= first
+            out[v] = between(under, spot.triangle, spot.parts, alone(under, spot.triangle, to[i]), if first > 0.0 then go / first else 1.0)
+            continue
+
+        go -= first
+
+        var at = to[i]
+
+        while at != gap.middle
+            val next = roads.back[usize(at)]
+            val t = usize(roads.by[usize(at)])
+            val long = (under.at[usize(next)] - under.at[usize(at)]).length()
+
+            if go <= long || next == gap.middle
+                out[v] = between(under, t, alone(under, t, at), alone(under, t, next), if long > 0.0 then (go / long).min(1.0) else 1.0)
+                break
+
+            go -= long
+            at = next
+        end while
+    end for
+end along
+
+// Lay each of these corners over the place that is, among the places of those beside it, as it is itself among them. The nearer of them count for more.
+private lay_evenly(faces: &Faces, s: &Surface, from: []u32, beside: []u32, loose: Buf[u32], out: Buf[Spot])
+    val to: Buf[Spot] = buf()
+
+    for _ in 0..<ROUNDS
+        to.clear()
+
+        for c in loose.view()
+            val v = usize(c)
+            var (at, way, whole) = (NO_WAY, NO_WAY, 0.0)
+
+            for k in usize(from[v])..<usize(from[v + 1])
+                val w = usize(beside[k])
+                val apart = s.at[v] - s.at[w]
+                val much = 1.0 / apart.length().max(1.0e-9)
+
+                at = at + (out[w].at + apart) * much
+                way = way + faces.up(out[w]) * much
+                whole += much
+
+            to.push(faces.nearest(at * (1.0 / whole), way.unit(), AGAINST, Some(out[v].triangle)).unwrap_or(out[v]))
+        end for
+
+        for i in 0..<loose.len() do out[usize(loose[i])] = to[i]
+    end for
+end lay_evenly
+
+// The corner of its triangle that a place is most at.
+private near_corner(s: &Surface, spot: Spot) -> u32
+    val p = spot.parts
+    val k = if p.x >= p.y && p.x >= p.z then 0usize elif p.y >= p.z then 1 else 2
+
+    s.triangles[3 * spot.triangle + k]
+end near_corner
+
+// The parts of a place that is at corner `v` of a triangle.
+private alone(s: &Surface, t: usize, v: u32) -> Vec3
+    val is = (k: usize) -> if s.triangles[3 * t + k] == v then 1.0 else 0.0
+
+    Vec3(is(0), is(1), is(2))
+end alone
+
+// The place on a triangle that is so much of the way from one to another.
+private between(s: &Surface, t: usize, one: Vec3, other: Vec3, much: real) -> Spot
+    val parts = one + (other - one) * much
+    val (a, b, c) = s.corners(t)
+
+    Spot(t, a * parts.x + b * parts.y + c * parts.z, parts, 0.0)
+end between
