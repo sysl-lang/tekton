@@ -1,0 +1,118 @@
+module sh.sysl.tekton.sheet
+@tests
+
+import sh.sysl.tekton.camera.new_camera
+import sh.sysl.tekton.document.{Document, new_document}
+import sh.sysl.tekton.renderer.{Creases, new_renderer}
+import sh.sysl.tekton.script.add_script
+import sysl.buf.{Buf, buf}
+
+// The halo round what glows: what is laid over a picture, and that it is there only where it is asked for and something glows.
+
+private plain(width: int, height: int, pixel: [4]u8) -> Picture
+    val out: Buf[u8] = buf()
+
+    for _ in 0..<width * height do out.extend(pixel[..])
+
+    Picture(out, width, height)
+end plain
+
+private at(p: Picture, x: int, y: int) -> (int, int, int, int)
+    val i = usize((y * p.width + x) * 4)
+
+    (int(p.pixels[i]), int(p.pixels[i + 1]), int(p.pixels[i + 2]), int(p.pixels[i + 3]))
+end at
+
+// A light of this colour in the middle of blackness, a tenth of the height wide.
+private lamp(side: int, color: [4]u8) -> Buf[u8]
+    val out = plain(side, side, [u8(0), 0, 0, 255]).pixels
+    val (from, to) = (side / 2 - side / 20, side / 2 + side / 20)
+
+    for y in from..<to do for x in from..<to do for c in 0..<4 do out[usize((y * side + x) * 4 + c)] = color[c]
+
+    out
+end lamp
+
+@test
+a_halo_is_in_the_lights_colour_and_less_with_each_step_away()
+    val side = 100
+    val light = lamp(side, [u8(64), 32, 0, 255])
+
+    for ground in [[u8(0), 0, 0, 255], [u8(0), 0, 0, 0]]
+        val p = with_halo(plain(side, side, ground), light.view(), 1.0)
+        var before = 1000
+
+        for x in 55..<68
+            val (r, g, b, a) = at(p, x, 50)
+            val seen = r * a / 255
+
+            assert(seen <= before, s"${x}: ${seen} after ${before}")
+            assert(b == 0 && (g * 2 - r).abs() <= 2, s"${x}: ${r} ${g} ${b}")
+            before = seen
+
+        assert(before > 0 && before < 30, s"${before}")
+        assert_eq(at(p, 30, 50), at(p, 69, 50), "the same on both sides")
+        assert_eq(at(p, 50, 30), at(p, 50, 69))
+        assert_eq(at(p, 0, 0), (int(ground[0]), int(ground[1]), int(ground[2]), int(ground[3])), "and nothing far away")
+    end for
+
+    // On white there is nothing to add.
+    assert_eq(at(with_halo(plain(side, side, [u8(255), 255, 255, 255]), light.view(), 1.0), 56, 50), (255, 255, 255, 255))
+end a_halo_is_in_the_lights_colour_and_less_with_each_step_away
+
+@test
+without_light_or_strength_a_picture_is_as_it_was()
+    val p = plain(40, 30, [u8(10), 20, 30, 77])
+
+    assert(with_halo(p, plain(40, 30, [u8(0), 0, 0, 255]).pixels.view(), 1.0).pixels.view() == p.pixels.view())
+    assert(with_halo(p, plain(40, 30, [u8(64), 64, 64, 255]).pixels.view(), 0.0).pixels.view() == p.pixels.view())
+
+    // A picture smaller than what the light spreads over.
+    assert_eq(with_halo(plain(1, 1, [u8(0), 0, 0, 255]), [u8(64), 64, 64, 255], 1.0).pixels.len(), 4)
+end without_light_or_strength_a_picture_is_as_it_was
+
+private scene(more: string) -> &Document
+    val doc = new_document()
+
+    add_script(doc, "a.sl", s"show(box(20, 20, 20).colored(\"#ff8000\")${more})\nshow(box(20, 20, 20).at(60, 0, 0).colored(\"#404040\"))").map_err(why -> s"${why}").unwrap()
+    doc.select(None)
+    doc
+end scene
+
+@test
+a_picture_has_one_only_where_it_is_asked_for_and_something_glows()
+    if !in_desktop_session() then return
+
+    val dev = drawing_device().unwrap()
+    val c = new_camera()
+
+    c.turn = 0.0
+    c.tilt = 0.0
+    c.frame(scene(""))
+
+    val r = new_renderer()
+    val drawn = (doc: &Document, halo: Option[real]) -> clear_picture(dev, doc, c, 200, 150, false, Creases(None, None, false, halo), r).unwrap()
+    val reach = (p: Picture) ->
+        var n = 0
+
+        for i in 0..<usize(p.width * p.height) do if p.pixels[4 * i + 3] > 0 then n += 1
+
+        n
+    val (dark, lit) = (scene(""), scene(".glowing(1)"))
+
+    assert(drawn(dark, Some(1.0)).pixels.view() == drawn(dark, None).pixels.view(), "nothing glows")
+    assert(drawn(lit, Some(0.0)).pixels.view() == drawn(lit, None).pixels.view(), "not asked for")
+
+    val (plain_, faint, strong) = (reach(drawn(lit, None)), drawn(lit, Some(0.3)), drawn(lit, Some(1.0)))
+
+    assert(reach(strong) > plain_ * 5 / 4, s"${reach(strong)} and ${plain_}")
+
+    var (w, s) = (0, 0)
+
+    for i in 0..<usize(200 * 150)
+        w += int(faint.pixels[4 * i + 3])
+        s += int(strong.pixels[4 * i + 3])
+
+    assert(s > w, "the stronger is more solid")
+    assert(drawn(lit, None).pixels.view() == drawn(lit, Some(0.0)).pixels.view(), "the next picture has none of it")
+end a_picture_has_one_only_where_it_is_asked_for_and_something_glows

@@ -1,0 +1,174 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.tekton.document.{MOST_GLOW, Tone, Worn}
+import sh.sysl.tekton.script.{color_of, plain}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+
+// The colour and the glow of things in a scene that runs: a thing is switched on and off, fades, or takes another colour, `glow?name=lamp&to=1&in=0.5` and
+// `color?name=sign&to=c8553d`.
+//
+// **No node is made and no mesh is looked at.** What is told is kept beside the parts on the stage, and put on them as they are drawn. So it costs the same
+// however large a thing is, and where nothing is told a thing looks as the document has it.
+
+// Something on its way to a colour, or to a number, which is then the first of the three.
+private[running] struct Fade derives Eq
+    course: Course
+    to: [3]real
+
+// What became of all that was told of one thing. `held` is where that was when `live` began: a mixture of it all, and how much of the way from what the
+// document has it is.
+private[running] struct Track
+    held: Option[Tone]
+    live: Option[Fade]
+
+    at(self, now: long) -> Option[Tone]
+        val f = self.live match
+            Some(f) -> f
+            None -> return self.held
+        val way = if f.course.is_over(now) then 1.0 else f.course.at(now).way
+
+        // The one over the other is again so much of the way to one colour.
+        val before = self.held.unwrap_or(Tone(f.to, 0.0))
+        val left = before.way * (1.0 - way)
+        val whole = left + way
+
+        if whole <= 0.0 then return Some(Tone(f.to, 0.0))
+
+        var to = f.to
+
+        for k in 0..<3 do to[k] = (before.to[k] * left + f.to[k] * way) / whole
+
+        Some(Tone(to, whole))
+    end at
+
+    left(self, now: long) -> long = self.live.map(f -> f.course.left(now)).unwrap_or(0)
+
+    halted(self, now: long) -> Track = Track(self.at(now), None)
+end Track
+
+private[running] val NO_TRACK: Track = Track(None, None)
+
+// What a part on the stage was told to look like.
+private[running] struct Look
+    color: Track
+    glow: Track
+    shine: Track
+
+    left(&self, now: long) -> long = self.color.left(now).max(self.glow.left(now)).max(self.shine.left(now))
+
+    worn(&self, now: long) -> Option[Worn]
+        val (color, glow, shine) = (self.color.at(now), self.glow.at(now), self.shine.at(now))
+
+        if color.is_none() && glow.is_none() && shine.is_none() then None else Some(Worn(color, glow, shine))
+    end worn
+
+    private[running] halt(&self, now: long)
+        self.color = self.color.halted(now)
+        self.glow = self.glow.halted(now)
+        self.shine = self.shine.halted(now)
+    end halt
+end Look
+
+private[running] looks_for(count: usize) -> Buf[&Look]
+    val out: Buf[&Look] = buf()
+
+    for _ in 0..<count do out.push(Look(NO_TRACK, NO_TRACK, NO_TRACK))
+
+    out
+end looks_for
+
+// The parts that `joint`, `id` and `name` mean: those of a joint, or those of a thing with all of its joints.
+private parts_meant(r: &Running, g: &Given) -> Result[Buf[int], Declined]
+    val whose = if g.of("joint").is_none() || g.of("id").is_some() || g.of("name").is_some() then Some(body_meant(r, g)?) else None
+    val on = g.of("joint") match
+        Some(name) -> Some(joint_meant(r, whose, name, part = true)?)
+        None -> None
+    val out: Buf[int] = buf()
+
+    for i in 0..<r.parts.len()
+        val m = r.parts[i].mount
+        val meant = on match
+            Some((figure, joint)) -> m.figure == Some(figure) && m.joint == joint
+            None -> Some(m.body) == whose
+
+        if meant then out.push(int(i))
+
+    if out.len() == 0 then return Err(Declined(409, "There is nothing to be seen of that"))
+
+    Ok(out)
+end parts_meant
+
+// `to` of a colour, with the mark before its six digits or without, since a form has to write that as %23.
+private color_given(g: &Given, name: string) -> Result[Option[[3]real], Declined]
+    val text = g.of(name) match
+        Some(t) -> t
+        None -> return Ok(None)
+    val rgb = color_of(if text.starts_with("#") then text else "#" + text)
+        .ok_or(Declined(400, s"`${name}` is a colour such as ff8800, and this is ${quoted(text)}"))?
+
+    Ok(Some([real(rgb >> 16) / 255.0, real(rgb >> 8 & 255) / 255.0, real(rgb & 255) / 255.0]))
+end color_given
+
+// How long a change takes, which is none where nobody said.
+private fading(r: &Running, g: &Given) -> Result[Course, Declined]
+    val even = g.of("ease") match
+        None -> false
+        Some(text) -> if text == "yes" || text == "no" then text == "no" else return bad(s"`ease` is yes or no, and this is ${quoted(text)}")
+    val seconds = g.number("in")?.unwrap_or(0.0)
+
+    if seconds < 0.0 || seconds > MOST_SECONDS then return bad(s"`in` is from 0 to ${plain(MOST_SECONDS)} seconds, and this is ${plain(seconds)}")
+
+    Ok(Course(r.steps, steps_for(Pace.Within(seconds), even, 0.0)?, even))
+end fading
+
+// Have a thing glow so much, where its script says what of it glows, or else all of it. `color` is what in.
+private[running] glow_thing(r: &Running, g: &Given) -> Result[long, Declined]
+    val parts = parts_meant(r, g)?
+    val to = g.number("to")?
+    val color = color_given(g, "color")?
+
+    if to.is_none() && color.is_none() then return bad("`glow` needs `to`, how much, where 1 is all its own light and 0 none, or `color`, what it glows in")
+    if to is Some(n) && (n < 0.0 || n > MOST_GLOW) then return bad(s"`to` of `glow` is from 0, for none, to ${plain(MOST_GLOW)}, where 1 is all its own light, and this is ${plain(n)}")
+
+    val course = fading(r, g)?
+
+    for i in parts.view()
+        val look = r.looks[usize(i)]
+
+        if to is Some(n) then look.glow = sent(r, look.glow, course, [n, 0.0, 0.0])
+        if color is Some(c) then look.shine = sent(r, look.shine, course, c)
+
+    told_to_look(r, parts, course)
+end glow_thing
+
+// Have all of a thing in this colour, or what shows of it beside its pictures.
+private[running] color_thing(r: &Running, g: &Given) -> Result[long, Declined]
+    val parts = parts_meant(r, g)?
+    val to = color_given(g, "to")?.ok_or(Declined(400, "`color` needs `to`, a colour such as ff8800"))?
+    val course = fading(r, g)?
+
+    for i in parts.view()
+        val look = r.looks[usize(i)]
+
+        look.color = sent(r, look.color, course, to)
+
+    told_to_look(r, parts, course)
+end color_thing
+
+private sent(r: &Running, was: Track, course: Course, to: [3]real) -> Track = Track(was.at(r.steps), Some(Fade(course, to)))
+
+private told_to_look(r: &Running, parts: Buf[int], course: Course) -> Result[long, Declined]
+    r.touched()
+
+    if course.steps > 0 then r.sent.push(Fades(parts, course))
+
+    Ok(course.steps)
+end told_to_look
+
+// Whether the parts are still on the way that one command sent them on.
+private[running] is_fading(r: &Running, parts: Buf[int], course: Course) -> bool =
+    parts.view().all(i ->
+        val look = r.looks[usize(i)]
+
+        course.left(r.steps) > 0 && [look.color, look.glow, look.shine].any(t -> t.live.map(f -> f.course == course).unwrap_or(false)))

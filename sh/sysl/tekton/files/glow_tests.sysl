@@ -1,0 +1,82 @@
+module sh.sysl.tekton.files
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.tekton.data.byte_file
+import sh.sysl.tekton.document.{Contents, Document, Glow, new_document}
+import sh.sysl.tekton.script.{Finder, add_script}
+import sysl.text.replace_all
+
+// The light that parts have of their own in a document's file.
+
+private const PART: string = "show(sphere(10).colored(\"#808080\").glowing(\"#ffd080\", 0.3) + box(2, 2, 20).glowing(1))\n" +
+                             "show(box(9, 9, 9).at(20, 0, 0).pictured(\"day.png\", { wrap: \"flat\", glow: \"night.png\" }))"
+
+private document() -> &Document
+    val doc = new_document()
+    val find: Finder = (_, name) -> byte_file(encode(image(1, 1, 0, 8, [u8(name.len)]).unwrap()).unwrap().view()).map(b -> Contents.OfBytes(b))
+
+    add_script(doc, "part.sl", PART, find = find).map_err(why -> s"${why}").unwrap()
+    doc
+end document
+
+private wrong(text: string) -> string = document_from_text(text).err().expect("refused")
+
+@test
+what_was_a_scripts_part_keeps_its_light_in_format_14()
+    val doc = document()
+
+    assert(!document_text(doc).contains("glow = {"), "the script says it")
+    doc.select(Some(doc.items()[0].id))
+    doc.ungroup_selected().unwrap()
+
+    val text = document_text(doc)
+
+    assert(text.starts_with("tekton = 14\n"), text)
+    assert(text.contains("glow = { amount = 0.3, color = \"ffd080\" }\n") && text.contains("glow = { amount = 1.0 }\n"), text)
+    assert(text.contains("back = [false, false, false], glow = 2 }"), text)
+
+    val back = document_from_text(text).unwrap()
+    val p = back.items()[1].picture.unwrap()
+
+    assert_eq((back.items()[0].children[0].glow, back.items()[0].children[1].glow), (Some(Glow(0.3, Some(0xFFD080))), Some(Glow(1.0))))
+    assert(p.glow.unwrap().mark != p.picture.mark && p.glow.unwrap().mark == doc.items()[1].picture.unwrap().glow.unwrap().mark)
+    assert_eq(document_text(back), text)
+
+    // With nothing but a glow it is format 14 all the same, and without one it is what it was.
+    val alone = new_document()
+
+    add_script(alone, "a.sl", "show(box(5, 5, 5).glowing(0))\nshow(box(5, 5, 5).at(9, 0, 0))").map_err(why -> s"${why}").unwrap()
+    assert(document_text(alone).starts_with("tekton = 7\n"), "in the script it is no matter of the file's")
+    alone.select(Some(alone.items()[0].id))
+    alone.ungroup_selected().unwrap()
+    assert(document_text(alone).starts_with("tekton = 14\n"))
+end what_was_a_scripts_part_keeps_its_light_in_format_14
+
+@test
+what_a_file_says_of_it_is_not_taken_on_trust()
+    val doc = document()
+
+    doc.select(Some(doc.items()[0].id))
+    doc.ungroup_selected().unwrap()
+
+    val good = document_text(doc)
+    val bad = (from: string, to: string, why: string) ->
+        val text = replace_all(good, from, to)
+
+        assert(text != good, from)
+        assert(wrong(text).ends_with(why), s"${to}: ${wrong(text)}")
+
+    for amount in ["-0.1", "10.1", "1e999", "much"] do bad("amount = 0.3", s"amount = ${amount}", ": `amount` of `glow` must be a number from 0 to 10")
+
+    bad("amount = 0.3, ", "", ": `glow` has no `amount`")
+    bad("amount = 0.3, ", "amount = 0.3, far = 2, ", ": unknown key `far`")
+    bad("color = \"ffd080\"", "color = \"ffd08\"", ": `color` must be six hexadecimal digits, as \"9298a0\"")
+    bad("glow = { amount = 1.0 }", "glow = 1", ": `glow` must be an object")
+    bad("glow = 2 }", "glow = 9 }", ": there is no such picture")
+    bad(", glow = 2 }", " }", ": nothing has picture 2 on it")
+
+    val scripted = replace_all(document_text(document()), "kind = script\n", "kind = script\n    glow = { amount = 1 }\n")
+
+    assert(wrong(scripted).ends_with(": a script has no `glow`: its parts have the one it gives them"), wrong(scripted))
+end what_a_file_says_of_it_is_not_taken_on_trust

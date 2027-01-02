@@ -1,0 +1,96 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.png
+import sh.sysl.tekton.options.parse_options
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, make_temp_dir, read_bytes, remove_dir_all, write_text}
+
+// Parts that glow with no window: in the frames of a played parameter, and in a scene that runs.
+
+// Two boxes before a camera: one blinks by the parameter, four times while it is played, and glows in another colour than it has, and one beside it does nothing.
+private const PART: string =
+    raw"""
+    val t = param("t", 0, { min: 0, max: 4, play: 1 })
+    show(box(20, 20, 20).at(-15, 0, 0).colored("#404040").glowing("#ff8000", if t - floor(t) < 0.5 then 1 else 0))
+    show(box(20, 20, 20).at(15, 0, 0).colored("#404040"))
+    camera("eye", { at: [0, -200, 10], along: "y", size: [80, 40], fov: 12 })
+    """
+
+private told(args: []const string) -> Result[string, string]
+    val all: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+    batch_command(parse_options(all.view())?, text -> ())
+
+private with_part(source: string, body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-glowing").unwrap()
+
+    write_text(s"${dir}/part.sl", source).unwrap()
+    body(dir, s"${dir}/part.sl")
+    remove_dir_all(dir).unwrap()
+end with_part
+
+// The pixel at a quarter of the picture's width, which is the first box, and at three quarters, which is the second.
+private boxes(file: string) -> ((u8, u8, u8), (u8, u8, u8))
+    val p = png.decode(read_bytes(file).unwrap().view()).unwrap()
+    val at = (x: usize) ->
+        val i = (p.height / 2 * p.width + x) * 4
+
+        (p.data[i], p.data[i + 1], p.data[i + 2])
+
+    (at(p.width / 4), at(p.width * 3 / 4))
+end boxes
+
+private val LIT: (u8, u8, u8) = (255, 128, 0)
+
+@test
+private the_frames_of_a_film_go_on_and_off_in_turn()
+    with_part(PART, (dir, file) ->
+        val out = s"${dir}/frames"
+
+        told(["--camera", "eye", "--steps", "16", "--frames", out, file]).unwrap()
+
+        var seen = ""
+
+        for i in 0..<16
+            val (first, second) = boxes(s"${out}/00${if i < 10 then "0" else ""}${i}.png")
+
+            assert(second != LIT && (first == LIT || first == second), s"${i}: on, or as the other")
+            seen = seen + (if first == LIT then "1" else "0")
+
+        assert_eq(seen, "1100110011001100"))
+end the_frames_of_a_film_go_on_and_off_in_turn
+
+@test
+private a_running_scene_is_told_when()
+    val source = "show(box(20, 20, 20).at(-15, 0, 0).colored(\"#404040\"), { name: \"a\" })\nshow(box(20, 20, 20).at(15, 0, 0).colored(\"#404040\"), { name: \"b\" })\n" +
+                 "camera(\"eye\", { at: [0, -200, 10], along: \"y\", size: [80, 40], fov: 12 })"
+
+    with_part(source, (dir, file) ->
+        val commands = s"${dir}/blink.txt"
+        val out = s"${dir}/out.png"
+        val at = (seconds: string) ->
+            told(["--run", commands, "--at", seconds, "--camera", "eye", "--picture", out, file]).unwrap()
+            boxes(out)
+
+        write_text(commands, "0 glow?name=a&to=1&color=ff8000\n1 glow?name=a&to=0\n1 color?name=b&to=00ff00\n2 glow?name=a&to=1&in=1&ease=no\n").unwrap()
+
+        val dark = at("1.5").0
+
+        assert_eq(at("0.5").0, LIT)
+        assert_eq(at("0.5").1, dark, "the other is as it was")
+        assert(dark != LIT)
+
+        val (r, g, b) = at("1.5").1
+
+        assert(int(g) > 100 && r == b && int(r) < 40, s"green: ${r} ${g} ${b}")
+
+        val half = at("2.5").0
+
+        assert((int(half.0) * 2 - 255 - int(dark.0)).abs() <= 3, "half way")
+        assert_eq(at("3").0, LIT)
+        told(["--run", commands, "--frames", s"${dir}/film", "--camera", "eye", file]).unwrap()
+        assert(entries(s"${dir}/film").unwrap().len() >= 90, "a film goes on until the last of it has faded"))
+end a_running_scene_is_told_when

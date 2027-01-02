@@ -1,0 +1,249 @@
+module sh.sysl.tekton.renderer
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET,
+                     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, GpuDevice, INIT_VIDEO, gpu_device, init}
+import sh.sysl.tekton.camera.new_camera
+import sh.sysl.tekton.data.byte_file
+import sh.sysl.tekton.document.{Contents, Document, awaits_joining, join_items, new_document, step_of}
+import sh.sysl.tekton.lens.{CLEAR, Lens, standing, usual_up}
+import sh.sysl.tekton.script.{Finder, add_script, run_script, script_document}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The light that parts have of their own, looked at pixel by pixel through a lens and as the window draws it.
+
+private const SIDE: int = 200
+
+private type Color = (int, int, int)
+
+private device() -> &GpuDevice
+    assert(init(INIT_VIDEO), "SDL started")
+    gpu_device(GPU_SHADERFORMAT_MSL).unwrap()
+
+// `lights.png` is red in its left half and black in its right, eight pixels wide, and `day.png` a grey.
+private val FIND: Finder = (_, name) ->
+    val row: Buf[u8] = buf()
+
+    for i in 0..<8 do row.extend(if name != "lights.png" then [u8(120), 120, 120] elif i < 4 then [u8(255), 0, 0] else [u8(0), 0, 0])
+
+    byte_file(encode(image(8, 1, 2, 8, row.view()).unwrap()).unwrap().view()).map(b -> Contents.OfBytes(b))
+
+// Its parts stand where the script has them, and not on the ground as where it is opened in the window.
+private scripted(source: string) -> &Document
+    val doc = script_document(run_script(source, "a.sl", find = FIND).map_err(why -> s"${source}: ${why}").unwrap()).unwrap()
+
+    doc.select(None)
+    join_items(doc)
+    doc
+end scripted
+
+private struct View
+    pixels: Buf[u8]
+    lens: Lens
+
+    at(self, p: Vec3) -> Color
+        val (x, y) = self.lens.project(p).expect("a place before the lens")
+        val i = usize((int(y) * SIDE + int(x)) * 4)
+
+        (int(self.pixels[i]), int(self.pixels[i + 1]), int(self.pixels[i + 2]))
+    end at
+end View
+
+private seen(doc: &Document, from: Vec3, creases: bool = false, r: &Renderer = new_renderer(), dev: &GpuDevice = device()) -> View
+    val way = from * -1.0
+    val lens = Lens(standing(from, way, usual_up(way.unit())), 30.0, SIDE, SIDE, CLEAR, None)
+    val (side, half) = (u32(SIDE), lens.half_height())
+    val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, side, side).unwrap()
+    val depth = dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, side, side).unwrap()
+    val readback = dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, side * side * 4).unwrap()
+    val dark = if creases then r.creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Through(lens, half), SIDE, SIDE,
+                                         Creases(Some(1.0), None, false)).unwrap() else None
+    val cmd = dev.command_buffer().unwrap()
+
+    draw_through(r, dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, lens, half, real(SIDE), real(SIDE), [0.0; 4], dark = dark)
+
+    val out = cmd.copy_pass().unwrap()
+
+    out.download_texture(color, readback)
+    out.finish()
+    assert(cmd.submit_with_fence(dev).unwrap().wait(), "the GPU finished")
+
+    val bytes: *u8 = readback.map()
+    val pixels: Buf[u8] = buf()
+
+    pixels.extend(bytes[0..<usize(side * side * 4)])
+    readback.unmap()
+    View(pixels, lens)
+end seen
+
+private val RIGHT: Vec3 = Vec3(200.0, 0.0, 0.0)
+private val FRONT: Vec3 = Vec3(0.0, -200.0, 0.0)
+private val ABOVE: Vec3 = Vec3(0.0, -60.0, 190.0)
+
+// A floor with two walls and a box of this making in their corner, where it is darkest.
+private cornered(more: string) -> string =
+    s"show((box(60, 60, 4).at(0, 0, -14) + box(4, 60, 30).at(-12, 0, -10) + box(60, 4, 30).at(0, 12, -10)).colored(\"#c0c0c0\"))\n" +
+    s"show(box(20, 20, 20).at(0, 0, -10).colored(\"#4080a0\")${more})"
+
+private val OWN: Color = (0x40, 0x80, 0xA0)
+
+@test
+a_part_that_glows_is_its_own_colour_whatever_the_light_and_however_deep_in_a_crease()
+    if !can_use_gpu("a_part_that_glows_is_its_own_colour") then return
+
+    val dev = device()
+    val (plain, lit) = (scripted(cornered("")), scripted(cornered(".glowing(1)")))
+
+    for creases in [false, true]
+        for (from, side) in [(RIGHT, Vec3(10.0, 0.0, 0.0)), (FRONT, Vec3(0.0, -10.0, 0.0)), (ABOVE, Vec3(0.0, 0.0, 10.0))]
+            val v = seen(lit, from, creases, dev = dev)
+
+            // In the middle, and beside the wall and the floor.
+            for p in [side, side + Vec3(if side.x == 0.0 then -8.0 else 0.0, if side.y == 0.0 then 8.0 else 0.0, if side.z == 0.0 then -8.0 else 0.0)]
+                assert_eq(v.at(p), OWN, s"${creases} ${from.x} ${from.y} ${from.z}")
+                assert(seen(plain, from, creases, dev = dev).at(p) != OWN, "and without a glow it is not")
+    end for
+
+    // Nothing else is lit.
+    assert_eq(seen(lit, ABOVE, true, dev = dev).at(Vec3(20.0, -20.0, -10.0)), seen(plain, ABOVE, true, dev = dev).at(Vec3(20.0, -20.0, -10.0)))
+end a_part_that_glows_is_its_own_colour_whatever_the_light_and_however_deep_in_a_crease
+
+private near(a: Color, b: Color, within: int, what: string) =
+    assert((a.0 - b.0).abs() <= within && (a.1 - b.1).abs() <= within && (a.2 - b.2).abs() <= within, s"${what}: ${a.0} ${a.1} ${a.2} and not ${b.0} ${b.1} ${b.2}")
+
+private between(a: Color, b: Color, way: real) -> Color
+    val mix = (x: int, y: int) -> int((real(x) + real(y - x) * way).round())
+
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+end between
+
+@test
+less_than_all_lies_between_and_more_is_nearer_to_white()
+    if !can_use_gpu("less_than_all_lies_between") then return
+
+    val dev = device()
+    val top = Vec3(0.0, 0.0, 10.0)
+
+    for creases in [false, true]
+        val at = (more: string) -> seen(scripted(cornered(more)), ABOVE, creases, dev = dev).at(top)
+        val none = at("")
+
+        assert_eq(at(".glowing(0)"), none)
+
+        for amount in [0.1, 0.25, 0.5, 0.9] do near(at(s".glowing(${amount})"), between(none, OWN, amount), 1, s"${amount}")
+        for amount in [1.25, 2.0, 10.0] do near(at(s".glowing(${amount})"), between((255, 255, 255), OWN, 1.0 / amount), 1, s"${amount}")
+
+        // In a colour of its own, which at half is half of what is seen.
+        assert_eq(at(".glowing(\"#ff8000\")"), (255, 128, 0))
+        near(at(".glowing(\"#ff8000\", 0.5)"), between(none, (255, 128, 0), 0.5), 1, "half of another colour")
+    end for
+end less_than_all_lies_between_and_more_is_nearer_to_white
+
+@test
+what_says_it_glows_not_at_all_is_drawn_as_what_says_nothing()
+    if !can_use_gpu("what_says_it_glows_not_at_all") then return
+
+    val dev = device()
+
+    for creases in [false, true]
+        assert(seen(scripted(cornered("")), ABOVE, creases, dev = dev).pixels.view() == seen(scripted(cornered(".glowing(0)")), ABOVE, creases, dev = dev).pixels.view())
+
+    val doc = scripted("show(sphere(20).at(0, 0, -10).colored(\"#4080a0\") - box(9, 9, 9))")
+    val dark = scripted("show(sphere(20).at(0, 0, -10).colored(\"#4080a0\").glowing(0) - box(9, 9, 9))")
+
+    assert(frame(dev, new_renderer(), doc).view() == frame(dev, new_renderer(), dark).view(), "in the window")
+end what_says_it_glows_not_at_all_is_drawn_as_what_says_nothing
+
+@test
+what_is_joined_and_cut_keeps_its_light_on_its_own_faces()
+    if !can_use_gpu("what_is_joined_and_cut_keeps_its_light") then return
+
+    val dev = device()
+    val lamp = "box(20, 20, 20).at(-10, 0, -10).colored(\"#4080a0\").glowing(1)"
+    val stand = "box(20, 20, 20).at(10, 0, -10).colored(\"#a06040\")"
+    val at = (source: string, p: Vec3) -> seen(scripted(s"show((${source}))"), ABOVE, dev = dev).at(p)
+    val (on_lamp, on_stand) = (Vec3(-15.0, 0.0, 10.0), Vec3(15.0, 0.0, 10.0))
+
+    for (a, b) in [(lamp, stand), (stand, lamp)]
+        // A combination has its first solid's colour, and each solid in it its own light.
+        val first = if a == lamp then OWN else (0xA0, 0x60, 0x40)
+        val color = if a == lamp then "#4080a0" else "#a06040"
+
+        assert_eq(at(s"${a} + ${b}", on_lamp), first)
+        assert_eq(at(s"${a} + ${b}", on_stand), at(s"${stand}.colored(\"${color}\")", on_stand), "and the other has none of it")
+
+    // What is cut open glows as the lamp does, unless the cutter is of another colour or glows by itself.
+    val floor = Vec3(-10.0, 0.0, 5.0)
+    val drill = "box(8, 8, 20).at(-10, 0, 5)"
+
+    assert_eq(at(s"${lamp} - ${drill}", floor), OWN, "the floor of a hole in it")
+    assert_eq(at(s"${lamp} - ${drill}", Vec3(-17.0, 0.0, 10.0)), OWN)
+    assert(at(s"${lamp} - ${drill}.colored(\"#4080a0\")", floor) != OWN)
+    assert_eq(at(s"${lamp} - ${drill}.glowing(\"#00ff00\")", floor), (0, 255, 0))
+    assert_eq(at(s"${lamp} - box(1, 1, 1).at(-3, 0, 9.5) - ${drill}", floor), OWN, "cut twice")
+    assert_eq(at(s"${stand} - box(8, 8, 20).at(10, 0, 5).glowing(\"#00ff00\")", Vec3(10.0, 0.0, 5.0)), (0, 255, 0), "light in a hole alone")
+
+    // One on a combination is on all of it but for what says its own.
+    assert_eq(at(s"(${stand} + box(20, 20, 20).at(-10, 0, -10).colored(\"#4080a0\")).glowing(1)", on_lamp), (0xA0, 0x60, 0x40))
+    assert_eq(at(s"(${stand} + box(20, 20, 20).at(-10, 0, -10).colored(\"#4080a0\")).glowing(1)", on_stand), (0xA0, 0x60, 0x40))
+    assert(at(s"(${stand} + box(20, 20, 20).at(-10, 0, -10).colored(\"#4080a0\").glowing(0)).glowing(1)", on_lamp) != OWN)
+end what_is_joined_and_cut_keeps_its_light_on_its_own_faces
+
+@test
+a_picture_shines_and_one_beside_it_says_what_does()
+    if !can_use_gpu("a_picture_shines") then return
+
+    val dev = device()
+    val (left, right) = (Vec3(-7.0, 0.0, 10.0), Vec3(7.0, 0.0, 10.0))
+    val at = (more: string, p: Vec3) -> seen(scripted(s"show(box(20, 20, 20).at(0, 0, -10).colored(\"#4080a0\").pictured(\"day.png\", { wrap: \"flat\"${more})"), ABOVE, true, dev = dev).at(p)
+    val day = at(" })", right)
+
+    assert(day != (120, 120, 120))
+    assert_eq(at(" }).glowing(1)", left), (120, 120, 120), "the picture is the light")
+    assert_eq(at(" }).glowing(\"#00ff00\", 1)", left), (0, 255, 0), "or a colour over all of it")
+
+    // The lights are where the other picture has them, and elsewhere it is day.
+    near(at(", glow: \"lights.png\" })", left), (255, 0, 0), 0, "a light")
+    assert_eq(at(", glow: \"lights.png\" })", right), day)
+    near(at(", glow: \"lights.png\" }).glowing(0.5)", left), between(at(" })", left), (255, 0, 0), 0.5), 1, "half on")
+    assert_eq(at(", glow: \"lights.png\" }).glowing(0)", left), at(" })", left))
+    near(at(", glow: \"lights.png\" }).glowing(\"#00ff00\", 1)", left), (0, 255, 0), 0, "in a colour that is said")
+
+    // What is cut open has nothing of a picture, and so none of its lights.
+    val cut = (more: string) -> seen(scripted(s"show(box(20, 20, 20).at(0, 0, -10).colored(\"#4080a0\").pictured(\"day.png\", { wrap: \"flat\"${more} - box(8, 8, 20).at(-5, 0, 5))"), ABOVE, dev = dev).at(Vec3(-5.0, 0.0, 5.0))
+
+    assert_eq(cut(", glow: \"lights.png\" }).glowing(1)"), cut(" })"))
+end a_picture_shines_and_one_beside_it_says_what_does
+
+@test
+the_window_shows_it_and_marks_what_is_selected()
+    if !can_use_gpu("the_window_shows_it") then return
+
+    val dev = device()
+    val doc = scripted("show(box(30, 30, 30).colored(\"#4080a0\").glowing(1))")
+    val (x, y) = new_camera().project(doc.bounds_of(doc.items()[0]).center(), real(SIZE), real(SIZE)).unwrap()
+    val at = (pixels: Buf[u8]) -> pixel_at(pixels, x, y)
+    val (r, g, b) = at(frame(dev, new_renderer(), doc))
+
+    assert_eq((int(r), int(g), int(b)), OWN)
+
+    // Shown by its parts, before they are joined.
+    val two = new_document()
+
+    add_script(two, "a.sl", "show(box(30, 30, 30).colored(\"#4080a0\").glowing(1))\nshow(box(30, 30, 30).at(200, 0, 0).colored(\"#4080a0\"))").map_err(why -> s"${why}").unwrap()
+    two.select(None)
+    assert(awaits_joining(two, two.items()[0]))
+    assert_eq(at(frame(dev, new_renderer(), two)), (r, g, b))
+
+    val step = step_of(doc, doc.items()[0])
+    val played = at(frame(dev, new_renderer(), doc, shown = Some(Shown(doc.items()[0].id, step))))
+
+    assert_eq(played, (r, g, b), "a step of it too")
+    doc.select(Some(doc.items()[0].id))
+
+    val (sr, sg, sb) = at(frame(dev, new_renderer(), doc))
+
+    near((int(sr), int(sg), int(sb)), between(OWN, (255, 255, 255), 0.14), 1, "a little nearer to white, as every thing that is selected")
+end the_window_shows_it_and_marks_what_is_selected

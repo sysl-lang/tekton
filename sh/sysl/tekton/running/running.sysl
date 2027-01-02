@@ -1,7 +1,7 @@
 module sh.sysl.tekton.running
 
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.document.{Affine, Document, Node, Operation, Script, Stands, StandShown, Transform, UNMOVED, affine_at, affine_of, cameras_in, carried_transform,
+import sh.sysl.tekton.document.{Affine, Document, Glow, Node, Operation, Script, Stands, StandShown, Transform, UNMOVED, Worn, affine_at, affine_of, cameras_in, carried_transform,
                                 finders_in, name_as_mesh, reflection, restored_document, shows_parts, staged, turned_back}
 import sh.sysl.tekton.facts.{Owner, Ranged, ranges_of}
 import sh.sysl.tekton.joints.{DEGREE, GROUND, Joint, Kind, Place, Pose, Tree}
@@ -145,6 +145,9 @@ struct Running
 
     private[running] stage: &Document
     private[running] parts: Buf[Part]
+
+    // What each of them was told to look like (`shining.sysl`).
+    private[running] looks: Buf[&Look]
     private owners: Buf[Owner]
     private[running] cameras: Buf[NamedLens]
     private[running] camera_eyes: Buf[Eye]
@@ -179,6 +182,8 @@ struct Running
 
         for f in self.figures.view()
             for s in f.swings.view() do if s is Some(one) then most = most.max(one.course.left(self.steps))
+
+        for l in self.looks.view() do most = most.max(l.left(self.steps))
 
         most
     end left
@@ -249,13 +254,15 @@ struct Running
         if self.set_for == self.steps then return self.stage
 
         val moment = self.moment()
-        val at = self.stage.stands.unwrap().at
+        val stands = self.stage.stands.unwrap()
+        val at = stands.at
 
         for i in 0..<self.parts.len()
             val p = self.parts[i]
             val own = if p.mount.figure.is_some() then affine_of(carried_transform(p.own, moment.on(self, p.mount))) else affine_of(p.own)
 
             at[i] = moment.space(p.mount).after(own).after(p.fix)
+            stands.worn[i] = self.looks[i].worn(self.steps)
 
         self.set_for = self.steps
         self.stage
@@ -347,22 +354,25 @@ start_running(doc: &Document) -> Result[&Running, string]
         val body = int(b.bodies.len())
 
         b.bodies.push(Body(item.id, name_as_mesh(item), false, None, None, false, still(Place(t.translation, t.rotation)), None, None))
-        b.take(item, Around(item, body, UNMOVED, affine_at(Place(t.translation, t.rotation)).undone(), true, None))
+        b.take(item, Around(item, body, UNMOVED, affine_at(Place(t.translation, t.rotation)).undone(), true, None, None))
     end for
 
     val at: Buf[Affine] = buf()
+    val worn: Buf[Option[Worn]] = buf()
 
-    for _ in 0..<b.nodes.len() do at.push(UNMOVED)
+    for _ in 0..<b.nodes.len()
+        at.push(UNMOVED)
+        worn.push(None)
 
     val stage = restored_document(b.nodes, FIRST_ON_STAGE + int(at.len()), None, doc.next_revision, doc.rigid)
 
-    stage.stands = Some(Stands(FIRST_ON_STAGE, at))
+    stage.stands = Some(Stands(FIRST_ON_STAGE, at, worn))
 
     // The triangles are all there before the first picture, and no mesh that is made later has the number of one of them.
     for node in stage.items() do _ = stage.mesh_of(node)
 
     doc.count_in(stage)
-    Ok(Running(doc, doc.root, b.bodies, b.figures, 0, false, stage, b.parts, b.owners, cameras_in(doc), b.camera_eyes, finders_in(doc), b.finder_eyes, empty_hand(), b.bending, buf(), buf(), -1))
+    Ok(Running(doc, doc.root, b.bodies, b.figures, 0, false, stage, b.parts, looks_for(b.parts.len()), b.owners, cameras_in(doc), b.camera_eyes, finders_in(doc), b.finder_eyes, empty_hand(), b.bending, buf(), buf(), -1))
 end start_running
 
 private[running] still(p: Place) -> Motion = Motion(p, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
@@ -379,6 +389,9 @@ private struct Around
     // Whether what it is in is opened, so that its parts are on the stage by themselves, and the one colour that is drawn in, if it is.
     open: bool
     tint: Option[int]
+
+    // How all of it glows, if it says so.
+    glow: Option[Glow]
 end Around
 
 private struct Building
@@ -400,7 +413,7 @@ private struct Building
         val inside = around.space.after(affine_of(node.transform)).after(
             if node.mirror.any then reflection(node.mirror, self.doc.local_bounds(node).center()) else UNMOVED)
         val opens = around.open && is_only_holder(node) && has_moving(node)
-        val own = Around(around.ground, around.body, inside, around.to_body, opens, if around.tint.is_some() || shows_parts(node) then around.tint else Some(node.tint))
+        val own = Around(around.ground, around.body, inside, around.to_body, opens, if around.tint.is_some() || shows_parts(node) then around.tint else Some(node.tint), if node.glow.is_some() then node.glow else around.glow)
 
         if around.open && !opens then self.put(node, Mount(around.body, around.to_body.after(around.space), None, GROUND), self.doc.cut_transform(node), around, None, "")
 
@@ -494,7 +507,7 @@ private struct Building
             fix = flip.after(affine_of(node.transform).undone()).after(affine_of(turned.transform))
         end if
 
-        self.nodes.push(staged(shown, id, around.tint))
+        self.nodes.push(staged(shown, id, around.tint, around.glow))
         self.parts.push(Part(mount, own, fix))
         self.owners.push(part match
             Some((script, number)) -> Owner(script.id, name_as_mesh(script), Some(number), joint)

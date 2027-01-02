@@ -6,8 +6,8 @@ import sh.sysl.sdl3.{GpuBuffer, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPip
                      GPU_INDEXELEMENTSIZE_32BIT, GPU_PRIMITIVETYPE_LINELIST, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT,
                      GPU_SHADERSTAGE_VERTEX, GPU_TRANSFERBUFFERUSAGE_UPLOAD, GPU_VERTEXELEMENTFORMAT_FLOAT3}
 import sh.sysl.tekton.camera.Camera
-import sh.sysl.tekton.document.{Affine, Apart, ColorRun, Colors, Document, FLOATS_PER_VERTEX, KeptMesh, Mesh, Node, Step, UNMOVED, affine_of, colors_of, exact_color,
-                                identity_transform, look_of, shows_pictures, tints_of}
+import sh.sysl.tekton.document.{Affine, Apart, ColorRun, Colors, Document, FLOATS_PER_VERTEX, Glow, KeptMesh, Mesh, Node, Step, Tone, UNMOVED, Worn, affine_of, colors_of, exact_color,
+                                identity_transform, look_of, shows_glow, shows_pictures, tints_of}
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
@@ -71,6 +71,8 @@ private[renderer] struct Uniforms
     border: [4]f32
     axis_x: [4]f32
     axis_y: [4]f32
+    glow: [4]f32
+    shine: [4]f32
 
 // Laid out as the shaders' `StrokeUniforms`.
 private struct StrokeUniforms
@@ -152,6 +154,9 @@ struct Renderer
 
     // The pictures on the parts of what was drawn last.
     private[renderer] gallery: &Gallery
+
+    // Whether nothing is drawn but the light that parts have of their own, a quarter as strong as it is, and black where there is none.
+    only_light: bool = false
 
     // What the document is otherwise drawn with, for these formats, made when it is first needed.
     private[renderer] ordinary(&self, device: &GpuDevice, color_format: i32, depth_format: i32) -> Pipelines
@@ -241,6 +246,7 @@ struct Renderer
         val brush = self.brush(device, color_format, depth_format, false, creased, plain)
 
         plain()
+        u.shine[1] = if self.only_light then 1.0 else 0.0
 
         for m in meshes.view()
             if solid(m.id)
@@ -252,6 +258,7 @@ struct Renderer
                                                                       base[2] + (1.0 - base[2]) * lift, 1.0], brush = brush.map(b -> (self, device, b)))
 
         u.size[3] = 0.0
+        u.shine[1] = 0.0
 
         if (editing, lines) is (Some(scene), Some(of))
             for m in meshes.view() do if m.id == scene.id
@@ -277,7 +284,7 @@ struct Renderer
         // test, so the part buried in a solid can be seen through it, then more strongly where nothing stands
         // in front, writing depth so an outline stays an outline and does not show through its whole back.
         for (pipeline, alpha) in [(p.hole_buried, HOLE_BURIED_ALPHA), (p.hole, HOLE_ALPHA)]
-            if edited.is_some() then break
+            if edited.is_some() || self.only_light then break
 
             pass.bind_pipeline(pipeline)
 
@@ -298,7 +305,7 @@ struct Renderer
         pass.bind_pipeline(p.outline)
 
         for m in meshes.view()
-            if marked(m.id) || under.contains(m.id)
+            if !self.only_light && (marked(m.id) || under.contains(m.id))
                 // The outline of one part of an item is not drawn over the next one that it is flush with.
                 u.size[3] = if m.of.map(a -> a.leaves.len() > 1).unwrap_or(false) then f32(OUTLINE_SINK) else 0.0
                 u.color = if marked(m.id) then [SELECTED_R, SELECTED_G, SELECTED_B, 1.0] else opaque(HOVER_BLUE)
@@ -520,7 +527,7 @@ private[renderer] camera_uniforms(camera: &Camera, width: real, height: real) ->
     Uniforms(camera.view_projection(width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
              [f32(eye.x), f32(eye.y), f32(eye.z), 0.0], [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none,
              [f32(camera.target.x), f32(camera.target.y), 0.0, f32(reach)], [f32(width), f32(height), 0.0, 0.0],
-             none, none, none, none, none, none, none, none)
+             none, none, none, none, none, none, none, none, none, none)
 end camera_uniforms
 
 // Put where a mesh is drawn in the uniforms: a hole as large as it cuts.
@@ -556,8 +563,10 @@ shape_color(doc: &Document, id: int) -> [3]f32 = doc.find(id).map(node -> tint_c
 // The colour a tint stands for.
 tint_color(tint: int) -> [3]f32 =
     exact_color(tint) match
-        Some(rgb) -> [f32(rgb >> 16) / 255.0, f32(rgb >> 8 & 0xFF) / 255.0, f32(rgb & 0xFF) / 255.0]
+        Some(rgb) -> rgb_color(rgb)
         None -> SHAPE_COLORS[tint % int(SHAPE_COLORS.len)]
+
+private rgb_color(rgb: int) -> [3]f32 = [f32(rgb >> 16) / 255.0, f32(rgb >> 8 & 0xFF) / 255.0, f32(rgb & 0xFF) / 255.0]
 
 // The colour the next shape added to a document gets.
 next_color(doc: &Document) -> [3]f32 = SHAPE_COLORS[(doc.next_id - 1) % int(SHAPE_COLORS.len)]
@@ -618,18 +627,59 @@ private color(m: &GpuMesh, doc: &Document, node: &Node) -> bool
 end color
 
 // Whether a node is drawn by what its parts are drawn in, and not all of it in one colour.
-private is_parted(node: &Node) -> bool = (node.own_colors || shows_pictures(node)) && !node.hole
+private is_parted(node: &Node) -> bool = (node.own_colors || shows_pictures(node) || shows_glow(node)) && !node.hole
+
+// A colour on its way to another.
+private toward(from: [3]f32, tone: Option[Tone]) -> [3]f32
+    val t = tone match
+        Some(t) -> t
+        None -> return from
+    var out = from
+
+    for k in 0..<3 do out[k] += (f32(t.to[k]) - from[k]) * f32(t.way)
+
+    out
+end toward
+
+// Put in the uniforms what a surface is drawn in that has the colour `base` where nothing else is said, and glows so. `worn` is what it is told to wear in a scene
+// that runs, and `lit` whether its glow is among what that is for.
+private put_paint(u: *Uniforms, base: [3]f32, glow: Option[Glow], worn: Option[Worn], lit: bool, toned: &Fn([3]f32) -> [4]f32)
+    val told = if lit then worn else None
+    val amount = toward([f32(glow.map(g -> g.amount).unwrap_or(0.0)), 0.0, 0.0], told.and_then(w -> w.glow))[0]
+
+    u.color = toned(toward(base, worn.and_then(w -> w.color)))
+
+    if amount <= 0.0
+        u.glow = [0.0; 4]
+        u.shine[0] = 0.0
+        return
+
+    // How much of the light is in the colour that is seen here, which the shader knows where a picture is, and what there is beside.
+    val own: f32 = if glow.and_then(g -> g.color).is_some() then 0.0 else 1.0
+    val left: f32 = 1.0 - f32(told.and_then(w -> w.shine).map(t -> t.way).unwrap_or(0.0))
+    val beside = toward(glow.and_then(g -> g.color).map(c -> rgb_color(c)).unwrap_or([0.0, 0.0, 0.0]), told.and_then(w -> w.shine))
+    val lift = toned([0.0, 0.0, 0.0])[0]
+
+    u.shine[0] = own * left
+    u.glow = [0.0, 0.0, 0.0, amount]
+
+    for k in 0..<3 do u.glow[k] = beside[k] * (1.0 - lift) + lift * (1.0 - own * left)
+end put_paint
 
 // Draw a mesh in the colours of its node, or of the node's parts where it shows those, or of a hole, each made into what
-// reaches the shader by `toned`, and with the pictures on it where there is a `brush` for them. Where depth runs backwards from a `near` limit, a face that covers another is drawn nearer by
+// reaches the shader by `toned`, with what light the parts have of their own, and with the pictures on it where there is a `brush` for them. Where depth runs backwards from a `near` limit, a face that covers another is drawn nearer by
 // that limit being farther off for it.
 private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, m: &GpuMesh, palette: Palette,
                      toned: &Fn([3]f32) -> [4]f32, near: Option[f32] = None, brush: Option[(&Renderer, &GpuDevice, Brush)] = None)
     val parted = m.space.is_some() || doc.find(m.id).map(node -> is_parted(node)).unwrap_or(false)
+    val worn = doc.worn_by(m.id)
 
     if (parted, m.colors) is (true, Some(colors))
         bind_mesh(pass, m)
 
+        // Where a part says how it glows, a thing that is told to glow does so there, and everywhere where none says.
+        val lamps = worn.is_some() && doc.find(m.id).map(node -> shows_glow(node)).unwrap_or(false)
+        val paint = (run: ColorRun) -> put_paint(u, tint_color(run.tint), run.glow, worn, !lamps || run.glow.is_some(), toned)
         var held = false
         val take = (run: ColorRun) ->
             (brush, run.laid) match
@@ -643,7 +693,7 @@ private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *U
                 _ -> ()
 
         for run in colors.runs.view()
-            u.color = toned(tint_color(run.tint))
+            paint(run)
             take(run)
             push(cmd, u)
             pass.draw_indexed(run.count, first_index = run.first)
@@ -663,7 +713,7 @@ private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *U
                     Some(limit) -> u.view_projection[14] = limit / (1.0 - lift)
                     None -> u.eye[3] = lift
 
-                u.color = toned(tint_color(run.tint))
+                paint(run)
                 take(run)
                 push(cmd, u)
                 pass.draw(run.count, first_vertex = run.first)
@@ -674,9 +724,15 @@ private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *U
 
         if held && brush is Some((_, _, b)) then b.plain()
     else
-        u.color = toned(if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id))
+        if is_hole(doc, m.id) then u.color = toned(palette.hole)
+        else put_paint(u, shape_color(doc, m.id), None, worn, true, toned)
+
         push(cmd, u)
         draw_mesh(pass, m)
+    end if
+
+    u.glow = [0.0; 4]
+    u.shine[0] = 0.0
 end draw_colored
 
 // The faces of an edited mesh that are picked or under the pointer, its edges and corners, and over them those that are
