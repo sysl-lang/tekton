@@ -1,0 +1,421 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Mirror, NO_MIRROR, Transform, new_document}
+import sh.sysl.tekton.joints.{Pose, about, beyond}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.Vec3
+import sysl.encoding.json.{Json, parse}
+
+// `reach` and `aim`: what they bring where in the scene, what they answer and what they refuse.
+
+// Two hinges about y, 100 and 80 long, on a post that turns, with a finder and a camera at the end and two things beside it.
+private const ARM: string =
+    raw"""
+    val a = jointed(box(20, 20, 10)).
+        hinge("turn", null, { at: [0, 0, 10], axis: "z" }).
+        hinge("low", box(6, 6, 100), { on: "turn", axis: "y", from: -170, to: 170, start: 20 }).
+        hinge("high", box(6, 6, 80), { on: "low", at: [0, 0, 100], axis: "y", from: -150, to: 150, start: 40 }).
+        fixed("tip", null, { on: "high", at: [0, 0, 80] }).
+        range_finder("feel", { on: "tip", along: [0, 0, 1] }).
+        camera("eye", { on: "tip", at: [3, 0, 1], along: "x" })
+    show(a, { name: "arm" })
+    show(box(20, 20, 20).at(130, 40, 0), { name: "crate" })
+    show(sphere(30).at(-90, 60, 90), { name: "ball" })
+    camera("side", { at: [0, -500, 50], along: "y" })
+    """
+
+private scene(source: string) -> &Document
+    val doc = new_document()
+
+    add_script(doc, "a.sl", source).unwrap()
+    doc
+end scene
+
+private runs(source: string = ARM) -> &Running = start_running(scene(source)).unwrap()
+
+private done(r: &Running, word: string, parameters: string) -> Told = command(r, word, parameters).map_err(why -> s"${word} ${parameters}: ${why.why}").unwrap()
+
+private answered(r: &Running, word: string, parameters: string) -> Json = parse(s"{${done(r, word, parameters).more}}").unwrap()
+
+private refused(r: &Running, word: string, parameters: string, wanted: string, number: int = 400)
+    val before = running_json(r)
+    val why = command(r, word, parameters).map(_ -> parameters).unwrap_err()
+
+    assert(why.why.contains(wanted), s"${parameters}: ${why.why}")
+    assert_eq(why.status, number, parameters)
+    assert_eq(running_json(r), before, s"${parameters} is refused and has changed something")
+end refused
+
+private number_in(j: Json, name: string) -> real = j.get(name).and_then(v -> v.as_real()).unwrap()
+private is_true(j: Json, name: string) -> bool = j.get(name).and_then(v -> v.as_bool()).unwrap()
+
+private close(a: Vec3, b: Vec3, why: string, within: real = 1.0e-5) =
+    assert((a - b).length() <= within, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+// Where the finder at the tip is, and which way it points.
+private feel(r: &Running) -> (Vec3, Vec3)
+    val s = r.finders_now()[0].finder.stand
+
+    (s.at, s.ahead)
+end feel
+
+private passes(at: Vec3, along: Vec3, target: Vec3, why: string, within: real = 1.0e-4)
+    val gone = target - at
+
+    assert(gone.dot(along) > 0.0 && gone.cross(along).length() <= within, s"${why}: it goes by ${gone.cross(along).length()} mm away")
+end passes
+
+private in_range(r: &Running)
+    for f in r.figures.view()
+        for k in 0..<f.tree.len() do assert_eq(beyond(f.tree.joints[usize(k)], f.of(k)), 0.0, f.tree.joints[usize(k)].name)
+
+@test
+a_part_is_brought_to_a_place_and_says_what_its_joints_are_set_to()
+    val r = runs()
+    val told = done(r, "reach", "joint=tip&to=90,70,80&in=1")
+    val a = parse(s"{${told.more}}").unwrap()
+
+    assert_eq(told.steps, 120)
+    assert(is_true(a, "reached") && number_in(a, "off") < 1.0e-5, told.more)
+    assert(a.get("off_degrees").unwrap() is Null, told.more)
+    r.run(60)
+    assert(!r.has_arrived())
+    in_range(r)
+    r.run(60)
+    assert(r.has_arrived())
+    close(feel(r).0, Vec3(90.0, 70.0, 80.0), "the tip")
+
+    // What it said is what `joints` takes, and sets the same.
+    val again = runs()
+
+    done(again, "joints", s"to=${told.more[told.more.index_of("\"set\":").unwrap() + 6..<told.more.index_of(",\"moving\"").unwrap()]}&in=0")
+    close(feel(again).0, Vec3(90.0, 70.0, 80.0), "set by what was answered", 1.0e-4)
+
+    // The same from the same is the same, and told again where it is it stays.
+    assert_eq(done(runs(), "reach", "joint=tip&to=90,70,80&in=1"), told)
+
+    val before = Pose(r.figures[0].values.copy())
+
+    done(r, "reach", "joint=tip&to=90,70,80&in=0")
+    assert(before.is_near(Pose(r.figures[0].values), 1.0e-6), "nothing moves that is there")
+end a_part_is_brought_to_a_place_and_says_what_its_joints_are_set_to
+
+@test
+a_point_of_the_part_and_a_direction_of_it_are_brought_there()
+    val r = runs()
+
+    done(r, "reach", "joint=high&point=0,0,50&along=0,0,1&way=0,0,-1&to=36,48,40&in=0")
+
+    val (at, along) = feel(r)
+
+    close(at - along * 30.0, Vec3(36.0, 48.0, 40.0), "the point 50 along")
+    close(along, Vec3(0.0, 0.0, -1.0), "from above")
+    // A finder has its own direction.
+    done(r, "reach", "range_finder=feel&way=x&to=140,0,90&in=0")
+    close(feel(r).0, Vec3(140.0, 0.0, 90.0), "the finder")
+    refused(r, "reach", "range_finder=feel&way=y&to=150,0,60", "degrees off", 409)
+end a_point_of_the_part_and_a_direction_of_it_are_brought_there
+
+@test
+a_thing_is_reached_at_its_middle_its_surface_or_a_side_of_it()
+    val r = runs()
+    val to = (where: string) ->
+        done(r, "reach", s"joint=tip&thing=crate&in=0${where}")
+        feel(r).0
+
+    close(to(""), Vec3(130.0, 40.0, 10.0), "the middle")
+    close(to("&where=0,0,1&gap=20"), Vec3(130.0, 40.0, 40.0), "above it")
+    close(to("&where=surface"), Vec3(130.0, 40.0, 20.0), "straight down from there")
+    done(r, "reach", "joint=tip&to=100,45,15&in=0")
+    close(to("&where=surface&gap=4"), Vec3(116.0, 45.0, 15.0), "the nearest side, and short of it")
+    done(r, "reach", "joint=tip&to=100,40,10&in=0")
+    close(to("&gap=12"), Vec3(118.0, 40.0, 10.0), "short of the middle on the way to it")
+
+    // From inside it is brought out through the nearest side.
+    done(r, "reach", "joint=tip&to=123,40,10&in=0")
+    close(to("&where=surface&gap=5"), Vec3(115.0, 40.0, 10.0), "out of it")
+
+    // The thing where it is now, turned and moved.
+    done(r, "move", "name=crate&to=100,60,30&in=0")
+    done(r, "turn", "name=crate&to=45&in=0")
+    close(to(""), Vec3(100.0, 60.0, 40.0), "its middle goes with it")
+    close(to("&where=1,0,0"), Vec3(100.0 + 2.0.sqrt() * 10.0, 60.0, 40.0), "its corner is that way now")
+    refused(r, "reach", "joint=tip&thing=arm", "themselves")
+    refused(r, "reach", "joint=tip&thing_id=1", "themselves")
+end a_thing_is_reached_at_its_middle_its_surface_or_a_side_of_it
+
+@test
+a_direction_is_aimed_at_places_and_things_all_round()
+    val r = runs()
+
+    for (x, y, z) in [(200.0, 10.0, 60.0), (-300.0, -5.0, 20.0), (0.0, 400.0, 300.0), (-20.0, -250.0, 5.0), (3.0, 0.0, 900.0)]
+        val a = answered(r, "aim", s"range_finder=feel&to=${x},${y},${z}&in=0")
+        val (at, along) = feel(r)
+
+        passes(at, along, Vec3(x, y, z), s"to ${x}, ${y}, ${z}")
+        in_range(r)
+        assert(number_in(a, "off") < 1.0e-4 && number_in(a, "off_degrees") < 1.0e-5)
+
+    for name in ["crate", "ball"]
+        val fresh = runs()
+
+        done(fresh, "aim", s"range_finder=feel&thing=${name}&in=0.5")
+
+        val before = feel(fresh).0
+
+        fresh.run(60)
+
+        val met = fresh.ranges_now()[0].met.unwrap()
+
+        assert((met.at - (if name == "crate" then Vec3(130.0, 40.0, 10.0) else Vec3(-90.0, 60.0, 105.0))).length() < 20.0, s"it meets the ${name}")
+        assert(met.distance > (before - met.at).length() * 0.4, "from no nearer than it has to")
+
+    // A camera by its name, and by where it is on its joint.
+    done(r, "aim", "camera=eye&thing=crate&in=0")
+
+    val eye = r.cameras_now()[0].lens.stand
+
+    passes(eye.at, eye.ahead, Vec3(130.0, 40.0, 10.0), "the camera")
+
+    val (other, same) = (runs(), runs())
+
+    done(other, "aim", "joint=tip&point=3,0,1&along=x&to=130,40,10&in=0")
+    done(same, "aim", "camera=eye&to=130,40,10&in=0")
+    assert(Pose(other.figures[0].values) == Pose(same.figures[0].values))
+end a_direction_is_aimed_at_places_and_things_all_round
+
+@test
+only_the_joints_that_are_named_move()
+    val r = runs()
+    val of = (k: int) -> r.figures[0].of(k)[0]
+
+    done(r, "reach", "joint=tip&from=low&to=100,0,60&in=0")
+    assert_eq(of(0), 0.0)
+    close(feel(r).0, Vec3(100.0, 0.0, 60.0), "by two")
+    refused(r, "reach", "joint=tip&from=low&to=0,100,110", "cannot come nearer than 100 mm", 409)
+
+    val low = of(1)
+
+    done(r, "aim", "range_finder=feel&joints=high,turn&to=0,300,60&in=0")
+    assert_eq(of(1), low)
+    passes(feel(r).0, feel(r).1, Vec3(0.0, 300.0, 60.0), "by two others")
+    refused(r, "reach", "joint=tip&from=low&joints=low&to=1,2,3", "give one of them")
+    refused(r, "reach", "joint=low&joints=high&to=1,2,3", "`high` is not among the joints that carry `low`", 404)
+    refused(r, "reach", "joint=tip&from=elbow&to=1,2,3", "`elbow` is not among the joints that carry `tip`: they are `turn`, `low`, `high`, `tip`", 404)
+    refused(r, "reach", "joint=tip&joints=low,low&to=1,2,3", "twice")
+    refused(r, "reach", "joint=tip&joints=low,tip&to=1,2,3", "`tip` is fixed")
+    refused(r, "reach", "joint=tip&from=tip&to=1,2,3", "nothing to move it by")
+end only_the_joints_that_are_named_move
+
+@test
+out_of_reach_is_refused_or_gone_as_near_as_it_gets()
+    val r = runs()
+
+    refused(r, "reach", "joint=tip&to=500,0,10", "`tip` cannot come nearer than 320 mm off, and no range holds it. With `near=yes` it goes that far", 409)
+
+    val a = answered(r, "reach", "joint=tip&to=500,0,10&near=yes&in=0")
+
+    assert(!is_true(a, "reached") && (number_in(a, "off") - 320.0).abs() < 1.0e-3 && a.get("held_by").unwrap().at(0).is_none())
+    close(feel(r).0, Vec3(180.0, 0.0, 10.0), "stretched at it", 1.0e-2)
+
+    // Only the upper hinge, which ends at 150.
+    done(r, "joints", "to={\"low\":0,\"high\":100}&in=0")
+
+    val b = answered(r, "reach", "joint=tip&joints=high&to=0,0,30&near=yes&in=0")
+
+    assert_eq(b.get("held_by").unwrap().at(0).and_then(v -> v.as_str()), Some("high"))
+    assert_eq(r.figures[0].of(2)[0], 150.0)
+    refused(r, "reach", "joint=tip&joints=high&to=0,0,30", "held by the range of `high`", 409)
+    refused(r, "aim", "range_finder=feel&joints=high&to=-5,0,110", "cannot be aimed there", 409)
+    assert(!is_true(answered(r, "aim", "range_finder=feel&joints=high&to=0,300,110&near=yes&in=0"), "reached"))
+    in_range(r)
+end out_of_reach_is_refused_or_gone_as_near_as_it_gets
+
+// The thing that carries the arm stretched, turned and reflected.
+@test
+it_arrives_in_the_scene_whatever_was_done_to_its_carrier()
+    val turn = about(Vec3(1.0, 2.0, 3.0).unit(), 50.0)
+
+    for (stretch, mirror) in [(Vec3(1.0, 1.0, 1.0), NO_MIRROR), (Vec3(1.5, 0.7, 2.0), NO_MIRROR), (Vec3(1.0, 1.0, 1.0), Mirror(true, false, false)),
+                              (Vec3(1.5, 0.7, 2.0), Mirror(false, true, false)), (Vec3(0.8, 1.1, 1.3), Mirror(true, true, true))]
+        val doc = scene(ARM)
+        val id = doc.items()[0].id
+
+        doc.rigid = false
+        doc.set_transform(id, Transform(Vec3(20.0, 10.0, 5.0), turn, stretch))
+        doc.select(Some(id))
+
+        if mirror.x then doc.mirror_selected(0).unwrap()
+        if mirror.y then doc.mirror_selected(1).unwrap()
+        if mirror.z then doc.mirror_selected(2).unwrap()
+
+        val r = start_running(doc).unwrap()
+
+        // A place the arm can have its tip at, from where that is with the joints set.
+        done(r, "joints", "to={\"turn\":70,\"low\":50,\"high\":60}&in=0")
+
+        val (at, along) = feel(r)
+
+        done(r, "joints", "to={\"turn\":20,\"low\":10,\"high\":30}&in=0")
+        done(r, "reach", s"range_finder=feel&to=${at.x},${at.y},${at.z}&way=${along.x},${along.y},${along.z}&in=0")
+        close(feel(r).0, at, "the tip", 1.0e-4)
+        close(feel(r).1, along, "and its direction", 1.0e-6)
+        done(r, "aim", "camera=eye&thing=ball&in=0")
+
+        val eye = r.cameras_now()[0].lens.stand
+        val a = answered(r, "aim", "range_finder=feel&thing=crate&in=0")
+        val to = a.get("to").unwrap()
+        val n = (k: usize) -> to.at(k).and_then(v -> v.as_real()).unwrap()
+
+        passes(feel(r).0, feel(r).1, Vec3(n(0), n(1), n(2)), "aimed")
+        assert(number_in(a, "off") < 1.0e-4)
+        assert(eye.ahead.is_finite())
+    end for
+end it_arrives_in_the_scene_whatever_was_done_to_its_carrier
+
+@test
+a_carrier_that_moves_is_taken_where_it_is_and_named()
+    val r = runs()
+
+    done(r, "move", "name=arm&to=40,0,0&in=0")
+    assert(answered(r, "reach", "joint=tip&to=140,0,60&in=0").get("moving").unwrap().at(0).is_none())
+    close(feel(r).0, Vec3(140.0, 0.0, 60.0), "from where it stands")
+
+    // It and the crate glide, so the tip ends as far on as the arm has gone since.
+    done(r, "move", "name=arm&by=0,30,0&in=1")
+    done(r, "move", "name=crate&by=0,0,9&in=1")
+    done(r, "joints", "to={\"turn\":15}&in=1")
+    r.run(60)
+
+    val stood = r.place_of(1).at
+    val a = answered(r, "reach", "joint=tip&from=low&thing=crate&near=yes&in=1").get("moving").unwrap()
+    val name = (k: usize) -> a.at(k).and_then(v -> v.as_str()).unwrap_or("")
+
+    assert_eq((name(0), name(1), name(2), a.at(3).is_none()), ("arm", "crate", "turn", true))
+
+    val b = answered(r, "reach", "joint=tip&to=120,40,60&in=1")
+    val went = (r.figures[0].tree.len(), b)
+
+    assert(went.0 == 4)
+    r.run(120)
+    close(feel(r).0, Vec3(120.0, 40.0, 60.0) + (r.place_of(1).at - stood), "as far on as its carrier went", 1.0e-4)
+end a_carrier_that_moves_is_taken_where_it_is_and_named
+
+// The arm goes with the item its script is, which is moved and turned.
+@test
+an_arm_on_a_thing_that_was_moved_reaches_in_the_scene()
+    val r = runs()
+
+    done(r, "move", "id=1&by=30,-20,10&in=0")
+    done(r, "turn", "id=1&by=75&axis=1,1,2&in=0")
+
+    val (at, along) = feel(r)
+    val to = at + along * -40.0 + Vec3(5.0, -6.0, 7.0)
+
+    done(r, "reach", s"joint=tip&to=${to.x},${to.y},${to.z}&in=0")
+    close(feel(r).0, to, "the tip")
+
+    val a = answered(r, "aim", "range_finder=feel&thing=crate&in=0").get("to").unwrap()
+    val n = (k: usize) -> a.at(k).and_then(v -> v.as_real()).unwrap()
+
+    passes(feel(r).0, feel(r).1, Vec3(n(0), n(1), n(2)), "at the crate, which went along")
+end an_arm_on_a_thing_that_was_moved_reaches_in_the_scene
+
+@test
+it_moves_as_joints_do_and_takes_over_smoothly()
+    val r = runs()
+
+    assert_eq(done(r, "joints", "to={\"low\":90,\"turn\":-40}&in=2").steps, 240)
+    r.run(100)
+
+    val rate = r.figures[0].rate_of(1)[0]
+
+    done(r, "reach", "joint=tip&to=60,70,90&in=1")
+    r.run(1)
+    assert(rate > 10.0 && (r.figures[0].rate_of(1)[0] - rate).abs() < 0.2 * rate, "with the speed it had")
+    r.run(119)
+    assert(r.has_arrived(), "all together")
+    close(feel(r).0, Vec3(60.0, 70.0, 90.0), "the tip")
+
+    // `speed` is that of the joint with the longest way, and one of them halted ends it there.
+    val before = r.figures[0].values.copy()
+    val told = done(r, "reach", "joint=tip&to=100,-20,60&speed=45&ease=no")
+    var most = 0.0
+
+    for i in 0..<before.len()
+        if r.figures[0].swings[i / 3] is Some(s) then most = most.max((s.to[i % 3] - before[i]).abs())
+
+    assert_eq(told.steps, long((most / 45.0 * 120.0).round()))
+    r.run(5)
+    done(r, "halt", "name=arm")
+    assert(r.has_arrived())
+end it_moves_as_joints_do_and_takes_over_smoothly
+
+@test
+the_point_goes_along_a_straight_line_where_that_is_asked_for()
+    val r = runs()
+
+    done(r, "reach", "joint=tip&to=100,50,40&in=0")
+
+    val from = feel(r).0
+    val to = Vec3(120.0, -60.0, 90.0)
+    val off = (straight: string) ->
+        done(r, "reach", "joint=tip&to=100,50,40&in=0")
+
+        val told = done(r, "reach", s"joint=tip&to=120,-60,90&speed=60${straight}")
+        var most = 0.0
+
+        for _ in 0..<told.steps
+            r.run(1)
+            most = most.max((feel(r).0 - from).cross((to - from).unit()).length())
+
+        assert(r.has_arrived())
+        close(feel(r).0, to, "the end")
+        (most, told.steps)
+    val (line, steps) = off("&straight=yes")
+
+    assert(line < 0.01, s"it leaves the line by ${line} mm")
+    assert_eq(steps, long(((to - from).length() / 60.0 * EASED_PEAK * 120.0).round()), "by the millimetres of the point")
+    assert(off("").0 > 1.0, "without that it goes round")
+
+    // Through its own foot it cannot.
+    done(r, "reach", "joint=tip&to=60,0,10&in=0")
+    refused(r, "reach", "joint=tip&to=-60,0,10&straight=yes", "cannot go there in a straight line: its joints can follow that for", 409)
+end the_point_goes_along_a_straight_line_where_that_is_asked_for
+
+@test
+what_it_cannot_make_out_it_refuses()
+    val r = runs()
+
+    for n in ["nan", "inf", "1e999", "x", ""]
+        refused(r, "reach", s"joint=tip&to=${n},0,0", "must be a number")
+        refused(r, "reach", s"joint=tip&point=0,${n},0&to=1,2,3", "must be a number")
+        refused(r, "reach", s"joint=tip&thing=crate&gap=${n}", "must be a number")
+        refused(r, "aim", s"joint=tip&along=0,${n},1&to=1,2,3", "must be a number")
+
+    refused(r, "reach", "joint=tip&to=2000000,0,0", "at most")
+    refused(r, "reach", "joint=tip", "Say where with `to`")
+    refused(r, "reach", "to=1,2,3", "Say what is meant with `joint`")
+    refused(r, "reach", "joint=hand&to=1,2,3", "There is no joint `hand`: there is `turn`, `low`, `high`, `tip`", 404)
+    refused(r, "reach", "joint=tip&thing=cup", "Nothing is called \"cup\"", 404)
+    refused(r, "reach", "joint=tip&thing_id=77", "There is no thing 77", 404)
+    refused(r, "reach", "joint=tip&thing_id=cup", "`thing_id` is the number")
+    refused(r, "reach", "joint=tip&thing=crate&to=1,2,3", "give one of them")
+    refused(r, "reach", "joint=tip&to=1,2,3&where=surface", "there is none here")
+    refused(r, "reach", "joint=tip&thing=crate&where=top", "`where` is middle, surface, or")
+    refused(r, "reach", "joint=tip&thing=crate&where=0,0,0", "point somewhere")
+    refused(r, "reach", "joint=tip&thing=crate&gap=-1", "`gap` is from 0")
+    refused(r, "reach", "joint=tip&to=1,2,3&along=x", "give both")
+    refused(r, "reach", "joint=tip&to=1,2,3&way=x", "give that direction with `along`")
+    refused(r, "reach", "joint=tip&to=1,2,3&near=perhaps", "`near` is yes or no")
+    refused(r, "reach", "joint=tip&to=1,2,3&in=1&speed=2", "give one of them")
+    refused(r, "aim", "joint=tip&to=1,2,3", "`aim` needs `along`")
+    refused(r, "aim", "joint=tip&along=0,0,0&to=1,2,3", "must point somewhere")
+    refused(r, "aim", "joint=tip&along=x&to=1,2,3&gap=4", "has no parameter \"gap\"")
+    refused(r, "aim", "range_finder=eye&to=1,2,3", "There is no range finder \"eye\": there is `feel`", 404)
+    refused(r, "aim", "camera=eye&joint=tip&to=1,2,3", "no `joint` beside it")
+    refused(r, "aim", "camera=side&to=1,2,3", "is on no joint")
+    refused(r, "aim", "camera=eye&range_finder=feel&to=1,2,3", "no `range_finder` beside it")
+end what_it_cannot_make_out_it_refuses

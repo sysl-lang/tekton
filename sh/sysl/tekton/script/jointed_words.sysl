@@ -2,8 +2,8 @@ module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{Args, Field, HostValue, Slate, list}
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.joints.{DEGREE, ENDLESS, Fault, GROUND, HERE, Joint, Kind, Place, Pose, Tree, ball, between_places, fixed, hinge, new_tree, problem,
-                              reach, slider}
+import sh.sysl.tekton.joints.{DEGREE, ENDLESS, End, Fault, GROUND, HERE, Joint, Kind, Place, Pose, Tree, Wish, ball, between_places, fixed, hinge, new_tree, problem,
+                              reach_for, slider}
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
 
@@ -56,12 +56,20 @@ private[script] define_jointed(s: &Slate, session: &Session) -> Result[unit, str
         session.kept_jointed(Jointed(set_machine(session, j.machine, fields)?, j.place)))?
 
     define(s, session, "jointed_reach", args ->
-        val c = call(session, "`.reach`", args, 1, 2, 2, "the name of a part and the point it is to reach", ["point", "turn"])?
+        val c = call(session, "`.reach`", args, 1, 2, 2, "the name of a part and the point it is to reach", ["point", "turn", "along", "way", "from"])?
         val j = jointed_subject(c)?
         val name = c.at(0).as_text().ok_or(s"`.reach` takes the name of a part first, and this is ${c.given(0)}")?
         val to = vector(session, c.at(1), "the point `.reach` goes to")?
 
         session.kept_jointed(Jointed(reach_machine(c, j.machine, name, to)?, j.place)))?
+
+    define(s, session, "jointed_aim", args ->
+        val c = call(session, "`.aim`", args, 1, 2, 2, "the name of a part and the point it is to be aimed at", ["point", "along", "from"])?
+        val j = jointed_subject(c)?
+        val name = c.at(0).as_text().ok_or(s"`.aim` takes the name of a part first, and this is ${c.given(0)}")?
+        val at = vector(session, c.at(1), "the point `.aim` is at")?
+
+        session.kept_jointed(Jointed(aim_machine(c, j.machine, name, at)?, j.place)))?
 
     define(s, session, "jointed_where", args ->
         val c = call(session, "`.where`", args, 1, 1, 1, "the name of a part", ["point"])?
@@ -362,21 +370,60 @@ joint_refusal(j: Joint, name: string, value: [3]real) -> Option[string] =
 
 private reach_machine(c: Call, m: Machine, name: string, to: Vec3) -> Result[Machine, string]
     val part = part_named(m, name)?
-    val tip = c.option("point") match
-        Some(v) -> vector(c.session, v, "`point` of `.reach`")?
-        None -> HERE.at
+    val tip = point_of(c)?
     val turn = c.option("turn") match
         Some(v) -> Some(turn_by(vector(c.session, v, "`turn` of `.reach`")?))
         None -> None
+    val end = (turn, direction_option(c, "along")?, direction_option(c, "way")?) match
+        (Some(q), None, None) -> End.Turned(q)
+        (None, Some(own), Some(way)) -> End.Along(own, way)
+        (None, None, None) -> End.Anyhow
+        (Some(_), _, _) -> return Err("`turn` of `.reach` says all of how the part is turned, so it goes without `along` and `way`")
+        _ -> return Err("`.reach` takes `along`, a direction of the part, and `way`, where that is to point, only together")
+    val movable = chain_from(c, m, name, part)?
 
-    c.session.charge(20 * int(m.tree.chain(part).len()), 0)?
+    c.session.charge(20 * int(movable.len()), 0)?
 
-    val r = reach(m.tree, m.pose, part, tip, to, turn)
+    val r = reach_for(m.tree, m.pose, Wish(part, tip, to, end), movable)
 
     if !r.arrived() then c.session.print(s"`${name}` cannot reach there: ${short_of(r.gap, r.turn_gap)}")
 
     Ok(m.posed(r.pose))
 end reach_machine
+
+private aim_machine(c: Call, m: Machine, name: string, at: Vec3) -> Result[Machine, string]
+    val part = part_named(m, name)?
+    val own = direction_option(c, "along")?.ok_or("`.aim` needs `along`, the direction of the part that is to go through the point")?
+    val movable = chain_from(c, m, name, part)?
+
+    c.session.charge(200 * int(movable.len()), 0)?
+
+    val r = reach_for(m.tree, m.pose, Wish(part, point_of(c)?, at, End.Aimed(own)), movable, least = true)
+
+    if !r.arrived() then c.session.print(s"`${name}` cannot be aimed there: it stays ${plain((r.turn_gap * 10.0).round() / 10.0)} degrees off")
+
+    Ok(m.posed(r.pose))
+end aim_machine
+
+private point_of(c: Call) -> Result[Vec3, string] =
+    c.option("point") match
+        Some(v) -> vector(c.session, v, s"`point` of ${c.spoken}")
+        None -> Ok(HERE.at)
+
+// The joints that may move to bring a part somewhere: all that carry it, or those from the one that `from` names.
+private chain_from(c: Call, m: Machine, name: string, part: int) -> Result[Buf[int], string]
+    val chain = m.tree.chain(part)
+    val first = c.option("from") match
+        Some(Text(under)) -> part_named(m, under)?
+        Some(v) -> return Err(s"`from` of ${c.spoken} must be the name of a joint, and this is ${said(c.session, v)}")
+        None -> return Ok(chain)
+    val at = chain.view().index_of(first).ok_or(s"`${m.tree.joints[usize(first)].name}` does not carry `${name}`, so ${c.spoken} cannot begin there")?
+    val out: Buf[int] = buf()
+
+    for n in at..<chain.len() do out.push(chain[n])
+
+    Ok(out)
+end chain_from
 
 // How far something is from where it was sent, in words.
 private[script] short_of(gap: real, turn_gap: real) -> string

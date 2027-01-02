@@ -1,0 +1,251 @@
+module sh.sysl.tekton.joints
+@tests
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Reaching with the least movement, by some of the joints, turned a way or only aimed, and along a straight line.
+
+private val X = Vec3(1.0, 0.0, 0.0)
+private val Y = Vec3(0.0, 1.0, 0.0)
+private val Z = Vec3(0.0, 0.0, 1.0)
+private val ORIGIN = Vec3(0.0, 0.0, 0.0)
+
+private up(z: real) -> Place = Place(Vec3(0.0, 0.0, z), HERE.turn)
+private one(v: real) -> [3]real = [v, 0.0, 0.0]
+
+// Two hinges about y, the first part 100 long and the second 80. At 0 both stand straight up; an angle leans toward x.
+private arm(low: real = -180.0, high: real = 180.0) -> &Tree
+    val t = new_tree()
+    val a = t.add(hinge("a", GROUND, HERE, Y, -180.0, 180.0))
+
+    t.add(hinge("b", a, up(100.0), Y, low, high))
+    t
+end arm
+
+private const LONG: real = 80.0
+
+// The two settings by which that arm brings its end to (x, z), by the law of cosines.
+private both(x: real, z: real) -> [2][2]real
+    val square = x * x + z * z
+    val bend = ((square - 100.0 * 100.0 - LONG * LONG) / (2.0 * 100.0 * LONG)).max(-1.0).min(1.0).acos()
+    val lean = (b: real) ->
+        val angle = (x.atan2(z) - (LONG * b.sin()).atan2(100.0 + LONG * b.cos())) / DEGREE
+
+        angle - (angle / 360.0).round() * 360.0
+
+    [[lean(bend), bend / DEGREE], [lean(-bend), -bend / DEGREE]]
+end both
+
+private there(x: real, z: real, end: End = End.Anyhow) -> Wish = Wish(1, Vec3(0.0, 0.0, LONG), Vec3(x, 0.0, z), end)
+
+private tip_of(t: &Tree, pose: Pose, wish: Wish) -> Vec3 = t.places(pose)[usize(wish.part)].apply(wish.tip)
+
+private near(a: real, b: real, within: real, what: string) = assert((a - b).abs() <= within, s"${what}: ${a} is not ${b}")
+
+private in_range(t: &Tree, pose: Pose)
+    for i in 0..<t.len() do assert_eq(beyond(t.joints[usize(i)], pose.of(i)), 0.0, t.joints[usize(i)].name)
+
+private movement(t: &Tree, a: Pose, b: Pose) -> real
+    var out = 0.0
+
+    for i in 0..<a.values.len() do out += (a.values[i] - b.values[i]) * (a.values[i] - b.values[i])
+
+    out
+end movement
+
+@test
+of_two_settings_the_nearer_is_the_answer()
+    val t = arm()
+
+    for (x, z) in [(120.0, 60.0), (-90.0, 100.0), (30.0, -140.0), (70.0, 10.0)]
+        val two = both(x, z)
+
+        for from in [[0.0, 30.0], [0.0, -30.0], [90.0, 60.0], [90.0, -60.0], [-120.0, 100.0], [-120.0, -100.0], [170.0, 5.0], [-45.0, 0.0]]
+            val start = t.start().with(0, one(from[0])).with(1, one(from[1]))
+            val r = reach_for(t, start, there(x, z), t.chain(1), least = true)
+            val far = (k: int) -> (two[k][0] - from[0]) * (two[k][0] - from[0]) + (two[k][1] - from[1]) * (two[k][1] - from[1])
+            val want = if far(0) <= far(1) then two[0] else two[1]
+
+            assert(r.arrived(), s"it arrives at ${x}, ${z}")
+            // An angle a whole turn on is the same setting, and the range leaves the first hinge one of them.
+            near(r.pose.of(0)[0], want[0], 1.0e-4, s"the first hinge for ${x}, ${z} from ${from[0]}, ${from[1]}")
+            near(r.pose.of(1)[0], want[1], 1.0e-4, s"the second for ${x}, ${z} from ${from[0]}, ${from[1]}")
+            assert(r.pose == reach_for(t, start, there(x, z), t.chain(1), least = true).pose, "the same again")
+            near(movement(t, reach_for(t, r.pose, there(x, z), t.chain(1), least = true).pose, r.pose), 0.0, 1.0e-12, "and there it stays")
+    end for
+end of_two_settings_the_nearer_is_the_answer
+
+@test
+at_full_stretch_and_just_within_and_just_beyond_it()
+    val t = arm()
+    val start = t.start().with(1, one(50.0))
+
+    for (far, off) in [(180.0, 0.0), (179.999, 0.0), (179.0, 0.0), (180.01, 0.01), (181.0, 1.0), (400.0, 220.0)]
+        val r = reach_for(t, start, there(far, 0.0), t.chain(1), least = true)
+
+        near(r.gap, off, 1.1e-3, s"at ${far}")
+        assert_eq(r.arrived(), off == 0.0, s"at ${far}")
+        assert_eq(stopped_by(t, r.pose, there(far, 0.0), t.chain(1)).len(), 0, "no range holds it")
+
+    // As near to its own foot as the difference of the two parts.
+    near(reach_for(t, start, there(0.0, 0.0), t.chain(1), least = true).gap, 20.0, 1.0e-3, "a target at the base")
+    near(reach_for(t, start, there(0.0, 20.0), t.chain(1), least = true).gap, 0.0, 1.0e-3, "folded up")
+end at_full_stretch_and_just_within_and_just_beyond_it
+
+@test
+a_range_that_forbids_the_nearer_setting_leaves_the_other()
+    val two = both(120.0, 60.0)
+    val t = arm(low = -170.0, high = 10.0)
+    val r = reach_for(t, t.start().with(1, one(10.0)), there(120.0, 60.0), t.chain(1), least = true)
+
+    assert(two[0][1] > 10.0 && r.arrived())
+    near(r.pose.of(1)[0], two[1][1], 1.0e-4, "bent the other way")
+    in_range(t, r.pose)
+
+    // And one that forbids both is what stops it.
+    val stiff = arm(low = -20.0, high = 10.0)
+    val short = reach_for(stiff, stiff.start(), there(20.0, 60.0), stiff.chain(1), least = true)
+    val stops = stopped_by(stiff, short.pose, there(20.0, 60.0), stiff.chain(1))
+
+    assert(!short.arrived() && stops.len() == 1 && stops[0] == 1, s"${stops.len()} ranges hold it")
+    near(short.pose.of(1)[0], -20.0, 1.0e-6, "bent as far as it goes")
+    near(short.gap, (100.0 * 100.0 + 6400.0 + 16000.0 * 20.0.to_radians().cos()).sqrt() - (400.0 + 3600.0).sqrt(), 1.0e-4, "as near as that lets it")
+end a_range_that_forbids_the_nearer_setting_leaves_the_other
+
+// Three hinges for two numbers leave one free, so every setting that arrives is known from the first angle, and the least movement by trying them.
+@test
+with_more_joints_than_it_needs_it_moves_the_least()
+    val t = new_tree()
+    val a = t.add(hinge("a", GROUND, HERE, Y, -180.0, 180.0))
+    val b = t.add(hinge("b", a, up(60.0), Y, -150.0, 150.0))
+    val c = t.add(hinge("c", b, up(100.0), Y, -150.0, 150.0))
+    val start = t.start().with(a, one(20.0)).with(b, one(30.0)).with(c, one(25.0))
+
+    for (x, z) in [(150.0, 60.0), (90.0, 150.0), (60.0, -90.0), (-20.0, 190.0)]
+        val wish = Wish(c, Vec3(0.0, 0.0, LONG), Vec3(x, 0.0, z), End.Anyhow)
+        val r = reach_for(t, start, wish, t.chain(c), least = true)
+        var least = real.infinity()
+
+        for k in -18000..18000
+            val first = real(k) / 100.0
+            val (ex, ez) = (x - 60.0 * first.to_radians().sin(), z - 60.0 * first.to_radians().cos())
+            val far = ex.hypot(ez)
+
+            if far > 180.0 || far < 20.0 then continue
+
+            for s in both(ex, ez)
+                for turn in [-360.0, 0.0, 360.0]
+                    val (p, q) = (s[0] - first + turn, s[1])
+
+                    if p.abs() <= 150.0 && q.abs() <= 150.0
+                        least = least.min((first - 20.0) * (first - 20.0) + (p - 30.0) * (p - 30.0) + (q - 25.0) * (q - 25.0))
+
+        assert(r.arrived())
+        in_range(t, r.pose)
+        assert(movement(t, r.pose, start) <= least * 1.001 + 0.01, s"to ${x}, ${z} it moved ${movement(t, r.pose, start)} and not ${least}")
+    end for
+end with_more_joints_than_it_needs_it_moves_the_least
+
+@test
+only_the_joints_that_may_move_do()
+    val t = new_tree()
+    val rail = t.add(slider("rail", GROUND, HERE, X, -300.0, 300.0))
+    val a = t.add(hinge("a", rail, HERE, Y, -180.0, 180.0))
+    val b = t.add(hinge("b", a, up(100.0), Y, -180.0, 180.0))
+    val wish = Wish(b, Vec3(0.0, 0.0, LONG), Vec3(100.0, 0.0, 90.0), End.Anyhow)
+    val start = t.start().with(rail, one(12.0))
+
+    for (may, stays) in [([a, b], rail), ([rail, b], a), ([rail, a], b)]
+        val movable: Buf[int] = buf()
+
+        movable.extend(may)
+
+        val r = reach_for(t, start, wish, movable, least = true)
+
+        assert_eq(r.pose.of(stays), start.of(stays), t.joints[usize(stays)].name)
+
+        if stays != b then assert(r.arrived() && (tip_of(t, r.pose, wish) - wish.target).length() < 1.0e-6, "two are enough")
+end only_the_joints_that_may_move_do
+
+// A ball on a slider, both needed.
+@test
+sliders_and_balls_arrive_with_a_direction_as_wanted()
+    val t = new_tree()
+    val rail = t.add(slider("rail", GROUND, HERE, X, 0.0, 500.0))
+    val post = t.add(ball("post", rail, up(50.0), Z, 120.0, 90.0))
+    val wrist = t.add(ball("wrist", post, up(100.0), Z, 170.0, 90.0))
+
+    for way in [Z * -1.0, X, Vec3(1.0, 2.0, -3.0).unit()]
+        val wish = Wish(wrist, Vec3(0.0, 0.0, 30.0), Vec3(300.0, 40.0, 60.0), End.Along(Z, way))
+        val r = reach_for(t, t.start(), wish, t.chain(wrist), least = true)
+        val part = t.places(r.pose)[usize(wrist)]
+
+        assert(r.arrived(), s"${r.gap} mm and ${r.turn_gap} degrees")
+        assert((part.apply(wish.tip) - wish.target).length() < 1.0e-5 && (part.direction(Z) - way).length() < 1.0e-5, "there and turned")
+        in_range(t, r.pose)
+end sliders_and_balls_arrive_with_a_direction_as_wanted
+
+// Whether the line from the point along `own` goes through the target, ahead of the point.
+private hits(t: &Tree, pose: Pose, wish: Wish, own: Vec3) -> bool
+    val part = t.places(pose)[usize(wish.part)]
+    val gone = wish.target - part.apply(wish.tip)
+
+    (gone.unit() - part.direction(own)).length() < 1.0e-6
+end hits
+
+@test
+a_direction_is_aimed_from_where_its_point_comes_to()
+    val t = new_tree()
+    val pan = t.add(hinge("pan", GROUND, up(50.0), Z, -180.0, 180.0))
+    val tilt = t.add(hinge("tilt", pan, Place(Vec3(0.0, 10.0, 20.0), HERE.turn), Y, -120.0, 120.0))
+
+    // The eye stands off both axes, so where it looks from moves as it turns. Before it, beside it, above, and straight behind.
+    for target in [Vec3(300.0, 5.0, 60.0), Vec3(10.0, -400.0, 0.0), Vec3(50.0, 60.0, 900.0), Vec3(-300.0, 0.0, 80.0), Vec3(-500.0, 13.0, 77.0)]
+        val wish = Wish(tilt, Vec3(4.0, 3.0, 7.0), target, End.Aimed(X))
+        val r = reach_for(t, t.start(), wish, t.chain(tilt), least = true)
+
+        assert(r.arrived() && hits(t, r.pose, wish, X), s"(${target.x}, ${target.y}, ${target.z}) is ${r.turn_gap} degrees off")
+        in_range(t, r.pose)
+
+    // By one joint that turns about the line to it there is no way, and that is said and not gone round for.
+    val lone: Buf[int] = buf()
+
+    lone.push(pan)
+    assert(!reach_for(t, t.start(), Wish(tilt, ORIGIN, Vec3(0.0, 0.0, 900.0), End.Aimed(X)), lone, least = true).arrived())
+
+    // Where the point is the target itself there is no direction to it.
+    val fixed_at = Wish(pan, ORIGIN, Vec3(0.0, 0.0, 50.0), End.Aimed(X))
+
+    assert(!reach_for(t, t.start(), fixed_at, t.chain(pan), least = true).arrived())
+end a_direction_is_aimed_from_where_its_point_comes_to
+
+// A hinge that has gone round twice is aimed from there, and not wound back.
+@test
+a_hinge_without_an_end_goes_the_short_way()
+    val t = new_tree()
+    val pan = t.add(hinge("pan", GROUND, HERE, Z, -ENDLESS, ENDLESS))
+    val r = reach_for(t, t.start().with(pan, one(730.0)), Wish(pan, ORIGIN, Vec3(-100.0, 1.0, 0.0), End.Aimed(X)), t.chain(pan), least = true)
+
+    near(r.pose.of(pan)[0], 720.0 + 1.0.atan2(-100.0) / DEGREE, 1.0e-6, "on from where it is")
+
+@test
+a_straight_way_is_straight_and_says_where_it_ends()
+    val t = arm()
+    val start = t.start().with(0, one(-20.0)).with(1, one(60.0))
+    val wish = there(120.0, 20.0)
+    val from = tip_of(t, start, wish)
+    val poses = straight_way(t, start, wish, t.chain(1), 50).unwrap()
+
+    assert_eq(poses.len(), 51)
+
+    for n in 0..50 do assert((tip_of(t, poses[usize(n)], wish) - (from + (wish.target - from) * (real(n) / 50.0))).length() < 1.0e-5, s"piece ${n}")
+
+    // Over its own foot it cannot go, which is 20 wide, nor farther than it is long.
+    assert(straight_way(t, start, there(-from.x, -from.z), t.chain(1), 50).is_err())
+
+    val part = straight_way(t, t.start().with(0, one(90.0)).with(1, one(90.0)), Wish(1, Vec3(0.0, 0.0, LONG), Vec3(300.0, 0.0, -80.0), End.Anyhow), t.chain(1), 100).unwrap_err()
+
+    // From (100, -80) it is as far as the arm is long at the root of 180² - 80².
+    near(part, ((180.0 * 180.0 - 6400.0).sqrt() - 100.0) / 200.0, 0.0101, "how far along that is")
+end a_straight_way_is_straight_and_says_where_it_ends

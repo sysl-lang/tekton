@@ -1453,7 +1453,8 @@ range or without end, a slider, and a ball, whose range is a cone and a twist or
 joint is set to, a plain value that is compared, copied and blended. From a pose come the places of all the parts. `reach`
 sets the joints between the ground and a part so that a point of it comes to a target, and the part is turned as asked
 if that was asked. It goes step by step (damped least squares) from up to ten beginnings that are always the same, keeps
-every joint in its range, always ends, and says how far off it stopped.
+every joint in its range, always ends, and says how far off it stopped. It is the first answer found; `.aim`, and a scene that runs (§ A scene that
+runs), take of all that are found the one that moves the joints least.
 
 **One rule for ranges.** A number a script writes is refused at its line when it is past a joint's range. What Tekton works
 out, by reaching or by blending, is held at the range, and a part that falls short is
@@ -1481,7 +1482,8 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.ball(name, solid, { on, at, turned, axis, cone, twist })` | one that leans up to `cone` degrees and twists up to `twist` either way |
 | `.fixed(name, solid, { on, at, turned })` | one that does not move by itself |
 | `.set({ boom: 40, neck: { bend: 10, turn: 30 } })` | joints in degrees or millimetres. A ball has `bend`, `out` and `turn`, and one that is not named stays as it was |
-| `.reach(name, [x, y, z], { point, turn })` | a point of that part brought to a target, and the part turned like that |
+| `.reach(name, [x, y, z], { point, turn, along, way, from })` | a point of that part brought to a target, and the part `turn`ed like that, or its direction `along` pointing that `way`. Only the joints from the one named `from` on move |
+| `.aim(name, [x, y, z], { point, along, from })` | the machine set so that the direction `along` of that part, from `point`, goes through a target, with the least movement |
 | `blend(a, b, t)` | the part `t` of the way from one setting of a machine to another; `t` may be a slider |
 | `.where(name, { point })` | `{ x, y, z, turn }` of a part, or of a point of it |
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
@@ -1524,7 +1526,7 @@ for f in rod.facts() do print(f)
 | `skinned(solid, { soft })` | the solid, with no joints yet. `soft` is how many times as long as usual the stretch is in which it bends, from 0.25 to 4 |
 | `skinned(surface, { smooth, soft, others })` | the same of a surface (§ Surfaces as they were drawn). One that has shares is bent by those (Shares that are given, below), and `others` is the joint that takes the names with none of their own. Any other is made a solid first, as `.solid({ smooth })` does |
 | `.hinge`, `.slider`, `.ball`, `.fixed` `(name, { on, at, turned, axis, ..., end })` | a joint. Its part runs from `at` to the joints on it. `end` says where it runs to instead, and it then reaches out from there to each joint on it that stands aside |
-| `.set`, `.reach`, `.where`, `.hold`, `.at`, `.turned`, `.parts()`, `blend` | as a machine's. `.parts()[0]` is the bent solid, to cut, colour or join |
+| `.set`, `.reach`, `.aim`, `.where`, `.hold`, `.at`, `.turned`, `.parts()`, `blend` | as a machine's. `.parts()[0]` is the bent solid, to cut, colour or join |
 | `.carry(name, solid)` | another solid that lies on it and bends with it, a layer (What goes with the joints, below) |
 | `.carry(name, solid, { on: joint })` | a stiff thing, which goes whole with that joint |
 | `.facts()` | a list with a record for what stands still, whose `joint` is `null`, and one for each joint: how much of the surface `follows` it, from 0 to 1, the box that is in now as `min` and `max`, and how much of its bone is `inside` the solid. Then one for each thing carried: its `name`, its `joint` or `null`, its box now, and how far its `nearest` and its `farthest` corner are from the surface with the joints at rest, less than nothing for one inside the solid |
@@ -1704,6 +1706,35 @@ joints (§ Driving it without a person), and its cameras and range finders answe
   the end of its range on the way.
 - **A place and an angle are the scene's**, also for what goes with something else, and where that is when it is told. `to` turns the short way; `by` turns all
   the way, as many times round as it says.
+
+**A chain of joints works out its own values** for where a point of its last part is to come, or what a direction of it is to point at:
+
+```
+reach?joint=hand&point=0,0,40&thing=crate&where=0,0,1&gap=20&along=z&way=0,0,-1&from=shoulder&in=2
+aim?range_finder=tip&thing=crate&in=1
+```
+
+| parameter | what it says |
+|---|---|
+| `joint`, `point`, `along` | the part, a point of it and a direction of it, in its own coordinates. `id` or `name` says whose joint, where two have one. A `camera` or a `range_finder` on a joint says all three by itself |
+| `to`, or `thing` or `thing_id` | a place in the scene, or a thing there |
+| `where` | which place of the thing: its `middle`, which is that of the box round it along its own axes, as where nothing is said; the nearest place on its `surface`; or a direction in the scene, for the last place of it that way from its middle |
+| `gap` | how many millimetres short of that the point stops, on the way it comes, or out to the side that `where` names. For `reach` alone, as `way` and `straight` |
+| `way` | the way `along` is to point in the scene at the end. The part may be turned about that in any way |
+| `from`, or `joints` | the joint the chain begins with, or a list of those that may move. Without them all do that carry the part |
+| `near=yes` | go as near as it gets where it cannot arrive, which is refused otherwise |
+| `straight=yes` | the point goes along a straight line, and `speed` is its own. Otherwise each joint goes straight to its value, so the point goes by an arc, and `speed` is that of the joint with the longest way |
+
+- **The answer** has what the joints are `set` to, as `joints?to=` takes it, whether it is `reached`, and what is left: `off` in millimetres, for `aim` how far past the place the
+  line goes, and `off_degrees`. `held_by` are the joints whose range keeps it from coming nearer. With `--run` the `answers` are in the state at the end.
+- **The joints move as little as they can**, every one within its range (`joints/reaching`). One command from one setting always has one answer. Ten beginnings are tried, which
+  nothing proves to be enough: a chain among narrow ranges may have a setting that is not found.
+- **What is aimed keeps its distance**: its point comes to no less than half as far from the place as it was, unless there is no other way. So it points and does not arrive.
+- **Everything is taken as it stands when it is told.** A target, a carrier or another joint that is moving goes on and is not followed, and the answer names it under `moving`.
+- **Nothing is avoided**: the chain goes through what is in its way, itself too.
+- A straight line is refused where the joints cannot follow it from the setting they are in, though the end of it could be reached another way.
+
+`script/pointer.sl` and `script/pointer.txt` are an example. A command takes 1 to 3 ms on a chain of 7 joints and 3 to 11 on one of 20, a straight line among them.
 
 What it does not do: the joints of `skinned` bend one solid, which would have to be made again, so they stand as the script set them and a command for one is
 refused. What is in a group that cuts, or an item that is hollowed or is a hole, moves as one thing. A thing turns about its own origin. Nothing can be taken hold of or let go.
@@ -2055,7 +2086,8 @@ Everything runs without a window, so a test or an agent can use the application 
     answers what `GET /tekton/run` does: the `time`, whether all has `arrived` and in how many seconds it will, `arrives_in`; the `things`, each with its
     `position`, `rotation`, `velocity`, `spin` and `target`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`.
   - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
-    angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much; and
+    angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much;
+    **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs); and
     **`/tekton/run/halt?name=crate`** stops a thing with its joints, `&joint=boom` one joint, and nothing named everything. `in` is the seconds it takes, 1 where nothing is said and 0 for at once, and `speed`
     the millimetres or degrees a second it goes at its fastest. A thing is named by `id`, by the `name` its script shows it by, or by both where two have one name.
   - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. So a program sends one `POST /wait?ms=` of that length, which

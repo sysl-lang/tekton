@@ -11,7 +11,7 @@ import sysl.buf.{Buf, buf}
 import sysl.encoding.json.quoted
 import sysl.fs.{make_dir_all, read_bytes, write_bytes_atomic}
 import sysl.path.join
-import sysl.text.{from_utf8, parse_real, split}
+import sysl.text.{from_utf8, join as joined, parse_real, split}
 
 // A scene run without a window, by a file of commands.
 //
@@ -31,7 +31,7 @@ private struct Line
 end Line
 
 // Run the scene of this document as the file says, draw what is asked for, and answer the state it is in at the end: `--at` seconds, or when everything has
-// arrived.
+// arrived. That has the `answers` too, where a `reach` or an `aim` gave one, each with the `line` it was on and its `time`.
 //
 // It is run through once before anything is drawn. So a command that is refused leaves no files behind, and the camera of `--frames` is where all of it is in the
 // picture.
@@ -43,8 +43,10 @@ private[batch] run_commands(o: Options, doc: &Document, say: string -> unit) -> 
 
     if o.camera != "" then lens_named(first.cameras_now().view(), o.camera)?
 
-    val last = through(o, first, lines, o.at.map(s -> steps_in(s)), _ -> Ok(()))?
-    val told = running_json(first, found = true)
+    val answers: Buf[string] = buf()
+    val last = through(o, first, lines, o.at.map(s -> steps_in(s)), _ -> Ok(()), Some(answers))?
+    val state = running_json(first, found = true)
+    val told = if answers.len() == 0 then state else s"${state[0..<state.len - 1]},\"answers\":[${joined(answers.view(), ",")}]}"
     val (width, height) = if o.sized then (o.width, o.height) else (PICTURE_WIDTH, PICTURE_HEIGHT)
     val looking = new_camera()
 
@@ -108,8 +110,8 @@ private seen(o: Options, r: &Running, room: Darkroom) -> Result[Buf[u8], string]
 end seen
 
 // Run a scene that has just begun by these lines until this step, or until everything has arrived, and answer the step it ended at. `look` is called at each step there
-// is a picture of and at the last, with how many were before it.
-private through(o: Options, r: &Running, lines: Buf[Line], until: Option[long], look: int -> Result[unit, string]) -> Result[long, string]
+// is a picture of and at the last, with how many were before it. What a command answers beside when it has arrived goes into `answers`.
+private through(o: Options, r: &Running, lines: Buf[Line], until: Option[long], look: int -> Result[unit, string], answers: Option[Buf[string]] = None) -> Result[long, string]
     var next: usize = 0
     var looked = 0
 
@@ -117,7 +119,11 @@ private through(o: Options, r: &Running, lines: Buf[Line], until: Option[long], 
         while next < lines.len() && lines[next].step <= r.steps
             val line = lines[next]
 
-            command(r, line.word, line.parameters).map_err(why -> s"${o.run}:${line.number}: ${why.why}")?
+            val told = command(r, line.word, line.parameters).map_err(why -> s"${o.run}:${line.number}: ${why.why}")?
+
+            if answers is Some(all) && told.more != ""
+                all.push(s"{\"line\":${line.number},\"time\":${plain(seconds_of(r.steps))},\"arrives_in\":${plain(seconds_of(told.steps))},${told.more}}")
+
             next += 1
 
         val ends = until.map(last -> r.steps >= last).unwrap_or(next == lines.len() && r.has_arrived())

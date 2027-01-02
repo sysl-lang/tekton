@@ -9,7 +9,7 @@ import sysl.buf.{Buf, buf}
 import sysl.encoding.json.{Json, parse as parse_json, quoted}
 import sysl.text.{parse_int, parse_real, split}
 
-// What a scene that runs can be told, in the words that a request and a line of a file of commands both have: `move`, `turn`, `joints` and `halt`, each with
+// What a scene that runs can be told, in the words that a request and a line of a file of commands both have: `move`, `turn`, `joints`, `reach`, `aim` and `halt`, each with
 // its parameters as a form has them, `name=crate&to=100,0,0&in=2`.
 //
 // **A command is taken whole or not at all.** One that is refused changes nothing, and says why in a sentence.
@@ -31,13 +31,13 @@ struct Declined
     status: int
     why: string
 
-private bad[T](why: string) -> Result[T, Declined] = Err(Declined(400, why))
+private[running] bad[T](why: string) -> Result[T, Declined] = Err(Declined(400, why))
 
 impl Display for Declined
     display(self, out: *Writer, fmt: FormatSpec) = display_str(self.why, out, fmt)
 
 // The parameters of a command, each once and every one of them one the command has.
-private struct Given
+private[running] struct Given
     word: string
     all: Buf[(string, string)]
 
@@ -62,7 +62,7 @@ private struct Given
     end triple
 end Given
 
-private triple_from(text: string, name: string) -> Result[Vec3, Declined]
+private[running] triple_from(text: string, name: string) -> Result[Vec3, Declined]
     val parts = split(text, ",")
 
     if parts.len != 3 then return bad(s"`${name}` is written x,y,z, and this is ${quoted(text)}")
@@ -96,7 +96,7 @@ private given(word: string, text: string, known: []const string) -> Result[&Give
     Ok(out)
 end given
 
-private said_names(names: []const string) -> string
+private[running] said_names(names: []const string) -> string
     var out = ""
 
     for i in 0..<names.len.min(MOST_LISTED) do out = s"${out}${if i == 0 then "" else ", "}`${names[i]}`"
@@ -104,26 +104,39 @@ private said_names(names: []const string) -> string
     if names.len > MOST_LISTED then s"${out} and ${names.len - MOST_LISTED} more" else out
 end said_names
 
-// Do what one command says at this moment, and answer how many steps it takes until that has arrived.
-command(r: &Running, word: string, parameters: string) -> Result[long, Declined] =
+// What a command that was taken comes to: how many steps it takes until that has arrived, and what else there is to say of it, as the members of a JSON
+// object, or nothing.
+struct Told derives Eq
+    steps: long
+    more: string = ""
+end Told
+
+private steps_told(steps: Result[long, Declined]) -> Result[Told, Declined] = steps.map(n -> Told(n))
+
+// Do what one command says at this moment.
+command(r: &Running, word: string, parameters: string) -> Result[Told, Declined] =
     word match
-        "move" -> move_thing(r, given(word, parameters, ["id", "name", "to", "by", "in", "speed", "ease"])?)
-        "turn" -> turn_thing(r, given(word, parameters, ["id", "name", "to", "by", "axis", "in", "speed", "ease"])?)
-        "joints" -> set_joints(r, given(word, parameters, ["id", "name", "to", "by", "in", "speed", "ease"])?)
-        "halt" -> halt(r, given(word, parameters, ["id", "name", "joint"])?)
-        _ -> Err(Declined(404, s"There is no command ${quoted(word)}: there are `move`, `turn`, `joints` and `halt`"))
+        "move" -> steps_told(move_thing(r, given(word, parameters, ["id", "name", "to", "by", "in", "speed", "ease"])?))
+        "turn" -> steps_told(turn_thing(r, given(word, parameters, ["id", "name", "to", "by", "axis", "in", "speed", "ease"])?))
+        "joints" -> steps_told(set_joints(r, given(word, parameters, ["id", "name", "to", "by", "in", "speed", "ease"])?))
+        "halt" -> steps_told(halt(r, given(word, parameters, ["id", "name", "joint"])?))
+        "reach" -> reach_thing(r, given(word, parameters, ["id", "name", "joint", "camera", "range_finder", "point", "along", "way", "to", "thing", "thing_id", "where",
+                                                           "gap", "from", "joints", "near", "straight", "in", "speed", "ease"])?)
+        "aim" -> aim_thing(r, given(word, parameters, ["id", "name", "joint", "camera", "range_finder", "point", "along", "to", "thing", "thing_id", "where", "from",
+                                                       "joints", "near", "in", "speed", "ease"])?)
+        _ -> Err(Declined(404, s"There is no command ${quoted(word)}: there are `move`, `turn`, `joints`, `reach`, `aim` and `halt`"))
 
 // ## Who is meant
 
-private asked_id(g: &Given) -> Result[Option[int], Declined] =
-    g.of("id") match
-        Some(text) -> Ok(Some(parse_int(text).ok().ok_or(Declined(400, s"`id` is the number of a thing, and this is ${quoted(text)}"))?))
+private asked_id(g: &Given, word: string = "id") -> Result[Option[int], Declined] =
+    g.of(word) match
+        Some(text) -> Ok(Some(parse_int(text).ok().ok_or(Declined(400, s"`${word}` is the number of a thing, and this is ${quoted(text)}"))?))
         None -> Ok(None)
 
 // The body that `id` and `name` say: a thing on the ground by its number, one that a script shows by its name, or with both, the one of that name in that
-// thing. Without either it is the only thing there is, if there is only one.
-private body_meant(r: &Running, g: &Given) -> Result[int, Declined]
-    val (id, name) = (asked_id(g)?, g.of("name"))
+// thing. Without either it is the only thing there is, if there is only one. A command that names two things has other words for the second.
+private[running] body_meant(r: &Running, g: &Given, id_word: string = "id", name_word: string = "name") -> Result[int, Declined]
+    val (id, name) = (asked_id(g, id_word)?, g.of(name_word))
     val found: Buf[int] = buf()
 
     for i in 0..<r.bodies.len()
@@ -142,8 +155,8 @@ private body_meant(r: &Running, g: &Given) -> Result[int, Declined]
         (_, Some(called)) if found.len() == 0 -> Err(Declined(404, s"Nothing${id.map(n -> s" in ${n}").unwrap_or("")} is called ${quoted(called)}: there is ${said_names(names.view())}"))
         // A thing on the ground may have the name of one that its script shows. Its number alone says the whole of it, so this is the part.
         (_, Some(_)) if found.view().all(i -> r.bodies[usize(i)].item == r.bodies[usize(found[0])].item) -> Ok(found.view().find(i -> r.bodies[usize(i)].named).unwrap_or(found[0]))
-        (_, Some(called)) -> bad(s"${found.len()} things are called ${quoted(called)}: say which with `id` too, the number of the thing it is in, here ${ids_of(r, found)}")
-        _ -> bad("Say which thing with `id`, its number, or `name`")
+        (_, Some(called)) -> bad(s"${found.len()} things are called ${quoted(called)}: say which with `${id_word}` too, the number of the thing it is in, here ${ids_of(r, found)}")
+        _ -> bad(s"Say which thing with `${id_word}`, its number, or `${name_word}`")
 end body_meant
 
 private ids_of(r: &Running, found: Buf[int]) -> string
@@ -154,8 +167,9 @@ private ids_of(r: &Running, found: Buf[int]) -> string
     out
 end ids_of
 
-// The jointed thing and the joint in it of this name, among those of the thing that is meant, or of all where none is said.
-private joint_meant(r: &Running, body: Option[int], name: string) -> Result[(int, int), Declined]
+// The jointed thing and the joint in it of this name, among those of the thing that is meant, or of all where none is said. One that is fixed is meant only where
+// nothing is to be set (`part`).
+private[running] joint_meant(r: &Running, body: Option[int], name: string, part: bool = false) -> Result[(int, int), Declined]
     val whose = body.map(i -> r.bodies[usize(i)])
     val within = (f: &Jointing) -> whose match
         Some(b) -> if b.named then body == Some(f.body) else b.item == f.item
@@ -168,7 +182,7 @@ private joint_meant(r: &Running, body: Option[int], name: string) -> Result[(int
 
         if !within(f) then continue
 
-        for j in f.tree.joints.view() do if j.kind != Kind.Fixed then names.push(j.name)
+        for j in f.tree.joints.view() do if part || j.kind != Kind.Fixed then names.push(j.name)
 
         if f.tree.find(name) is Some(k)
             if found.is_some() then return bad(s"More than one thing has a joint `${name}`: say which thing with `id` or `name`")
@@ -177,7 +191,7 @@ private joint_meant(r: &Running, body: Option[int], name: string) -> Result[(int
     end for
 
     if found is Some((i, k))
-        if r.figures[usize(i)].tree.joints[usize(k)].kind == Kind.Fixed then return bad(s"`${name}` is fixed, so there is nothing to set")
+        if !part && r.figures[usize(i)].tree.joints[usize(k)].kind == Kind.Fixed then return bad(s"`${name}` is fixed, so there is nothing to set")
 
         return Ok((i, k))
 
@@ -191,11 +205,11 @@ end joint_meant
 // ## How long it takes
 
 // What was said of the time of a movement: how long it takes, or how fast it goes at its fastest.
-private enum Pace
+private[running] enum Pace
     Within(seconds: real)
     Fast(speed: real)
 
-private pace_of(g: &Given) -> Result[(Pace, bool), Declined]
+private[running] pace_of(g: &Given) -> Result[(Pace, bool), Declined]
     val even = g.of("ease") match
         None -> false
         Some("yes") -> false
@@ -217,7 +231,7 @@ private pace_of(g: &Given) -> Result[(Pace, bool), Declined]
 end pace_of
 
 // The steps a way of this length takes: none at all where no time was given for it, and otherwise one at the least.
-private steps_for(pace: Pace, even: bool, way: real) -> Result[long, Declined]
+private[running] steps_for(pace: Pace, even: bool, way: real) -> Result[long, Declined]
     val seconds = pace match
         Within(s) -> s
         Fast(speed) -> way / speed * (if even then 1.0 else EASED_PEAK)

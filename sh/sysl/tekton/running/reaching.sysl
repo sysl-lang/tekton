@@ -1,0 +1,467 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.tekton.document.{Affine, POSITION_LIMIT, affine_at}
+import sh.sysl.tekton.joints.{DEGREE, End, GROUND, Kind, Pose, Reached, Wish, reach_for, stopped_by, straight_way}
+import sh.sysl.tekton.script.plain
+import sh.sysl.tekton.skin.nearest_on
+import sh.sysl.tekton.space.{Aabb, Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.text.{parse_real, split}
+
+// `reach` and `aim`: a chain of joints told where to bring a point of its last part, or what to point a direction of that at, which finds what its joints are
+// set to for it (`joints/reaching`) and sends them there as `joints` does.
+//
+// **Everything is taken as it stands at this moment**, the target, what carries the chain, and the joints of it that are to stay. What of it is moving goes on, and is not
+// followed: the answer names it.
+//
+// It is worked out in the space that the chain's own joints are in, where nothing is stretched or reflected, and what is told of it is the scene's.
+
+// What is brought somewhere or aimed: a part of a jointed thing, a point of it, and a direction where one is given, both in its own space.
+private struct Reacher
+    figure: int
+    part: int
+    point: Vec3
+    along: Option[Vec3]
+end Reacher
+
+// Where it goes, in the scene, and the thing that is of, if it is of one.
+private struct Target
+    at: Vec3
+    thing: Option[int]
+end Target
+
+// In how many pieces a straight line is gone along.
+private const PIECES: int = 100
+
+// How far something is from where it was to be: in millimetres, and in degrees where it was to be turned.
+private struct Off
+    length: real
+    degrees: Option[real]
+end Off
+
+private[running] reach_thing(r: &Running, g: &Given) -> Result[Told, Declined]
+    val who = reacher_meant(r, g)?
+    val f = r.figures[usize(who.figure)]
+    val movable = joints_used(r, f, who.part, g)?
+    val (pace, even) = pace_of(g)?
+    val (near, straight) = (is_yes(g, "near")?, is_yes(g, "straight")?)
+    val space = space_of(r, f)
+    val pose = Pose(f.values.copy())
+    val from = point_in(f, pose, who, space)
+    val target = target_meant(r, g, f, from)?
+    val way = direction_in(g, "way")?
+
+    if way.is_none() && g.of("along").is_some() then return bad("`along` is a direction of the part, and `way` says which way it is to point in the scene: give both")
+    if way.is_some() && who.along.is_none() then return bad("`way` says which way a direction of the part is to point: give that direction with `along`")
+
+    val back = space.undone()
+    val end = (who.along, way) match
+        (Some(own), Some(w)) -> End.Along(own, back.turned(w).unit())
+        _ -> End.Anyhow
+    val wish = Wish(who.part, who.point, back.apply(target.at), end)
+    val found = reach_for(f.tree, pose, wish, movable, least = true)
+    val off = (at: Pose) -> Off((point_in(f, at, who, space) - target.at).length(), way.map(w -> angle_between(direction_of(f, at, who, space), w)))
+
+    if !found.arrived() && !near then return Err(unreached(f, wish, movable, found.pose, off(found.pose), "come nearer than"))
+
+    var last = found.pose
+    var trail: Option[Buf[Pose]] = None
+
+    if straight
+        val ends = f.tree.places(found.pose)[usize(who.part)]
+        val line = straight_way(f.tree, pose, Wish(who.part, who.point, ends.apply(who.point), end match
+            Along(own, _) -> End.Along(own, ends.direction(own))
+            _ -> end), movable, PIECES) match
+            Ok(poses) -> poses
+            Err(part) -> return Err(Declined(409, s"`${f.tree.joints[usize(who.part)].name}` cannot go there in a straight line: " +
+                                                  s"its joints can follow that for ${said((point_in(f, found.pose, who, space) - from).length() * part)} mm"))
+
+        last = line[line.len() - 1]
+        trail = Some(line)
+    end if
+
+    val length = (point_in(f, last, who, space) - from).length()
+    val steps = steps_for(pace, even, if straight && length > 0.0 then length else longest_way(f, movable, pose, last))?
+
+    send(r, f, movable, last, trail, steps, even)
+    Ok(Told(steps, answer(r, who, f, movable, wish, last, target, found.arrived(), off(last), straight)))
+end reach_thing
+
+private[running] aim_thing(r: &Running, g: &Given) -> Result[Told, Declined]
+    val who = reacher_meant(r, g)?
+    val f = r.figures[usize(who.figure)]
+    val movable = joints_used(r, f, who.part, g)?
+    val (pace, even) = pace_of(g)?
+    val near = is_yes(g, "near")?
+    val space = space_of(r, f)
+    val pose = Pose(f.values.copy())
+    val own = who.along.ok_or(Declined(400, "`aim` needs `along`, the direction of the part that is to go through the place, or a `camera` or a `range_finder` that has one"))?
+    val target = target_meant(r, g, f, point_in(f, pose, who, space))?
+    val wish = Wish(who.part, who.point, space.undone().apply(target.at), End.Aimed(own))
+    val found = reach_for(f.tree, pose, wish, movable, least = true)
+    val at = point_in(f, found.pose, who, space)
+    val along = direction_of(f, found.pose, who, space)
+    val gone = target.at - at
+    val ahead = gone.dot(along)
+
+    // How far past the place the line from the point goes by, which for one that is behind is how far away it is.
+    val off = Off(if ahead <= 0.0 then gone.length() else (gone - along * ahead).length(), Some(angle_between(along, gone)))
+
+    if !found.arrived() && !near then return Err(unreached(f, wish, movable, found.pose, off, "be aimed there: it stays"))
+
+    val steps = steps_for(pace, even, longest_way(f, movable, pose, found.pose))?
+
+    send(r, f, movable, found.pose, None, steps, even)
+    Ok(Told(steps, answer(r, who, f, movable, wish, found.pose, target, found.arrived(), off, false)))
+end aim_thing
+
+// ## What was meant
+
+private is_yes(g: &Given, name: string) -> Result[bool, Declined] =
+    g.of(name) match
+        None -> Ok(false)
+        Some("yes") -> Ok(true)
+        Some("no") -> Ok(false)
+        Some(text) -> bad(s"`${name}` is yes or no, and this is ${quoted(text)}")
+
+// A direction at length one, which may be one of the axes by its name.
+private direction_in(g: &Given, name: string) -> Result[Option[Vec3], Declined]
+    val v = g.of(name) match
+        None -> return Ok(None)
+        Some("x") -> Vec3(1.0, 0.0, 0.0)
+        Some("y") -> Vec3(0.0, 1.0, 0.0)
+        Some("z") -> Vec3(0.0, 0.0, 1.0)
+        Some(text) -> triple_from(text, name)?
+
+    // So that one written in very large or very small numbers is no less a direction.
+    val most = v.x.abs().max(v.y.abs()).max(v.z.abs())
+
+    if most == 0.0 then return bad(s"`${name}` must point somewhere, and this is ${quoted(g.of(name).unwrap())}")
+
+    Ok(Some((v * (1.0 / most)).unit()))
+end direction_in
+
+private reacher_meant(r: &Running, g: &Given) -> Result[Reacher, Declined]
+    for (word, kind, names) in [("camera", "camera", names_of(r, true)), ("range_finder", "range finder", names_of(r, false))]
+        if g.of(word) is Some(name)
+            for other in ["id", "name", "joint", "point", "along", if word == "camera" then "range_finder" else "camera"]
+                if g.of(other).is_some() then return bad(s"`${word}` says by itself what is meant, its place and its direction, so there is no `${other}` beside it")
+
+            val i = names.view().index_of(name).ok_or(Declined(404, if names.len() == 0 then s"There is no ${kind} ${quoted(name)}, nor any other"
+                                                                     else s"There is no ${kind} ${quoted(name)}: there is ${said_names(names.view())}"))?
+            val eye = if word == "camera" then r.camera_eyes[i] else r.finder_eyes[i]
+
+            if (eye.mount.figure, eye.mount.joint == GROUND) is (Some(k), false) then return Ok(Reacher(k, eye.mount.joint, eye.own.at, Some(eye.own.ahead)))
+
+            return bad(s"The ${kind} ${quoted(name)} is on no joint, so there is nothing to move it by")
+        end if
+    end for
+
+    val name = g.of("joint").ok_or(Declined(400, "Say what is meant with `joint`, whose part it is, or with `camera` or `range_finder`"))?
+    val whose = if g.of("id").is_some() || g.of("name").is_some() then Some(body_meant(r, g)?) else None
+    val (i, k) = joint_meant(r, whose, name, part = true)?
+
+    Ok(Reacher(i, k, g.triple("point")?.unwrap_or(Vec3(0.0, 0.0, 0.0)), direction_in(g, "along")?))
+end reacher_meant
+
+private names_of(r: &Running, cameras: bool) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    if cameras
+        for c in r.cameras.view() do out.push(c.name)
+    else
+        for f in r.finders.view() do out.push(f.name)
+
+    out
+end names_of
+
+// The joints that may move: all from the ground to the part, or from the one that `from` names, or those that `joints` lists.
+private joints_used(r: &Running, f: &Jointing, part: int, g: &Given) -> Result[Buf[int], Declined]
+    val chain = f.tree.chain(part)
+    val names: Buf[string] = buf()
+
+    for i in chain.view() do names.push(f.tree.joints[usize(i)].name)
+
+    val place = (name: string) -> names.view().index_of(name).ok_or(
+        Declined(404, s"`${name}` is not among the joints that carry `${f.tree.joints[usize(part)].name}`: they are ${said_names(names.view())}"))
+    val out: Buf[int] = buf()
+
+    (g.of("from"), g.of("joints")) match
+        (Some(_), Some(_)) -> return bad("`from`, where the chain begins, and `joints`, which of it may move, both say what may: give one of them")
+        (Some(first), None) -> for n in place(first)?..<chain.len() do out.push(chain[n])
+        (None, Some(list)) ->
+            val listed: Buf[usize] = buf()
+
+            for word in split(list, ",")
+                val n = place(word.trim())?
+
+                if listed.view().contains(n) then return bad(s"`${word.trim()}` is listed twice")
+                if f.tree.joints[usize(chain[n])].kind == Kind.Fixed then return bad(s"`${word.trim()}` is fixed, so it cannot move")
+
+                listed.push(n)
+
+            for n in 0..<chain.len() do if listed.view().contains(n) then out.push(chain[n])
+        _ -> out.extend(chain.view())
+
+    if out.view().all(i -> f.tree.joints[usize(i)].kind == Kind.Fixed) then
+        return bad(s"Every joint from there to `${f.tree.joints[usize(part)].name}` is fixed, so there is nothing to move it by")
+
+    Ok(out)
+end joints_used
+
+// The place that is meant, in the scene. `from` is where the point is now, from which the nearest place and the line to it are taken.
+private target_meant(r: &Running, g: &Given, f: &Jointing, from: Vec3) -> Result[Target, Declined]
+    val named = g.of("thing").is_some() || g.of("thing_id").is_some()
+    val gap = g.number("gap")?.unwrap_or(0.0)
+
+    if !(gap >= 0.0 && gap <= POSITION_LIMIT) then return bad(s"`gap` is from 0 to ${plain(POSITION_LIMIT)} mm, and this is ${plain(gap)}")
+
+    val (at, out, thing) = g.triple("to")? match
+        Some(to) ->
+            if named then return bad("`to`, a place, and `thing` both say where: give one of them")
+            if g.of("where").is_some() then return bad("`where` says which place of a `thing` is meant, and there is none here")
+
+            for axis in 0..<3
+                if to.axis(axis).abs() > POSITION_LIMIT then return bad(s"A place is at most ${plain(POSITION_LIMIT)} mm from the origin along each axis, and this is ${plain(to.axis(axis))}")
+
+            (to, from - to, None)
+        None ->
+            if !named then return bad("Say where with `to`, a place in the scene, or with `thing`, the name of a thing")
+
+            val body = body_meant(r, g, "thing_id", "thing")?
+
+            if r.is_on(f.body, body) then return bad(s"${quoted(r.bodies[usize(body)].name)} is what these joints themselves are of: give the place with `to`")
+
+            val (place, away) = place_on(r, body, g.of("where").unwrap_or("middle"), from)?
+
+            (place, away, Some(body))
+
+    if gap == 0.0 then return Ok(Target(at, thing))
+    if out.length() < 1.0e-9 then return bad("It is there already, so there is no way it comes from to leave a `gap` on")
+
+    Ok(Target(at + out.unit() * gap, thing))
+end target_meant
+
+// The place of a thing that `where` says, and the way out from it on which a gap is left.
+private place_on(r: &Running, body: int, where: string, from: Vec3) -> Result[(Vec3, Vec3), Declined]
+    val solid = Shown(r, body)
+    val side = where match
+        "middle" ->
+            val at = solid.middle()?
+
+            return Ok((at, from - at))
+        "surface" -> return solid.nearest(from)
+        text ->
+            val parts = split(text, ",")
+            var v: [3]real = [0.0; 3]
+
+            for i in 0..<3
+                v[i] = (if parts.len == 3 then parse_real(parts[i].trim()).ok().filter(n -> n.is_finite()) else None).ok_or(
+                    Declined(400, s"`where` is middle, surface, or the side of the thing as a direction x,y,z, and this is ${quoted(text)}"))?
+
+            vec3(v)
+    val most = side.x.abs().max(side.y.abs()).max(side.z.abs())
+
+    if most == 0.0 then return bad("`where` as a direction must point somewhere, and this is 0,0,0")
+
+    val out = (side * (1.0 / most)).unit()
+
+    Ok((solid.farthest(out)?, out))
+end place_on
+
+// The triangles of a thing and of all that is on it, where they stand in the scene now. Holes are not among them.
+private struct Shown
+    r: &Running
+    body: int
+
+    private nothing[T](self) -> Result[T, Declined] = Err(Declined(409, s"There is nothing solid in ${quoted(self.r.bodies[usize(self.body)].name)}"))
+
+    private each(self, look: (Affine, Vec3, Vec3, Vec3) -> unit)
+        val things = self.r.scene().items()
+
+        for i in 0..<self.r.parts.len()
+            if !self.r.is_on(self.r.parts[i].mount.body, self.body) || things[i].hole then continue
+
+            val mesh = self.r.stage.mesh_of(things[i])
+            val at = self.r.stage.stands.unwrap().at[i]
+            var k = 0usize
+
+            while k < mesh.indices.len()
+                look(at, mesh.position(mesh.indices[k]), mesh.position(mesh.indices[k + 1]), mesh.position(mesh.indices[k + 2]))
+                k += 3
+    end each
+
+    // The middle of the box round it along its own axes, which goes with it as it turns.
+    middle(self) -> Result[Vec3, Declined]
+        val stands = affine_at(self.r.place_of(self.body))
+        val back = stands.undone()
+        var box: Option[Aabb] = None
+
+        self.each((at, a, b, c) ->
+            for p in [a, b, c]
+                val q = back.apply(at.apply(p))
+
+                box = Some(box.map(was -> was.joined(Aabb(q, q))).unwrap_or(Aabb(q, q))))
+
+        box match
+            Some(all) -> Ok(stands.apply(all.center()))
+            None -> self.nothing()
+    end middle
+
+    // The place on it nearest to a point, and the way out of it there: to the point, or for one that is inside, on from it, or the way the face looks that it is on.
+    nearest(self, p: Vec3) -> Result[(Vec3, Vec3), Declined]
+        var least = real.infinity()
+        var (place, face) = (p, p)
+
+        self.each((at, a, b, c) ->
+            val (x, y, z) = (at.apply(a), at.apply(b), at.apply(c))
+            val on = nearest_on(x, y, z, p)
+            val far = (on - p).length()
+
+            if far < least
+                least = far
+                place = on
+                face = at.facing((b - a).cross(c - a)))
+
+        if !least.is_finite() then return self.nothing()
+
+        val out = p - place
+
+        Ok((place, if least < 1.0e-6 then face elif out.dot(face) < 0.0 then out * -1.0 else out))
+    end nearest
+
+    // The last place on it in a direction from its middle.
+    farthest(self, way: Vec3) -> Result[Vec3, Declined]
+        val from = self.middle()?
+        var most = -real.infinity()
+
+        self.each((at, a, b, c) ->
+            val (x, y, z) = (at.apply(a) - from, at.apply(b) - from, at.apply(c) - from)
+            val (u, v, w) = (way.dot(y.cross(z)), way.dot(z.cross(x)), way.dot(x.cross(y)))
+            val sum = u + v + w
+            val slack = 1.0e-9 * (u.abs() + v.abs() + w.abs())
+
+            // Inside all three edges, seen from the front or from behind.
+            if sum.abs() > slack && (u >= -slack && v >= -slack && w >= -slack || u <= slack && v <= slack && w <= slack)
+                most = most.max((x * (u / sum) + y * (v / sum) + z * (w / sum)).dot(way)))
+
+        if most > 0.0 then return Ok(from + way * most)
+
+        bad(s"${quoted(self.r.bodies[usize(self.body)].name)} has nothing on that side of its middle")
+    end farthest
+end Shown
+
+// ## Where things are
+
+// What takes the space that a jointed thing's own joints are in to the scene.
+private space_of(r: &Running, f: &Jointing) -> Affine = affine_at(r.place_of(f.body)).after(f.within).after(affine_at(f.place))
+
+private point_in(f: &Jointing, pose: Pose, who: Reacher, space: Affine) -> Vec3 = space.apply(f.tree.places(pose)[usize(who.part)].apply(who.point))
+
+// Which way its direction points in the scene, at length one.
+private direction_of(f: &Jointing, pose: Pose, who: Reacher, space: Affine) -> Vec3 =
+    space.turned(f.tree.places(pose)[usize(who.part)].direction(who.along.unwrap())).unit()
+
+private angle_between(a: Vec3, b: Vec3) -> real = a.cross(b).length().atan2(a.dot(b)) / DEGREE
+
+// ## What comes of it
+
+// The longest way any of these joints goes, in degrees or millimetres.
+private longest_way(f: &Jointing, movable: Buf[int], from: Pose, to: Pose) -> real
+    var most = 0.0
+
+    for i in movable.view()
+        for k in 0..<3 do most = most.max((to.of(i)[k] - from.of(i)[k]).abs())
+
+    most
+end longest_way
+
+// Send the joints there, all to arrive together. Those that have no way to go are held too, since where the part comes depends on them.
+private send(r: &Running, f: &Jointing, movable: Buf[int], to: Pose, trail: Option[Buf[Pose]], steps: long, even: bool)
+    r.touched()
+
+    for i in movable.view()
+        if f.tree.joints[usize(i)].kind == Kind.Fixed then continue
+
+        val (was, goal) = (f.of(i), to.of(i))
+
+        if steps == 0
+            f.swings[usize(i)] = None
+            f.set(i, goal, [0.0; 3])
+        else
+            val own = trail.map(poses ->
+                val out: Buf[[3]real] = buf()
+
+                for p in poses.view() do out.push(p.of(i))
+
+                out)
+
+            f.swings[usize(i)] = Some(Swing(Course(r.steps, steps, even), was, [goal[0] - was[0], goal[1] - was[1], goal[2] - was[2]],
+                                            if even then [0.0; 3] else f.rate_of(i), goal, own))
+    end for
+end send
+
+private said(x: real) -> string = plain((x * 1000.0).round() / 1000.0)
+
+// Why it was not done: how near it gets, and what stops it.
+private unreached(f: &Jointing, wish: Wish, movable: Buf[int], pose: Pose, off: Off, what: string) -> Declined
+    val stops: Buf[string] = buf()
+
+    for i in stopped_by(f.tree, pose, wish, movable).view() do stops.push(f.tree.joints[usize(i)].name)
+
+    val turned = off.degrees.map(d -> s" and ${said(d)} degrees").unwrap_or("")
+    val why = if stops.len() > 0 then s", held by the range of ${said_names(stops.view())}" else ", and no range holds it"
+
+    Declined(409, s"`${f.tree.joints[usize(wish.part)].name}` cannot ${what} ${said(off.length)} mm${turned} off${why}. With `near=yes` it goes that far")
+end unreached
+
+// What the command answers, beside when it has arrived: the `joint` that was meant, the place as `to`, whether it is `reached`, what is left as `off` in millimetres and `off_degrees`, which is `null` where
+// no direction was asked for, the joints that are `held_by` the end of their range and could come no nearer for it, whether the way is `straight`, what
+// each joint is `set` to, as `joints` takes it, and the names of what was `moving`, and was taken where it stood.
+private answer(r: &Running, who: Reacher, f: &Jointing, movable: Buf[int], wish: Wish, pose: Pose, target: Target, reached: bool, off: Off, straight: bool) -> string
+    var (held, set) = ("", "")
+
+    if !reached
+        for i in stopped_by(f.tree, pose, wish, movable).view() do held = s"${held}${if held == "" then "" else ","}${quoted(f.tree.joints[usize(i)].name)}"
+
+    for i in movable.view()
+        val j = f.tree.joints[usize(i)]
+
+        if j.kind != Kind.Fixed then set = s"${set}${if set == "" then "" else ","}${quoted(j.name)}:${values_json(j, pose.of(i))}"
+
+    s"\"joint\":${quoted(f.tree.joints[usize(who.part)].name)},\"to\":${vector(target.at)},\"reached\":${reached},\"off\":${number(off.length)}," +
+    s"\"off_degrees\":${off.degrees.map(d -> number(d)).unwrap_or("null")},\"held_by\":[${held}],\"straight\":${straight},\"set\":{${set}}," +
+    s"\"moving\":[${moving(r, who, f, movable, target)}]"
+end answer
+
+// What moves that the answer was found as standing still: the target and what carries it, what carries the chain, and the joints of the chain that were not to be used.
+private moving(r: &Running, who: Reacher, f: &Jointing, movable: Buf[int], target: Target) -> string
+    val names: Buf[string] = buf()
+    val carried = (from: int) ->
+        var at = Some(from)
+
+        while at is Some(i)
+            val b = r.bodies[usize(i)]
+
+            if !b.has_arrived() && !names.view().contains(b.name) then names.push(b.name)
+
+            at = b.on
+
+    carried(f.body)
+
+    if target.thing is Some(body)
+        carried(body)
+
+        for other in r.figures.view()
+            if r.is_on(other.body, body)
+                for k in 0..<other.swings.len() do if other.swings[k].is_some() then names.push(other.tree.joints[k].name)
+
+    for i in f.tree.chain(who.part).view() do if !movable.view().contains(i) && f.swings[usize(i)].is_some() then names.push(f.tree.joints[usize(i)].name)
+
+    var out = ""
+
+    for n in names.view() do out = s"${out}${if out == "" then "" else ","}${quoted(n)}"
+
+    out
+end moving

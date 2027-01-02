@@ -3,6 +3,7 @@ module sh.sysl.tekton.running
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.joints.{DEGREE, Joint, Place, about, held, rotated}
 import sh.sysl.tekton.space.Vec3
+import sysl.buf.Buf
 
 // How things and joints go from where they are to where they are told to be.
 //
@@ -88,12 +89,15 @@ struct Turning
 end Turning
 
 // A movement of a joint: the three numbers it is set by, in degrees or millimetres.
+//
+// With a `trail` it goes by what that has at equal parts of the way, the first being where it begins and the last where it ends, and smoothly in between.
 struct Swing
     course: Course
     from: [3]real
     by: [3]real
     speed: [3]real
     to: [3]real
+    trail: Option[Buf[[3]real]] = None
 
     // What the joint is set to, and how fast that changes. **It is never past the joint's range**, whatever speed it began with.
     at(self, now: long, joint: Joint) -> ([3]real, [3]real)
@@ -107,6 +111,13 @@ struct Swing
             value[k] = self.from[k] + self.by[k] * a.way + self.speed[k] * a.lead
             rate[k] = self.by[k] * a.way_rate + self.speed[k] * a.lead_rate
 
+        if self.trail is Some(trail)
+            for k in 0..<3
+                val (on, by) = along_trail(trail, k, a.way)
+
+                value[k] = on + self.speed[k] * a.lead
+                rate[k] = by * a.way_rate + self.speed[k] * a.lead_rate
+
         val within = held(joint, value)
 
         for k in 0..<3 do if within[k] != value[k] then rate[k] = 0.0
@@ -114,6 +125,22 @@ struct Swing
         (within, rate)
     end at
 end Swing
+
+// One of the numbers of a trail at this part of the way, and how fast it changes with that: the cubic between two places that leaves each
+// in the direction of the line between its neighbours.
+private along_trail(trail: Buf[[3]real], k: int, way: real) -> (real, real)
+    val pieces = int(trail.len()) - 1
+    val u = way.clamp(0.0, 1.0) * real(pieces)
+    val i = int(u).min(pieces - 1)
+    val t = u - real(i)
+    val at = (n: int) -> trail[usize(n.max(0).min(pieces))][k]
+    val (a, b) = (at(i), at(i + 1))
+    val leaves = (n: int) -> (at(n + 1) - at(n - 1)) / real((n + 1).min(pieces) - (n - 1).max(0))
+    val (m, n) = (leaves(i), leaves(i + 1))
+    val (p, q) = (3.0 * (b - a) - 2.0 * m - n, 2.0 * (a - b) + m + n)
+
+    (a + t * (m + t * (p + t * q)), (m + t * (2.0 * p + 3.0 * t * q)) * real(pieces))
+end along_trail
 
 // Where a thing stands, how fast it goes and how fast it turns, each in the space of what carries it. It is all that a step of a running scene
 // changes of a thing.

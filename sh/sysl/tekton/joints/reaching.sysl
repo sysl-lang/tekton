@@ -3,8 +3,10 @@ module sh.sysl.tekton.joints
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.space.Vec3
 import sysl.buf.{Buf, buf}
+import sysl.math.pi
 
-// Reaching: the joints of a chain set so that a point of its last part comes to a target, and the part turned a given way.
+// Reaching: the joints of a chain set so that a point of its last part comes to a target, and the part turned a given way; or
+// so that a direction of that part, from that point, goes through a target that the point need not come to.
 //
 // **The method is Levenberg and Marquardt's damped least squares** (Wampler 1986 and Nakamura and Hanafusa 1986 brought it
 // to robot arms): each step solves for the small turns and slides that would close what is left of the gap, damped so
@@ -15,12 +17,21 @@ import sysl.buf.{Buf, buf}
 // **It always ends and always answers the same**: it takes at most `MAX_STEPS` steps from each of a few fixed beginnings, the
 // first being the pose it is given, and stops at the first that arrives. So a target that moves a little moves the
 // joints a little. Where none arrives, the answer is the nearest it came, and how near.
+//
+// **Where the least movement is asked for**, every beginning is tried, and each that arrives is then brought back toward the pose
+// given for as far as it still arrives: with more joints than are needed, many settings arrive, and with few there are
+// often two. The one whose joints have moved the least is the answer, a radian counting as much as a slide as long as the chain. It is the
+// least there is near each beginning, which nothing here proves to be the least of all.
+//
+// **What is aimed keeps its distance.** From next to the target any direction goes through it after a small turn, so the least movement alone would often
+// bring the point right there. A setting that has it nearer than `KEPT_OFF` of what it was is the answer only where no other was found.
 
 // Where a reach ended.
 struct Reached
     pose: Pose
 
-    // How far the point is from the target, in millimetres, and how far the part is from the turn it was to have, in degrees.
+    // How far the point is from the target, in millimetres, and how far the part is from the turn it was to have, in degrees. Where a direction
+    // is only aimed, the point has nowhere to be, and the turn is the angle between that direction and the target.
     gap: real
     turn_gap: real
 
@@ -36,51 +47,237 @@ private const MAX_STEPS: int = 200
 // How near a search goes on to, as a part of the chain's length.
 private const EXACT: real = 1.0e-10
 
+// How a part is to be when it is where it was sent.
+enum End
+    // Turned in any way.
+    Anyhow
+
+    // Turned like this.
+    Turned(turn: Quaternion[real])
+
+    // With a direction of its own space pointing this way in the ground's. It may be turned about that in any way.
+    Along(own: Vec3, way: Vec3)
+
+    // Not there at all: where a direction of its own space, from the point, goes through the target ahead of it.
+    Aimed(own: Vec3)
+end End
+
+// What is asked of a chain: the point `tip` in the space of a part, and the target in the ground's.
+struct Wish
+    part: int
+    tip: Vec3
+    target: Vec3
+    end: End
+end Wish
+
 // Bring the point `tip` of a part to `target`, both the point in the part's own space and the target in the ground's, and
 // turn the part to `turn` where one is given. Only the joints between the part and the ground move.
-reach(tree: &Tree, pose: Pose, part: int, tip: Vec3, target: Vec3, turn: Option[Quaternion[real]] = None) -> Reached
-    val chain = tree.chain(part)
-    val length = chain_length(tree, chain, tip)
-    val goal = Goal(part, tip, target, turn, length)
-    var best = search(tree, chain, pose, goal)
+reach(tree: &Tree, pose: Pose, part: int, tip: Vec3, target: Vec3, turn: Option[Quaternion[real]] = None) -> Reached =
+    reach_for(tree, pose, Wish(part, tip, target, turn.map(q -> End.Turned(q)).unwrap_or(End.Anyhow)), tree.chain(part))
+
+// The same of anything that can be asked. Only `movable` move, which are joints between the part and the ground, the nearest to the ground
+// first. With `least` it is the answer with the least movement and otherwise the first found.
+reach_for(tree: &Tree, pose: Pose, wish: Wish, movable: Buf[int], least: bool = false) -> Reached
+    val limb = limb_of(tree, wish.part, movable)
+    val start = limb.own_pose(pose)
+    val asked = limb.goal(wish)
+    val goal = wish.end match
+        Aimed(_) -> Goal(asked.part, asked.tip, asked.target, asked.end, asked.length,
+                         KEPT_OFF * (wish.target - limb.tree.places(start)[usize(limb.part())].apply(wish.tip)).length())
+        _ -> asked
+    val length = goal.length
+    var best = search(limb, start, goal)
+
+    if least && best.arrived() then best = brought_back(limb, start, best, goal)
+
+    var clear = keeps_off(limb, best.pose, goal)
 
     // The pose given, then how the tree starts, then each joint some way along its range, one joint one way and the next the other.
     for k in 0..<9
-        if best.arrived() then return best
+        if best.arrived() && clear && (!least || moved(limb, start, best.pose, length) <= UNMOVED) then break
 
-        val again = search(tree, chain, if k == 0 then other_joints(chain, pose, tree.start()) else spread(tree, chain, pose, k), goal)
+        var again = search(limb, if k == 0 then other_joints(limb.free, start, limb.tree.start()) else spread(limb.tree, limb.free, start, k), goal)
 
+        if least && again.arrived()
+            again = brought_back(limb, start, again, goal)
+
+            val off = keeps_off(limb, again.pose, goal)
+
+            if !best.arrived() || off && !clear || off == clear && moved(limb, start, again.pose, length) < moved(limb, start, best.pose, length) * (1.0 - 1.0e-4)
+                best = again
+                clear = off
+        elif least
+            if !best.arrived() && is_better_short(limb, start, again, best, goal) then best = again
         // Only a real gain is worth another way of standing.
-        if cost_of(again, goal) < cost_of(best, goal) * (1.0 - 1.0e-6) - 1.0e-12 * length * length then best = again
+        elif cost_of(again, goal) < cost_of(best, goal) * (1.0 - 1.0e-6) - 1.0e-12 * length * length
+            best = again
+    end for
 
-    best
-end reach
+    if least && !best.arrived() then best = eased_short(limb, start, best, goal)
+
+    Reached(limb.whole_pose(pose, best.pose), best.gap, best.turn_gap)
+end reach_for
+
+// The joints among `movable` that are at the end of their range and would go past it to come nearer: what stops a reach that did not arrive.
+// Where there are none, the chain is too short or cannot bend that way at all.
+stopped_by(tree: &Tree, pose: Pose, wish: Wish, movable: Buf[int]) -> Buf[int]
+    val limb = limb_of(tree, wish.part, movable)
+    val own = limb.own_pose(pose)
+    val goal = limb.goal(wish)
+    val places = limb.tree.places(own)
+    val left = left_to_go(places, goal)
+    val size = left.cost().sqrt()
+    val out: Buf[int] = buf()
+
+    if size == 0.0 then return out
+
+    val ways = freedoms(limb.tree, limb.free, own, places)
+    val columns = columns_of(ways, places, goal)
+
+    for i in limb.free.view()
+        val j = limb.tree.joints[usize(i)]
+        val was = own.of(i)
+        var on = was
+
+        for k in 0..<ways.len()
+            if ways[k].joint == i
+                var pull = 0.0
+
+                for n in 0..<6 do pull += columns[k][n] * left.by[n]
+
+                // A pull that is next to nothing is what rounding leaves of none.
+                if pull.abs() > 1.0e-3 * size then on[ways[k].which] += pull / size * NUDGE
+
+        if beyond(j, on) > 1.0e-4 * NUDGE then out.push(limb.numbers[usize(i)])
+    end for
+
+    out
+end stopped_by
+
+// The poses on the way there by which the point goes along a straight line, `pieces` of them after the first, which is `pose`, and the part turns
+// evenly; or, where it cannot, how much of the way it can. That is where no setting near the last one is on the line, by a range or by length,
+// or where a joint would have to turn a good part of a circle at once.
+straight_way(tree: &Tree, pose: Pose, wish: Wish, movable: Buf[int], pieces: int) -> Result[Buf[Pose], real]
+    val limb = limb_of(tree, wish.part, movable)
+    val first = limb.tree.places(limb.own_pose(pose))[usize(limb.part())]
+    val from = first.apply(wish.tip)
+    val out: Buf[Pose] = buf()
+    var last = limb.own_pose(pose)
+
+    out.push(pose)
+
+    for n in 1..pieces
+        val t = real(n) / real(pieces)
+        val end = wish.end match
+            Turned(q) -> End.Turned(between_turns(first.turn, q, t))
+            Along(own, way) -> End.Along(own, part_of_turn(first.direction(own), way, t))
+            other -> other
+        val found = search(limb, last, limb.goal(Wish(wish.part, wish.tip, from + (wish.target - from) * t, end)), DAMPING_CLOSE)
+
+        if !found.arrived() || turns_at_once(limb, last, found.pose) then return Err(real(n - 1) / real(pieces))
+
+        last = found.pose
+        out.push(limb.whole_pose(pose, last))
+    end for
+
+    Ok(out)
+end straight_way
+
+// How much of a degree, or of a millimetre, a joint is pulled by to see whether that is past its end.
+private const NUDGE: real = 0.01
+
+// The most degrees a joint turns from one place on a straight line to the next.
+private const MOST_AT_ONCE: real = 20.0
+
+private turns_at_once(limb: Limb, a: Pose, b: Pose) -> bool
+    for i in limb.free.view()
+        if limb.tree.joints[usize(i)].kind == Kind.Slider then continue
+
+        for k in 0..<3 do if (a.of(i)[k] - b.of(i)[k]).abs() > MOST_AT_ONCE then return true
+
+    false
+end turns_at_once
+
+// The joints from the ground to a part as a tree of their own, so that what is not on the way is never worked out. Each is on the one before.
+private struct Limb
+    tree: &Tree
+
+    // Which of them may move, and the number each has in the whole tree.
+    free: Buf[int]
+    numbers: Buf[int]
+
+    part(self) -> int = self.tree.len() - 1
+
+    own_pose(self, whole: Pose) -> Pose
+        val out: Buf[real] = buf()
+
+        for i in self.numbers.view() do out.extend(whole.of(i)[..])
+
+        Pose(out)
+    end own_pose
+
+    // `whole` with the joints that may move as they are here.
+    whole_pose(self, whole: Pose, own: Pose) -> Pose
+        val out = Pose(whole.values.copy())
+
+        for i in self.free.view() do out.put(self.numbers[usize(i)], own.of(i))
+
+        out
+    end whole_pose
+
+    goal(self, wish: Wish) -> Goal = Goal(self.part(), wish.tip, wish.target, wish.end, chain_length(self, wish.tip))
+end Limb
+
+private limb_of(tree: &Tree, part: int, movable: Buf[int]) -> Limb
+    val numbers = tree.chain(part)
+    val own = new_tree()
+    val free: Buf[int] = buf()
+
+    for n in 0..<numbers.len()
+        val j = tree.joints[usize(numbers[n])]
+
+        own.add(Joint(j.name, j.kind, int(n) - 1, j.rest, j.axes, j.low, j.high, j.cone, j.start))
+
+        if movable.view().contains(numbers[n]) then free.push(int(n))
+
+    Limb(own, free, numbers)
+end limb_of
 
 private struct Goal
     part: int
     tip: Vec3
     target: Vec3
-    turn: Option[Quaternion[real]]
+    end: End
 
     // The length of the chain. It makes a degree and a millimetre comparable: a turn counts as the arc it makes at a third of
     // this.
     length: real
 
+    // How near the point of what is aimed may come to the target.
+    off: real = 0.0
+
     arm(self) -> real = self.length / 3.0
 end Goal
+
+private const KEPT_OFF: real = 0.5
+
+// Whether the point is as far from what it is aimed at as it is to keep.
+private keeps_off(limb: Limb, pose: Pose, goal: Goal) -> bool =
+    goal.off == 0.0 || (goal.target - limb.tree.places(pose)[usize(goal.part)].apply(goal.tip)).length() >= goal.off
 
 private cost_of(r: Reached, goal: Goal) -> real
     val turned = r.turn_gap * DEGREE * goal.arm()
 
     r.gap * r.gap + turned * turned
 
-// How far the tip could be from the ground at most, sliders aside, and never nothing.
-private chain_length(tree: &Tree, chain: Buf[int], tip: Vec3) -> real
+// How far the tip could be from the first joint that moves at most, sliders aside, and never nothing.
+private chain_length(limb: Limb, tip: Vec3) -> real
     var out = tip.length()
+    val first = if limb.free.len() == 0 then 0 else limb.free[0]
 
-    for i in 1..<chain.len() do out += tree.joints[usize(chain[i])].rest.at.length()
-    for i in chain.view()
-        val j = tree.joints[usize(i)]
+    for i in first + 1..<limb.tree.len() do out += limb.tree.joints[usize(i)].rest.at.length()
+    for i in limb.free.view()
+        val j = limb.tree.joints[usize(i)]
 
         if j.kind == Kind.Slider && (j.high[0] - j.low[0]).is_finite() then out += j.high[0] - j.low[0]
 
@@ -167,26 +364,57 @@ end Left
 
 private left_to_go(places: Buf[Place], goal: Goal) -> Left
     val part = places[usize(goal.part)]
-    val away = goal.target - part.apply(goal.tip)
-    val turn = goal.turn match
-        Some(q) -> turning(q * part.turn.conjugate())
-        None -> Vec3(0.0, 0.0, 0.0)
+    val at = part.apply(goal.tip)
+    val (away, turn) = goal.end match
+        Anyhow -> (goal.target - at, Vec3(0.0, 0.0, 0.0))
+        Turned(q) -> (goal.target - at, turning(q * part.turn.conjugate()))
+        Along(own, way) -> (goal.target - at, turn_between(part.direction(own), way))
+        Aimed(own) -> (Vec3(0.0, 0.0, 0.0), turn_between(part.direction(own), goal.target - at))
     val arc = turn * goal.arm()
 
     Left([away.x, away.y, away.z, arc.x, arc.y, arc.z], away.length(), turn.length() / DEGREE)
 end left_to_go
 
-private search(tree: &Tree, chain: Buf[int], from: Pose, goal: Goal) -> Reached
+// The shortest turn that takes one direction to another, as the axis it goes about, its length the radians it goes. Nothing is as far as can be from any
+// direction, as the one straight behind is.
+private turn_between(from: Vec3, to: Vec3) -> Vec3
+    val size = from.length() * to.length()
+
+    if size == 0.0 then return any_square_to(from.unit()) * pi
+
+    val axis = from.cross(to) * (1.0 / size)
+    val s = axis.length()
+    val c = from.dot(to) / size
+
+    if s > 1.0e-15 then axis * (s.atan2(c) / s)
+    elif c > 0.0 then Vec3(0.0, 0.0, 0.0)
+    else any_square_to(from.unit()) * pi
+end turn_between
+
+// The direction the part `t` of that turn on.
+private part_of_turn(from: Vec3, to: Vec3, t: real) -> Vec3
+    val way = turn_between(from, to)
+    val angle = way.length()
+
+    if angle == 0.0 then from else rotated(about(way * (1.0 / angle), angle * t / DEGREE), from)
+end part_of_turn
+
+// How heavily the first step is damped, and the first from a setting that is known to be close.
+private const DAMPING: real = 1.0e-2
+private const DAMPING_CLOSE: real = 1.0e-6
+
+private search(limb: Limb, from: Pose, goal: Goal, damped: real = DAMPING) -> Reached
+    val tree = limb.tree
     var pose = from
     var places = tree.places(pose)
     var left = left_to_go(places, goal)
-    var damping = 1.0e-2
+    var damping = damped
     var still = 0
 
     for _ in 0..<MAX_STEPS
         if left.cost() <= (EXACT * goal.length) * (EXACT * goal.length) || still == 4 || damping > 1.0e9 then break
 
-        val next = stepped(tree, freedoms(tree, chain, pose, places), pose, places, goal, left, damping)
+        val next = stepped(tree, freedoms(tree, limb.free, pose, places), pose, places, goal, left, damping)
         val then_places = tree.places(next)
         val then_left = left_to_go(then_places, goal)
 
@@ -203,19 +431,159 @@ private search(tree: &Tree, chain: Buf[int], from: Pose, goal: Goal) -> Reached
     Reached(pose, left.gap, left.turn_gap)
 end search
 
-// The pose one damped step on.
-private stepped(tree: &Tree, ways: Buf[Freedom], pose: Pose, places: Buf[Place], goal: Goal, left: Left, damping: real) -> Pose
-    val n = ways.len()
-    val tip = places[usize(goal.part)].apply(goal.tip)
-    var columns: Buf[[6]real] = buf()
+// How little movement is none: the square of a part of the chain's length.
+private const UNMOVED: real = 1.0e-18
 
-    // What a turn of one radian does is taken as what moving by the chain's length would, so a turn and a slide weigh alike.
+// How much the joints that may move have moved between two poses: the squares of their turns in radians and of their slides as parts of the chain's length.
+private moved(limb: Limb, a: Pose, b: Pose, length: real) -> real
+    var out = 0.0
+
+    for i in limb.free.view()
+        val j = limb.tree.joints[usize(i)]
+
+        for k in 0..<j.freedom()
+            val by = (b.of(i)[k] - a.of(i)[k]) * (if j.kind == Kind.Slider then 1.0 / length else DEGREE)
+
+            out += by * by
+
+    out
+end moved
+
+// How often a setting that arrives is brought back toward the one it began as.
+private const MOST_BACK: int = 40
+
+// A setting that arrives as near to `start` as it can be while it still does. Each step goes straight back for as far as that keeps the part where it is to be,
+// which to the first order is along what the joints can do without moving it, and the rest of the gap is then closed by a search from there.
+private brought_back(limb: Limb, start: Pose, there: Reached, goal: Goal) -> Reached
+    val tree = limb.tree
+    val length = goal.length
+    val clear = keeps_off(limb, there.pose, goal)
+    var out = Reached(unwound(limb, start, there.pose), there.gap, there.turn_gap)
+
+    for _ in 0..<MOST_BACK
+        val places = tree.places(out.pose)
+        val ways = freedoms(tree, limb.free, out.pose, places)
+        val columns = columns_of(ways, places, goal)
+        val back: Buf[real] = buf()
+
+        for w in ways.view()
+            val by = start.of(w.joint)[w.which] - out.pose.of(w.joint)[w.which]
+
+            back.push(if w.slides then by else by * DEGREE * length)
+
+        val (steps, stuck) = steps_within(tree, ways, columns, out.pose, left_to_go(places, goal).by, back, 1.0e-6)
+        var most = 0.0
+
+        for s in steps.view() do most = most.max(s.abs())
+
+        if most < 1.0e-6 * length then break
+
+        val was = moved(limb, start, out.pose, length)
+        var part = 1.0
+        var nearer = false
+
+        while !nearer && part > 0.05
+            val tried = search(limb, on_by(tree, ways, stuck, out.pose, steps, part, length), goal, DAMPING_CLOSE)
+
+            if tried.arrived() && moved(limb, start, tried.pose, length) < was * (1.0 - 1.0e-6) && (!clear || keeps_off(limb, tried.pose, goal))
+                out = tried
+                nearer = true
+
+            part *= 0.4
+        end while
+
+        if !nearer then break
+    end for
+
+    out
+end brought_back
+
+// Of two settings that do not arrive, whether the first comes nearer by what is worth having, or as near with less movement.
+private is_better_short(limb: Limb, start: Pose, a: Reached, b: Reached, goal: Goal) -> bool
+    val (x, y) = (cost_of(a, goal), cost_of(b, goal))
+
+    x < y * (1.0 - SAME_COST) || x <= y * (1.0 + SAME_COST) && moved(limb, start, a.pose, goal.length) < moved(limb, start, b.pose, goal.length) * (1.0 - 1.0e-4)
+end is_better_short
+
+private const SAME_COST: real = 1.0e-5
+
+// A setting that does not arrive with no more movement than it takes to have the point where it has it, and any direction that was asked about as it is.
+private eased_short(limb: Limb, start: Pose, there: Reached, goal: Goal) -> Reached
+    val part = limb.tree.places(there.pose)[usize(goal.part)]
+    val end = goal.end match
+        Anyhow -> End.Anyhow
+        Turned(_) -> End.Turned(part.turn)
+        Along(own, _) -> End.Along(own, part.direction(own))
+        Aimed(own) -> End.Along(own, part.direction(own))
+    val eased = brought_back(limb, start, Reached(there.pose, 0.0, 0.0), Goal(goal.part, goal.tip, part.apply(goal.tip), end, goal.length)).pose
+    val left = left_to_go(limb.tree.places(eased), goal)
+
+    Reached(eased, left.gap, left.turn_gap)
+end eased_short
+
+// A pose with every turn the whole turns nearer to another by which it stays in its range, where that stands the same.
+private unwound(limb: Limb, near: Pose, pose: Pose) -> Pose
+    val out = Pose(pose.values.copy())
+
+    for i in limb.free.view()
+        val j = limb.tree.joints[usize(i)]
+
+        if j.kind == Kind.Slider then continue
+
+        var v = out.of(i)
+
+        for k in 0..<j.freedom()
+            val to = v[k] - ((v[k] - near.of(i)[k]) / 360.0).round() * 360.0
+
+            if to >= j.low[k] && to <= j.high[k] then v[k] = to
+
+        out.put(i, v)
+    end for
+
+    out
+end unwound
+
+// What each way a joint can move does to what is left to go. What a turn of one radian does is taken as what moving by the chain's length would, so a
+// turn and a slide weigh alike.
+private columns_of(ways: Buf[Freedom], places: Buf[Place], goal: Goal) -> Buf[[6]real]
+    val part = places[usize(goal.part)]
+    val tip = part.apply(goal.tip)
+    val out: Buf[[6]real] = buf()
+
     for w in ways.view()
         val moves = if w.slides then w.axis else w.axis.cross(tip - w.at) * (1.0 / goal.length)
-        val turns = if w.slides || goal.turn.is_none() then Vec3(0.0, 0.0, 0.0) else w.axis * (goal.arm() / goal.length)
+        val (shift, turns) = goal.end match
+            Anyhow -> (moves, Vec3(0.0, 0.0, 0.0))
+            Turned(_) -> (moves, if w.slides then Vec3(0.0, 0.0, 0.0) else w.axis * (goal.arm() / goal.length))
+            Along(own, _) -> (moves, if w.slides then Vec3(0.0, 0.0, 0.0) else square_to(w.axis, part.direction(own)) * (goal.arm() / goal.length))
+            Aimed(own) ->
+                val way = goal.target - tip
+                val far = way.length().max(1.0e-6 * goal.length)
+                val turned = if w.slides then Vec3(0.0, 0.0, 0.0) else square_to(w.axis, part.direction(own)) * (1.0 / goal.length)
 
-        columns.push([moves.x, moves.y, moves.z, turns.x, turns.y, turns.z])
+                // The target goes round as the point moves, the other way about.
+                (Vec3(0.0, 0.0, 0.0), (turned + way.cross(moves) * (1.0 / (far * far))) * goal.arm())
 
+        out.push([shift.x, shift.y, shift.z, turns.x, turns.y, turns.z])
+    end for
+
+    out
+end columns_of
+
+// The pose one damped step on.
+private stepped(tree: &Tree, ways: Buf[Freedom], pose: Pose, places: Buf[Place], goal: Goal, left: Left, damping: real) -> Pose
+    val none: Buf[real] = buf()
+
+    for _ in 0..<ways.len() do none.push(0.0)
+
+    val (steps, stuck) = steps_within(tree, ways, columns_of(ways, places, goal), pose, left.by, none, damping)
+
+    on_by(tree, ways, stuck, pose, steps, 1.0, goal.length)
+end stepped
+
+// The damped steps that close what is left and otherwise go as `wanted`, and which joints stay because theirs would take them past the end of their range.
+private steps_within(tree: &Tree, ways: Buf[Freedom], columns: Buf[[6]real], pose: Pose, left: [6]real, wanted: Buf[real], damping: real) -> (Buf[real], Buf[bool])
+    val n = ways.len()
     var stuck: Buf[bool] = buf()
 
     for _ in 0..<n do stuck.push(false)
@@ -224,12 +592,20 @@ private stepped(tree: &Tree, ways: Buf[Freedom], pose: Pose, places: Buf[Place],
 
     // Each time round takes out at least one joint that would go past the end of its range, or ends.
     for _ in 0..n
-        steps = damped_steps(columns, stuck, left.by, damping)
+        var e = left
+
+        for i in 0..<n
+            if !stuck[i] && wanted[i] != 0.0
+                for r in 0..<6 do e[r] -= columns[i][r] * wanted[i]
+
+        steps = damped_steps(columns, stuck, e, damping)
 
         var more = false
 
         for i in 0..<n
             if stuck[i] then continue
+
+            steps[i] += wanted[i]
 
             val j = tree.joints[usize(ways[i].joint)]
             val v = pose.of(ways[i].joint)[ways[i].which]
@@ -237,20 +613,28 @@ private stepped(tree: &Tree, ways: Buf[Freedom], pose: Pose, places: Buf[Place],
             if (v <= j.low[ways[i].which] && steps[i] < 0.0) || (v >= j.high[ways[i].which] && steps[i] > 0.0)
                 stuck[i] = true
                 more = true
+        end for
 
         if !more then break
     end for
 
+    (steps, stuck)
+end steps_within
+
+// The pose this part of these steps on, every joint within its range.
+private on_by(tree: &Tree, ways: Buf[Freedom], stuck: Buf[bool], pose: Pose, steps: Buf[real], part: real, length: real) -> Pose
+    val n = ways.len()
     val out = Pose(pose.values.copy())
 
     for i in 0..<n
         if stuck[i] then continue
 
         val w = ways[i]
+        val by = steps[i] * part
         var v = out.of(w.joint)
 
         // No step turns a joint more than a quarter of a circle.
-        v[w.which] += if w.slides then steps[i] else (steps[i] / goal.length).max(-1.5).min(1.5) / DEGREE
+        v[w.which] += if w.slides then by else (by / length).max(-1.5).min(1.5) / DEGREE
         out.put(w.joint, v)
 
     for i in 0..<n
@@ -259,7 +643,7 @@ private stepped(tree: &Tree, ways: Buf[Freedom], pose: Pose, places: Buf[Place],
         if ways[i].which == 0 then out.put(k, held(tree.joints[usize(k)], out.of(k)))
 
     out
-end stepped
+end on_by
 
 // The steps d that make |J d - e|^2 + damping |d|^2 least: d = J' (J J' + damping)^-1 e.
 private damped_steps(columns: Buf[[6]real], stuck: Buf[bool], e: [6]real, damping: real) -> Buf[real]
