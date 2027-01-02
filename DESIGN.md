@@ -1428,9 +1428,15 @@ A changed parameter costs the running of the script and the parts that became ot
 - **Each part is checked as soon as it is made**, and one the kernel makes nothing of is named. That the kernel cannot join parts which are each sound is found
   by what joins them: an export or a report is refused, and the window goes on showing the parts.
 
-Of a scene of 90 parts on joints, 278,000 triangles, one step of a slider took on the machine this was measured on:
+Of a scene of 90 parts on joints, 278,000 triangles, a step of a slider took:
 
-@TABLE@
+| | joined at each step | from its parts |
+|---|---|---|
+| from one step to the next | 133 ms | 57 to 63 ms |
+| processor time, all threads | 315 to 352 ms | 58 to 63 ms |
+
+Other work kept the machine busy, about 40 tasks waiting to run. Of a step from its parts, about 24 ms went to the change itself, most of it
+the running of the script, and 16 ms to painting the panels. An engine of 17 parts went from 65 to 73 ms a step to 58 to 62.
 
 ### Playing a parameter
 
