@@ -2185,6 +2185,9 @@ Everything runs without a window, so a test or an agent can use the application 
     can be ended; the answer is sent, and the program exits on the next frame. A `GET` of it is refused.
     The window's own close still asks.
 
+  **`--no-confirm`** never asks about unsaved changes: Quit, closing the window, a signal to end (`kill`), New and Open go on as if
+  Don't Save had been chosen. It is for a program that starts and stops Tekton, with the window shown or not. `--hidden` has it in it.
+
   **`--hidden`**, meant with `--control`, creates the window hidden: it paints every frame as usual,
   `/shot` reads it back, and nothing appears on the screen. It still needs a desktop session (Aqua) to
   open at all; there is no headless mode below that.
