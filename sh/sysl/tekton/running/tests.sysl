@@ -1,0 +1,536 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Mirror, NO_MIRROR, Primitive, Transform, cameras_in, finders_in, new_document}
+import sh.sysl.tekton.facts.ranges_of
+import sh.sysl.tekton.joints.{about, rotated}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.{Aabb, Ray, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.parse
+
+// A scene that runs: that it is where its script would put it, how things get there, and what it refuses.
+
+// An arm of every kind of joint with a camera and a range finder on it, whose parts are not their own mirror image, and two things with names.
+private arm(low: real, out: real, nod: real, lean: real, twist: real) -> string =
+    s"val a = jointed(box(40, 30, 10) + box(5, 5, 20).at(10, 5, 0)).\n" +
+    s"    hinge(\"low\", box(10, 8, 60) + box(20, 3, 3).at(9, 2, 50), { at: [3, 2, 10], axis: [1, 2, 0], from: -90, to: 90, start: 10 }).\n" +
+    s"    slider(\"out\", box(6, 6, 40).at(1, 0, 0), { on: \"low\", at: [0, 0, 60], from: 0, to: 30 }).\n" +
+    s"    ball(\"nod\", wedge(12, 9, 7).at(0, 2, 0), { on: \"out\", at: [0, 0, 40], cone: 70, twist: 60 }).\n" +
+    s"    camera(\"eye\", { on: \"nod\", at: [0, 0, 9], along: \"x\" }).\n" +
+    s"    range_finder(\"tip\", { on: \"out\", at: [5, 0, 41], along: \"y\" })\n" +
+    s"show(a.set({ low: ${low}, out: ${out}, nod: { bend: ${nod}, out: ${lean}, turn: ${twist} } }).turned(0, 0, 15).at(4, 5, 6))\n" +
+    s"show(box(9, 9, 9).at(60, 0, 0), { name: \"crate\" })\nshow(wedge(9, 12, 15).turned(0, 0, 30).at(-60, 10, 0), { name: \"wedge\" })\n" +
+    s"show(box(400, 4, 400).at(0, 200, -100))"
+
+private scene(source: string) -> &Document
+    val doc = new_document()
+
+    add_script(doc, "a.sl", source).unwrap()
+    doc
+end scene
+
+private runs(source: string) -> &Running = start_running(scene(source)).unwrap()
+
+private told(r: &Running, text: string) -> long
+    val at = text.index_of("?").unwrap_or(text.len)
+
+    command(r, text[0..<at], if at < text.len then text[at + 1..] else "").map_err(why -> s"${text}: ${why.why}").unwrap()
+end told
+
+private refused(r: &Running, text: string) -> string
+    val before = running_json(r)
+    val at = text.index_of("?").unwrap_or(text.len)
+    val why = command(r, text[0..<at], if at < text.len then text[at + 1..] else "").map(_ -> text).unwrap_err().why
+
+    assert_eq(running_json(r), before, s"${text} is refused and has changed something")
+    why
+end refused
+
+private close(a: Vec3, b: Vec3, why: string, within: real = 1.0e-6) =
+    assert((a - b).length() <= within, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+// The first number a joint is set to now.
+private set_to(r: &Running, joint: string, figure: usize = 0) -> real = r.figures[figure].of(r.figures[figure].tree.find(joint).unwrap())[0]
+
+// The box round everything in a document as it is drawn.
+private whole_box(doc: &Document) -> Aabb
+    var box = doc.bounds_of(doc.items()[0])
+
+    for item in doc.items() do box = box.joined(doc.bounds_of(item))
+
+    box
+end whole_box
+
+// What is drawn of a scene that runs is what this document is drawn as, and its cameras and range finders are as they are there.
+private same(r: &Running, doc: &Document, why: string)
+    val (a, b) = (whole_box(r.scene()), whole_box(doc))
+
+    close(a.min, b.min, s"${why}: the low corner", 2.0e-3)
+    close(a.max, b.max, s"${why}: the high corner", 2.0e-3)
+
+    val (eyes, wanted) = (r.cameras_now(), cameras_in(doc))
+
+    assert_eq(eyes.len(), wanted.len())
+
+    for i in 0..<eyes.len()
+        close(eyes[i].lens.stand.at, wanted[i].lens.stand.at, s"${why}: a camera")
+        close(eyes[i].lens.stand.ahead, wanted[i].lens.stand.ahead, s"${why}: the way it looks")
+        close(eyes[i].lens.stand.up, wanted[i].lens.stand.up, s"${why}: what is up to it")
+
+    val (found, sought) = (r.ranges_now(), ranges_of(doc, finders_in(doc).view()))
+
+    assert_eq(found.len(), sought.len())
+
+    for i in 0..<found.len()
+        assert_eq(found[i].met.is_some(), sought[i].met.is_some(), why)
+
+        if (found[i].met, sought[i].met) is (Some(x), Some(y))
+            assert((x.distance - y.distance).abs() < 2.0e-3, s"${why}: it finds ${x.distance} and not ${y.distance}")
+            assert_eq((x.item, x.part, x.joint), (y.item, y.part, y.joint), why)
+end same
+
+private val SET: string = "joints?to={\"low\":-35,\"out\":22,\"nod\":{\"bend\":40,\"out\":-20,\"turn\":33}}"
+
+@test
+joints_set_here_are_where_the_script_puts_them()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    same(r, scene(arm(0.0, 0.0, 0.0, 0.0, 0.0)), "at the start")
+    assert_eq(told(r, SET + "&in=0"), 0)
+    same(r, scene(arm(-35.0, 22.0, 40.0, -20.0, 33.0)), "set at once")
+    told(r, "joints?by={\"low\":-10,\"nod\":{\"bend\":5}}&in=0.5")
+    r.run(60)
+    assert(r.has_arrived())
+    same(r, scene(arm(-45.0, 22.0, 45.0, -20.0, 33.0)), "moved on by so much")
+end joints_set_here_are_where_the_script_puts_them
+
+// The same item turned, moved, stretched and reflected, and in a group that is too.
+@test
+what_an_item_has_done_to_it_holds_while_it_runs()
+    val turn = about(Vec3(1.0, 2.0, 3.0).unit(), 50.0)
+
+    for (stretch, mirror) in [(Vec3(1.0, 1.0, 1.0), NO_MIRROR), (Vec3(1.5, 0.7, 2.0), NO_MIRROR), (Vec3(1.0, 1.0, 1.0), Mirror(true, false, false)),
+                              (Vec3(1.5, 0.7, 2.0), Mirror(false, true, false)), (Vec3(0.8, 1.1, 1.3), Mirror(true, true, true))]
+        for grouped in [false, true]
+            val made = (source: string) ->
+                val doc = scene(source)
+                val id = doc.items()[0].id
+
+                doc.rigid = false
+                doc.set_transform(id, Transform(Vec3(20.0, 10.0, 5.0), turn, stretch))
+                doc.select(Some(id))
+
+                if mirror.x then doc.mirror_selected(0).unwrap()
+                if mirror.y then doc.mirror_selected(1).unwrap()
+                if mirror.z then doc.mirror_selected(2).unwrap()
+
+                if grouped
+                    val box = doc.add_shape(Primitive.Box)
+
+                    doc.set_transform(box, Transform(Vec3(150.0, 0.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+                    doc.select(Some(id))
+                    doc.toggle_selected(box)
+
+                    val group = doc.group_selected().unwrap()
+
+                    doc.set_transform(group, Transform(Vec3(-7.0, 3.0, 2.0), about(Vec3(0.0, 1.0, 0.0), 25.0), Vec3(1.0, 1.4, 1.0)))
+                    doc.mirror_selected(2).unwrap()
+
+                doc
+            val why = s"stretched ${stretch.x}, ${stretch.y}, ${stretch.z}, reflected ${mirror.x}, ${mirror.y}, ${mirror.z}, ${if grouped then "in a group" else "by itself"}"
+            val r = start_running(made(arm(0.0, 0.0, 0.0, 0.0, 0.0))).unwrap()
+
+            same(r, made(arm(0.0, 0.0, 0.0, 0.0, 0.0)), s"${why}, at the start")
+
+            // What is reflected is about the middle of its own box, which a script that is run again has elsewhere. Here it stays.
+            if !mirror.any && !grouped
+                told(r, SET + "&in=0")
+                same(r, made(arm(-35.0, 22.0, 40.0, -20.0, 33.0)), why)
+end what_an_item_has_done_to_it_holds_while_it_runs
+
+@test
+running_changes_nothing_of_the_document()
+    val doc = scene(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+    val (root, dirty) = (doc.root, doc.is_dirty())
+    val r = start_running(doc).unwrap()
+
+    told(r, "move?id=1&by=50,0,0&in=1")
+    told(r, SET)
+    r.run(90)
+    _ = r.scene()
+    assert(doc.root === root && doc.is_dirty() == dirty, "the document is what it was")
+    assert(doc.stands.is_none() && r.holds(doc))
+    doc.add_shape(Primitive.Box)
+    assert(!r.holds(doc), "and one that is changed is not what runs")
+end running_changes_nothing_of_the_document
+
+@test
+a_thing_is_sent_to_a_place_and_by_a_way()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+    val start = r.bodies[0].now.place.at
+
+    assert_eq(told(r, "move?id=1&by=60,0,0&in=2"), 240)
+    r.run(120)
+    close(r.bodies[0].now.place.at, start + Vec3(30.0, 0.0, 0.0), "half way in half the time")
+    assert((r.bodies[0].now.speed.x - 45.0).abs() < 1.0e-9, "at its fastest, one and a half times the mean")
+    assert(!r.has_arrived())
+    r.run(120)
+    assert_eq(r.bodies[0].now.place.at, start + Vec3(60.0, 0.0, 0.0))
+    assert(r.has_arrived() && r.bodies[0].now.speed.length() == 0.0)
+
+    assert_eq(told(r, "move?id=1&to=1,2,3&in=1&ease=no"), 120)
+    r.run(30)
+    close(r.bodies[0].now.place.at, start + Vec3(60.0, 0.0, 0.0) + (Vec3(1.0, 2.0, 3.0) - start - Vec3(60.0, 0.0, 0.0)) * 0.25, "evenly")
+    r.run(1000)
+    assert_eq(r.bodies[0].now.place.at, Vec3(1.0, 2.0, 3.0), "and it is there to the last digit")
+end a_thing_is_sent_to_a_place_and_by_a_way
+
+@test
+a_speed_is_how_fast_it_goes_at_the_most()
+    for ease in ["yes", "no"]
+        val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+        told(r, s"move?id=1&by=0,90,0&speed=60&ease=${ease}")
+        assert_eq(r.left(), if ease == "yes" then 270 else 180)
+
+        var most = 0.0
+
+        for _ in 0..<400
+            r.run(1)
+            most = most.max(r.bodies[0].now.speed.length())
+
+        assert((most - 60.0).abs() < 1.0e-6 && r.has_arrived(), s"${ease}: ${most}")
+end a_speed_is_how_fast_it_goes_at_the_most
+
+@test
+a_thing_is_turned_to_an_angle_the_short_way_and_by_all_of_it()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    told(r, "turn?id=1&to=170&in=1")
+    r.run(120)
+    told(r, "turn?id=1&to=-170&in=1")
+    r.run(60)
+    close(r.bodies[0].now.place.direction(Vec3(1.0, 0.0, 0.0)), Vec3(-1.0, 0.0, 0.0), "by 20 degrees and not by 340")
+    r.run(60)
+    told(r, "turn?id=1&by=720&in=4&ease=no")
+    r.run(60)
+    assert((r.bodies[0].now.spin.z / 0.017453292519943295 - 180.0).abs() < 1.0e-6, "twice round in four seconds")
+    close(r.bodies[0].now.place.direction(Vec3(1.0, 0.0, 0.0)), rotated(about(Vec3(0.0, 0.0, 1.0), -80.0), Vec3(1.0, 0.0, 0.0)), "a quarter of a turn on")
+    r.run(1000)
+    told(r, "turn?id=1&to=90&axis=1,0,0&in=0")
+    close(r.bodies[0].now.place.direction(Vec3(0.0, 1.0, 0.0)), Vec3(0.0, 0.0, 1.0), "to an angle about another axis is that alone")
+end a_thing_is_turned_to_an_angle_the_short_way_and_by_all_of_it
+
+// The place and the speed go on through a command that takes over.
+@test
+a_new_command_takes_over_without_a_jump()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    told(r, "move?id=1&by=100,0,0&in=2")
+    told(r, "turn?id=1&by=90&in=2")
+    told(r, "joints?to={\"low\":80}&in=2")
+    r.run(100)
+
+    val (at, low) = (r.bodies[0].now, set_to(r, "low"))
+    val rate = r.figures[0].rate_of(r.figures[0].tree.find("low").unwrap())[0]
+
+    told(r, "move?id=1&to=0,80,0&in=1")
+    told(r, "turn?id=1&by=-50&axis=x&in=1")
+    told(r, "joints?to={\"low\":-80}&in=1")
+    assert_eq(r.bodies[0].now, at, "nothing at that instant")
+    r.run(1)
+
+    val now = r.bodies[0].now
+    val dt = 1.0 / real(STEPS_A_SECOND)
+
+    close((now.place.at - at.place.at) * (1.0 / dt), at.speed, "it goes on as fast", 5.0)
+    close(now.speed, at.speed, "and says so", 8.0)
+    close(now.spin, at.spin, "and turns as fast", 0.2)
+    assert(((set_to(r, "low") - low) / dt - rate).abs() < 12.0 && rate > 10.0, s"and the joint: ${rate}")
+    r.run(119)
+    close(r.bodies[0].now.place.at, Vec3(0.0, 80.0, 0.0), "and is there when it was to be")
+    assert(r.has_arrived() && set_to(r, "low") == -80.0)
+end a_new_command_takes_over_without_a_jump
+
+// A joint sent back from near its end at speed would overshoot it, and is held there.
+@test
+a_joint_is_never_past_its_range()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    told(r, "joints?to={\"low\":90}&in=0.5")
+    r.run(40)
+    told(r, "joints?to={\"low\":85}&in=10")
+
+    var most = 0.0
+
+    for _ in 0..<1200
+        r.run(1)
+        most = most.max(set_to(r, "low"))
+
+    assert(most == 90.0, s"it is held at 90: ${most}")
+    assert_eq(set_to(r, "low"), 85.0)
+    assert_eq(refused(r, "joints?to={\"low\":91}"), "`low` goes from -90 to 90 degrees, and this is 91")
+    assert_eq(refused(r, "joints?by={\"low\":6}"), "`low` goes from -90 to 90 degrees, and this is 91")
+    assert_eq(refused(r, "joints?to={\"out\":5,\"low\":-90.5}"), "`low` goes from -90 to 90 degrees, and this is -90.5")
+    assert_eq(refused(r, "joints?to={\"nod\":{\"out\":75}}"), "`nod` leans at most 70 degrees, and this is 75")
+end a_joint_is_never_past_its_range
+
+@test
+what_has_a_name_goes_by_itself_and_with_its_item()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+    val crate = body_named(r, "crate")
+    val before = r.place_of(crate)
+
+    close(before.at, Vec3(60.0, 0.0, 0.0), "it stands where the script put it")
+    told(r, "move?name=crate&by=0,0,30&in=1")
+    told(r, "turn?id=1&by=90&in=1")
+    r.run(60)
+
+    val half = r.motion_of(crate)
+    val ahead = r.place_of(crate).at
+
+    r.run(1)
+    close((r.place_of(crate).at - ahead) * real(STEPS_A_SECOND), half.speed, "its speed in the scene is that of both", 2.0)
+    r.run(59)
+    close(r.place_of(crate).at, Vec3(0.0, 60.0, 30.0), "up, and round with the item")
+    told(r, "move?name=crate&to=1,2,3&in=0")
+    close(r.place_of(crate).at, Vec3(1.0, 2.0, 3.0), "a place is one in the scene, whatever it goes with")
+    told(r, "turn?name=crate&to=0&in=0")
+    close(r.place_of(crate).direction(Vec3(1.0, 0.0, 0.0)), Vec3(1.0, 0.0, 0.0), "and so is an angle")
+    told(r, "move?id=1&name=wedge&by=5,0,0&in=0")
+    told(r, "turn?name=wedge&by=90&axis=x&in=1")
+    told(r, "halt?name=wedge")
+    assert(r.has_arrived())
+
+    val scene = scene("show(box(3, 3, 3).at(0, 0, 50))\nshow(box(9, 9, 9), { name: \"crate\" })")
+
+    add_script(scene, "b.sl", "show(box(2, 2, 2), { name: \"crate\" })\nshow(box(2, 2, 2).at(9, 0, 0), { name: \"b.sl\" })").unwrap()
+
+    val two = start_running(scene).unwrap()
+
+    assert_eq(refused(two, "move?name=crate&by=1,0,0"), "2 things are called \"crate\": say which with `id` too, the number of the thing it is in, here 1, 2")
+    told(two, "move?name=crate&id=2&by=1,0,0")
+    assert(!two.bodies[usize(body_named(two, "b.sl") - 1)].has_arrived())
+end what_has_a_name_goes_by_itself_and_with_its_item
+
+private body_named(r: &Running, name: string) -> int
+    for i in 0..<r.bodies.len() do if r.bodies[i].named && r.bodies[i].name == name then return int(i)
+
+    panic(s"no ${name}")
+end body_named
+
+// Only what its name says moves, whichever of the parts it is made of.
+@test
+the_parts_of_a_thing_with_a_name_go_together()
+    val r = runs("show(box(5, 5, 5))\nshow(jointed(box(9, 9, 9)).fixed(\"top\", box(3, 3, 30), { at: [3, 0, 0] }), { name: \"two\" })")
+    val was: Buf[Vec3] = buf()
+
+    for item in r.scene().items() do was.push(r.scene().bounds_of(item).min)
+
+    told(r, "move?name=two&by=10,0,0&in=0")
+
+    var moved = 0
+
+    for i in 0..<was.len()
+        val by = r.scene().bounds_of(r.scene().items()[i]).min - was[i]
+
+        if by.length() > 0.0
+            close(by, Vec3(10.0, 0.0, 0.0), "all of it", 1.0e-4)
+            moved += 1
+
+    assert_eq((moved, was.len()), (2, 3))
+end the_parts_of_a_thing_with_a_name_go_together
+
+@test
+pausing_halting_and_time()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    told(r, "move?id=1&by=60,0,0&in=1")
+    told(r, "joints?to={\"out\":30}&in=1")
+    r.run(60)
+    r.paused = true
+
+    val text = running_json(r)
+
+    r.run(5000)
+    assert_eq(running_json(r), text, "no time passes")
+    r.paused = false
+    r.run(30)
+
+    val at = r.bodies[0].now.place.at
+
+    told(r, "halt?joint=out")
+    assert(!r.has_arrived())
+    told(r, "halt")
+    assert(r.has_arrived())
+    r.run(600)
+    assert(r.bodies[0].now.place.at == at && r.seconds == 5.75, "it stays where it was, and time goes on")
+end pausing_halting_and_time
+
+// What comes second in one instant holds, a way and a turn being two things and not one.
+@test
+two_commands_in_one_instant()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    told(r, "move?id=1&to=500,0,0&in=1")
+    told(r, "turn?id=1&to=90&in=1")
+    told(r, "move?id=1&to=0,40,0&in=1")
+    told(r, "joints?to={\"low\":50,\"out\":10}&in=1")
+    told(r, "joints?to={\"low\":-50}&in=1")
+    r.run(120)
+    assert_eq(r.bodies[0].now.place.at, Vec3(0.0, 40.0, 0.0))
+    close(r.bodies[0].now.place.direction(Vec3(1.0, 0.0, 0.0)), Vec3(0.0, 1.0, 0.0), "turned too")
+    assert_eq((set_to(r, "low"), set_to(r, "out")), (-50.0, 10.0))
+end two_commands_in_one_instant
+
+@test
+joints_told_together_arrive_together()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    assert_eq(told(r, "joints?to={\"low\":60,\"out\":3}&speed=90"), 120, "the longest way at that speed")
+    r.run(119)
+    assert(r.figures[0].swings.view().count(s -> s.is_some()) == 2)
+    r.run(1)
+    assert(r.has_arrived() && set_to(r, "low") == 60.0 && set_to(r, "out") == 3.0)
+end joints_told_together_arrive_together
+
+// A long time of going to and fro leaves nothing behind, and the same commands give the same text.
+@test
+a_long_run_drifts_nowhere_and_is_repeated_exactly()
+    val through = () ->
+        val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+        for i in 0..<3000
+            told(r, s"turn?id=1&by=${if i % 2 == 0 then 77 else -77}&axis=1,2,3&in=0.1")
+            told(r, s"move?id=1&by=${if i % 2 == 0 then 13 else -13},0.1,0&in=0.3")
+            told(r, s"joints?to={\"low\":${if i % 2 == 0 then 70 else -20}}&in=0.25")
+            r.run(36)
+
+        r
+    val r = through()
+
+    close(r.bodies[0].now.place.direction(Vec3(0.0, 1.0, 0.0)), Vec3(0.0, 1.0, 0.0), "turned as it was", 1.0e-9)
+    close(r.bodies[0].now.place.at - runs(arm(0.0, 0.0, 0.0, 0.0, 0.0)).bodies[0].now.place.at, Vec3(0.0, 300.0, 0.0), "where it was", 1.0e-8)
+    assert((r.bodies[0].now.place.turn.norm() - 1.0).abs() < 1.0e-12)
+    told(r, "joints?to={\"low\":0}&in=0")
+    assert_eq(r.seconds, 900.0)
+
+    val again = through()
+
+    told(again, "joints?to={\"low\":0}&in=0")
+    assert_eq(running_json(again, found = true), running_json(r, found = true))
+
+    // One that takes an hour is as good at its end as one of a second.
+    told(r, "move?id=1&to=10,0,0&in=3600")
+    r.run(3600 * long(STEPS_A_SECOND))
+    assert_eq(r.bodies[0].now.place.at, Vec3(10.0, 0.0, 0.0))
+end a_long_run_drifts_nowhere_and_is_repeated_exactly
+
+@test
+what_it_will_not_do_it_says()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+    val why = (text: string, wanted: string) -> assert_eq(refused(r, text), wanted, text)
+
+    why("fly?id=1", "There is no command \"fly\": there are `move`, `turn`, `joints` and `halt`")
+    why("move?id=1", "`move` needs `to` or `by`")
+    why("move?id=1&to=1,2,3&by=1,2,3", "`move` takes `to` or `by`, and this gives it both")
+    why("move?id=1&to=1,2", "`to` is written x,y,z, and this is \"1,2\"")
+    why("move?id=1&to=1,2,nan", "each of the three numbers of `to` must be a number, and this is \"nan\"")
+    why("move?id=1&by=1,2,inf", "each of the three numbers of `by` must be a number, and this is \"inf\"")
+    why("move?id=1&to=1,2,1e300", "A thing may stand at most 4000 mm from the origin along each axis, and this is 1e+300")
+    why("move?id=1&to=1,2,3&in=-1", "`in` is from 0 to 3600 seconds, and this is -1")
+    why("move?id=1&to=1,2,3&in=3601", "`in` is from 0 to 3600 seconds, and this is 3601")
+    why("move?id=1&to=1,2,3&in=nan", "`in` must be a number, and this is \"nan\"")
+    why("move?id=1&to=1,2,3&speed=0", "`speed` must be more than 0, and this is 0")
+    why("move?id=1&to=1,2,3&speed=-5", "`speed` must be more than 0, and this is -5")
+    why("move?id=1&to=1,2,3&speed=1e-300", "At that speed it takes longer than 3600 seconds, the most that a movement may")
+    why("move?id=1&to=1,2,3&speed=5&in=2", "`in`, the seconds it takes, and `speed` both say how long it takes: give one of them")
+    why("move?id=1&to=1,2,3&ease=maybe", "`ease` is yes or no, and this is \"maybe\"")
+    why("move?id=1&to=1,2,3&fast=1", "`move` has no parameter \"fast\": it has `id`, `name`, `to`, `by`, `in`, `speed`, `ease`")
+    why("move?id=1&id=1&to=1,2,3", "`id` is given twice")
+    why("move?id=9&to=1,2,3", "There is no thing 9 on the ground")
+    why("move?id=x&to=1,2,3", "`id` is the number of a thing, and this is \"x\"")
+    why("move?name=Crate&to=1,2,3", "Nothing is called \"Crate\": there is `a`, `crate`, `wedge`")
+    why("turn?id=1&by=5&axis=0,0,0", "`axis` must point somewhere, and this is \"0,0,0\"")
+    why("turn?id=1&by=inf", "`by` must be a number, and this is \"inf\"")
+    why("turn?id=1&by=1e9", "A thing is turned by at most 1000000 degrees at once, and this is 1000000000")
+    why("joints", "`joints` needs `to` or `by`")
+    why("joints?to={}", "No joint is named")
+    why("joints?to=5", "The joints are written {\"elbow\":90,\"neck\":{\"bend\":10}}, and this is \"5\"")
+    why("joints?to={\"low\":", "The joints are written {\"elbow\":90,\"neck\":{\"bend\":10}}, and this is \"{\\\"low\\\":\"")
+    why("joints?to={\"lowest\":1}", "There is no joint `lowest`: there is `low`, `out`, `nod`")
+    why("joints?to={\"low\":\"up\"}", "`low` must be set to a number")
+    why("joints?to={\"low\":1e999}", "`low` must be set to a number")
+    why("joints?to={\"low\":{\"bend\":1}}", "`low` is set by one number")
+    why("joints?to={\"nod\":{\"roll\":1}}", "`nod` has no angle `roll`: it has `bend`, `out`, `turn`")
+    why("joints?name=crate&to={\"low\":1}", "There is no joint `low`, nor any other")
+    why("halt?joint=none", "There is no joint `none`: there is `low`, `out`, `nod`")
+
+    // A very great speed is at once but for one step, and nothing that stands still has a way to go.
+    assert_eq(told(r, "move?id=1&to=1,2,3&speed=1e300"), 1)
+    assert_eq(told(r, "move?id=1&by=0,0,0&speed=5"), 0)
+    assert(start_running(new_document()).is_err(), "an empty scene")
+end what_it_will_not_do_it_says
+
+@test
+one_joint_name_in_two_things()
+    val r = runs("val m = jointed(box(9, 9, 9)).hinge(\"lid\", box(5, 5, 5)).fixed(\"pin\", box(1, 1, 9))\nshow(m, { name: \"left\" })\nshow(m.at(30, 0, 0), { name: \"right\" })")
+
+    assert_eq(refused(r, "joints?to={\"lid\":5}"), "More than one thing has a joint `lid`: say which thing with `id` or `name`")
+    assert_eq(refused(r, "joints?name=right&to={\"pin\":5}"), "`pin` is fixed, so there is nothing to set")
+    told(r, "joints?name=right&to={\"lid\":5}&in=0")
+    assert_eq((set_to(r, "lid"), set_to(r, "lid", 1)), (0.0, 5.0))
+end one_joint_name_in_two_things
+
+// The text is JSON, and it has where each thing is, where it is going and whether it is there.
+@test
+the_state_is_text()
+    val r = runs(arm(0.0, 0.0, 0.0, 0.0, 0.0))
+
+    told(r, "move?name=crate&by=0,0,40&in=1&ease=no")
+    told(r, "joints?to={\"out\":30}&in=1")
+    r.run(60)
+
+    val all = parse(running_json(r, found = true)).unwrap()
+    val things = all.get("things").unwrap()
+    val crate = things.at(1).unwrap()
+    val out = all.get("joints").unwrap().at(1).unwrap()
+
+    assert_eq(all.get("time").and_then(t -> t.as_real()), Some(0.5))
+    assert_eq(all.get("arrives_in").and_then(t -> t.as_real()), Some(0.5))
+    assert_eq(crate.get("position").unwrap().at(2).and_then(t -> t.as_real()), Some(20.0))
+    assert_eq(crate.get("speed").and_then(t -> t.as_real()), Some(40.0))
+    assert_eq(crate.get("target").unwrap().get("position").unwrap().at(2).and_then(t -> t.as_real()), Some(40.0))
+    assert_eq(out.get("value").and_then(t -> t.as_real()), Some(15.0))
+    assert_eq(out.get("to").and_then(t -> t.as_real()), Some(30.0))
+    assert_eq(out.get("target").and_then(t -> t.as_real()), Some(30.0))
+    assert_eq(out.get("speed").and_then(t -> t.as_real()), Some(45.0))
+    assert(running_json(r).contains("\"joint\":\"nod\",\"kind\":\"ball\",\"value\":{\"bend\":0,\"out\":0,\"turn\":0}"), running_json(r))
+    assert(all.get("cameras").unwrap().at(0).is_some() && all.get("range_finders").unwrap().at(0).is_some())
+end the_state_is_text
+
+// What is picked is where it is seen, and it is the thing on the ground.
+@test
+a_ray_meets_things_where_they_are()
+    val r = runs("show(box(10, 10, 10), { name: \"a\" })\nshow(box(10, 10, 10).at(50, 0, 0), { name: \"b\" })")
+    val down = (x: real) -> r.met_by(Ray(Vec3(x, 0.0, 100.0), Vec3(0.0, 0.0, -1.0)))
+
+    assert_eq((down(0.0), down(200.0)), (Some(1), None))
+    told(r, "move?name=a&by=200,0,0&in=0")
+    assert_eq((down(0.0), down(200.0)), (None, Some(1)))
+end a_ray_meets_things_where_they_are
+
+// Joints that bend one solid would have it made again.
+@test
+what_bends_cannot_be_moved_here()
+    val doc = scene("show(box(5, 5, 5), { name: \"crate\" })\n" +
+                    "show(skinned(cylinder(20, 200)).hinge(\"low\", { at: [0, 0, 100], end: [0, 0, 200], axis: \"y\" }).set({ low: 30 }), { name: \"rod\" })")
+    val r = start_running(doc).unwrap()
+
+    same(r, doc, "it stands as it was bent")
+    assert_eq(refused(r, "joints?to={\"low\":5}"), "`low` bends a solid, which would have to be made again, so it cannot be moved while the scene runs")
+    told(r, "move?name=rod&by=0,0,5&in=0")
+    close(r.scene().bounds_of(r.scene().items()[1]).min, doc.bounds_of(doc.items()[0]).min + Vec3(0.0, 0.0, 5.0), "but all of it can", 20.0)
+end what_bends_cannot_be_moved_here

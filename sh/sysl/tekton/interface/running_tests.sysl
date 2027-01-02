@@ -1,0 +1,169 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.document.{Primitive, Setting}
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.script.{add_script, set_parameter}
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.ui.*
+
+// A scene that runs in the window: its control, its time, what ends it, and what it leaves alone.
+
+private val TALL: Rect = Rect(0, 0, 1280, 3000)
+
+private const ARM: string =
+    raw"""
+    val a = param("a", 20, { min: 0, max: 80, play: 1 })
+    show(jointed(box(30, 30, 10)).hinge("low", box(8, 8, 60), { axis: "y", from: -90, to: 90 }).camera("eye", { on: "low", at: [0, 0, 60], along: "x" }).set({ low: a }))
+    show(box(9, 9, 9).at(60, 0, 0), { name: "crate" })
+    """
+
+private paint(w: &Workspace, c: *Recorder)
+    c.taps.reset()
+    render(w.tree(), c, TALL)
+
+// A frame, so many seconds of the clock after the last.
+private frame(w: &Workspace, c: *Recorder, time: &Signal[real], seconds: real = 0.0)
+    time.set(time.read() + seconds)
+    w.next_frame(seconds)
+    paint(w, c)
+
+private tap(w: &Workspace, c: *Recorder, time: &Signal[real], name: string)
+    frame(w, c, time)
+
+    val (x, y) = snapshot(w.tree(), c, TALL).click_point(name).unwrap()
+
+    c.point(x, y, true)
+    frame(w, c, time)
+    c.release(x, y)
+    frame(w, c, time)
+end tap
+
+private changed(done: bool) = assert(done)
+
+private label(w: &Workspace, c: *Recorder, name: string) -> string = snapshot(w.tree(), c, TALL).find(name).map(e -> e.label).unwrap_or("none")
+
+private with_arm(time: &Signal[real]) -> (&Workspace, int)
+    val w = new_workspace()
+    val id = add_script(w.doc, "arm.sl", ARM).unwrap()
+
+    w.clock = () -> time.read()
+    (w, id)
+
+private told(w: &Workspace, word: string, parameters: string) = tell_scene(w, word, parameters).map_err(why -> why.why).unwrap()
+
+@test
+private the_button_runs_pauses_and_stops()
+    val time = signal(100.0)
+    val (w, id) = with_arm(time)
+    var c = recorder()
+    val text = document_text(w.doc)
+    val (root, dirty) = (w.doc.root, w.doc.is_dirty())
+
+    frame(w, &c, time)
+    assert_eq((label(w, &c, "scene.run"), label(w, &c, "scene.pause")), ("Run", "none"))
+    tap(w, &c, time, "scene.run")
+    assert_eq((label(w, &c, "scene.run"), label(w, &c, "scene.pause")), ("Stop", "Pause"))
+    assert(scene_now(w) !== w.doc)
+
+    val before = cameras_now(w)[0].lens
+
+    told(w, "move", "name=crate&by=0,0,10&in=1")
+    told(w, "joints", "to={\"low\":60}&in=1")
+    assert(scene_moves(w) && w.pace() is Running)
+    frame(w, &c, time, 0.5)
+    assert(cameras_now(w)[0].lens != before, "the camera goes with its joint")
+
+    val r = w.running.unwrap()
+
+    assert_eq(r.seconds, 0.5)
+    tap(w, &c, time, "scene.pause")
+    assert_eq(label(w, &c, "scene.pause"), "Go On")
+    frame(w, &c, time, 30.0)
+    assert_eq(r.seconds, 0.5, "no time passes")
+    assert(!scene_moves(w))
+    tap(w, &c, time, "scene.pause")
+    frame(w, &c, time, 0.25)
+    assert_eq(r.seconds, 0.75, "nor is what passed meanwhile made up for")
+    frame(w, &c, time, 5.0)
+    assert(!scene_moves(w), "nothing is drawn for what has arrived")
+
+    tap(w, &c, time, "scene.run")
+    assert(w.running.is_none() && scene_now(w) === w.doc && cameras_now(w)[0].lens == before)
+    assert(w.doc.root === root && document_text(w.doc) == text && w.doc.is_dirty() == dirty, "and the document is as it was")
+end the_button_runs_pauses_and_stops
+
+// Time is the clock's, in whole steps, however the frames come.
+@test
+private time_is_the_clocks()
+    val time = signal(0.0)
+    val (w, _) = with_arm(time)
+
+    run_scene(w).unwrap()
+
+    for _ in 0..<1000
+        time.set(time.read() + 0.003)
+        w.next_frame(0.5)
+
+    assert((w.running.unwrap().seconds - 3.0).abs() <= 1.0 / 120.0 + 1.0e-9, s"${w.running.unwrap().seconds}")
+end time_is_the_clocks
+
+@test
+private what_changes_the_document_ends_it()
+    val time = signal(0.0)
+    val (w, id) = with_arm(time)
+
+    for (what, change) in [("a parameter", () -> set_parameter(w.doc, id, "a", Setting.Number(50.0)).map_err(why -> s"${why}").unwrap()),
+                           ("another thing", () -> changed(w.doc.add_shape(Primitive.Box) > 0)), ("undo", () -> changed(w.doc.undo()))]
+        run_scene(w).unwrap()
+        told(w, "move", "name=crate&by=0,0,10&in=1")
+        change()
+        w.next_frame(0.0)
+        assert(w.running.is_none(), what)
+        assert_eq(not_running(w), "The scene is not running: the document was changed while it ran. POST /tekton/run starts it again")
+
+    val why = tell_scene(w, "move", "name=crate&by=0,0,10").unwrap_err()
+
+    assert_eq(why.status, 409)
+end what_changes_the_document_ends_it
+
+@test
+private what_goes_with_it_and_what_does_not()
+    val time = signal(0.0)
+    val (w, _) = with_arm(time)
+
+    assert(pause_scene(w).is_err())
+    run_scene(w).unwrap()
+    assert(play(w).unwrap_err().contains("The scene is running"))
+    assert(!w.playing.map(p -> p.running).unwrap_or(false))
+    stop_scene(w)
+    play(w).unwrap()
+    assert(w.playing.is_some())
+    run_scene(w).unwrap()
+    assert(shown_step(w).is_none() && !w.playing.map(p -> p.running).unwrap_or(false), "a parameter that is played stops for it, and stands at its own value")
+
+
+    // A new document has nothing running.
+    w.ask_changes = (title, parent) -> Ok(Some(DISCARD_ANSWER))
+    w.new_file()
+    assert(w.running.is_none())
+end what_goes_with_it_and_what_does_not
+
+// A click picks a thing where it is seen, and a drag turns the view and moves nothing.
+@test
+private a_click_finds_things_where_they_are()
+    val time = signal(0.0)
+    val w = new_workspace()
+    val id = add_script(w.doc, "a.sl", "show(box(20, 20, 20), { name: \"a\" })\nshow(box(2, 2, 2).at(0, 0, -50), { name: \"b\" })").unwrap()
+    val r = Rect(0, 0, 800, 600)
+
+    w.clock = () -> time.read()
+    w.doc.select(None)
+    w.camera.target = Vec3(0.0, 0.0, 10.0)
+    run_scene(w).unwrap()
+    w.click(400, 300, r)
+    assert_eq(w.doc.selected, Some(id))
+    told(w, "move", "name=a&by=0,0,300&in=0")
+    w.click(400, 300, r)
+    assert_eq(w.doc.selected, None)
+end a_click_finds_things_where_they_are

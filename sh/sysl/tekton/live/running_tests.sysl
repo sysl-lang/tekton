@@ -1,0 +1,96 @@
+module sh.sysl.tekton.live
+@tests
+
+import sh.sysl.sdl3.control.{Request, Respond}
+import sh.sysl.tekton.interface.{Workspace, new_workspace}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.ui.*
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.{Json, parse}
+import sysl.text.from_utf8_lossy
+
+// The routes of a scene that runs: what each answers, and when.
+
+private const YARD: string = "show(jointed(box(30, 30, 10)).hinge(\"low\", box(8, 8, 60), { axis: \"y\", from: -90, to: 90 }).camera(\"eye\", { on: \"low\", at: [0, 0, 60], along: \"x\" })" +
+                             ".range_finder(\"down\", { on: \"low\", at: [20, 0, 60], along: [0, 0, -1] }))\nshow(box(9, 9, 9).at(60, 0, 0), { name: \"crate\" })\nshow(box(300, 300, 5).at(0, 0, -50))"
+
+private asked(w: &Workspace, method: string, path: string, query: string = "", body: string = "") -> (int, string)
+    val sent: Buf[u8] = buf()
+
+    sent.extend(body.bytes)
+
+    routes(w, Request(method, path, query, buf(), sent)) match
+        Respond(r) -> (r.status, from_utf8_lossy(r.body.view()))
+        _ -> panic("expected an answer")
+end asked
+
+private number_of(text: string, key: string) -> real = parse(text).unwrap().get(key).and_then(v -> v.as_real()).unwrap()
+
+private yard(time: &Signal[real]) -> &Workspace
+    val w = new_workspace()
+
+    add_script(w.doc, "yard.sl", YARD).unwrap()
+    w.clock = () -> time.read()
+    w
+end yard
+
+@test
+private a_scene_is_run_told_and_stopped()
+    val time = signal(5.0)
+    val w = yard(time)
+
+    assert_eq(asked(w, "GET", "/tekton/run"), (200, "{\"running\":false,\"ended\":null}\n"))
+    assert(asked(w, "GET", "/tekton/state").1.contains("\"running\":null}"))
+    assert_eq(asked(w, "POST", "/tekton/run/move", "name=crate&by=0,0,9").0, 409, "nothing is told to what does not run")
+    assert_eq(asked(w, "POST", "/tekton/run/pause").0, 409)
+
+    val begun = asked(w, "POST", "/tekton/run")
+
+    assert(begun.0 == 200 && begun.1.contains("\"running\":true,\"paused\":false,\"time\":0,\"arrived\":true"), begun.1)
+    time.set(time.read() + 1.0)
+    assert_eq(asked(w, "POST", "/tekton/run/move", "name=crate&by=0,0,40&in=2"), (200, "{\"ok\":true,\"time\":1,\"arrives_in\":2}\n"))
+    assert_eq(asked(w, "POST", "/tekton/run/joints", body = "to=%7B%22low%22:90%7D&in=1").1, "{\"ok\":true,\"time\":1,\"arrives_in\":1}\n", "the parameters may be sent in the body")
+
+    val camera = (text: string) -> parse(text).unwrap().get("cameras").unwrap().at(0).unwrap().get("at").unwrap().at(0).and_then(v -> v.as_real()).unwrap()
+    val before = camera(asked(w, "GET", "/tekton/state").1)
+    val found = asked(w, "GET", "/tekton/range_finder").1
+
+    time.set(time.read() + 0.5)
+
+    val now = asked(w, "GET", "/tekton/state").1
+
+    assert(now.contains("\"running\":{\"time\":1.5,\"paused\":false,\"arrived\":false}"), now)
+    assert(camera(now) > before + 10.0, "the cameras are where they are at this moment")
+    assert(asked(w, "GET", "/tekton/range_finder").1 != found, "and the range finders")
+    time.set(time.read() + 1.5)
+    assert_eq(number_of(asked(w, "GET", "/tekton/run").1, "arrives_in"), 0.0)
+    asked(w, "POST", "/tekton/run/pause")
+    time.set(time.read() + 9.0)
+    assert_eq(number_of(asked(w, "GET", "/tekton/run").1, "time"), 3.0)
+    asked(w, "POST", "/tekton/run")
+    time.set(time.read() + 1.0)
+    assert_eq(number_of(asked(w, "GET", "/tekton/run").1, "time"), 4.0)
+    assert_eq(asked(w, "POST", "/tekton/run/stop"), (200, "{\"running\":false,\"ended\":null}\n"))
+    assert_eq(camera(asked(w, "GET", "/tekton/state").1), before)
+end a_scene_is_run_told_and_stopped
+
+@test
+private what_a_scene_refuses_has_a_status_and_a_sentence()
+    val time = signal(0.0)
+    val w = yard(time)
+
+    asked(w, "POST", "/tekton/run")
+
+    val (status, body) = asked(w, "POST", "/tekton/run/joints", "to={\"low\":91}")
+
+    assert(status == 400 && body.contains("`low` goes from -90 to 90 degrees, and this is 91"), body)
+    assert_eq(asked(w, "POST", "/tekton/run/fly").0, 404)
+    assert_eq(asked(w, "GET", "/tekton/run/move").0, 405)
+    assert_eq(asked(w, "POST", "/tekton/run/move", "name=boat&by=1,1,1").0, 404)
+    asked(w, "POST", "/tekton/run/move", "name=crate&by=0,0,40&in=2")
+    w.doc.undo()
+
+    val ended = asked(w, "GET", "/tekton/run").1
+
+    assert_eq(ended, "{\"running\":false,\"ended\":\"the document was changed while it ran\"}\n")
+end what_a_scene_refuses_has_a_status_and_a_sentence

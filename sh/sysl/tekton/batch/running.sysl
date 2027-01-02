@@ -1,0 +1,166 @@
+module sh.sysl.tekton.batch
+
+import sh.sysl.tekton.camera.{Camera, new_camera}
+import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.lens.lens_named
+import sh.sysl.tekton.options.{MOST_FRAMES, MOST_RUN, Options}
+import sh.sysl.tekton.running.{Running, STEPS_A_SECOND, command, running_json, seconds_of, start_running}
+import sh.sysl.tekton.script.plain
+import sh.sysl.tekton.sheet.{Darkroom, PICTURE_HEIGHT, PICTURE_WIDTH, lens_png, new_darkroom, new_framing, new_scene_film, picture_of, picture_png}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.fs.{make_dir_all, read_bytes, write_bytes_atomic}
+import sysl.path.join
+import sysl.text.{from_utf8, parse_real, split}
+
+// A scene run without a window, by a file of commands.
+//
+// A line is the seconds from the start and then what is asked over the socket, as `1.5 move?name=crate&to=100,0,0&in=2`. Those of one time are done in the order they
+// are written. An empty line and one that begins with `#` say nothing.
+//
+// **Nothing here reads a clock**: the time is counted in steps, and so the same file gives the same state and the same pictures to the last bit.
+
+// How many steps of the scene there are from one picture to the next with `--frames`, 30 pictures a second.
+private const STEPS_A_PICTURE: int = STEPS_A_SECOND / 30
+
+private struct Line
+    number: int
+    step: long
+    word: string
+    parameters: string
+end Line
+
+// Run the scene of this document as the file says, draw what is asked for, and answer the state it is in at the end: `--at` seconds, or when everything has
+// arrived.
+//
+// It is run through once before anything is drawn. So a command that is refused leaves no files behind, and the camera of `--frames` is where all of it is in the
+// picture.
+private[batch] run_commands(o: Options, doc: &Document, say: string -> unit) -> Result[string, string]
+    if o.picture != "" && same_file(o.picture, o.run) then return Err(s"--picture would write over the commands themselves: ${o.picture}")
+
+    val lines = read_lines(o.run)?
+    val first = start_running(doc)?
+
+    if o.camera != "" then lens_named(first.cameras_now().view(), o.camera)?
+
+    val last = through(o, first, lines, o.at.map(s -> steps_in(s)), _ -> Ok(()))?
+    val told = running_json(first, found = true)
+    val (width, height) = if o.sized then (o.width, o.height) else (PICTURE_WIDTH, PICTURE_HEIGHT)
+    val looking = new_camera()
+
+    if o.view is Some((turn, tilt))
+        looking.turn = turn
+        looking.tilt = tilt
+
+    if o.frames != "" then run_frames(o, doc, lines, last, looking, width, height, say)?
+
+    if o.picture != ""
+        val png = if o.camera != "" then seen(o, first, new_darkroom()?)?
+                  else picture_png(picture_of(first.scene(), looking, width, height, o.shadow)?)?
+
+        write_bytes_atomic(o.picture, png.view()).map_err(why -> s"Could not write ${o.picture}: ${why}")?
+
+    Ok(told)
+end run_commands
+
+// A picture of every thirtieth of a second of it into a directory, and one of its end, as `--frames` has them for a parameter.
+private run_frames(o: Options, doc: &Document, lines: Buf[Line], last: long, looking: &Camera, width: int, height: int, say: string -> unit) -> Result[unit, string]
+    val count = (last + long(STEPS_A_PICTURE) - 1) / long(STEPS_A_PICTURE) + 1
+    val seconds = plain(seconds_of(last))
+
+    if count > long(MOST_FRAMES) then return Err(s"--frames draws at most ${MOST_FRAMES} pictures, 30 for each second, and this runs for ${seconds} seconds")
+
+    val r = start_running(doc)?
+    val picture: &Fn() -> Result[Buf[u8], string] =
+        if o.camera != ""
+            val room = new_darkroom()?
+
+            () -> seen(o, r, room)
+        else
+            val framing = new_framing(looking, width, height, o.shadow)
+            val ahead = start_running(doc)?
+
+            _ = through(o, ahead, lines, Some(last), _ ->
+                framing.add_scene(ahead.scene())
+                Ok(()))?
+
+            val film = new_scene_film(r.scene(), framing.found().ok_or("There is nothing solid to draw")?, width, height, o.shadow)?
+
+            () ->
+                // The film's things stand where the scene's do, which is set by asking for the scene.
+                _ = r.scene()
+                picture_png(film.now()?)
+
+    make_dir_all(o.frames).map_err(why -> s"Could not make ${o.frames}: ${why}")?
+    through(o, r, lines, Some(last), i ->
+        val file = join(o.frames, s"${numbered(i)}.png")
+
+        write_bytes_atomic(file, picture()?.view()).map_err(why -> s"Could not write ${file}: ${why}"))?
+    say(s"${count} pictures in ${o.frames}, ${seconds} s\n")
+    Ok(())
+end run_frames
+
+// What the camera in the scene that the options name sees now.
+private seen(o: Options, r: &Running, room: Darkroom) -> Result[Buf[u8], string]
+    val lens = lens_named(r.cameras_now().view(), o.camera)?.lens
+
+    lens_png(room, r.scene(), lens, if o.sized then o.width else lens.width, if o.sized then o.height else lens.height)
+end seen
+
+// Run a scene that has just begun by these lines until this step, or until everything has arrived, and answer the step it ended at. `look` is called at each step there
+// is a picture of and at the last, with how many were before it.
+private through(o: Options, r: &Running, lines: Buf[Line], until: Option[long], look: int -> Result[unit, string]) -> Result[long, string]
+    var next: usize = 0
+    var looked = 0
+
+    loop
+        while next < lines.len() && lines[next].step <= r.steps
+            val line = lines[next]
+
+            command(r, line.word, line.parameters).map_err(why -> s"${o.run}:${line.number}: ${why.why}")?
+            next += 1
+
+        val ends = until.map(last -> r.steps >= last).unwrap_or(next == lines.len() && r.has_arrived())
+
+        if ends || r.steps % long(STEPS_A_PICTURE) == 0
+            look(looked)?
+            looked += 1
+
+        if ends then return Ok(r.steps)
+
+        r.run(1)
+    end loop
+end through
+
+private read_lines(file: string) -> Result[Buf[Line], string]
+    val bytes = read_bytes(file).map_err(why -> s"Could not open ${file}: ${why}")?
+    val text = from_utf8(bytes.view()).map_err(_ -> s"${file} is not text in UTF-8")?
+    val out: Buf[Line] = buf()
+    var number = 0
+    var before: long = 0
+
+    for whole in split(text, "\n")
+        number += 1
+
+        val line = whole.trim()
+
+        if line == "" || line.starts_with("#") then continue
+
+        val gap = line.index_of(" ").ok_or(s"${file}:${number}: a line is the seconds and then a command, as 1.5 move?name=crate&to=100,0,0&in=2")?
+        val step = parse_real(line[0..<gap]).ok().filter(s -> s >= 0.0 && s <= MOST_RUN).map(s -> steps_in(s))
+            .ok_or(s"${file}:${number}: a line begins with seconds from 0 to ${int(MOST_RUN)}, and this with ${quoted(line[0..<gap])}")?
+
+        if step < before then return Err(s"${file}:${number}: the lines go in order of time, and this one is before the last")
+
+        before = step
+
+        val asked = line[gap..].trim()
+        val mark = asked.index_of("?").unwrap_or(asked.len)
+
+        out.push(Line(number, step, asked[0..<mark], if mark < asked.len then asked[mark + 1..] else ""))
+    end for
+
+    Ok(out)
+end read_lines
+
+private steps_in(seconds: real) -> long = long((seconds * real(STEPS_A_SECOND)).round())

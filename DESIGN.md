@@ -1109,7 +1109,7 @@ measure.
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Machines) |
 | `skinned(solid)`, `skinned(surface)` | one solid with joints put inside it, which bends as one skin (§ One solid with joints in it) |
 | `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
-| `show(solid)` | hand over a part; a script calls it at least once. A machine is as many parts as it has solids |
+| `show(solid, { name })` | hand over a part; a script calls it at least once. A machine is as many parts as it has solids. By its `name`, which no other has, it can be sent somewhere by itself while the scene runs (§ A scene that runs) |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
 of its wall in millimetres, as one resized by hand does; inside a combination they are scaled with it. A stretch across a
@@ -1684,6 +1684,43 @@ shortest, and `distances` has them all, a list for each row from the top, each f
 **A script is not told what its finders find.** The scene is whole only once the script has ended, so an answer in the script would be of what was shown before that line,
 and each would have the kernel build it once more. `script/height_gauge.sl` is an example.
 
+## A scene that runs
+
+Press **Run** beside a script that has joints or names, or View > Run the Scene, and time passes in the scene: a program sends its things to other places and sets its
+joints (§ Driving it without a person), and its cameras and range finders answer for where everything is at that moment. **Stop** puts the document's picture back.
+`running` holds it, and knows of no window and no clock.
+
+- **The document is not changed.** What runs is made from it and is never saved, exported or undone. Whatever changes the document meanwhile, a
+  script's parameter too, ends it, and the state says so: what ran would be of things that are no longer so.
+- **Nothing is made again.** What is drawn is a document made aside, the stage, whose things are the finished parts with the very triangles they have, and a moment is
+  only where each of them stands (`Stands`). So no script runs and no solid is built, and a joint set here stands where the script's own `set` has it.
+- **What is moved by itself is a body**: each thing on the ground, and each that a script shows by a `name`, which goes with its script's item. It has a place, a
+  turn, and how fast both change. Joints carry what is on them, cameras, range finders and what `.hold` put there too.
+- **Time goes in steps of 1/120 s**, and the window runs as many as the clock has gone on. A movement is worked out from the step it began at and not from
+  the step before, so nothing drifts and the same commands give the same scene to the last digit.
+- **A movement eases** in and out, or goes evenly with `ease=no`. A command for what is already moving takes over from the place and, where it eases, the speed it has. Of two in
+  one instant the later holds. A way and a turn are apart, and so is each joint.
+- **A joint told to go past its range is refused**, in the words a script is refused with, and the command does nothing at all. One sent back at great speed is held at
+  the end of its range on the way.
+- **A place and an angle are the scene's**, also for what goes with something else, and where that is when it is told. `to` turns the short way; `by` turns all
+  the way, as many times round as it says.
+
+What it does not do: the joints of `skinned` bend one solid, which would have to be made again, so they stand as the script set them and a command for one is
+refused. What is in a group that cuts, or an item that is hollowed or is a hole, moves as one thing. A thing turns about its own origin. Nothing can be taken hold of or let go.
+Parts that touch are drawn each by itself, so two faces in one place may show through one another.
+
+**Without a window** a file has the commands, each line the seconds and then what is asked over the socket:
+
+```
+0     move?name=cart&to=150,-60,0&in=2
+0.5   joints?to={"mast":-22,"trolley":160}&in=2
+2.5   joints?to={"hook":110}&speed=60
+```
+
+`./tekton --run yard.txt yard.sl` prints the state once all has arrived, or with `--at 3` after three seconds, with what the cameras and range finders have then. `--picture`
+draws that moment and `--frames` all of it, 30 pictures a second, through `--camera` too. A line that is refused is named, and nothing is written. An empty line and one
+that begins with `#` say nothing. `script/yard.sl` and `script/yard.txt` are an example.
+
 ## Skins on joints
 
 `skinning` bends any closed mesh by any tree of joints (§ Machines). It knows nothing of documents or slate: a tail,
@@ -2014,6 +2051,15 @@ Everything runs without a window, so a test or an agent can use the application 
     never waits.
   - `POST /tekton/undo` and `/tekton/redo` go one step back and forward, and answer whether there is another and, in `editing`, the
     mesh being edited as above. With nothing to undo it is a 409.
+  - **`POST /tekton/run`** runs the scene (§ A scene that runs), or goes on with one that is paused; `/tekton/run/pause` holds it and `/tekton/run/stop` ends it. Each
+    answers what `GET /tekton/run` does: the `time`, whether all has `arrived` and in how many seconds it will, `arrives_in`; the `things`, each with its
+    `position`, `rotation`, `velocity`, `spin` and `target`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`.
+  - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
+    angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much; and
+    **`/tekton/run/halt?name=crate`** stops a thing with its joints, `&joint=boom` one joint, and nothing named everything. `in` is the seconds it takes, 1 where nothing is said and 0 for at once, and `speed`
+    the millimetres or degrees a second it goes at its fastest. A thing is named by `id`, by the `name` its script shows it by, or by both where two have one name.
+  - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. So a program sends one `POST /wait?ms=` of that length, which
+    the window goes on drawing through, and then reads `GET /tekton/run`.
   - `POST /tekton/play` and `/tekton/pause` do what the button at a script's parameter does (§ Playing a parameter), and
     answer `playing` as the state has it: `null`, or the `item`, the `parameter`, whether it is `playing`, the `value` shown, and how
     many steps are `prepared`, `of` how many, and whether that is `done`. To play where there is nothing to play is a 409.

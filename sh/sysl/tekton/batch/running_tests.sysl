@@ -1,0 +1,117 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.png
+import sh.sysl.tekton.options.parse_options
+import sh.sysl.tekton.sheet.in_desktop_session
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.parse
+import sysl.fs.{entries, make_temp_dir, read_bytes, remove_dir_all, write_text}
+
+// `--run`: a scene run by a file of commands.
+
+private const PART: string =
+    raw"""
+    val m = jointed(box(30, 30, 10).colored("#00ff00")).hinge("low", box(8, 8, 60).colored("#ff0000"), { axis: "y", from: -90, to: 90 })
+    show(m)
+    show(box(9, 9, 9).colored("#0000ff").at(60, 0, 0), { name: "crate" })
+    camera("eye", { at: [60, 0, 300], along: [0, 0, -1], up: "y", fov: 8, size: [60, 40] })
+    range_finder("up", { at: [60, 0, 200], along: [0, 0, -1] })
+    """
+
+private const COMMANDS: string =
+    raw"""
+    # A line that says nothing, and an empty one.
+
+    0    joints?to={"low":80}&in=1
+    0.5  move?name=crate&by=40,0,0&speed=40&ease=no
+      1.0 turn?id=1&by=0&in=0.25
+    """
+
+private told(args: []const string) -> Result[string, string]
+    val all: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+    batch_command(parse_options(all.view())?, text -> ())
+
+private with_part(body: (string, string, string) -> unit)
+    val dir = make_temp_dir("tekton-run").unwrap()
+
+    write_text(s"${dir}/part.sl", PART).unwrap()
+    write_text(s"${dir}/part.txt", COMMANDS).unwrap()
+    body(dir, s"${dir}/part.sl", s"${dir}/part.txt")
+    remove_dir_all(dir).unwrap()
+
+private time_of(text: string) -> real = parse(text).unwrap().get("time").and_then(t -> t.as_real()).unwrap()
+
+@test
+private a_file_of_commands_runs_to_where_all_has_arrived_or_to_a_time()
+    with_part((dir, part, commands) ->
+        val done = told(["--run", commands, part]).unwrap()
+
+        assert_eq(time_of(done), 1.5)
+        assert(done.contains("\"arrived\":true,\"arrives_in\":0"), done)
+        assert(done.contains("\"position\":[100,0,0]") && done.contains("\"value\":80"), done)
+        assert(done.contains("\"cameras\":[{\"name\":\"eye\"") && done.contains("\"range_finders\":[{\"name\":\"up\""), done)
+        assert_eq(told(["--run", commands, part]).unwrap(), done, "the same again")
+
+        val half = told(["--run", commands, "--at", "0.75", part]).unwrap()
+
+        assert_eq(time_of(half), 0.75)
+        assert(half.contains("\"position\":[70,0,0]"), half)
+        assert_eq(time_of(told(["--run", commands, "--at", "20", part]).unwrap()), 20.0))
+end a_file_of_commands_runs_to_where_all_has_arrived_or_to_a_time
+
+@test
+private what_a_file_of_commands_has_wrong_is_told_with_its_line()
+    with_part((dir, part, commands) ->
+        val why = (text: string) ->
+            write_text(commands, text).unwrap()
+            told(["--run", commands, "--picture", s"${dir}/out.png", "--frames", s"${dir}/film", part]).unwrap_err()
+
+        assert_eq(why("# one\n0 joints?to={\"low\":91}"), s"${commands}:2: `low` goes from -90 to 90 degrees, and this is 91")
+        assert_eq(why("1 halt\n\n0.5 halt"), s"${commands}:3: the lines go in order of time, and this one is before the last")
+        assert_eq(why("halt"), s"${commands}:1: a line is the seconds and then a command, as 1.5 move?name=crate&to=100,0,0&in=2")
+        assert_eq(why("soon halt"), s"${commands}:1: a line begins with seconds from 0 to 86400, and this with \"soon\"")
+        assert(why("nan halt").contains("seconds from 0") && why("-1 halt").contains("seconds from 0"))
+        assert(why("0 move?name=crate&by=1,0,0&in=3000").contains("--frames draws at most 10000 pictures"))
+        assert_eq(entries(dir).unwrap().len(), 2, "nothing was written")
+
+        val refuses = (args: []const string, wanted: string) -> assert(told(args).unwrap_err().contains(s"not with ${wanted}"), wanted)
+
+        refuses(["--run", commands, "--report", part], "--report")
+        refuses(["--run", commands, "--export", "a.stl", part], "--export")
+        refuses(["--run", commands, "--frames", "x", "--steps", "9", part], "--steps")
+        assert_eq(told(["--at", "3", "--picture", "a.png", part]), Err("--at goes with --run"))
+        assert(told(["--run", commands, "--at", "-3", part]).unwrap_err().contains("--at takes seconds from 0"))
+        assert(told(["--run", s"${dir}/none.txt", part]).unwrap_err().contains("Could not open"))
+        assert(told(["--run", commands, "--picture", commands, part]).unwrap_err().contains("over the commands")))
+end what_a_file_of_commands_has_wrong_is_told_with_its_line
+
+@test
+private pictures_are_of_the_scene_as_it_runs()
+    if !in_desktop_session() then return
+
+    with_part((dir, part, commands) ->
+        val middle = (file: string) ->
+            val p = png.decode(read_bytes(file).unwrap().view()).unwrap()
+            val i = (p.height / 2 * p.width + p.width / 2) * 4
+
+            (p.width, p.height, p.data[i + 3] != 0 && p.data[i + 2] > 100 && p.data[i] < 100)
+
+        told(["--run", commands, "--camera", "eye", "--picture", s"${dir}/a.png", "--at", "0.5", part]).unwrap()
+        assert_eq(middle(s"${dir}/a.png"), (60usize, 40usize, true), "the crate is under the camera")
+        told(["--run", commands, "--camera", "eye", "--picture", s"${dir}/b.png", part]).unwrap()
+        assert_eq(middle(s"${dir}/b.png"), (60usize, 40usize, false), "and then it is not")
+
+        for name in ["one", "two"]
+            told(["--run", commands, "--frames", s"${dir}/${name}", "--size", "160x120", part]).unwrap()
+            assert_eq(entries(s"${dir}/${name}").unwrap().len(), 46, "thirty a second and the first")
+
+        for i in [0, 20, 45]
+            assert(read_bytes(s"${dir}/one/${numbered(i)}.png").unwrap().view() == read_bytes(s"${dir}/two/${numbered(i)}.png").unwrap().view(), "the same again")
+
+        assert(read_bytes(s"${dir}/one/0000.png").unwrap().view() != read_bytes(s"${dir}/one/0020.png").unwrap().view(), "and it moves")
+        told(["--run", commands, "--picture", s"${dir}/c.png", "--shadow", part]).unwrap())
+end pictures_are_of_the_scene_as_it_runs

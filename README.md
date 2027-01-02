@@ -103,6 +103,9 @@ sysl build . && ./tekton
 - **It can put [range finders](DESIGN.md#range-finders-in-the-scene) there too**, which say how far it is to the first thing in their way:
   `./tekton --report sh/sysl/tekton/script/height_gauge.sl` ends with what two on a probe find, and a program asks for
   `GET /tekton/range_finder?name=height`.
+- **A scene can [run](DESIGN.md#a-scene-that-runs)**: things are sent to places and joints set while its cameras and range finders go on answering, and the document
+  stays as it was. Press Run beside the script and send `POST /tekton/run/move?name=cart&to=100,0,0&in=2` over the control socket, or write the commands in a file:
+  `./tekton --run sh/sysl/tekton/script/yard.txt --frames film sh/sysl/tekton/script/yard.sl`.
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
   `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
   window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.
@@ -147,10 +150,11 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `renderer` | draws a document and a handle layout into any targets it is handed | SDL_GPU |
 | `interface` | the palette, viewport, selection panel and number fields, a script's parameters, what was done to an imported file, the pointer and the shortcuts | syslUI, syslui-sdl |
 | `playing` | the steps of a parameter that is played: which there are, working them out on several threads, and keeping them within a limit | |
+| `running` | a scene that runs: where each thing is at a step of its time, its joints, the commands that send them to other places, and its state as JSON | |
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
 | `facts` | what can be measured of the finished solid, what the range finders in a scene find, and both as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
-| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--frames`, a picture of each step of a played parameter; `--save`; and `--import` of a model file | |
+| `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--frames`, a picture of each step of a played parameter; `--run`, a scene run by a file of commands; `--save`; and `--import` of a model file | |
 
 ## License
 
