@@ -295,7 +295,7 @@ nothing else about it is different: selecting, moving, snapping, contact, measur
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -654,6 +654,31 @@ uses the same. A script another program put a mistake in is a change like any ot
 `sheet`), from the way the viewport looks, framed and then trimmed to the model. The ground is clear, so it prints or
 lies on any page. The model is drawn over white and over black, and how far the two differ at a pixel is how clear it
 is, so soft edges and the shadow are exact. Loose holes are left out. `--picture`, with `--shadow`, does it with no window.
+
+### Creases
+
+Pictures, films, what a camera in the scene sees and the sheet of views are darker in creases, recesses and where things come close to one another
+(`creases.sysl`, `crease_shaders.sysl` and `tree.sysl` in `renderer`). The window is not.
+
+- **It is worked out from the triangles themselves.** From each of the four pixels that make one of a finished picture 128 ways are looked, half of them into the
+  surface, and each that is free is followed to the first face in its way. Counted by the cosine to the surface, what is met at a distance t darkens
+  by (1 - t / reach)², so what is farther than the reach does nothing, and the change is soft. The renderer asks the shader to do it: the
+  triangles are in trees of boxes in textures, one tree a mesh, which stays for as long as the mesh does, and one of the things that stand in the scene.
+- **Nothing is taken from the picture**, so there is no halo round a thing before something far off, and the clear edge is as it was. The 512 ways are the same for every
+  place of the scene: there is no grain, and nothing stirs when the view turns. A flat or round thing alone is the same to the last bit.
+- **The back of a face is passed through**, as it is not drawn, and a face that turns by less than some 15 degrees from the one it is seen from is taken for the same surface
+  going on, by 30 for another. So the facets of a round hollow make no marks. Detail finer than a pixel is left out.
+- **Light comes back from what is near** in the colour of the surface: what is left of it is (1 - d) / (1 - 0.6 c d) for a darkness d and a colour c, so white goes
+  a little grey and red a deeper red. That is at a strength of 1; 0.8 is usual, and 0 is the picture as it was without, byte for byte.
+- **The reach** is 0.15 of the diagonal of the box round all that is drawn, in the window's millimetres, 15 for a part 100 across. A film keeps one reach
+  for all its pictures, that of everything in any of them.
+- **The ground counts where it is drawn**: under the sheet's panels, and in a picture with `--shadow` or `--contact`. Seen from below it is not there.
+- `--creases 0.5` sets the strength, from 0 to 1, and `--creases 0.5,20` the reach too. A script's camera takes `creases: 0.5`, which the command line goes before.
+- **`--contact`** has the ground at z = 0 darker under what stands on it or near it, by the same rule at a strength of 0.6: black that shows what is under it. `--shadow` is what the
+  light casts, as it always was, and either goes with or without the other and with `--creases 0`. A thing that hangs higher than the
+  reach has none. The ground is always at z = 0, as it is for `--shadow`: a thing that goes below that is cut by it, and the dark is round the cut.
+- **It takes time**: about 0.2 s for the trees of 300,000 triangles and some 100 million looks a second, which is 2.5 s for a figure that fills a picture of 2800 x 1900 and 0.5 s for a small part. It is done in
+  pieces of 512 x 512 pixels, so that the device answers others in between. The window would need it in some 10 ms, so there it is left out.
 
 An item's colour is a `tint`, a turn round the renderer's own six, or an exact `color = "9298a0"` in its place, which
 makes the file format 4. The panel sets one of the six; an exact colour comes from a script, a model file or a hand-written
@@ -1021,7 +1046,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1062,6 +1087,7 @@ measure.
 | `{ about: [x, y, z] }` last | for `.turned` and `.stretched` with a question: the point that stays where it is |
 | `a + b`, `a - b`, `a * b` | joined, cut, and what both share |
 | `joined(list)`, `shared(list)` | the same for a list, so a loop can make the parts |
+| `hull(a, b, ...)`, `hull(list)` | the smallest solid without dents that holds them all, a tight skin round them; of outlines, an outline (A hull, below) |
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
 | `circle(d)` | a round outline about the origin |
 | `.at(x, y)` of an outline, `a - b` of two | moved by that much; an opening cut in it |
@@ -1153,6 +1179,28 @@ drawing board. It may be drawn either way round. Its sides may not cross or touc
 since from a script it is a mistake; and what is cut out of one must lie wholly inside it. A rounded corner is an arc, and
 one with no room for its radius is refused. An outline is flat, and what else a solid can do it does once it is one.
 `{ sides: n }` goes last here too.
+
+**A hull** is the smallest solid without dents that holds everything it is given, and of outlines the smallest such outline:
+
+```slate
+val grip = hull(sphere(12), sphere(18).at(0, 0, 40))
+val arm = hull(circle(22), circle(16).at(60, 0)).pulled_up(7)
+```
+
+- It is made of solids or of outlines, one or more, each where it stands. Dents, openings and hollows in them are covered. A mixture is
+  refused, and so is what is neither, each by its place.
+- **It has one colour, the first one's, unless it is given another**, as a combination has. What its parts are coloured is not seen, for no face
+  of it is theirs alone.
+- **It is an operation of the document**, a third kind of group beside union and intersection: the kernel makes it when the script has ended, what
+  is cut from it is cut from the skin and not from its parts, and after Ungroup it is a thing called Hull that can be ungrouped once more into
+  what it is round. A file says `mode = hull` of one, which needs format 13. In a script's item only the script is written.
+- While a parameter changes the hull is shown, and never what is in it (An item shown by its parts, below). A part of one that is a hole counts as any other.
+- A hull given straight to another gives its parts up to it, so one that grows in a loop is one of many parts.
+- **A hull of outlines is straight from corner to corner**: a curve in it is the sides it is drawn with, 64 to a whole turn, whatever `sides` it is
+  pulled up with, and a corner less than 10⁻⁸ mm off the line past it is left out.
+- What leaves no volume is refused: a part of which a cut left nothing, by its own reason, and parts in one plane.
+
+`script/crank_handle.sl` has both kinds.
 
 **A model file is a solid like any other** (`script/model.sysl`):
 
@@ -1394,6 +1442,7 @@ A changed parameter costs the running of the script and the parts that became ot
   plane is kept from run to run for as long as they stand so to one another, so a joint that turns costs only what is at that joint.
 - **What is inside of another part is behind its faces.** So an item that is a hole, and any while a mesh is edited, which are seen through, are joined at once.
   So is one that is hollowed, one with a part that has more than one colour, and a group somebody put together by hand.
+- **A hull is one part**, and what it is round is never drawn.
 - **The outline of a part is taken to be a little farther away than it is**, so that none is drawn where two parts are flush. Where a part stands close before
   another the joined one has a line that this has not.
 - **Once nothing has changed for a quarter of a second the item is joined on a thread of its own** (`playing/joining`), from its text as a step of playing is, and
@@ -1517,7 +1566,7 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.where(name, { point })` | `{ x, y, z, turn }` of a part, or of a point of it |
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
 | `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
-| `.camera(name, { on, at, to or along, up, fov, size, background })` | a camera on the part `on` (§ Cameras in the scene) |
+| `.camera(name, { on, at, to or along, up, fov, size, background, creases })` | a camera on the part `on` (§ Cameras in the scene) |
 | `.range_finder(name, { on, at, to or along, up, reach, rays, spread })` | a range finder on the part `on` (§ Range finders in the scene) |
 
 `script/robot_arm.sl` is an example, with its target on three sliders.
@@ -1644,13 +1693,13 @@ show(crane.camera("hook", { on: "trolley", at: [16, 0, -2], along: [0, 0, -1], u
 
 | word | what it does |
 |---|---|
-| `camera(name, { at, to or along, up, fov, size, background })` | a camera that stands still in the scene. It needs no `show` |
+| `camera(name, { at, to or along, up, fov, size, background, creases })` | a camera that stands still in the scene. It needs no `show` |
 | `.camera(name, { on, at, to or along, up, fov, size, background })` | one on a part of a machine or a joint of `skinned`, in the scene where that is shown. `on` and `at` are as for `.hinge`: the part added last if none is named |
 
 `at` and `to` are points, lists or what `.where` answers. `along`, in the place of `to`, is the way it looks, and `up` the way that is
 up in its picture: `"x"`, `"y"`, `"z"` or a list. Without `up` that is z, and for a camera that looks straight up or down, the way that has x
 to the right. `fov` is from the bottom of the picture to its top, 1 to 170 degrees, 50 if not said; `size` is in pixels, 16 to 4096 a
-side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. A name has up to 60 bytes
+side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. `creases` is how dark its creases are, 0 to 1 (§ Creases). A name has up to 60 bytes
 and is for one camera; a script has up to 64.
 
 - **A camera is no solid.** It is no part, and the export, the sizes in the report and every other picture are as they were without it.
@@ -2152,7 +2201,7 @@ Everything runs without a window, so a test or an agent can use the application 
   - `GET /tekton/state` answers one line of JSON: `items` (the document's tree: each node's `id`, `kind`, `hole`,
     `position`, `size` in millimetres along its own axes, `rotation` as `[w,x,y,z]`, for a round shape its `segments`,
     for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its `edge_radius` and
-    (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
+    (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection or a hull `mode`,
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
     `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, for a mesh its `name` and how many
     `triangles` it has, for an editable mesh its `name` and how many `faces`, `edges` and `corners`, and for a scripted
@@ -2172,7 +2221,8 @@ Everything runs without a window, so a test or an agent can use the application 
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - **`GET /tekton/camera?name=hook`** answers the PNG through that camera in the scene, as large as it says or as `&size=WxH` does. The name may be left
-    out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second. 404 for a
+    out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second, and has no creases
+    (§ Creases) unless `&creases=0.8` asks for them, which is slower. 404 for a
     name that is not there, with those that are, and 400 for a size that cannot be.
   - **`GET /tekton/range_finder?name=front`** answers what that range finder finds in the scene as it is shown, or without a name what each does,
     as `{"range_finders":[...]}` (§ Range finders in the scene). No picture is made for it: in

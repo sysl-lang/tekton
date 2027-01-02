@@ -1,0 +1,290 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Node, Setting, awaits_joining, exact_color, look_of, new_document}
+import sh.sysl.tekton.kernel.surfaces_of
+import sh.sysl.tekton.profile.Profile
+import sh.sysl.tekton.space.{Vec2, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+import sysl.text.from_utf8
+
+// The word `hull`, against solids and outlines whose hull is known.
+
+private val CRANK = from_utf8(embed("crank_handle.sl")).unwrap()
+
+private refused(source: string, wanted: string)
+    val why = failure("val b = box(2, 2, 2)\nval o = circle(4)\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(3), s"the line of ${source}")
+end refused
+
+// Why what a script shows cannot be made.
+private unmade(source: string) -> string =
+    script_document(run_script(source, "test.sl").unwrap()) match
+        Ok(_) -> panic(s"this was made: ${source}")
+        Err(why) -> s"${why}"
+
+// How far the corners of a hull's parts reach out of it, at the most, and how far its own corners do.
+private out_of(doc: &Document, hull: &Node) -> (real, real)
+    val mesh = doc.mesh_of(hull)
+    var planes: Buf[(Vec3, real)] = buf()
+
+    for t in 0..<mesh.triangle_count()
+        val a = mesh.position(mesh.indices[3 * t])
+        val across = (mesh.position(mesh.indices[3 * t + 1]) - a).cross(mesh.position(mesh.indices[3 * t + 2]) - a)
+
+        // A sliver does not say well which way it looks.
+        if across.length() > 1.0e-3 then planes.push((across.unit(), across.unit().dot(a)))
+    end for
+
+    val farthest = (p: Vec3) ->
+        var most = -1.0e9
+
+        for (way, off) in planes.view() do most = most.max(way.dot(p) - off)
+
+        most
+    var (parts, own) = (-1.0e9, -1.0e9)
+
+    for child in hull.children.view()
+        val m = doc.mesh_of(child)
+
+        for i in 0..<m.vertex_count() do parts = parts.max(farthest(child.transform.apply(m.position(u32(i)))))
+
+    for i in 0..<mesh.vertex_count() do own = own.max(farthest(mesh.position(u32(i))))
+
+    (parts, own)
+end out_of
+
+private shown_from_parts(doc: &Document, item: &Node) -> usize =
+    look_of(doc, item) match
+        Parts(apart) -> apart.leaves.len()
+        _ -> 0
+
+// ## Solids
+
+@test
+two_balls_make_a_capsule()
+    val one = volume_from("show(hull(sphere(20)))")
+    val capsule = volume_from("show(hull(sphere(20), sphere(20).at(0, 0, 30)))")
+
+    // The round of a ball with 64 sides, as long as the balls are apart.
+    assert_near(capsule - one, 0.5 * 64.0 * 100.0 * (2.0 * pi / 64.0).sin() * 30.0, 1.0, "what lies between the balls")
+    assert_near(one, volume_from("show(sphere(20))"), 4.0, "a ball is its own hull")
+
+    val true_one = pi * 100.0 * (4.0 / 3.0 * 10.0 + 30.0)
+
+    assert(capsule < true_one && capsule > true_one * 0.99, s"${capsule} of ${true_one}")
+    assert_box(box_from("show(hull(sphere(20), sphere(20).at(0, 0, 30)))"), Vec3(-10.0, -10.0, 0.0), Vec3(10.0, 10.0, 50.0), "a capsule")
+end two_balls_make_a_capsule
+
+@test
+the_corners_of_a_box_make_the_box()
+    val corners = "var corners = []\nfor x in [-9, 9]\n    for y in [-9, 9]\n        for z in [0, 18] do push(corners, box(2, 2, 2).at(x, y, z))\n"
+
+    assert_near(volume_from(corners + "show(hull(corners))"), 8000.0, 0.01, "as a list")
+    assert_near(volume_from("show(hull(box(2, 20, 20).at(-9, 0), box(2, 20, 20).at(9, 0)))"), 8000.0, 0.01, "as values")
+    assert_box(box_from(corners + "show(hull(corners))"), Vec3(-10.0, -10.0, 0.0), Vec3(10.0, 10.0, 20.0), "where it stands")
+end the_corners_of_a_box_make_the_box
+
+@test
+a_dent_and_a_hole_are_covered()
+    assert_near(volume_from("show(hull(box(20, 20, 10) - box(8, 8, 30).at(0, 0, -5)))"), 4000.0, 0.01, "a hole through it")
+    assert_near(volume_from("show(hull(box(20, 20, 10) - box(20, 20, 20).at(10, 10)))"), 3500.0, 0.01, "a corner that is cut away")
+    assert_near(volume_from("show(hull(box(20, 20, 20).hollow(2)))"), 8000.0, 0.01, "a hollow")
+end a_dent_and_a_hole_are_covered
+
+@test
+no_corner_of_a_part_is_outside_of_the_hull()
+    for (parts, most) in [("sphere(20), sphere(8).at(30, 4, 9), box(5, 9, 3).turned(20, 30, 40).at(-9, 20, 5)", 1.0e-3),
+                          ("cylinder(8, 3).at(-40, -25), cylinder(8, 3).at(40, -25), cylinder(8, 3).at(40, 25), cylinder(8, 3).at(-40, 25)", 1.0e-4),
+                          ("torus(30).scaled(1, 2, 0.5), cone(12, 30).mirrored(\"z\").turned(0, 50, 0)", 1.0e-3),
+                          ("sphere(6).at(-12, -12), sphere(6).at(12, -12), sphere(6).at(12, 12), sphere(6).at(-12, 12), sphere(6).at(-12, -12, 9), sphere(6).at(12, -12, 9), sphere(6).at(12, 12, 9), sphere(6).at(-12, 12, 9)", 1.0e-2)]
+        val doc = document_from(s"show(hull(${parts}))")
+        val (reach, own) = out_of(doc, doc.items()[0])
+
+        assert(reach < most, s"a corner of ${parts} is ${reach} mm outside")
+        assert(own < most, s"the hull of ${parts} has a dent of ${own} mm")
+    end for
+end no_corner_of_a_part_is_outside_of_the_hull
+
+@test
+a_hull_of_a_hull_is_the_same()
+    val parts = "val h = hull(sphere(20), box(5, 5, 30).at(20, 0), cone(9, 9).at(0, 30))\n"
+    val once = volume_from(parts + "show(h)")
+
+    assert_near(volume_from(parts + "show(hull(h))"), once, once * 1.0e-9, "of it alone")
+    assert_near(volume_from(parts + "show(hull(h.at(3, 4, 5)))"), once, once * 1.0e-6, "moved")
+    assert_near(volume_from(parts + "show(hull(h, sphere(4).at(0, 0, 5)))"), once, once * 1.0e-6, "with something inside it")
+    assert_near(volume_from("show(hull(hull(sphere(20), box(5, 5, 30).at(20, 0)), cone(9, 9).at(0, 30)))"), once, once * 1.0e-6, "one in another")
+end a_hull_of_a_hull_is_the_same
+
+@test
+parts_count_where_they_stand()
+    assert_both_boxes("hull(box(2, 2, 2).at(5, 0, 0), box(2, 2, 2).scaled(1, 1, 2).at(20, 0, 3))", Vec3(4.0, -1.0, 0.0), Vec3(21.0, 1.0, 7.0))
+    assert_both_boxes("hull(box(10, 2, 2).turned(0, 0, 90), box(2, 2, 2).at(9, 0, 0).mirrored(\"x\"))", Vec3(-10.0, -5.0, 0.0), Vec3(1.0, 5.0, 2.0))
+    assert_both_boxes("hull(box(2, 2, 2).at(5, 0, 0), box(4, 4, 4).at(20, 0, 3)).mirrored(\"x\")", Vec3(-22.0, -2.0, 0.0), Vec3(-4.0, 2.0, 7.0))
+    assert_both_boxes("hull(box(2, 2, 2), box(2, 2, 2).at(8, 0, 0)).turned(0, 0, 90).scaled(2).at(1, 1, 1)", Vec3(-1.0, -1.0, 1.0), Vec3(3.0, 19.0, 5.0))
+
+private assert_both_boxes(made: string, min: Vec3, max: Vec3)
+    val doc = document_from(s"show(${made})")
+
+    assert_box(doc.solid_bounds().unwrap(), min, max, made)
+    assert(doc.items()[0].hulls, "and it is a hull still")
+end assert_both_boxes
+
+@test
+a_hull_is_a_solid_like_any_other()
+    val plate = "val p = hull(cylinder(10, 4).at(-15, 0), cylinder(10, 4).at(15, 0))\n"
+    val whole = volume_from(plate + "show(p)")
+
+    for (made, holes) in [("p - cylinder(4, 9).at(0, 0, -2)", 1), ("p - cylinder(4, 9).at(-15, 0, -2) - cylinder(4, 9).at(15, 0, -2)", 2), ("p + box(4, 4, 20)", 0)]
+        val doc = document_from(plate + s"show(${made})")
+        val solid = doc.solid_of(doc.items()[0])
+
+        assert_eq((surfaces_of(solid).len(), solid.genus()), (1, holes), made)
+        assert(doc.items()[0].children[0].hulls, "what is cut or joined is the hull, and not its parts")
+    end for
+
+    // A hole beyond the parts would cut nothing from them, and it cuts the hull.
+    assert_near(volume_from(plate + "show(p - box(4, 20, 20).at(0, 0, -5))"), whole - 160.0, 0.01, "between the parts")
+    assert_near(volume_from(plate + "show(p * box(4, 4, 4))"), 64.0, 1.0e-3, "what it shares")
+    assert(volume_from(plate + "show(p.hollow(1))") < whole * 0.9, "a shell of it")
+    assert_near(volume_from(plate + "show(p.in_row(3, 0, 20))"), 3.0 * whole, 0.01, "in a row")
+end a_hull_is_a_solid_like_any_other
+
+@test
+a_hull_has_one_colour()
+    val color_of_first = (source: string) -> exact_color(run_script(source, "a.sl").unwrap().parts[0].tint)
+    val (red, blue) = ("box(2, 2, 2).colored(\"#ff0000\")", "box(2, 2, 2).at(9, 0).colored(\"#0000ff\")")
+
+    assert_eq(color_of_first(s"show(hull(${red}, ${blue}))"), Some(0xff0000), "the first one's")
+    assert_eq(color_of_first(s"show(hull(box(1, 1, 1), ${blue}))"), None, "which may be none")
+    assert_eq(color_of_first(s"show(hull(hull(${blue}, ${red}), ${red}))"), Some(0x0000ff), "a hull's own among them")
+    assert_eq(color_of_first(s"show(hull(${red}, ${blue}).colored(\"#00ff00\"))"), Some(0x00ff00), "or the one it is given")
+
+    val doc = document_from(s"show(hull(${red}, ${blue}))\nshow(sphere(3).at(0, 40, 0))")
+    val colors = doc.items()[0]
+
+    assert(!colors.own_colors, "its parts show none of theirs")
+end a_hull_has_one_colour
+
+@test
+a_hull_is_told_as_one()
+    assert_eq(run_script("val h = hull(box(1, 1, 1), box(1, 1, 1).at(4, 0))\nprint(h)\nprint(hull(h))\nprint(hull(box(1, 1, 1)))\nshow(h)", "a.sl").unwrap().printed,
+              "Hull of 2 parts\nHull of 2 parts\nHull of 1 part\n")
+
+@test
+many_parts_and_parts_far_apart()
+    assert_near(volume_from("show(hull(map(array(0..<1500), i -> box(1, 1, 1).at(i, 0, 0))))"), 1500.0, 0.01, "fifteen hundred in a list")
+    assert_near(volume_from("var h = hull(box(1, 1, 1))\nfor i in 1..<300 do h = hull(h, box(1, 1, 1).at(i, 0, 0))\nshow(h)"), 300.0, 0.01, "three hundred, one after another")
+    assert_near(volume_from("show(hull(box(1, 1, 1).at(-4000, 0, 0), box(1, 1, 1).at(4000, 0, 0)))"), 8001.0, 0.1, "as far apart as solids may stand")
+end many_parts_and_parts_far_apart
+
+@test
+what_a_hull_cannot_be_made_of_is_refused()
+    refused("hull()", "`hull` takes solids or outlines, or one list of them, and this gives it nothing")
+    refused("hull([])", "`hull` was given an empty list, which makes no solid")
+    refused("hull(3)", "`hull` takes solids or outlines, and value 1 is 3")
+    refused("hull(b, \"lid\")", "`hull` takes solids or outlines, and value 2 is the text \"lid\"")
+    refused("hull([b, b, null])", "`hull` takes solids or outlines, and item 2 of this list is null")
+    refused("hull(b, [b])", "`hull` takes solids or outlines, and value 2 is a list")
+    refused("hull(surface(b))", "`hull` takes solids or outlines, and value 1 is a surface")
+    refused("hull(b, b, o)", "`hull` takes solids or outlines and not both: value 1 is a solid, and value 3 is an outline")
+    refused("hull([o, b])", "`hull` takes solids or outlines and not both: item 0 of this list is an outline, and item 1 of this list is a solid")
+
+    val why = unmade("show(hull(box(2, 2, 2), box(2, 2, 2) - box(9, 9, 9).at(0, 0, -1)))")
+
+    assert(why.contains("The holes in this group cut away all of its solid"), why)
+end what_a_hull_cannot_be_made_of_is_refused
+
+// ## Outlines
+
+@test
+a_hull_of_outlines_is_an_outline()
+    val dented = "outline([[0, 0], [30, 0], [30, 10], [10, 10], [10, 30], [0, 30]])"
+
+    assert_near(volume_from(s"show(hull(${dented}).pulled_up(2))"), 1400.0, 1.0e-3, "the dent is filled, and 900 - 200 is left")
+    assert_near(volume_from(s"show(hull(${dented}, outline([[30, 30], [29, 30], [30, 29]])).pulled_up(2))"), 1800.0, 1.0e-3, "and with its far corner, the square")
+    assert_near(volume_from(s"show((hull([${dented}]) - circle(4).at(8, 8)).pulled_up(2))"), 1400.0 - 64.0 * 4.0 * (2.0 * pi / 64.0).sin(), 1.0e-3, "cut")
+    assert_near(volume_from("show(hull(circle(20) - circle(10)).pulled_up(1))"), volume_from("show(circle(20).pulled_up(1))"), 1.0e-3, "an opening is filled")
+    assert_near(volume_from("show(hull(hull(circle(20), circle(8).at(30, 0))).pulled_up(1))"), volume_from("show(hull(circle(20), circle(8).at(30, 0)).pulled_up(1))"), 1.0e-9, "of a hull")
+
+    // Two circles of one size: a strip between two half rounds.
+    val round = 0.5 * 64.0 * 25.0 * (2.0 * pi / 64.0).sin()
+
+    assert_near(volume_from("show(hull(circle(10), circle(10).at(40, 0)).pulled_up(1))"), round + 400.0, 1.0e-3, "a slot")
+    assert_eq(run_script("print(hull(circle(10), circle(10).at(40, 0)))\nshow(box(1, 1, 1))", "a.sl").unwrap().printed, "Outline 50 x 10 mm\n")
+end a_hull_of_outlines_is_an_outline
+
+@test
+a_hull_goes_straight_on_without_a_corner()
+    var points: Buf[Vec2] = buf()
+
+    for i in 0..10
+        points.push(Vec2(real(i) * 0.1, real(i) * 0.3))
+        points.push(Vec2(real(i) * 0.1, 0.0))
+        points.push(Vec2(1.0, real(i) * 0.3))
+
+    assert_eq(hull_through(points).unwrap().loops[0].edges.len(), 3, "three sides")
+
+    var line: Buf[Vec2] = buf()
+
+    for i in 0..10 do line.push(Vec2(real(i) * 0.1, real(i) * 0.3))
+
+    assert_eq(hull_through(line).err(), Some("the points given to `hull` lie on one line, so it has no area"))
+end a_hull_goes_straight_on_without_a_corner
+
+// ## In a document
+
+private const MOVING: string = "val x = param(\"x\", 20, { min: 0, max: 60, step: 1 })\nshow(hull(box(10, 10, 10), box(10, 10, 10).at(x, 0, 0)))\nshow(sphere(5).at(0, 40, 0))"
+
+@test
+a_parameter_moves_a_part_and_the_hull_is_shown()
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", MOVING).unwrap()
+    val volume = () -> doc.solid_of(doc.find(id).unwrap().children[0]).volume()
+
+    for x in [20.0, 45.0, 0.0]
+        set_parameter(doc, id, "x", Setting.Number(x)).unwrap()
+
+        val item = doc.find(id).unwrap()
+
+        // The hull and the ball: the boxes are not among what is drawn.
+        assert_eq(shown_from_parts(doc, item), 2, s"what is drawn at ${x}")
+        assert(awaits_joining(doc, item))
+        assert_near(doc.bounds_of(item).size().x, x + 10.0, 1.0e-4, "as large as the hull")
+        assert_near(volume(), 1000.0 + 100.0 * x, 0.01, s"at ${x}")
+    end for
+
+    look_of(doc, doc.find(id).unwrap()) match
+        Parts(apart) -> assert_eq(apart.leaves[0].mesh.triangle_count(), 12, "a box, when both are in one place")
+        _ -> panic("it is drawn from its parts")
+
+    assert(doc.undo())
+    assert_near(volume(), 5500.0, 0.01, "undone")
+    assert(doc.redo())
+    assert_near(volume(), 1000.0, 0.01, "and done again")
+end a_parameter_moves_a_part_and_the_hull_is_shown
+
+@test
+an_item_that_is_one_hull_is_shown_by_it()
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", "show(hull(box(10, 10, 10), box(10, 10, 10).at(30, 0, 0)))").unwrap()
+
+    assert_eq(shown_from_parts(doc, doc.find(id).unwrap()), 1, "one thing to draw")
+    assert(!awaits_joining(doc, doc.find(id).unwrap()), "with nothing to join")
+end an_item_that_is_one_hull_is_shown_by_it
+
+@test
+the_crank_is_one_piece_at_the_ends_of_its_parameters()
+    for (reach, shaft, tall, thick) in [(60.0, 8.0, 45.0, 7.0), (30.0, 4.0, 30.0, 4.0), (150.0, 16.0, 90.0, 12.0), (30.0, 16.0, 30.0, 12.0)]
+        val doc = document_from(CRANK, [("reach", Number(reach)), ("shaft", Number(shaft)), ("tall", Number(tall)), ("thick", Number(thick))])
+        val crank = doc.solid_of(doc.items()[0])
+
+        assert_eq((surfaces_of(crank).len(), crank.genus()), (1, 1), s"a crank ${reach} long for a shaft of ${shaft}")
+        assert_near(doc.solid_bounds().unwrap().max.z, tall, 1.0e-3, "as high as its grip")
+        assert_near(doc.solid_bounds().unwrap().min.x, -(shaft + 14.0) / 2.0, 1.0e-3, "its hub about the shaft")
+    end for
+end the_crank_is_one_piece_at_the_ends_of_its_parameters

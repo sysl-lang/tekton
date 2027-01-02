@@ -25,10 +25,11 @@ struct LensPipeline
 
 // Draw the document as this lens sees it into targets of these sides, where `half` is half the height of the view at a distance of
 // one, over a ground of this colour, which may be clear. `strokes` go over it, whose points are `scale` pixels each. Records into
-// `cmd` and leaves it open. The meshes that are on the device already stay and are not sent again.
+// `cmd` and leaves it open. The meshes that are on the device already stay and are not sent again. `dark` is what `creases` answered for
+// this same picture, where it is to have them.
 draw_through(r: &Renderer, device: &GpuDevice, cmd: GpuCommandBuffer, color: &GpuTexture, depth: &GpuTexture, depth_format: i32, color_format: i32,
              doc: &Document, lens: Lens, half: real, width: real, height: real, ground: [4]f32, shown: Option[Shown] = None,
-             strokes: []const Stroke = [], scale: real = 1.0)
+             strokes: []const Stroke = [], scale: real = 1.0, dark: Option[Dark] = None)
     val pipeline = r.lens.filter(p -> p.color_format == color_format && p.depth_format == depth_format) match
         Some(have) -> have
         None ->
@@ -41,24 +42,19 @@ draw_through(r: &Renderer, device: &GpuDevice, cmd: GpuCommandBuffer, color: &Gp
 
     val pass = cmd.render_pass_depth([color_target_clear(color, ground[0], ground[1], ground[2], ground[3])],
                                      depth_target_clear(depth, 0.0)).expect("a render pass")
-    val none: [4]f32 = [0.0; 4]
-    val unmoved = identity_transform()
-    var u = Uniforms(lens.projection(half, width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
-                     none, [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none, none, [f32(width), f32(height), 0.0, 0.0],
-                     none, none, none, none, none, none, none, none)
+    var u = lens_uniforms(lens, half, width, height)
 
-    pass.bind_pipeline(pipeline.surface)
+    dark match
+        Some(d) ->
+            val with = r.crease_pipelines(device, color_format, depth_format, true)
+
+            bind_dark(pass, cmd, with, with.surface, d, d.strength)
+        None -> pass.bind_pipeline(pipeline.surface)
 
     for m in r.drawn(shown).view()
         if doc.find(m.id) is Some(node)
             if !node.hole
-                val t = node.transform
-                val (model, normals) = stand_in(doc, m) match
-                    Some(stand) -> (stand.matrix(), stand.normal_matrix())
-                    None -> (t.matrix(), t.normal_matrix())
-
-                u.model = moved_back(model.m, lens)
-                u.normals = normals.floats()
+                place_before(&u, doc, m, lens)
                 u.size[3] = if m.smooth then 1.0 else 0.0
                 draw_colored(pass, cmd, &u, doc, m, LIGHT_PALETTE, c -> [c[0], c[1], c[2], 1.0], Some(f32(NEAR_LIMIT)))
 
@@ -66,6 +62,27 @@ draw_through(r: &Renderer, device: &GpuDevice, cmd: GpuCommandBuffer, color: &Gp
 
     pass.finish()
 end draw_through
+
+// What the shaders are told of a view through this lens in a target of these sides.
+private[renderer] lens_uniforms(lens: Lens, half: real, width: real, height: real) -> Uniforms
+    val none: [4]f32 = [0.0; 4]
+    val unmoved = identity_transform()
+
+    Uniforms(lens.projection(half, width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
+             none, [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none, none, [f32(width), f32(height), 0.0, 0.0],
+             none, none, none, none, none, none, none, none)
+end lens_uniforms
+
+// Put where a mesh stands, told from the lens, in the uniforms.
+private[renderer] place_before(u: *Uniforms, doc: &Document, m: &GpuMesh, lens: Lens)
+    val t = doc.find(m.id).map(node -> node.transform).unwrap_or(identity_transform())
+    val (model, normals) = stand_in(doc, m) match
+        Some(stand) -> (stand.matrix(), stand.normal_matrix())
+        None -> (t.matrix(), t.normal_matrix())
+
+    u.model = moved_back(model.m, lens)
+    u.normals = normals.floats()
+end place_before
 
 // A matrix that puts a mesh in the world, putting it where the lens is the origin instead.
 private moved_back(m: [16]real, lens: Lens) -> [16]f32

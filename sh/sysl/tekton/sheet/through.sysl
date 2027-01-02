@@ -5,7 +5,7 @@ import sh.sysl.sdl3.{GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNO
 import sh.sysl.sdl3.control.rgba_png
 import sh.sysl.tekton.document.{Document, join_items}
 import sh.sysl.tekton.lens.{CLEAR, Lens, lens_size_problem}
-import sh.sysl.tekton.renderer.{Renderer, Shown, draw_through, new_renderer}
+import sh.sysl.tekton.renderer.{Creases, Renderer, Shown, Sight, draw_through, new_renderer, usual_creases}
 import sysl.buf.{Buf, buf}
 
 // Pictures through a camera that stands in the scene. Each is of the size asked for and never trimmed, since where its edges are is
@@ -19,15 +19,18 @@ struct Darkroom
 // One of its own, for work with no window; or why there is none.
 new_darkroom() -> Result[Darkroom, string] = Ok(Darkroom(drawing_device()?, new_renderer()))
 
-// The document as this lens sees it, as a PNG of this size, with `shown` in the place of one of its things.
-lens_png(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, shown: Option[Shown] = None) -> Result[Buf[u8], string]
-    val p = lens_picture(d, doc, lens, width, height, shown)?
+// The document as this lens sees it, as a PNG of this size, with `shown` in the place of one of its things. Pictures of one film have
+// the same `creases`.
+lens_png(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, shown: Option[Shown] = None,
+         creases: &Creases = usual_creases()) -> Result[Buf[u8], string]
+    val p = lens_picture(d, doc, lens, width, height, shown, creases)?
 
     rgba_png(p.width, p.height, p.pixels.view(), keep_alpha = lens.ground == CLEAR)
 end lens_png
 
 // The same as pixels.
-lens_picture(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, shown: Option[Shown] = None) -> Result[Picture, string]
+lens_picture(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, shown: Option[Shown] = None,
+             creases: &Creases = usual_creases()) -> Result[Picture, string]
     if lens_size_problem(width, height) is Some(why) then return Err(why)
 
     val w = u32(width * OVERSAMPLE)
@@ -35,11 +38,16 @@ lens_picture(d: Darkroom, doc: &Document, lens: Lens, width: int, height: int, s
     val color = d.dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, w, h).ok().ok_or("No room for a picture")?
     val depth = d.dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, w, h).ok().ok_or("No room for a picture")?
     val readback = d.dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, w * h * 4).ok().ok_or("No room for a picture")?
-    val cmd = d.dev.command_buffer().ok_or("The graphics device took no commands")?
+    val half = lens.half_height_in(real(width), real(height))
 
     join_items(doc)
+
+    val dark = d.renderer.creases(d.dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Through(lens, half), int(w), int(h), creases,
+                                  shown = shown)?
+    val cmd = d.dev.command_buffer().ok_or("The graphics device took no commands")?
+
     draw_through(d.renderer, d.dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, lens,
-                 lens.half_height_in(real(width), real(height)), real(w), real(h), ground_of(lens), shown)
+                 half, real(w), real(h), ground_of(lens), shown, dark = dark)
 
     val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
 
