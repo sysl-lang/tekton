@@ -1,0 +1,102 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.tekton.document.{Document, lighting_in, new_document}
+import sh.sysl.tekton.lens.Lamp
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.Vec3
+
+// Lights while the scene runs.
+
+private const PART: string =
+    raw"""
+    room({ light: 0.2 })
+    show(jointed(box(30, 30, 10)).hinge("low", box(8, 8, 60), { axis: "y", from: -90, to: 90 }).light("a", { at: [0, 0, 60], along: "z", color: "#ff0000" }))
+    show(box(9, 9, 9).light("b", { at: [0, 0, 20], strength: 2 }).at(60, 0, 0), { name: "crate" })
+    light("c", { at: [0, 0, 300], strength: 0 })
+    """
+
+private runs(source: string = PART) -> &Running
+    val doc = new_document()
+
+    add_script(doc, "a.sl", source).map_err(why -> s"${why}").unwrap()
+    start_running(doc).unwrap()
+end runs
+
+private told(r: &Running, text: string) -> Result[long, string]
+    val at = text.index_of("?").unwrap_or(text.len)
+
+    command(r, text[0..<at], if at < text.len then text[at + 1..] else "").map(t -> t.steps).map_err(why -> why.why)
+end told
+
+private lamp(r: &Running, i: usize) -> Lamp = lighting_in(r.scene()).lamps[i].lamp
+
+private near(a: Vec3, b: Vec3, why: string) = assert((a - b).length() < 1.0e-6, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+@test
+a_light_goes_with_the_joint_and_the_thing_it_is_on()
+    val r = runs()
+    val (a, b, c) = (lamp(r, 0).stand.at, lamp(r, 1).stand.at, lamp(r, 2).stand.at)
+
+    assert_eq(lighting_in(r.scene()).light(), 0.2)
+    told(r, "joints?to={\"low\":90}&in=0").unwrap()
+    told(r, "move?name=crate&by=10,20,0&in=1").unwrap()
+    r.run(1)
+    near(lamp(r, 0).stand.at, a + Vec3(60.0, 0.0, -60.0), "on the joint")
+    near(lamp(r, 0).stand.ahead, Vec3(1.0, 0.0, 0.0), "turned with it")
+    r.run(200)
+    near(lamp(r, 1).stand.at, b + Vec3(10.0, 20.0, 0.0), "on the thing")
+    near(lamp(r, 2).stand.at, c, "and the one that stands by itself stays")
+end a_light_goes_with_the_joint_and_the_thing_it_is_on
+
+@test
+a_light_is_switched_fades_and_changes_colour_and_costs_no_solid()
+    val r = runs()
+    val scene = r.scene()
+    val (root, builds) = (scene.root, r.doc.builds)
+
+    assert_eq(told(r, "light?name=c&to=4"), Ok(0))
+    assert_eq(lamp(r, 2).strength, 4.0, "at once")
+    told(r, "light?name=b&to=0&in=1&ease=no").unwrap()
+    assert(!r.has_arrived())
+    r.run(60)
+    assert((lamp(r, 1).strength - 1.0).abs() < 1.0e-9, "half way")
+    told(r, "halt?name=crate").unwrap()
+    r.run(60)
+    assert((lamp(r, 1).strength - 1.0).abs() < 1.0e-9, "halted there")
+    told(r, "light?name=a&color=0000ff&in=1&ease=no").unwrap()
+    r.run(60)
+    assert_eq(lamp(r, 0).color, 0x800080, "from red to blue")
+    r.run(60)
+    assert_eq((lamp(r, 0).color, lamp(r, 0).strength, r.has_arrived()), (0xFF, 1.0, true))
+    assert(r.scene().root === root && r.doc.builds == builds, "nothing is made")
+    assert(running_json(r).contains("\"lights\":[{\"name\":\"a\""))
+    assert_eq(lighting_in(r.doc).lamps[0].lamp.color, 0xFF0000, "and the document is as it was")
+end a_light_is_switched_fades_and_changes_colour_and_costs_no_solid
+
+@test
+what_a_light_cannot_be_told_is_refused()
+    val r = runs()
+    val why = (text: string) -> told(r, text).unwrap_err()
+
+    assert_eq(why("light?to=1"), "Say which light with `name`: there is `a`, `b`, `c`")
+    assert_eq(why("light?name=d&to=1"), "There is no light \"d\": there is `a`, `b`, `c`")
+    assert_eq(why("light?name=a"), "`light` needs `to`, its strength, where 0 is off, or `color`, the colour it shines in")
+    assert_eq(why("light?name=a&to=-1"), "`to` of `light` is from 0, for off, to 100, and this is -1")
+    assert_eq(why("light?name=a&to=101"), "`to` of `light` is from 0, for off, to 100, and this is 101")
+    assert_eq(why("light?name=a&color=red"), "`color` is a colour such as ff8800, and this is \"red\"")
+    assert_eq(told(runs("show(box(5, 5, 5), { name: \"x\" })"), "light?to=1").unwrap_err(), "There is no light in the scene: a script makes one with `light`")
+    assert(!running_json(runs("show(box(5, 5, 5), { name: \"x\" })")).contains("lights"))
+end what_a_light_cannot_be_told_is_refused
+
+@test
+a_light_of_a_script_with_one_solid_is_there_once()
+    val r = runs("show(box(20, 20, 20))\nlight(\"a\", { at: [0, 0, 50] })\nroom({ light: 0.5 })")
+
+    assert_eq(lighting_in(r.scene()).lamps.len(), 1)
+    told(r, "light?to=0").unwrap()
+
+    val now = lighting_in(r.scene())
+
+    assert_eq((now.lamps.len(), now.lamps[0].lamp.strength, now.light()), (1usize, 0.0, 0.5))
+end a_light_of_a_script_with_one_solid_is_there_once

@@ -9,7 +9,7 @@ import sh.sysl.sdl3.{GPU_COMPAREOP_GREATER, GPU_COMPAREOP_GREATER_OR_EQUAL, GPU_
                      color_target_load, vertex_attribute, vertex_buffer}
 import sh.sysl.tekton.camera.Camera
 import sh.sysl.tekton.document.{Affine, Document, FLOATS_PER_VERTEX, KeptMesh, Mesh, identity_transform}
-import sh.sysl.tekton.lens.{Lens, NEAR_LIMIT}
+import sh.sysl.tekton.lens.{Lens, MOST_LIGHTS, NEAR_LIMIT}
 import sh.sysl.tekton.palette.LIGHT_PALETTE
 import sh.sysl.tekton.space.{Aabb, Vec3}
 import sysl.buf.{Buf, buf}
@@ -39,6 +39,9 @@ private const WAYS: int = 128
 
 // The sides of a piece that is worked out at a time, in pixels.
 private const PIECE: int = 512
+
+// Up to how many lights a piece of the picture is as large as it is for the creases.
+private const FEW_LIGHTS: f32 = 4.0
 
 // The depth the ground is at, whatever its own is: farther than everything and nearer than where there is nothing.
 private const FARTHEST: f32 = 0.99999994
@@ -87,6 +90,9 @@ struct Dark
 
     // How dark the ground is, or 0 where it is as it is without this.
     contact: f32
+
+    // The light that falls on every pixel from the lights in the scene, where one shines.
+    light: Option[&GpuTexture] = None
 end Dark
 
 // The triangles of a mesh where a tree can be made of them, and the tree once there is one.
@@ -139,8 +145,8 @@ enum Sight
     Through(lens: Lens, half: real)
 
 impl Renderer
-    // Work out how dark each pixel of a picture with these sides is, which `draw` or `draw_through` then takes for the same picture of the
-    // same document. It is done when this answers. Nothing where there is nothing to darken. `ground` is whether the ground is there, and so
+    // Work out how dark each pixel of a picture with these sides is and what light falls on it, which `draw` or `draw_through` then takes for the same picture of the
+    // same document. It is done when this answers. Nothing where there is nothing to darken and no light shines. `ground` is whether the ground is there, and so
     // darkens what is near it.
     creases(&self, device: &GpuDevice, color_format: i32, depth_format: i32, doc: &Document, sight: Sight, width: int, height: int, how: &Creases,
             ground: bool = false, shown: Option[Shown] = None) -> Result[Option[Dark], string]
@@ -148,7 +154,11 @@ impl Renderer
         val floor = (ground || how.contact) && sight is Around(_)
         val strength = how.strength_of(sight)
 
-        if strength <= 0.0 && !contact then return Ok(None)
+        val lighting = self.lighting_of(doc, shown)
+        val shining = shining_count(lighting)
+
+        if shining > MOST_LIGHTS then return Err(s"A scene may have at most ${MOST_LIGHTS} lights that shine, and this one has ${shining}")
+        if strength <= 0.0 && !contact && shining == 0 then return Ok(None)
 
         val cmd = device.command_buffer().ok_or("The graphics device took no commands")?
 
@@ -218,8 +228,51 @@ impl Renderer
                     return Err("The graphics device did not finish a picture")
         end for
 
-        Ok(Some(Dark(near, f32(strength), if contact then f32(CONTACT) else 0.0)))
+        val light = lamp_uniforms(lighting, origin_of(sight)) match
+            Some(lamps) -> Some(self.light_on(device, color_format, depth, laid, placed, lamps, about, u, doc, meshes, sight, width, height, depth_format)?)
+            None -> None
+
+        Ok(Some(Dark(near, f32(strength), if contact then f32(CONTACT) else 0.0, light)))
     end creases
+
+    // The light that falls on every pixel of what `depth` has the nearest of, by pieces of the picture as the creases are. `laid` and `placed` are what is looked through.
+    private light_on(&self, device: &GpuDevice, color_format: i32, depth: &GpuTexture, laid: Laid, placed: &GpuTexture, lamps: LampUniforms, creases: CreaseUniforms,
+                     seen: Uniforms, doc: &Document, meshes: Buf[&GpuMesh], sight: Sight, width: int, height: int, depth_format: i32) -> Result[&GpuTexture, string]
+        val out = device.texture(LIGHT_FORMAT, GPU_TEXTUREUSAGE_COLOR_TARGET | GPU_TEXTUREUSAGE_SAMPLER, u32(width), u32(height)).ok().ok_or("No room for a picture's lights")?
+        val backwards = sight is Through(_, _)
+        val p = self.lamp_pipelines(device, color_format, depth_format, backwards)
+        val sampler = self.crease_pipelines(device, color_format, depth_format, backwards).sampler
+
+        // The device is no longer at a piece with many lights than at one with a few.
+        val side = if lamps.about[0] <= FEW_LIGHTS then PIECE else PIECE / 4
+        var u = seen
+        var about = creases
+        var all = lamps
+
+        about.about[2] = f32(LOOKS)
+
+        for y in 0..<(height + side - 1) / side
+            for x in 0..<(width + side - 1) / side
+                val cmd = device.command_buffer().ok_or("The graphics device took no commands")?
+                val target = if x == 0 && y == 0 then color_target_clear(out, 0.0, 0.0, 0.0, 0.0) else color_target_load(out)
+                val piece = cmd.render_pass_depth([target], kept_depth(depth, None)).ok_or("The graphics device took no commands")?
+
+                piece.set_scissor(x * side, y * side, side.min(width - x * side), side.min(height - y * side))
+                piece.bind_pipeline(p.found)
+                piece.bind_fragment_sampler(0, laid.nodes, sampler)
+                piece.bind_fragment_sampler(1, laid.faces, sampler)
+                piece.bind_fragment_sampler(2, placed, sampler)
+                push_creases(cmd, &about)
+                push_lamps(cmd, 2, &all)
+                draw_solids(piece, cmd, &u, doc, meshes, sight)
+                piece.finish()
+
+                if !cmd.submit_with_fence(device).ok_or("The graphics device took no commands")?.wait()
+                    return Err("The graphics device did not finish a picture")
+        end for
+
+        Ok(out)
+    end light_on
 
     // The trees of the meshes that stand here on the device, made and sent where those that are there are others.
     private lay(&self, device: &GpuDevice, cmd: GpuCommandBuffer, stands: Buf[Stood]) -> Result[Laid, string]
@@ -422,6 +475,12 @@ private stand(u: *Uniforms, doc: &Document, m: &GpuMesh, sight: Sight) =
         Around(_) -> place(u, doc, m)
         Through(lens, _) -> place_before(u, doc, m, lens)
 
+// What everything is told from in the shaders.
+private origin_of(sight: Sight) -> Vec3 =
+    sight match
+        Around(_) -> Vec3(0.0, 0.0, 0.0)
+        Through(lens, _) -> lens.at
+
 private sight_uniforms(sight: Sight, width: real, height: real) -> Uniforms =
     sight match
         Around(camera) -> camera_uniforms(camera, width, height)
@@ -437,6 +496,22 @@ private[renderer] bind_dark(pass: GpuRenderPass, cmd: GpuCommandBuffer, p: Creas
     pass.bind_fragment_sampler(0, dark.near, p.sampler)
     push_creases(cmd, &c)
 end bind_dark
+
+// What binds all that a surface without a picture is drawn with in a pass, `usual` being the pipeline of one that has neither creases nor lights.
+private[renderer] plain_brush(pass: GpuRenderPass, cmd: GpuCommandBuffer, usual: &GpuPipeline, dark: Option[(Dark, CreasePipelines)], lamp: Option[LampPipelines],
+                              lamps: Option[LampUniforms]) -> &Fn() -> unit =
+    (dark, lamp) match
+        (Some((d, with)), Some(l)) -> () ->
+            bind_dark(pass, cmd, with, l.lit, d, d.strength)
+            pass.bind_fragment_sampler(1, d.light.expect("the light on a picture"), with.sampler)
+        (Some((d, with)), None) -> () -> bind_dark(pass, cmd, with, with.surface, d, d.strength)
+        (None, Some(l)) -> () ->
+            var all = lamps.expect("lights")
+
+            pass.bind_pipeline(l.open)
+            push_lamps(cmd, 1, &all)
+        _ -> () -> pass.bind_pipeline(usual)
+
 
 private make_crease_pipelines(dev: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool) -> CreasePipelines
     val code = SHADERS + CREASE_SHADERS

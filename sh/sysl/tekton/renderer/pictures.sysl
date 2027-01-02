@@ -20,7 +20,7 @@ import sysl.raw.ptr_cast
 //
 // Nothing here is made or sent until something with a picture is drawn.
 
-// The shaders, which come after those for creases and use theirs.
+// The shaders, which come after those for creases and lights and use theirs.
 private val PICTURE_SHADERS: string = raw"""
     struct Pictures {
         float4 right;       // what takes a place of the mesh to the picture's right, or to where longitude is 0, from -1 to 1 across the part
@@ -158,6 +158,28 @@ private val PICTURE_SHADERS: string = raw"""
 
         return glowing(creased(plain_of(in), u, c, dark, own), own, at, u, p, lights, s);
     }
+
+    fragment float4 lit_picture_fragment(PictureSurface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                         constant Pictures& p [[buffer(2)]], texture2d<float> dark [[texture(0)]], texture2d<float> light [[texture(1)]],
+                                         texture2d<float> picture [[texture(2)]], texture2d<float> lights [[texture(3)]], sampler s [[sampler(2)]]) {
+        Spot at = spot_of(in, u, p);
+        float3 own = pictured(at, u, p, picture, s);
+        float4 seen = creased(plain_of(in), u, c, dark, own);
+
+        seen.rgb = lit_by(seen.rgb, own, light.read(uint2(in.position.xy)).rgb);
+        return glowing(seen, own, at, u, p, lights, s);
+    }
+
+    fragment float4 open_picture_fragment(PictureSurface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Lamps& l [[buffer(1)]],
+                                          constant Pictures& p [[buffer(2)]], texture2d<float> picture [[texture(0)]], texture2d<float> lights [[texture(1)]],
+                                          sampler s [[sampler(0)]]) {
+        Spot at = spot_of(in, u, p);
+        float3 own = pictured(at, u, p, picture, s);
+        float4 seen = lit_in(plain_of(in), u, own);
+
+        seen.rgb = lit_by(seen.rgb, own, open_light(plain_of(in), u, l));
+        return glowing(seen, own, at, u, p, lights, s);
+    }
     """
 
 // LaidPicture out as the shaders' `Pictures`.
@@ -169,12 +191,13 @@ private struct PictureUniforms
     how: [4]f32
 end PictureUniforms
 
-// What a surface with a picture is drawn with, for these formats, for depth that runs forwards or backwards, and with creases or without.
+// What a surface with a picture is drawn with, for these formats, for depth that runs forwards or backwards, and with creases and lights or without.
 private[renderer] struct PicturePipeline
     color_format: i32
     depth_format: i32
     backwards: bool
     creased: bool
+    lamped: bool
     surface: &GpuPipeline
 end PicturePipeline
 
@@ -201,6 +224,7 @@ private[renderer] struct Brush
     plain: &Fn() -> unit
     pictured: &GpuPipeline
     dark: Option[(Dark, CreasePipelines)]
+    lamped: bool
 end Brush
 
 impl Renderer
@@ -234,18 +258,18 @@ impl Renderer
     end keep_pictures
 
     // The brush of a pass where something has a picture, or nothing where nothing does.
-    private[renderer] brush(&self, device: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool, dark: Option[(Dark, CreasePipelines)],
+    private[renderer] brush(&self, device: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool, dark: Option[(Dark, CreasePipelines)], lamped: bool,
                             plain: &Fn() -> unit) -> Option[Brush]
         if self.gallery.pictures.len() == 0 then return None
 
         for p in self.gallery.pipelines.view()
-            if p.color_format == color_format && p.depth_format == depth_format && p.backwards == backwards && p.creased == dark.is_some()
-                return Some(Brush(plain, p.surface, dark))
+            if p.color_format == color_format && p.depth_format == depth_format && p.backwards == backwards && p.creased == dark.is_some() && p.lamped == lamped
+                return Some(Brush(plain, p.surface, dark, lamped))
 
-        val made = picture_pipeline(device, color_format, depth_format, backwards, dark.is_some())
+        val made = picture_pipeline(device, color_format, depth_format, backwards, dark.is_some(), lamped)
 
-        self.gallery.pipelines.push(PicturePipeline(color_format, depth_format, backwards, dark.is_some(), made))
-        Some(Brush(plain, made, dark))
+        self.gallery.pipelines.push(PicturePipeline(color_format, depth_format, backwards, dark.is_some(), lamped, made))
+        Some(Brush(plain, made, dark, lamped))
     end brush
 
     // Bind all that a surface with this picture is drawn with. `lift` is how much of white is mixed in.
@@ -260,11 +284,14 @@ impl Renderer
             Round -> 1.0
             Flat -> 2.0
         var u = PictureUniforms(row(0), row(1), row(2), [f32(laid[0]), f32(laid[1]), f32(laid[2]), f32(laid[3])], [kind, lift, if p.glow.is_some() then 1.0 else 0.0, 0.0])
-        val (slot, texture) = if b.dark.is_some() then (2u32, 1u32) else (1u32, 0u32)
+        val (slot, texture) = if b.dark.is_some() then (2u32, if b.lamped then 2u32 else 1u32) else (if b.lamped then 2u32 else 1u32, 0u32)
 
         pass.bind_pipeline(b.pictured)
 
-        if b.dark is Some((dark, with)) then pass.bind_fragment_sampler(0, dark.near, with.sampler)
+        if b.dark is Some((dark, with))
+            pass.bind_fragment_sampler(0, dark.near, with.sampler)
+
+            if b.lamped then pass.bind_fragment_sampler(1, dark.light.expect("the light on a picture"), with.sampler)
 
         val sampler = self.sampler_for(device, across, down)
         val on_device = (picture: &sync Picture) -> self.gallery.pictures.get(picture.mark).expect("a picture that has gone up")
@@ -322,13 +349,17 @@ private send_picture(device: &GpuDevice, pass: GpuCopyPass, picture: &sync Pictu
     texture
 end send_picture
 
-private picture_pipeline(dev: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool, creased: bool) -> &GpuPipeline
-    val code = SHADERS + CREASE_SHADERS + PICTURE_SHADERS
+private picture_pipeline(dev: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool, creased: bool, lamped: bool) -> &GpuPipeline
+    val code = SHADERS + CREASE_SHADERS + LAMP_SHADERS + PICTURE_SHADERS
     val buffers = [vertex_buffer(0, u32(FLOATS_PER_VERTEX * sizeof(f32)))]
     val attributes = [vertex_attribute(0, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
                       vertex_attribute(1, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 12)]
     val shape = dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "picture_vertex", uniform_buffers = 2).expect("the vertex shader of a surface with a picture")
-    val (entry, textures, uniforms) = if creased then ("creased_picture_fragment", 3u32, 3u32) else ("picture_fragment", 2u32, 2u32)
+    val (entry, textures, uniforms) = (creased, lamped) match
+        (true, true) -> ("lit_picture_fragment", 4u32, 3u32)
+        (true, false) -> ("creased_picture_fragment", 3u32, 3u32)
+        (false, true) -> ("open_picture_fragment", 2u32, 3u32)
+        (false, false) -> ("picture_fragment", 2u32, 2u32)
     val shaded = dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, entry, samplers = textures, uniform_buffers = uniforms).expect("the shader of a picture")
 
     dev.pipeline(shape, shaded, buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,

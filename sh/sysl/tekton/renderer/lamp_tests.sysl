@@ -1,0 +1,319 @@
+module sh.sysl.tekton.renderer
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET,
+                     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, GpuCommandBuffer, GpuDevice, GpuTexture, INIT_VIDEO, gpu_device, init}
+import sh.sysl.tekton.camera.new_camera
+import sh.sysl.tekton.data.byte_file
+import sh.sysl.tekton.document.{Contents, Document, join_items, lighting_in}
+import sh.sysl.tekton.lens.{CLEAR, Lens, standing, usual_up}
+import sh.sysl.tekton.script.{Finder, add_script, run_script, script_document}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// The light of the lights in a scene, looked at pixel by pixel.
+
+private const SIDE: int = 200
+
+private type Color = (int, int, int)
+
+private device() -> &GpuDevice
+    assert(init(INIT_VIDEO), "SDL started")
+    gpu_device(GPU_SHADERFORMAT_MSL).unwrap()
+
+private val FIND: Finder = (_, _) ->
+    byte_file(encode(image(1, 1, 2, 8, [u8(0), 200, 0]).unwrap()).unwrap().view()).map(b -> Contents.OfBytes(b))
+
+private scripted(source: string) -> &Document
+    val doc = script_document(run_script(source, "a.sl", find = FIND).map_err(why -> s"${source}: ${why}").unwrap()).unwrap()
+
+    doc.select(None)
+    join_items(doc)
+    doc
+end scripted
+
+private struct View
+    pixels: Buf[u8]
+    lens: Lens
+
+    at(self, p: Vec3) -> Color
+        val (x, y) = self.lens.project(p).expect("a place before the lens")
+        val i = usize((int(y) * SIDE + int(x)) * 4)
+
+        (int(self.pixels[i]), int(self.pixels[i + 1]), int(self.pixels[i + 2]))
+    end at
+
+    // How much light there is in the green of a place, as light adds up.
+    light(self, x: real, y: real) -> real = (real(self.at(Vec3(x, y, 0.0)).1) / 255.0).pow(2.2)
+
+    // The green of a place as the mean of the two by two pixels it is in, which is how a picture has it.
+    mean(self, x: real, y: real) -> real
+        val (across, down) = self.lens.project(Vec3(x, y, 0.0)).expect("a place before the lens")
+        val (i, j) = (int(across) / 2 * 2, int(down) / 2 * 2)
+        var all = 0
+
+        for k in 0..<4 do all += int(self.pixels[usize((j + k / 2) * SIDE + i + k % 2) * 4 + 1])
+
+        real(all) / 4.0
+    end mean
+end View
+
+// Through a lens above the floor, `shadows` as a picture has them or not as the window.
+private seen(dev: &GpuDevice, source: string, shadows: bool, from: Vec3 = Vec3(0.0, -10.0, 900.0)) -> View
+    val doc = scripted(source)
+    val r = new_renderer()
+    val lens = Lens(standing(from, from * -1.0, usual_up((from * -1.0).unit())), 30.0, SIDE, SIDE, CLEAR, None)
+    val (side, half) = (u32(SIDE), lens.half_height())
+    val dark = if shadows then r.creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Through(lens, half), SIDE, SIDE,
+                                         Creases(Some(0.0), None, false)).unwrap() else None
+
+    View(pixels_of(dev, (cmd, color, depth) ->
+        draw_through(r, dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, lens, half, real(SIDE), real(SIDE), [0.0; 4], dark = dark)), lens)
+end seen
+
+private pixels_of(dev: &GpuDevice, draw: (GpuCommandBuffer, &GpuTexture, &GpuTexture) -> unit) -> Buf[u8]
+    val side = u32(SIDE)
+    val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, side, side).unwrap()
+    val depth = dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, side, side).unwrap()
+    val readback = dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, side * side * 4).unwrap()
+    val cmd = dev.command_buffer().unwrap()
+
+    draw(cmd, color, depth)
+
+    val out = cmd.copy_pass().unwrap()
+
+    out.download_texture(color, readback)
+    out.finish()
+    assert(cmd.submit_with_fence(dev).unwrap().wait(), "the GPU finished")
+
+    val bytes: *u8 = readback.map()
+    val pixels: Buf[u8] = buf()
+
+    pixels.extend(bytes[0..<usize(side * side * 4)])
+    readback.unmap()
+    pixels
+end pixels_of
+
+// A white floor whose top is at 0, in a room with no other light.
+private const FLOOR: string = "room({ light: 0 })\nshow(box(400, 400, 4).at(0, 0, -4).colored(\"#ffffff\"))\n"
+
+private close(a: real, b: real, within: real, what: string) = assert((a - b).abs() <= within, s"${what}: ${a} and not ${b}")
+
+@test
+it_is_as_bright_as_the_distance_and_the_slant_say()
+    if !can_use_gpu("it_is_as_bright_as_the_distance_and_the_slant_say") then return
+
+    val dev = device()
+
+    for shadows in [false, true]
+        for (height, strength) in [(100.0, 0.06), (150.0, 0.12), (300.0, 0.5)]
+            val source = FLOOR + s"light(\"a\", { at: [0, 0, ${height}], strength: ${strength}, reach: 800, size: 0 })"
+            val (v, lamp) = (seen(dev, source, shadows), lighting_in(scripted(source)).lamps[0].lamp)
+
+            for (x, y) in [(0.0, 0.0), (80.0, 0.0), (0.0, -120.0), (150.0, 90.0)]
+                val d = (x * x + y * y + height * height).sqrt()
+
+                close(v.light(x, y), lamp.falls_at(d) * height / d, 0.012, s"${shadows} ${height} at ${x}, ${y}")
+    end for
+end it_is_as_bright_as_the_distance_and_the_slant_say
+
+@test
+there_is_none_past_the_reach_or_outside_the_cone()
+    if !can_use_gpu("there_is_none_past_the_reach_or_outside_the_cone") then return
+
+    val dev = device()
+
+    for shadows in [false, true]
+        val short = seen(dev, FLOOR + "light(\"a\", { at: [0, 0, 30], strength: 0.3, reach: 100 })", shadows)
+        val cone = seen(dev, FLOOR + "light(\"a\", { at: [0, 0, 100], along: [0, 0, -1], cone: 60, strength: 0.3, reach: 500 })", shadows)
+
+        assert(short.light(0.0, 0.0) > 0.1)
+        assert_eq(short.at(Vec3(120.0, 0.0, 0.0)), (0, 0, 0), "past the reach")
+
+        // The cone is 57.7 mm wide on each side there.
+        assert(cone.light(0.0, 0.0) > 0.1 && cone.light(50.0, 0.0) < cone.light(30.0, 0.0))
+        assert(cone.at(Vec3(50.0, 0.0, 0.0)).1 > 0)
+        assert_eq(cone.at(Vec3(64.0, 0.0, 0.0)), (0, 0, 0), "outside the cone")
+end there_is_none_past_the_reach_or_outside_the_cone
+
+@test
+what_is_behind_a_part_is_dark_in_a_picture_and_what_is_beside_it_is_not()
+    if !can_use_gpu("what_is_behind_a_part_is_dark") then return
+
+    val dev = device()
+    val lamp = (size: int) -> s"light(\"a\", { at: [-150, 0, 100], strength: 1, reach: 800, size: ${size} })\n"
+    val wall = "show(box(4, 100, 40).colored(\"#ffffff\"))"
+    val (bare, hard, soft, open) = (seen(dev, FLOOR + lamp(0), true), seen(dev, FLOOR + lamp(0) + wall, true), seen(dev, FLOOR + lamp(30) + wall, true), seen(dev, FLOOR + lamp(0) + wall, false))
+
+    // The wall's shadow is 100 mm long.
+    for v in [hard, soft] do assert_eq(v.at(Vec3(40.0, 0.0, 0.0)), (0, 0, 0), "behind it")
+
+    assert_eq(hard.at(Vec3(40.0, 130.0, 0.0)), bare.at(Vec3(40.0, 130.0, 0.0)), "beside it")
+    assert_eq(hard.at(Vec3(-60.0, 0.0, 0.0)), bare.at(Vec3(-60.0, 0.0, 0.0)), "before it")
+    assert_eq(hard.at(Vec3(130.0, 0.0, 0.0)), bare.at(Vec3(130.0, 0.0, 0.0)), "past the end of it")
+    assert(open.at(Vec3(40.0, 0.0, 0.0)).1 > 100, "the window leaves it out")
+
+    // The edge of it goes over evenly from dark to light where the light has a size, and never back.
+    var steps = 0
+    var before = 0.0
+
+    for x in 75..135
+        val now = soft.mean(real(x), 0.0)
+
+        assert(now >= before - 2.0, s"at ${x}: ${now} after ${before}")
+
+        if now > before then steps += 1
+
+        before = now
+
+    assert(steps >= 8, s"${steps} steps")
+end what_is_behind_a_part_is_dark_in_a_picture_and_what_is_beside_it_is_not
+
+@test
+a_lamp_shines_out_of_its_own_glass()
+    if !can_use_gpu("a_lamp_shines_out_of_its_own_glass") then return
+
+    val dev = device()
+    val lamp = (size: int) -> seen(dev, FLOOR + s"show(sphere(20).light(\"a\", { at: [0, 0, 10], strength: 1, reach: 500, size: ${size} }).at(0, 0, 60))", true).light(60.0, 0.0)
+
+    assert(lamp(24) > 0.1, "what is within the ball the light comes from is not in its way")
+    assert_eq(lamp(10), 0.0, "and what is round it is")
+end a_lamp_shines_out_of_its_own_glass
+
+@test
+lights_add_up_and_each_has_its_colour()
+    if !can_use_gpu("lights_add_up_and_each_has_its_colour") then return
+
+    val dev = device()
+    val red = "light(\"r\", { at: [-60, 0, 100], strength: 0.05, color: \"#ff0000\", reach: 800 })\n"
+    val green = "light(\"g\", { at: [60, 0, 100], strength: 0.05, color: \"#00ff00\", reach: 800 })\n"
+    val white = "light(\"w\", { at: [-60, 0, 100], strength: 0.05, reach: 800 })\n"
+
+    for shadows in [false, true]
+        val middle = (lights: string) -> seen(dev, FLOOR + lights, shadows).at(Vec3(0.0, 0.0, 0.0))
+        val (r, g) = (middle(red), middle(green))
+
+        assert(r.0 > 50 && r.1 == 0 && r.2 == 0 && g.1 > 50 && g.0 == 0)
+        assert_eq(middle(red + green), (r.0, g.1, 0))
+        close(seen(dev, FLOOR + white + green, shadows).light(0.0, 0.0), 2.0 * seen(dev, FLOOR + green, shadows).light(0.0, 0.0), 0.01, "two are twice one")
+end lights_add_up_and_each_has_its_colour
+
+@test
+what_is_too_bright_is_never_burnt_out()
+    if !can_use_gpu("what_is_too_bright_is_never_burnt_out") then return
+
+    val v = seen(device(), "room({ light: 0.3 })\nshow(box(400, 400, 4).at(0, 0, -4).colored(\"#a06040\"))\nlight(\"a\", { at: [0, 0, 60], strength: 3, reach: 800 })", true)
+    var before = 256
+
+    for x in 0..9
+        val (r, g, b) = v.at(Vec3(real(x) * 18.0, 0.0, 0.0))
+
+        assert(r <= before && g <= 255 && b <= 255, s"${x}")
+        before = r
+    end for
+
+    assert(v.at(Vec3(160.0, 0.0, 0.0)).0 < v.at(Vec3(0.0, 0.0, 0.0)).0 - 20)
+end what_is_too_bright_is_never_burnt_out
+
+@test
+a_light_that_is_off_leaves_every_pixel_as_it_was()
+    if !can_use_gpu("a_light_that_is_off_leaves_every_pixel_as_it_was") then return
+
+    val dev = device()
+    val things = "show(box(200, 200, 4).colored(\"#a06040\"))\nshow(sphere(60).at(0, 0, 30).colored(\"#4060a0\").glowing(0.4))\nshow(box(30, 30, 30).at(70, 0, 0).pictured(\"p.png\", { wrap: \"flat\" }))\n"
+
+    for shadows in [false, true]
+        val plain = seen(dev, things, shadows).pixels
+
+        assert(seen(dev, things + "light(\"a\", { at: [0, 0, 200], strength: 0 })\nroom({ light: 1 })", shadows).pixels.view() == plain.view())
+        assert(seen(dev, things + "light(\"a\", { at: [0, 0, 200] })", shadows).pixels.view() != plain.view())
+end a_light_that_is_off_leaves_every_pixel_as_it_was
+
+@test
+a_picture_on_a_part_is_lit_and_a_dark_room_is_dark()
+    if !can_use_gpu("a_picture_on_a_part_is_lit_and_a_dark_room_is_dark") then return
+
+    val dev = device()
+    val sheet = "show(box(100, 100, 10).colored(\"#ff0000\").pictured(\"p.png\", { wrap: \"flat\" }))\n"
+    val top = Vec3(0.0, 0.0, 10.0)
+
+    for shadows in [false, true]
+        val (usual, dim, black) = (seen(dev, sheet, shadows).at(top), seen(dev, sheet + "room({ light: 0.25 })", shadows).at(top), seen(dev, sheet + "room({ light: 0 })", shadows).at(top))
+
+        close(real(dim.1) / real(usual.1), 0.25.pow(1.0 / 2.2), 0.01, "a quarter of the light")
+        assert_eq(black, (0, 0, 0))
+
+        val lit = seen(dev, sheet + "room({ light: 0 })\nlight(\"a\", { at: [0, 0, 110], reach: 400 })", shadows).at(top)
+
+        assert(lit.1 > 150 && lit.0 == 0 && lit.2 == 0, s"the green of the picture: ${lit.0} ${lit.1} ${lit.2}")
+end a_picture_on_a_part_is_lit_and_a_dark_room_is_dark
+
+@test
+the_ground_of_the_window_is_lit_and_dark_with_the_rest()
+    if !can_use_gpu("the_ground_of_the_window_is_lit_and_dark_with_the_rest") then return
+
+    val dev = device()
+    val c = new_camera()
+
+    c.turn = 0.0
+    c.tilt = 1.5
+    c.target = Vec3(0.0, 0.0, 0.0)
+    c.distance = 400.0
+
+    val ground = (source: string, floor: bool) ->
+        val (doc, r) = (scripted("show(box(10, 10, 10).at(500, 0, 0))\n" + source), new_renderer())
+        val pixels = pixels_of(dev, (cmd, color, depth) ->
+            r.draw(dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, c, real(SIDE), real(SIDE), 1.0, volume = false, floor = floor))
+        val at = usize((SIDE / 2 + 7) * SIDE + SIDE / 2 + 7) * 4
+
+        int(pixels[at]) + int(pixels[at + 1]) + int(pixels[at + 2])
+    val usual = ground("", true)
+
+    assert_eq(ground("", false), usual, "without a word of light it is as it was")
+    assert(ground("room({ light: 0.1 })", true) < usual / 2)
+    assert_eq(ground("room({ light: 0.1 })", false), usual, "and a picture's has no light of its own")
+    assert(ground("room({ light: 0 })\nlight(\"a\", { at: [0, 0, 100], reach: 400 })", true) > usual / 2)
+end the_ground_of_the_window_is_lit_and_dark_with_the_rest
+
+@test
+a_ball_of_light_comes_up_over_the_horizon_bit_by_bit()
+    if !can_use_gpu("a_ball_of_light_comes_up_over_the_horizon_bit_by_bit") then return
+
+    val dev = device()
+
+    for shadows in [false, true]
+        val at = (size: int, height: int) ->
+            seen(dev, FLOOR + s"light(\"a\", { at: [-150, 0, ${height}], strength: 2, reach: 800, size: ${size} })", shadows).light(150.0, 0.0)
+
+        assert_eq(at(0, 0), 0.0, "a point on the horizon gives nothing")
+
+        // Half of the ball is over it, and looks a tenth as wide as it is far.
+        close(at(60, 0), 2.0 * 0.0625 / (0.375 * 0.375) * 0.961 * 0.1 / 4.0, 0.006, "half of a ball")
+        assert(at(60, -20) > 0.0 && at(60, -20) < at(60, 0), "a little of it")
+        assert_eq(at(60, -31), 0.0, "all of it is under")
+        close(at(60, 60), at(0, 60), 0.006, "the size is nothing to one that is well over it")
+end a_ball_of_light_comes_up_over_the_horizon_bit_by_bit
+
+@test
+a_scene_with_more_lights_than_there_is_room_for_has_no_picture()
+    if !can_use_gpu("a_scene_with_more_lights_than_there_is_room_for_has_no_picture") then return
+
+    val dev = device()
+    val doc = scripted("show(box(10, 10, 10))")
+    val lens = Lens(standing(Vec3(0.0, -10.0, 900.0), Vec3(0.0, 10.0, -900.0), usual_up(Vec3(0.0, 0.0, -1.0))), 30.0, SIDE, SIDE, CLEAR, None)
+    val dark = () -> new_renderer().creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Through(lens, lens.half_height()), SIDE, SIDE,
+                                            Creases(Some(0.0), None, false))
+    val sixteen = "val s = param(\"s\", 1)\nshow(box(1, 1, 1))\nfor i in 0..<16 do light(s\"l${i}\", { at: [i * 10, 0, 50], strength: s })"
+
+    for _ in 0..<4 do add_script(doc, "a.sl", sixteen).unwrap()
+
+    join_items(doc)
+    assert(dark().is_ok(), "64 are drawn")
+    add_script(doc, "a.sl", "show(box(1, 1, 1))\nlight(\"off\", { at: [0, 0, 50], strength: 0 })").unwrap()
+    join_items(doc)
+    assert(dark().is_ok(), "one that is off is none")
+    add_script(doc, "a.sl", "show(box(1, 1, 1))\nlight(\"more\", { at: [0, 0, 50] })").unwrap()
+    join_items(doc)
+    assert_eq(dark().err().unwrap(), "A scene may have at most 64 lights that shine, and this one has 65")
+end a_scene_with_more_lights_than_there_is_room_for_has_no_picture

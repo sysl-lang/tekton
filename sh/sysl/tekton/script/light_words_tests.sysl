@@ -1,0 +1,120 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Setting, Transform, lighting_in, new_document}
+import sh.sysl.tekton.lens.{Lighting, NamedLamp, Room}
+import sh.sysl.tekton.space.Vec3
+import sysl.text.from_utf8
+
+// Lights in a script, by themselves, on solids and on joints, and in a document where what carries them is moved.
+
+private ran(source: string) -> &Lighting = run_script(source, "test.sl").map_err(why -> s"${why}").unwrap().lighting
+
+private near(a: Vec3, b: Vec3, why: string) = assert((a - b).length() < 1.0e-6, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+private refused(source: string, wanted: string, line: int = 2)
+    val why = failure("show(box(1, 1, 1))\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(line), s"the line of ${source}")
+end refused
+
+@test
+a_light_has_what_it_is_given_or_what_is_usual()
+    val all = ran("light(\"a\", { at: [1, 2, 3] })\nlight(\"b\", { at: [0, 0, 9], along: \"x\", color: \"#ff8000\", strength: 2.5, reach: 90, size: 4, cone: 30 })\n" +
+                  "light(\"c\", { to: [0, 0, -5], reach: 100 })\nshow(box(1, 1, 1))")
+    val (a, b, c) = (all.lamps[0].lamp, all.lamps[1].lamp, all.lamps[2].lamp)
+
+    near(a.stand.at, Vec3(1.0, 2.0, 3.0), "the first")
+    assert_eq((a.color, a.strength, a.reach, a.size, a.cone), (0xFFFFFF, 1.0, 500.0, 10.0, None))
+    near(b.stand.ahead, Vec3(1.0, 0.0, 0.0), "the second")
+    assert_eq((b.color, b.strength, b.reach, b.size, b.cone), (0xFF8000, 2.5, 90.0, 4.0, Some(30.0)))
+    assert_eq((c.cone, c.size), (Some(60.0), 5.0), "one that is aimed has a cone, and is not large beside its reach")
+    near(c.stand.ahead, Vec3(0.0, 0.0, -1.0), "the third")
+    assert_eq(all.room, Room(None, None))
+    assert_eq(ran("room({ light: 0.2, background: \"#102030\" })\nshow(box(1, 1, 1))").room, Room(Some(0.2), Some(0x102030)))
+end a_light_has_what_it_is_given_or_what_is_usual
+
+@test
+what_a_light_cannot_be_is_told_at_its_line()
+    refused("light(\"a\", { cone: 30 })", "`light` shines in a cone only where it is told which way: give it `to`, a point to shine at, or `along`, the way to shine")
+    refused("light(\"a\", { up: \"x\" })", "`light` shines in a cone only where it is told which way: give it `to`, a point to shine at, or `along`, the way to shine")
+    refused("light(\"a\", { strength: -1 })", "`strength` of `light` must be from 0, for a light that is off, to 100, and this is -1")
+    refused("light(\"a\", { strength: 101 })", "`strength` of `light` must be from 0, for a light that is off, to 100, and this is 101")
+    refused("light(\"a\", { strength: 1 / 0.0 })", "`strength` of `light` must be a finite number, and this is infinite")
+    refused("light(\"a\", { reach: 0 })", "`reach` of `light` must be more than 0 and at most 100000 mm, and this is 0")
+    refused("light(\"a\", { reach: 100001 })", "`reach` of `light` must be more than 0 and at most 100000 mm, and this is 100001")
+    refused("light(\"a\", { reach: 50, size: 51 })", "`size` of `light` must be from 0 to its reach, 50 mm, and this is 51")
+    refused("light(\"a\", { along: \"z\", cone: 0.5 })", "`cone` of `light` must be from 1 to 170 degrees, and this is 0.5")
+    refused("light(\"a\", { along: \"z\", cone: 171 })", "`cone` of `light` must be from 1 to 170 degrees, and this is 171")
+    refused("light(\"a\", { color: \"blue-ish\" })", "`color` of `light` must be a colour such as \"#ff8800\", and this is the text \"blue-ish\"")
+    refused("light(\"a\", { color: 5 })", "`color` of `light` must be a colour such as \"#ff8800\", and this is 5")
+    refused("light(5)", "`light` takes the name of the light first, and this is 5")
+    refused("light(\"\")", "the name of a light must have from 1 to 60 bytes and not be blank")
+    refused("light(\"a\")\nlight(\"a\")", "there is already a light called `a` in the scene: each needs a name of its own", 3)
+    refused("box(1, 1, 1).light(\"a\").light(\"a\")", "there is already a light called `a`")
+    refused("room({ light: 2 })", "`light` of `room` must be from 0, for none but that of its lights, to 1, and this is 2")
+    refused("room({ background: 3 })", "`background` of `room` must be a colour such as \"#ff8800\", and this is 3")
+    refused("room({})\nroom({})", "`room` is for the whole scene, so a script says it once", 3)
+end what_a_light_cannot_be_is_told_at_its_line
+
+@test
+there_is_an_end_to_how_many_lights_a_script_has()
+    val some = (n: int) -> s"for i in 0..<${n} do " + "light(s\"l${i}\", { at: [i, 0, 50] })\nshow(box(1, 1, 1))"
+
+    assert_eq(ran(some(16)).lamps.len(), 16)
+    assert_eq(failure(some(17)).sentence, "a script may have at most 16 lights, and `l16` is one more")
+end there_is_an_end_to_how_many_lights_a_script_has
+
+@test
+a_light_goes_with_the_solid_and_the_joint_it_is_on()
+    val on = ran("show(box(10, 10, 10).light(\"a\", { at: [0, 0, 20], along: \"x\" }).turned(0, 0, 90).at(100, 0, 5))")
+
+    near(on.lamps[0].lamp.stand.at, Vec3(100.0, 0.0, 25.0), "moved with its solid")
+    near(on.lamps[0].lamp.stand.ahead, Vec3(0.0, 1.0, 0.0), "and turned")
+
+    val arm = "val m = jointed(box(40, 40, 10)).hinge(\"low\", box(10, 10, 100), { axis: \"y\" }).light(\"a\", { at: [0, 0, 100], along: \"z\" })\n"
+
+    near(ran(arm + "show(m.set({ low: 90 }))").lamps[0].lamp.stand.at, Vec3(100.0, 0.0, 0.0), "on a joint")
+    near(ran(arm + "show(m.set({ low: 90 }))").lamps[0].lamp.stand.ahead, Vec3(1.0, 0.0, 0.0), "and the way it shines")
+end a_light_goes_with_the_solid_and_the_joint_it_is_on
+
+private lamps(doc: &Document) -> NamedLamp = lighting_in(doc).lamps[0]
+
+@test
+a_light_goes_with_its_item_in_a_document_and_its_parameters_change_no_solid()
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", "val s = param(\"s\", 1, { min: 0, max: 5 })\nroom({ light: s / 10 })\nshow(box(20, 20, 20).light(\"a\", { at: [0, 0, 50], strength: s }))")
+        .map_err(why -> s"${why}").unwrap()
+    val t = doc.find(id).unwrap().transform
+
+    doc.set_transform(id, Transform(Vec3(70.0, 30.0, 0.0), t.rotation, t.scale))
+    assert_eq(lamps(doc).item, id)
+    near(lamps(doc).lamp.stand.at - doc.find(id).unwrap().transform.translation, lamps(doc).lamp.stand.at - Vec3(70.0, 30.0, 0.0), "where its item is")
+    assert((lamps(doc).lamp.stand.at - Vec3(70.0, 30.0, 50.0)).length() < 1.0e-6)
+    _ = doc.mesh_of(doc.find(id).unwrap())
+
+    val (builds, revision) = (doc.builds, doc.mesh_of(doc.find(id).unwrap()).revision)
+
+    set_parameter(doc, id, "s", Setting.Number(3.0)).map_err(why -> s"${why}").unwrap()
+    assert_eq((lamps(doc).lamp.strength, lighting_in(doc).light()), (3.0, 0.3))
+    assert_eq(doc.mesh_of(doc.find(id).unwrap()).revision, revision, "the same triangles")
+    assert_eq(doc.builds, builds, "and no solid was made")
+
+    // The darker of two scripts has its way.
+    add_script(doc, "b.sl", "room({ light: 0.1, background: \"#102030\" })\nshow(box(5, 5, 5).light(\"a\", {}))").map_err(why -> s"${why}").unwrap()
+    assert_eq(lighting_in(doc).room, Room(Some(0.1), Some(0x102030)))
+    assert_eq(lighting_in(doc).lamps[1].name, "a 2")
+end a_light_goes_with_its_item_in_a_document_and_its_parameters_change_no_solid
+
+@test
+the_desk_lamp_shines_down_however_its_arm_is_bent()
+    val source = from_utf8(embed("desk_lamp.sl")).unwrap()
+
+    for (sweep, lower, upper) in [(0.0, 18.0, 78.0), (1.0, 50.0, 30.0)]
+        val run = run_script(source, "desk_lamp.sl", [("sweep", Setting.Number(sweep)), ("lower", Setting.Number(lower)), ("upper", Setting.Number(upper))])
+            .map_err(why -> s"${why}").unwrap()
+
+        near(run.lighting.lamps[0].lamp.stand.ahead, Vec3(0.0, 0.0, -1.0), "down")
+        assert_eq((run.lighting.lamps.len(), run.lighting.light()), (1, 0.08))
+end the_desk_lamp_shines_down_however_its_arm_is_bent

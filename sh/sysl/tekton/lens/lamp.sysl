@@ -1,0 +1,132 @@
+module sh.sysl.tekton.lens
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+
+// A light that stands in a scene and lights what is around it, and how light the scene is without it.
+//
+// **It is plain numbers**, as a lens is, and nothing is seen of it: what shines is for a part beside it to show, by a glow of its own.
+
+// The most lights a script may have in its scene, and the most that a scene is drawn with, whose scripts may be many.
+const MAX_LIGHTS: usize = 16
+const MOST_LIGHTS: usize = 64
+
+const MOST_STRENGTH: real = 100.0
+const MOST_LIGHT_REACH: real = 100000.0
+const USUAL_LIGHT_REACH: real = 500.0
+const USUAL_LIGHT_SIZE: real = 10.0
+const LEAST_CONE: real = 1.0
+const MOST_CONE: real = 170.0
+const USUAL_CONE: real = 60.0
+
+// The part of its reach at which a light of strength 1 shows what faces it in its own colour, no more and no less.
+const FULL_AT: real = 0.25
+
+// How much of a cone, from its middle out, has all of the light. From there it is less, down to none at the edge.
+const CONE_FULL: real = 0.7
+
+struct Lamp derives Eq
+    // Where it is. The way it faces means something only where it has a cone.
+    stand: Stand
+
+    // 0xRRGGBB.
+    color: int
+
+    // From 0, where it is off.
+    strength: real
+
+    // How far its light goes, in millimetres: there is none of it past that.
+    reach: real
+
+    // How large across the ball is that the light comes from, which makes the edges of shadows soft. Nothing within it casts one.
+    size: real
+
+    // How many degrees its cone is wide, from side to side, or nothing for a light that shines all round.
+    cone: Option[real]
+
+    // The same light standing otherwise.
+    placed(self, stand: Stand) -> Lamp = Lamp(stand, self.color, self.strength, self.reach, self.size, self.cone)
+
+    // The same shining otherwise.
+    shining(self, strength: real, color: int) -> Lamp = Lamp(self.stand, color, strength, self.reach, self.size, self.cone)
+
+    // How much light falls on what faces it at this distance with nothing between, where 1 shows that in its own colour. It falls with the square of the
+    // distance, and at the end of the reach gently to nothing. This is what the shaders work out.
+    falls_at(self, distance: real) -> real
+        val part = distance.max(self.size / 2.0).max(self.reach * 0.001) / self.reach
+        val left = (1.0 - part * part * part * part).max(0.0)
+
+        self.strength * FULL_AT * FULL_AT / (part * part) * left * left
+    end falls_at
+end Lamp
+
+// A light by its name, with the item and the name of its own as `NamedLens` has them.
+struct NamedLamp
+    name: string
+    lamp: Lamp
+    item: int
+    own: string
+end NamedLamp
+
+// What was said of a scene apart from its lights.
+struct Room derives Eq
+    // How much of its ordinary light there is, from 0 to 1.
+    light: Option[real]
+
+    // What is seen where there is nothing, 0xRRGGBB.
+    background: Option[int]
+
+    // This with what it does not say from another.
+    over(self, other: Room) -> Room = Room(self.light.or_else(() -> other.light), self.background.or_else(() -> other.background))
+end Room
+
+val PLAIN_ROOM: Room = Room(None, None)
+
+// The lights of a scene and what is said of the rest of its light. In a scene that runs it is one and the same from the start to the end, and has what there is now.
+struct Lighting
+    lamps: Buf[NamedLamp]
+    room: Room
+
+    // Whether this is all of a document's light, whatever the scripts of its items say. So it is in a scene that runs, whose lights stand and shine otherwise than theirs.
+    whole: bool = false
+
+    // How much of the ordinary light there is.
+    light(&self) -> real = self.room.light.unwrap_or(1.0)
+end Lighting
+
+no_lighting() -> &Lighting = Lighting(buf(), PLAIN_ROOM)
+
+// How much dimmer a colour of a picture is where there is so much of the light, since twice the light is not twice the number in a picture.
+dimmed(light: real) -> real = if light == 1.0 then 1.0 else light.pow(1.0 / 2.2)
+
+// These lights with no name twice.
+distinct_lamps(all: []const NamedLamp) -> Buf[NamedLamp]
+    val own: Buf[string] = buf()
+    val out: Buf[NamedLamp] = buf()
+
+    for l in all do own.push(l.own)
+
+    val names = names_apart(own.view())
+
+    for i in 0..<all.len do out.push(NamedLamp(names[i], all[i].lamp, all[i].item, all[i].own))
+
+    out
+end distinct_lamps
+
+// The lights as a JSON list, each with its `name`, the `item` it belongs to or `null`, where it is `at`, the way it shines `along` or `null` for all round, its
+// `color`, its `strength`, its `reach` and `size` in millimetres, and its `cone` in degrees or `null`.
+lamps_json(all: []const NamedLamp) -> string
+    var out = ""
+
+    for one in all
+        val l = one.lamp
+        val s = l.stand
+        val along = if l.cone.is_some() then vector(s.ahead) else "null"
+
+        out = out + s"${if out == "" then "" else ","}{\"name\":${quoted(one.name)},\"item\":${if one.item == 0 then "null" else s"${one.item}"}," +
+              s"\"at\":${vector(s.at)},\"along\":${along},\"color\":${quoted(color_text(l.color))},\"strength\":${near_text(l.strength)}," +
+              s"\"reach\":${near_text(l.reach)},\"size\":${near_text(l.size)},\"cone\":${l.cone.map(a -> near_text(a)).unwrap_or("null")}}"
+    end for
+
+    s"[${out}]"
+end lamps_json

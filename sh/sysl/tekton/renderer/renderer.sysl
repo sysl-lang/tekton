@@ -9,6 +9,7 @@ import sh.sysl.tekton.camera.Camera
 import sh.sysl.tekton.document.{Affine, Apart, ColorRun, Colors, Document, FLOATS_PER_VERTEX, Glow, KeptMesh, Mesh, Node, Step, Tone, UNMOVED, Worn, affine_of, colors_of, exact_color,
                                 identity_transform, look_of, shows_glow, shows_pictures, tints_of}
 import sh.sysl.tekton.handles.Stroke
+import sh.sysl.tekton.lens.dimmed
 import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.space.Vec3
@@ -158,6 +159,12 @@ struct Renderer
     // Whether nothing is drawn but the light that parts have of their own, a quarter as strong as it is, and black where there is none.
     only_light: bool = false
 
+    // Whether everything is seen by the scene's whole ordinary light, whatever its scripts say of that and of lights.
+    plainly: bool = false
+
+    // What is drawn with where there are lights.
+    private[renderer] lamp: Buf[LampPipelines] = buf()
+
     // What the document is otherwise drawn with, for these formats, made when it is first needed.
     private[renderer] ordinary(&self, device: &GpuDevice, color_format: i32, depth_format: i32) -> Pipelines
         self.pipelines match
@@ -180,11 +187,12 @@ struct Renderer
     //
     // **The item `shown` names is drawn as its step has it**, selected or not as it is, and its own mesh stays on the GPU.
     //
-    // `dark` is what `creases` answered for this same picture, where it is to have them.
+    // `dark` is what `creases` answered for this same picture, where it is to have them and the shadows of the lights in the scene. Without it those shine through
+    // everything. With `floor` the ground and what is behind it have the light of the scene too, as the window shows them.
     draw(&self, device: &GpuDevice, cmd: GpuCommandBuffer, color: &GpuTexture, depth: &GpuTexture, depth_format: i32,
          color_format: i32, doc: &Document, camera: &Camera, width: real, height: real, scale: real,
          strokes: []const Stroke = [], printer: Printer = CORE_ONE, volume: bool = true,
-         palette: Palette = LIGHT_PALETTE, editing: Option[EditScene] = None, shown: Option[Shown] = None, under: []const int = [], dark: Option[Dark] = None)
+         palette: Palette = LIGHT_PALETTE, editing: Option[EditScene] = None, shown: Option[Shown] = None, under: []const int = [], dark: Option[Dark] = None, floor: bool = false)
         val p = self.ordinary(device, color_format, depth_format)
 
         self.upload(device, cmd, doc, shown, editing.is_some())
@@ -197,7 +205,9 @@ struct Renderer
 
         val edited = editing.map(scene -> scene.id)
         val solid = (id: int) -> if edited.is_some() then edited == Some(id) else !is_hole(doc, id)
-        val back = palette.background
+        val lighting = self.lighting_of(doc, shown)
+        val lamps = lamp_uniforms(lighting, Vec3(0.0, 0.0, 0.0))
+        val back = if floor then behind(lighting, palette.background) else palette.background
         val pass = cmd.render_pass_depth([color_target_clear(color, back[0], back[1], back[2], 1.0)],
                                          depth_target_clear(depth, 1.0)).expect("a render pass")
         val eye = camera.eye()
@@ -215,8 +225,18 @@ struct Renderer
         u.axis_x = opaque(palette.axis_x)
         u.axis_y = opaque(palette.axis_y)
 
+        u.light[3] = f32(dimmed(lighting.light()))
+
         push(cmd, &u)
-        pass.bind_pipeline(p.ground)
+
+        if floor && (lamps.is_some() || lighting.light() < 1.0)
+            var all = lamps.unwrap_or(no_lamps())
+
+            pass.bind_pipeline(self.lamp_pipelines(device, color_format, depth_format, false).floor)
+            push_lamps(cmd, 1, &all)
+        else
+            pass.bind_pipeline(p.ground)
+
         pass.draw(6)
 
         // However many shapes and faces land on one spot of the ground, it is darkened once.
@@ -240,10 +260,9 @@ struct Renderer
             bind_dark(pass, cmd, with, with.contact, d, d.contact)
             pass.draw(3)
 
-        val plain = () -> creased match
-            Some((d, with)) -> bind_dark(pass, cmd, with, with.surface, d, d.strength)
-            None -> pass.bind_pipeline(p.surface)
-        val brush = self.brush(device, color_format, depth_format, false, creased, plain)
+        val lamp = if lamps.is_some() then Some(self.lamp_pipelines(device, color_format, depth_format, false)) else None
+        val plain = plain_brush(pass, cmd, p.surface, creased, lamp, lamps)
+        val brush = self.brush(device, color_format, depth_format, false, creased, lamp.is_some(), plain)
 
         plain()
         u.shine[1] = if self.only_light then 1.0 else 0.0
@@ -525,7 +544,7 @@ private[renderer] camera_uniforms(camera: &Camera, width: real, height: real) ->
     val none: [4]f32 = [0.0; 4]
 
     Uniforms(camera.view_projection(width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
-             [f32(eye.x), f32(eye.y), f32(eye.z), 0.0], [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none,
+             [f32(eye.x), f32(eye.y), f32(eye.z), 0.0], [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 1.0], none,
              [f32(camera.target.x), f32(camera.target.y), 0.0, f32(reach)], [f32(width), f32(height), 0.0, 0.0],
              none, none, none, none, none, none, none, none, none, none)
 end camera_uniforms
@@ -566,7 +585,7 @@ tint_color(tint: int) -> [3]f32 =
         Some(rgb) -> rgb_color(rgb)
         None -> SHAPE_COLORS[tint % int(SHAPE_COLORS.len)]
 
-private rgb_color(rgb: int) -> [3]f32 = [f32(rgb >> 16) / 255.0, f32(rgb >> 8 & 0xFF) / 255.0, f32(rgb & 0xFF) / 255.0]
+private[renderer] rgb_color(rgb: int) -> [3]f32 = [f32(rgb >> 16) / 255.0, f32(rgb >> 8 & 0xFF) / 255.0, f32(rgb & 0xFF) / 255.0]
 
 // The colour the next shape added to a document gets.
 next_color(doc: &Document) -> [3]f32 = SHAPE_COLORS[(doc.next_id - 1) % int(SHAPE_COLORS.len)]

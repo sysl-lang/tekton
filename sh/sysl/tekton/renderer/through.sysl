@@ -5,7 +5,7 @@ import sh.sysl.sdl3.{GPU_COMPAREOP_GREATER, GPU_CULLMODE_BACK, GPU_SHADERFORMAT_
                      vertex_attribute, vertex_buffer}
 import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, identity_transform}
 import sh.sysl.tekton.handles.Stroke
-import sh.sysl.tekton.lens.{Lens, NEAR_LIMIT}
+import sh.sysl.tekton.lens.{Lens, NEAR_LIMIT, dimmed}
 import sh.sysl.tekton.palette.LIGHT_PALETTE
 
 // Drawing what a camera in the scene sees: the solids in their own colours, over one plain colour or nothing, with no bed, no
@@ -26,7 +26,7 @@ struct LensPipeline
 // Draw the document as this lens sees it into targets of these sides, where `half` is half the height of the view at a distance of
 // one, over a ground of this colour, which may be clear. `strokes` go over it, whose points are `scale` pixels each. Records into
 // `cmd` and leaves it open. The meshes that are on the device already stay and are not sent again. `dark` is what `creases` answered for
-// this same picture, where it is to have them.
+// this same picture, where it is to have them and the shadows of the lights in the scene, which shine through everything without it.
 draw_through(r: &Renderer, device: &GpuDevice, cmd: GpuCommandBuffer, color: &GpuTexture, depth: &GpuTexture, depth_format: i32, color_format: i32,
              doc: &Document, lens: Lens, half: real, width: real, height: real, ground: [4]f32, shown: Option[Shown] = None,
              strokes: []const Stroke = [], scale: real = 1.0, dark: Option[Dark] = None)
@@ -45,10 +45,13 @@ draw_through(r: &Renderer, device: &GpuDevice, cmd: GpuCommandBuffer, color: &Gp
     var u = lens_uniforms(lens, half, width, height)
 
     val creased = dark.map(d -> (d, r.crease_pipelines(device, color_format, depth_format, true)))
-    val plain = () -> creased match
-        Some((d, with)) -> bind_dark(pass, cmd, with, with.surface, d, d.strength)
-        None -> pass.bind_pipeline(pipeline.surface)
-    val brush = r.brush(device, color_format, depth_format, true, creased, plain)
+    val lighting = r.lighting_of(doc, shown)
+    val lamps = lamp_uniforms(lighting, lens.at)
+    val lamp = if lamps.is_some() then Some(r.lamp_pipelines(device, color_format, depth_format, true)) else None
+    val plain = plain_brush(pass, cmd, pipeline.surface, creased, lamp, lamps)
+    val brush = r.brush(device, color_format, depth_format, true, creased, lamp.is_some(), plain)
+
+    u.light[3] = f32(dimmed(lighting.light()))
 
     plain()
     u.shine[1] = if r.only_light then 1.0 else 0.0
@@ -71,7 +74,7 @@ private[renderer] lens_uniforms(lens: Lens, half: real, width: real, height: rea
     val unmoved = identity_transform()
 
     Uniforms(lens.projection(half, width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
-             none, [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none, none, [f32(width), f32(height), 0.0, 0.0],
+             none, [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 1.0], none, none, [f32(width), f32(height), 0.0, 0.0],
              none, none, none, none, none, none, none, none, none, none)
 end lens_uniforms
 

@@ -1,0 +1,166 @@
+module sh.sysl.tekton.renderer
+
+// The shaders of the lights that stand in a scene. They come after `CREASE_SHADERS`, whose trees they look through for what is in the way.
+//
+// **Light adds up as light does**, and not as the numbers of a picture, of which twice as much is not twice as bright.
+val LAMP_SHADERS: string = raw"""
+    struct Lamp {
+        float4 place;       // where it is, and the radius of the ball its light comes from
+        float4 color;       // how much light it gives in each colour where the distance is the whole reach, and the reach
+        float4 way;         // which way its cone goes, and the cosine at the edge of that, or -2 where it shines all round
+        float4 cone;        // the cosine up to which the cone has all of its light
+    };
+
+    struct Lamps {
+        float4 about;       // how many there are
+        Lamp all[64];
+    };
+
+    // How much a place gets of a ball of light that stands so far over its horizon, which is the cosine to the middle of it, and looks so large. It comes up over the
+    // horizon bit by bit. So the edge of the lit side of a round thing, which is made of flat faces, is soft and not a row of teeth.
+    static float above(float facing, float large) {
+        if (facing >= large) return facing;
+        if (facing <= -large) return 0.0;
+
+        return (facing + large) * (facing + large) / (4.0 * large);
+    }
+
+    // The light of one that falls on a place that faces this way where nothing is between.
+    static float3 falls(constant Lamp& l, float3 from, float3 n) {
+        float3 to = l.place.xyz - from;
+        float d = length(to);
+
+        if (d >= l.color.w || d <= 0.0) return float3(0.0);
+
+        float3 along = to / d;
+        float facing = above(dot(n, along), min(l.place.w / d, 1.0));
+
+        if (facing <= 0.0) return float3(0.0);
+
+        float part = max(max(d, l.place.w) / l.color.w, 0.001);
+        float left = 1.0 - part * part * part * part;
+        float cone = l.way.w < -1.5 ? 1.0 : smoothstep(l.way.w, l.cone.x, -dot(along, l.way.xyz));
+
+        return l.color.rgb * (facing * left * left * cone / (part * part));
+    }
+
+    // A colour of a picture with this much light more on it, `own` being that of the surface. It is as it was where there is none, to the last bit, and as bright
+    // as the sum up to half of all light. What is more comes ever nearer to white and never to the end of it, so that no place is burnt out to one flat colour.
+    static float3 lit_by(float3 seen, float3 own, float3 light) {
+        if (max(max(light.r, light.g), light.b) <= 0.0) return seen;
+
+        float3 was = pow(max(seen, 0.0), 2.2);
+        float3 sum = was + pow(max(own, 0.0), 2.2) * min(light, 10000.0);
+        float3 knee = max(was, 0.5);
+        float3 room = max(1.0 - knee, 0.0001);
+        float3 soft = knee + room * (1.0 - exp(-max(sum - knee, 0.0) / room));
+
+        return pow(select(soft, sum, sum <= knee), 1.0 / 2.2);
+    }
+
+    // How much is seen from a place that faces this way of a ball that gives light, from 0 to 1: of so many places all over it that are over its horizon, those with
+    // nothing in the way. What is within the ball is
+    // never in the way, so a lamp's own glass is not. The scene's ordinary light is such a ball too, were it put far off.
+    //
+    // **The places are the same for every pixel**, but for the four that are averaged into one, whose are between one another's. So the edge of a shadow goes over from
+    // light to dark in even steps, with no grain in it, and nothing of it stirs when the view turns.
+    static float seen_of(float3 from, float3 n, float3 middle, float radius, int ways, uint2 pixel, constant Creases& c, texture2d<float> nodes, texture2d<float> faces,
+                         texture2d<float> stands) {
+        const int count = radius > 0.0 ? ways : 1;
+        const float turn = float((pixel.x & 1u) + 2u * (pixel.y & 1u));
+        float3 to = middle - from;
+        float outside = dot(to, to) - radius * radius;
+        int over = 0;
+        int lit = 0;
+
+        if (outside <= 0.0) return 1.0;
+
+        for (int k = 0; k < count; k++) {
+            float z = 1.0 - (2.0 * float(k) + 0.25 + 0.5 * turn) / float(count);
+            float r = sqrt(max(1.0 - z * z, 0.0));
+            float angle = 2.39996323 * (4.0 * float(k) + turn);
+            float3 along = normalize(to + radius * float3(r * cos(angle), r * sin(angle), z));
+
+            if (dot(n, along) <= 0.0) continue;
+
+            over += 1;
+
+            float b = dot(along, to);
+            float far = (b - sqrt(max(b * b - outside, 0.0))) * 0.9999;
+            float3 met = float3(0.0);
+
+            if (!look(from, along, c, nodes, faces, stands, far, met, true)) lit += 1;
+        }
+
+        return over > 0 ? float(lit) / float(over) : 0.0;
+    }
+
+    // The light that falls on a surface from all of them, each as far as it is seen from there.
+    [[early_fragment_tests]]
+    fragment float4 lamp_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]], constant Lamps& l [[buffer(2)]],
+                                  texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]], texture2d<float> stands [[texture(2)]]) {
+        float3 from;
+        float3 n;
+
+        // Past an edge of the face by less than a pixel it is taken to lie between the faces that meet there. **Nothing here asks how a number changes from pixel to
+        // pixel.** That would have the device work out pixels beside the face too, for which a texture need not say what is in it, and a look ends by what it reads.
+        if (!seat_of(in, u, c, nodes, faces, stands, from, n) || u.size.w > 0.5) n = normalize(in.normal);
+        if (!(dot(n, n) > 0.5)) n = normalize(u.eye.xyz - in.world);
+
+        float3 all = float3(0.0);
+
+        for (int i = 0; i < int(l.about.x); i++) {
+            float3 light = falls(l.all[i], in.world, n);
+
+            if (max(max(light.r, light.g), light.b) < 0.00005) continue;
+
+            all += light * seen_of(from, n, l.all[i].place.xyz, l.all[i].place.w, int(c.about.z), uint2(in.position.xy), c, nodes, faces, stands);
+        }
+
+        return float4(min(all, 10000.0), 1.0);
+    }
+
+    // The surface with its creases and with the light that was found for it.
+    fragment float4 lit_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                 texture2d<float> dark [[texture(0)]], texture2d<float> light [[texture(1)]]) {
+        float4 seen = creased(in, u, c, dark, u.color.rgb);
+
+        seen.rgb = lit_by(seen.rgb, u.color.rgb, light.read(uint2(in.position.xy)).rgb);
+        return float4(shining(seen.rgb, u.color.rgb, u, u.glow.a), seen.a);
+    }
+
+    // All of their light on a place, as if nothing were ever in the way.
+    static float3 all_falls(constant Lamps& l, float3 from, float3 n) {
+        float3 all = float3(0.0);
+
+        for (int i = 0; i < int(l.about.x); i++) all += falls(l.all[i], from, n);
+
+        return all;
+    }
+
+    static float3 open_light(Surface in, constant Uniforms& u, constant Lamps& l) {
+        float3 n = normalize(cross(dfdx(in.world), dfdy(in.world)));
+
+        if (dot(n, u.eye.xyz - in.world) < 0.0) n = -n;
+        if (u.size.w > 0.5) n = normalize(in.normal);
+
+        return all_falls(l, in.world, n);
+    }
+
+    // The surface in the window, where there is no time to look for what is in the way.
+    fragment float4 open_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Lamps& l [[buffer(1)]]) {
+        float4 seen = lit_surface(in, u);
+
+        seen.rgb = lit_by(seen.rgb, u.color.rgb, open_light(in, u, l));
+        return float4(shining(seen.rgb, u.color.rgb, u, u.glow.a), seen.a);
+    }
+
+    // The ground there, with as much of the ordinary light as there is and that of the lights.
+    fragment float4 floor_fragment(Ground in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Lamps& l [[buffer(1)]]) {
+        float fade;
+        float3 own = ground_color(in, u, fade);
+        float3 n = float3(0.0, 0.0, u.eye.z < 0.0 ? -1.0 : 1.0);
+
+        return float4(mix(lit_by(own * u.light.w, own, all_falls(l, float3(in.plan, 0.0), n)), u.color.rgb, fade), 1.0);
+    }
+    """

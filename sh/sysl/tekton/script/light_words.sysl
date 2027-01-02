@@ -1,0 +1,103 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{HostValue, Slate}
+import sh.sysl.tekton.document.StandShown
+import sh.sysl.tekton.joints.{GROUND, HERE, new_tree}
+import sh.sysl.tekton.lens.{LEAST_CONE, Lamp, MOST_CONE, MOST_LIGHT_REACH, MOST_STRENGTH, Room, Stand, USUAL_CONE, USUAL_LIGHT_REACH, USUAL_LIGHT_SIZE, usual_up}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.buf
+
+// The words for lights: one that stands in the scene by itself, one on a part of a machine, one on a solid, and how much light there is in the scene without them.
+
+private const KIND_OF_LIGHT: string = "light"
+private val LIGHT_OPTIONS: [9]string = ["at", "to", "along", "up", "color", "strength", "reach", "size", "cone"]
+private val JOINT_LIGHT_OPTIONS: [10]string = ["on", "at", "to", "along", "up", "color", "strength", "reach", "size", "cone"]
+private const TAKES_LIGHT: string = "a name and options, as in `.light(\"bulb\", { at: [0, 0, 20], strength: 2 })`"
+
+private[script] define_lights(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "light", args ->
+        val c = call(session, "`light`", args, 0, 1, 1, "a name and options, as in `light(\"lamp\", { at: [0, 0, 200], reach: 400 })`", LIGHT_OPTIONS[..])?
+        val name = standing_name(c, KIND_OF_LIGHT)?
+        val lamp = lamp_of(c)?
+
+        session.charge(1, 0)?
+        session.place_lamp(name, lamp, StandShown(None, GROUND, lamp.stand))?
+        Ok(Null))?
+
+    define(s, session, "jointed_light", args ->
+        val c = call(session, "`.light`", args, 1, 1, 1, TAKES_LIGHT, JOINT_LIGHT_OPTIONS[..])?
+
+        lit_machine(c, jointed_subject(c)?))?
+
+    // A solid with a light on it is a machine with no joints, which carries both.
+    define(s, session, "solid_light", args ->
+        val c = call(session, "`.light`", args, 1, 1, 1, TAKES_LIGHT, LIGHT_OPTIONS[..])?
+
+        lit_machine(c, Jointed(Machine(new_tree(), new_tree().start(), buf(), Some(c.subject()?), None, buf(), buf(), buf()), HERE)))?
+
+    define(s, session, "room", args ->
+        val c = call(session, "`room`", args, 0, 0, 0, "only options, as in `room({ light: 0.1, background: \"#101018\" })`", ["light", "background"])?
+
+        if session.room is Some(_) then return Err("`room` is for the whole scene, so a script says it once")
+
+        val light = number_option(c, "light")?
+
+        if light is Some(k) && (k < 0.0 || k > 1.0) then return Err(s"`light` of `room` must be from 0, for none but that of its lights, to 1, and this is ${plain(k)}")
+
+        session.charge(1, 0)?
+        session.room = Some(Room(light, color_option(c, "background")?))
+        Ok(Null))
+end define_lights
+
+// A machine with one more light on it.
+private lit_machine(c: Call, j: &Jointed) -> Result[HostValue, string]
+    val m = j.machine
+    val name = standing_name(c, KIND_OF_LIGHT)?
+
+    for other in m.lamps.view() do if other.name == name then return Err(taken(KIND_OF_LIGHT, name))
+
+    val lamp = lamp_of(c)?
+    val (on, stand) = mounted_on(c, m, lamp.stand)?
+    val all = m.lamps.copy()
+
+    all.push(Mounted(name, on, lamp.placed(stand)))
+    c.session.charge(1, long(all.len()))?
+    c.session.kept_jointed(Jointed(Machine(m.tree, m.pose, m.solids, m.base, m.skin, m.cameras, m.finders, all), j.place))
+end lit_machine
+
+// The light the options of a call describe, in the space they are in.
+private lamp_of(c: Call) -> Result[Lamp, string]
+    val aimed = c.option("to").is_some() || c.option("along").is_some()
+    val cone = number_option(c, "cone")?
+
+    if !aimed && (cone.is_some() || c.option("up").is_some())
+        return Err(s"${c.spoken} shines in a cone only where it is told which way: give it `to`, a point to shine at, or `along`, the way to shine")
+
+    if cone is Some(a) && (a < LEAST_CONE || a > MOST_CONE)
+        return Err(s"`cone` of ${c.spoken} must be from ${plain(LEAST_CONE)} to ${plain(MOST_CONE)} degrees, and this is ${plain(a)}")
+
+    val down = Vec3(0.0, 0.0, -1.0)
+    val stand = if aimed then stand_of(c, KIND_OF_LIGHT, "shine")? else Stand(place_option(c, "at")?.unwrap_or(HERE.at), down, usual_up(down))
+    val strength = number_option(c, "strength")?.unwrap_or(1.0)
+
+    if strength < 0.0 || strength > MOST_STRENGTH
+        return Err(s"`strength` of ${c.spoken} must be from 0, for a light that is off, to ${plain(MOST_STRENGTH)}, and this is ${plain(strength)}")
+
+    val reach = number_option(c, "reach")?.unwrap_or(USUAL_LIGHT_REACH)
+
+    if reach <= 0.0 || reach > MOST_LIGHT_REACH
+        return Err(s"`reach` of ${c.spoken} must be more than 0 and at most ${plain(MOST_LIGHT_REACH)} mm, and this is ${plain(reach)}")
+
+    // One that nobody said is never large beside a short reach.
+    val size = number_option(c, "size")?.unwrap_or(USUAL_LIGHT_SIZE.min(reach * 0.05))
+
+    if size < 0.0 || size > reach then return Err(s"`size` of ${c.spoken} must be from 0 to its reach, ${plain(reach)} mm, and this is ${plain(size)}")
+
+    Ok(Lamp(stand, color_option(c, "color")?.unwrap_or(0xFFFFFF), strength, reach, size, if aimed then Some(cone.unwrap_or(USUAL_CONE)) else None))
+end lamp_of
+
+private color_option(c: Call, name: string) -> Result[Option[int], string] =
+    c.option(name) match
+        Some(Text(text)) -> Ok(Some(color_of(text).ok_or(s"`${name}` of ${c.spoken} must be a colour such as \"#ff8800\", and this is ${said(c.session, Text(text))}")?))
+        Some(v) -> Err(s"`${name}` of ${c.spoken} must be a colour such as \"#ff8800\", and this is ${said(c.session, v)}")
+        None -> Ok(None)

@@ -30,16 +30,19 @@ val CREASE_SHADERS: string = raw"""
         return 1.0 / select(d, float3(1.0e-18), abs(d) < float3(1.0e-18));
     }
 
+    // No look goes on for longer than this, whatever it reads: one without an end stops the whole device, and with it every later picture.
+    constant int MOST_STEPS = 16384;
+
     // The nearest front of a face of one mesh before `far`, which becomes how far off that is, `facing` the way it faces. **The back of a face is
-    // passed through**, as it is not drawn: so a ray that starts a hair under the surface it is on is not stopped by it.
+    // passed through**, as it is not drawn: so a ray that starts a hair under the surface it is on is not stopped by it. With `any` the first that is come by will do.
     static void look_in(texture2d<float> nodes, texture2d<float> faces, uint node, uint face, float mirror, float3 from, float3 along,
-                        thread float& far, thread float3& facing, thread bool& found) {
+                        thread float& far, thread float3& facing, thread bool& found, bool any) {
         uint waiting[64];
         int held = 0;
         uint at = 0;
         float3 over = one_over(along);
 
-        while (true) {
+        for (int step = 0; step < MOST_STEPS; step++) {
             uint t = (node + at) * 4;
             float4 a0 = texel(nodes, t);
             float4 a1 = texel(nodes, t + 1);
@@ -79,6 +82,8 @@ val CREASE_SHADERS: string = raw"""
                         far = d;
                         facing = n * mirror;
                         found = true;
+
+                        if (any) return;
                     }
                 }
             }
@@ -100,14 +105,14 @@ val CREASE_SHADERS: string = raw"""
 
     // The nearest front of anything that stands in the scene before `far`, as `look_in` finds it in one mesh.
     static bool look(float3 from, float3 along, constant Creases& c, texture2d<float> nodes, texture2d<float> faces, texture2d<float> stands,
-                     thread float& far, thread float3& met) {
+                     thread float& far, thread float3& met, bool any = false) {
         bool found = false;
         float3 over = one_over(along);
         uint waiting[64];
         int held = 0;
         uint at = 0;
 
-        while (true) {
+        for (int step = 0; step < MOST_STEPS; step++) {
             uint t = at * 4;
             float4 box[4] = { texel(stands, t), texel(stands, t + 1), texel(stands, t + 2), texel(stands, t + 3) };
             int next = -1;
@@ -137,11 +142,13 @@ val CREASE_SHADERS: string = raw"""
                     bool here = false;
 
                     look_in(nodes, faces, uint(where.x), uint(where.y), where.z, x * from.x + y * from.y + zz * from.z + o,
-                            x * along.x + y * along.y + zz * along.z, far, own, here);
+                            x * along.x + y * along.y + zz * along.z, far, own, here, any);
 
                     if (here) {
                         met = float3(dot(x, own), dot(y, own), dot(zz, own));
                         found = true;
+
+                        if (any) return true;
                     }
                 }
             }
@@ -150,6 +157,8 @@ val CREASE_SHADERS: string = raw"""
             else if (held > 0) at = waiting[--held];
             else return found;
         }
+
+        return found;
     }
 
     // How much of what is round a place on a surface is near to it, from 0 where there is nothing to 1. The ways it looks are the same for
@@ -203,10 +212,9 @@ val CREASE_SHADERS: string = raw"""
         return float4(0.0);
     }
 
-    [[early_fragment_tests]]
-    fragment float4 crease_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
-                                    texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]],
-                                    texture2d<float> stands [[texture(2)]]) {
+    // Where a place on a surface is looked from, and the way the face that is seen there lies; or false where none is found.
+    static bool seat_of(Surface in, constant Uniforms& u, constant Creases& c, texture2d<float> nodes, texture2d<float> faces, texture2d<float> stands,
+                        thread float3& from, thread float3& n) {
         float3 to_eye = normalize(u.eye.xyz - in.world);
 
         // It is looked from a little nearer to the eye, as far as one pixel of the finished picture is wide, which is two of these. Where two walls meet
@@ -215,17 +223,30 @@ val CREASE_SHADERS: string = raw"""
         float3 up = float3(u.view_projection[0][1], u.view_projection[1][1], u.view_projection[2][1]);
         float pixel = 2.0 * (u.view_projection * float4(in.world, 1.0)).w / (length(up) * u.size.y);
         float off = 2.0 * pixel + 0.000002 * length(in.world);
-        float3 from = in.world + to_eye * off;
+
+        from = in.world + to_eye * off;
 
         // The face that is seen is asked for where it is. The slope of the position across the pixel would say how it lies too, but not at its
         // edges, where the pixel beside may be of another.
         float far = 1.5 * off;
         float3 met = float3(0.0);
 
-        // Past an edge of it by less than a pixel there is nothing, and nothing beside it either.
-        if (!look(from, -to_eye, c, nodes, faces, stands, far, met)) return float4(0.0);
+        if (!look(from, -to_eye, c, nodes, faces, stands, far, met)) return false;
 
-        float3 n = normalize(met);
+        n = normalize(met);
+        return true;
+    }
+
+    [[early_fragment_tests]]
+    fragment float4 crease_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                    texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]],
+                                    texture2d<float> stands [[texture(2)]]) {
+        float3 from;
+        float3 n;
+
+        // Past an edge of the face by less than a pixel there is nothing, and nothing beside it either.
+        if (!seat_of(in, u, c, nodes, faces, stands, from, n)) return float4(0.0);
+
         float3 smooth = u.size.w > 0.5 ? normalize(in.normal) : n;
 
         return float4(near_things(from, n, smooth, uint2(in.position.xy), c, nodes, faces, stands), 0.0, 0.0, 1.0);

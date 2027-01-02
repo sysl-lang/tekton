@@ -1,0 +1,132 @@
+module sh.sysl.tekton.renderer
+
+import sh.sysl.sdl3.{GPU_COMPAREOP_GREATER, GPU_COMPAREOP_GREATER_OR_EQUAL, GPU_COMPAREOP_LESS, GPU_COMPAREOP_LESS_OR_EQUAL, GPU_CULLMODE_BACK, GPU_SHADERFORMAT_MSL,
+                     GPU_SHADERSTAGE_FRAGMENT, GPU_SHADERSTAGE_VERTEX, GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, GPU_VERTEXELEMENTFORMAT_FLOAT3, GpuCommandBuffer, GpuDevice,
+                     GpuPipeline, vertex_attribute, vertex_buffer}
+import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, lighting_in}
+import sh.sysl.tekton.lens.{CONE_FULL, FULL_AT, Lamp, Lighting, MOST_LIGHTS, dimmed, no_lighting}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.buf
+import sysl.math.pi
+import sysl.raw.ptr_cast
+
+// The lights that stand in a scene, and how much of its ordinary light there is.
+//
+// **A picture has their shadows and the window has none.** For a picture the light that falls on each pixel is worked out before it is drawn, by looks through the same
+// trees that its creases come from (`Renderer.creases`). The window adds up the light of all of them as if nothing were in the way.
+//
+// Where nothing shines and the ordinary light is whole, none of this is used.
+
+// The format of the texture that has the light on every pixel.
+private[renderer] const LIGHT_FORMAT: i32 = GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT
+
+// How many looks go to a light from each pixel, and a picture's pixel is the mean of four of these with looks of their own. One with no size takes one.
+private[renderer] const LOOKS: int = 32
+
+private const LAMP_PLACES: usize = 64
+
+// Laid out as the shaders' `Lamps`, each as four of four.
+private[renderer] struct LampUniforms
+    about: [4]f32
+    all: [LAMP_PLACES][16]f32
+
+private[renderer] struct LampPipelines
+    color_format: i32
+    depth_format: i32
+    backwards: bool
+
+    // What finds the light on every pixel, and the surface with that.
+    found: &GpuPipeline
+    lit: &GpuPipeline
+
+    // The surface and the ground with the light of all, shadows left out.
+    open: &GpuPipeline
+    floor: &GpuPipeline
+end LampPipelines
+
+impl Renderer
+    // The lights this is to draw a document with and the rest of its light.
+    private[renderer] lighting_of(&self, doc: &Document, shown: Option[Shown]) -> &Lighting =
+        if self.plainly || self.only_light then no_lighting() else lighting_in(doc, shown.map(s -> (s.id, s.step)))
+
+    private[renderer] lamp_pipelines(&self, device: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool) -> LampPipelines
+        for p in self.lamp.view()
+            if p.color_format == color_format && p.depth_format == depth_format && p.backwards == backwards then return p
+
+        val made = make_lamp_pipelines(device, color_format, depth_format, backwards)
+
+        self.lamp.push(made)
+        made
+    end lamp_pipelines
+end Renderer
+
+// How many of the lights shine.
+private[renderer] shining_count(l: &Lighting) -> usize
+    var n = 0usize
+
+    for one in l.lamps.view() do if one.lamp.strength > 0.0 then n += 1
+
+    n
+end shining_count
+
+// The lights that shine, up to as many as there is room for, told from `origin`; or nothing where none does.
+private[renderer] lamp_uniforms(l: &Lighting, origin: Vec3) -> Option[LampUniforms]
+    var out = no_lamps()
+    var n = 0usize
+
+    for one in l.lamps.view()
+        if one.lamp.strength > 0.0 && n < MOST_LIGHTS
+            out.all[n] = numbers_of(one.lamp, origin)
+            n += 1
+
+    if n == 0 then return None
+
+    out.about[0] = f32(n)
+    Some(out)
+end lamp_uniforms
+
+private[renderer] no_lamps() -> LampUniforms = LampUniforms([0.0; 4], [[0.0; 16]; LAMP_PLACES])
+
+private numbers_of(l: Lamp, origin: Vec3) -> [16]f32
+    val (at, way) = (l.stand.at - origin, l.stand.ahead)
+    val part = (shift: int) -> f32((real(l.color >> shift & 255) / 255.0).pow(2.2) * l.strength * FULL_AT * FULL_AT)
+    val edge = (share: real) -> l.cone.map(a -> f32((a * share * pi / 360.0).cos())).unwrap_or(-2.0)
+
+    [f32(at.x), f32(at.y), f32(at.z), f32(l.size / 2.0),
+     part(16), part(8), part(0), f32(l.reach),
+     f32(way.x), f32(way.y), f32(way.z), edge(1.0),
+     edge(CONE_FULL), 0.0, 0.0, 0.0]
+end numbers_of
+
+private[renderer] push_lamps(cmd: GpuCommandBuffer, slot: u32, l: *LampUniforms) = cmd.push_fragment_uniforms(slot, ptr_cast(l), u32(sizeof(LampUniforms)))
+
+// The colour behind everything in the window: what the scene says, or this one with as much light as there is.
+behind(l: &Lighting, usual: [3]f32) -> [3]f32
+    if l.room.background is Some(rgb) then return rgb_color(rgb)
+
+    val left = f32(dimmed(l.light()))
+
+    [usual[0] * left, usual[1] * left, usual[2] * left]
+end behind
+
+private make_lamp_pipelines(dev: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool) -> LampPipelines
+    val code = SHADERS + CREASE_SHADERS + LAMP_SHADERS
+    val buffers = [vertex_buffer(0, u32(FLOATS_PER_VERTEX * sizeof(f32)))]
+    val attributes = [vertex_attribute(0, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
+                      vertex_attribute(1, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 12)]
+    val vertex = (entry: string) -> dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, entry, uniform_buffers = 1).expect(s"${entry}, a shader")
+    val fragment = (entry: string, textures: u32, uniforms: u32) ->
+        dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, entry, samplers = textures, uniform_buffers = uniforms).expect(s"${entry}, a shader")
+    val shape = vertex("surface_vertex")
+    val nearer = if backwards then GPU_COMPAREOP_GREATER else GPU_COMPAREOP_LESS
+
+    LampPipelines(color_format, depth_format, backwards,
+        found = dev.pipeline(shape, fragment("lamp_fragment", 3, 3), buffers, attributes, LIGHT_FORMAT, depth_format = depth_format, cull = GPU_CULLMODE_BACK,
+                             depth_compare = if backwards then GPU_COMPAREOP_GREATER_OR_EQUAL else GPU_COMPAREOP_LESS_OR_EQUAL, depth_write = false).expect("the lights' pipeline"),
+        lit = dev.pipeline(shape, fragment("lit_fragment", 2, 2), buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,
+                           depth_compare = nearer).expect("the pipeline of a surface with lights on it"),
+        open = dev.pipeline(shape, fragment("open_fragment", 0, 2), buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,
+                            depth_compare = nearer).expect("the pipeline of a surface in the window with lights on it"),
+        floor = dev.pipeline(vertex("ground_vertex"), fragment("floor_fragment", 0, 2), [], [], color_format, depth_format = depth_format, depth_test = false,
+                             depth_write = false).expect("the pipeline of the ground with lights on it"))
+end make_lamp_pipelines

@@ -1,0 +1,101 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.tekton.document.Tone
+import sh.sysl.tekton.lens.{Lamp, MOST_STRENGTH}
+import sh.sysl.tekton.script.plain
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+
+// The lights of a scene that runs: one is switched on and off, fades, or takes another colour, `light?name=lamp&to=0&in=0.5`.
+//
+// Where a light stands goes with what carries it, as a camera does. Nothing is made again for any of it.
+
+// What a light was told.
+private[running] struct LampLook
+    strength: Track
+    color: Track
+
+    left(&self, now: long) -> long = self.strength.left(now).max(self.color.left(now))
+
+    // A light as it shines now.
+    shown(&self, l: Lamp, now: long) -> Lamp
+        val (strength, color) = (self.strength.at(now), self.color.at(now))
+
+        if strength.is_none() && color.is_none() then return l
+
+        val own = [real(l.color >> 16 & 255) / 255.0, real(l.color >> 8 & 255) / 255.0, real(l.color & 255) / 255.0]
+        val now_ = gone_over(own, color)
+        val part = (k: int) -> int((now_[k] * 255.0).round().max(0.0).min(255.0))
+
+        l.shining(gone_over([l.strength, 0.0, 0.0], strength)[0], part(0) << 16 | part(1) << 8 | part(2))
+    end shown
+
+    private[running] halt(&self, now: long)
+        self.strength = self.strength.halted(now)
+        self.color = self.color.halted(now)
+end LampLook
+
+private[running] lamp_looks_for(count: usize) -> Buf[&LampLook]
+    val out: Buf[&LampLook] = buf()
+
+    for _ in 0..<count do out.push(LampLook(NO_TRACK, NO_TRACK))
+
+    out
+end lamp_looks_for
+
+private gone_over(from: [3]real, tone: Option[Tone]) -> [3]real
+    val t = tone match
+        Some(t) -> t
+        None -> return from
+    var out = from
+
+    for k in 0..<3 do out[k] += (t.to[k] - from[k]) * t.way
+
+    out
+end gone_over
+
+// The light that `name` names, or the only one there is.
+private lamp_meant(r: &Running, g: &Given) -> Result[usize, Declined]
+    if r.lamps.len() == 0 then return Err(Declined(404, "There is no light in the scene: a script makes one with `light`"))
+
+    val names: Buf[string] = buf()
+
+    for l in r.lamps.view() do names.push(l.name)
+
+    val name = g.of("name") match
+        Some(given) -> given
+        None -> return if names.len() == 1 then Ok(0) else bad(s"Say which light with `name`: there is ${said_names(names.view())}")
+
+    names.view().index_of(name).ok_or(Declined(404, s"There is no light ${quoted(name)}: there is ${said_names(names.view())}"))
+end lamp_meant
+
+// Have a light shine so much, or in another colour.
+private[running] light_lamp(r: &Running, g: &Given) -> Result[long, Declined]
+    val i = lamp_meant(r, g)?
+    val to = g.number("to")?
+    val color = color_given(g, "color")?
+
+    if to.is_none() && color.is_none() then return bad("`light` needs `to`, its strength, where 0 is off, or `color`, the colour it shines in")
+
+    if to is Some(n) && (n < 0.0 || n > MOST_STRENGTH)
+        return bad(s"`to` of `light` is from 0, for off, to ${plain(MOST_STRENGTH)}, and this is ${plain(n)}")
+
+    val course = fading(r, g)?
+    val look = r.lamp_looks[i]
+
+    if to is Some(n) then look.strength = sent(r, look.strength, course, [n, 0.0, 0.0])
+    if color is Some(c) then look.color = sent(r, look.color, course, c)
+
+    r.touched()
+
+    if course.steps > 0 then r.sent.push(Dims(int(i), course))
+
+    Ok(course.steps)
+end light_lamp
+
+// Whether a light is still on the way that one command sent it on.
+private[running] is_dimming(r: &Running, lamp: int, course: Course) -> bool
+    val look = r.lamp_looks[usize(lamp)]
+
+    course.left(r.steps) > 0 && [look.strength, look.color].any(t -> t.live.map(f -> f.course == course).unwrap_or(false))
+end is_dimming

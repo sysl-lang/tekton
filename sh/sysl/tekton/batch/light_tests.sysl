@@ -1,0 +1,117 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.png
+import sh.sysl.tekton.document.lighting_in
+import sh.sysl.tekton.files.load_file
+import sh.sysl.tekton.options.parse_options
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, read_bytes, remove_dir_all, write_text}
+
+// Lights with no window: pictures, films, a scene that runs, and a document that is saved and opened.
+
+private const PART: string =
+    raw"""
+    val t = param("t", 0, { min: 0, max: 4, play: 1 })
+    room({ light: 0.05, background: "#101018" })
+    show(box(200, 200, 10).at(0, 0, -10).colored("#808080"))
+    light("lamp", { at: [-50, 0, 60], reach: 300, strength: if t - floor(t) < 0.5 then 1 else 0 })
+    camera("eye", { at: [0, 0, 400], along: [0, 0, -1], size: [60, 60], fov: 40 })
+    """
+
+private told(args: []const string) -> Result[string, string]
+    val all: Buf[string] = buf()
+
+    all.push("tekton")
+    all.extend(args)
+    batch_command(parse_options(all.view())?, text -> ())
+
+private with_part(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-lights").unwrap()
+
+    write_text(s"${dir}/part.sl", PART).unwrap()
+    body(dir, s"${dir}/part.sl")
+    remove_dir_all(dir).unwrap()
+end with_part
+
+// The brightness of the corner, which is background, under the lamp, and as far on the other side; and whether anything is clear.
+private places(file: string) -> ((int, int, int), int, int, bool)
+    val p = png.decode(read_bytes(file).unwrap().view()).unwrap()
+    val channels = p.data.len / (p.width * p.height)
+    val at = (x: usize, y: usize) -> (y * p.width + x) * channels
+    var clear = false
+
+    if channels == 4 then for i in 0..<p.width * p.height do if p.data[i * 4 + 3] != 255u8 then clear = true
+
+    ((int(p.data[0]), int(p.data[1]), int(p.data[2])), int(p.data[at(p.width * 33 / 100, p.height / 2) + 1]), int(p.data[at(p.width * 67 / 100, p.height / 2) + 1]), clear)
+end places
+
+@test
+private a_dark_room_is_lit_by_its_lamp_and_the_command_line_has_the_last_word()
+    with_part((dir, file) ->
+        val out = s"${dir}/a.png"
+        val drawn = (args: []const string) ->
+            val all: Buf[string] = buf()
+
+            all.extend(args)
+            all.extend(["--picture", out, file])
+            told(all.view()).unwrap()
+            places(out)
+        val usual = drawn(["--camera", "eye"])
+
+        assert_eq(usual.0, (0x10, 0x10, 0x18), "its background")
+        assert(usual.1 > usual.2 + 30 && !usual.3, s"brighter under the lamp: ${usual.1} ${usual.2}")
+
+        val off = drawn(["--camera", "eye", "--set", "t=0.7"])
+
+        assert(off.1 < 50 && off.1 == off.2, s"off: ${off.1}")
+        assert(drawn(["--camera", "eye", "--set", "t=0.7", "--light", "1"]).1 > 100)
+        assert_eq(drawn(["--camera", "eye", "--background", "#ff0000"]).0, (255, 0, 0))
+
+        // An ordinary picture has the background too, and is clear without one.
+        val whole = drawn(["--size", "300x300"])
+
+        assert_eq((whole.0, whole.3), ((0x10, 0x10, 0x18), false))
+        assert_eq(told(["--light", "1", file]).unwrap_err(), "--light goes with --picture or --frames")
+        assert_eq(told(["--background", "000000", file]).unwrap_err(), "--background goes with --picture or --frames")
+        assert(told(["--light", "1.5", "--picture", out, file]).is_err() && told(["--background", "12345g", "--picture", out, file]).is_err()))
+end a_dark_room_is_lit_by_its_lamp_and_the_command_line_has_the_last_word
+
+@test
+private a_lamp_blinks_in_a_film_and_in_a_scene_that_runs()
+    with_part((dir, file) ->
+        val out = s"${dir}/frames"
+        var lit = ""
+
+        told(["--camera", "eye", "--steps", "16", "--frames", out, file]).unwrap()
+
+        for i in 0..<16 do lit = lit + (if places(s"${out}/00${if i < 10 then "0" else ""}${i}.png").1 > 60 then "1" else "0")
+
+        assert_eq(lit, "1100110011001100")
+        write_text(s"${dir}/c.txt", "0 light?name=lamp&to=0\n1 light?to=1\n").unwrap()
+
+        val at = (seconds: string) ->
+            told(["--run", s"${dir}/c.txt", "--at", seconds, "--camera", "eye", "--picture", s"${dir}/r.png", file]).unwrap()
+            places(s"${dir}/r.png").1
+
+        assert(at("0.5") < 50 && at("1") > 60))
+end a_lamp_blinks_in_a_film_and_in_a_scene_that_runs
+
+@test
+private a_saved_scene_has_its_lights_when_it_is_opened()
+    with_part((dir, file) ->
+        val saved = s"${dir}/a.tekton"
+
+        told(["--save", saved, file]).unwrap()
+
+        val l = lighting_in(load_file(saved).unwrap())
+
+        assert_eq((l.lamps.len(), l.lamps[0].name, l.lamps[0].lamp.reach, l.light(), l.room.background), (1usize, "lamp", 300.0, 0.05, Some(0x101018)))
+
+        val (a, b) = (s"${dir}/a.png", s"${dir}/b.png")
+
+        told(["--camera", "eye", "--picture", a, file]).unwrap()
+        told(["--camera", "eye", "--picture", b, saved]).unwrap()
+        assert(read_bytes(a).unwrap().view() == read_bytes(b).unwrap().view(), "the same picture")
+        assert(told(["--report", file]).unwrap().contains("\"lights\":[{\"name\":\"lamp\"")))
+end a_saved_scene_has_its_lights_when_it_is_opened

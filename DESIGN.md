@@ -366,22 +366,72 @@ laid over (`sheet/halo.sysl`). It is in the picture and not in the scene: it lie
 
 What it does badly:
 
-- **It lights nothing.** What stands beside a lamp is as dark as before, a lamp casts a shadow on the ground as any part does, and it darkens the creases of what is near it.
+- **It lights nothing by itself.** A lamp that lights the things around it has a light on it as well (§ Lights). It casts a shadow on the ground as any part does, and it darkens
+  the creases of what is near it.
 - Past 1 nothing but the whiteness and the halo say how bright it is, and a picture has no more than 255 to say it with.
 - A halo that reaches the edge of a film's picture, or of a camera's, ends there. In `--picture` the camera steps back until all of it is in, so the part is smaller.
 - The slices of `--views`, and every STL, 3MF and OBJ, know nothing of it. A halo is not for `--views`.
 - A hole with a colour of its own in a lamp counts as having said 0, so `glow` in a scene that runs lights its walls too.
-- The state of a scene that runs does not tell what glows.
+- The state of a scene that runs does not tell what glows, but for its lights.
 
-**Real lights**, what is around a lamp lit by it, would need:
+### Lights
 
-- **A strength apart from the whiteness**, since 1 is now only "its own colour": how much light a square millimetre gives, and how bright a picture is to be over all, or else every lamp burns out.
-- **For pictures, the rays that the creases already send.** Each pixel looks 128 ways (§ Creases) and asks only how near something is. Were it told which triangle it met, with that one's glow beside it in
-  the tree's texture, the light of all that glows near would come from the same looks, with its shadows. The reach would have to end for light, as creases end at theirs. A small or far lamp
-  is met by few of 128 looks, which shows as grain: those need looks sent at the lamp itself, some at each glowing part by its size and distance, and the two weighed.
-- **For the window**, which has no time for that, a few point lights: each glowing part as one at its middle with its mean colour, falling off with the square of the distance, without shadows.
-- The ground takes light where it is drawn, in `--shadow` and `--contact`, whose black has no place for brightness now. And a part should not darken the creases of another by
-  being near where it is itself the light: that is one test where a look meets something that glows.
+A light is a point in the scene that lights what is around it (`lens/lamp`, `script/light_words.sysl`):
+
+```slate
+room({ light: 0.08, background: "#0b0d12" })
+light("moon", { at: [-400, 300, 600], color: "#9fb4ff", strength: 0.5, reach: 2000 })
+show(sphere(30).colored("#ffdca8").glowing(1).light("bulb", { strength: 2, reach: 400, size: 32 }).at(0, 0, 150))
+show(lamp.light("desk", { along: [0, 0, -1], cone: 105 }).set({ turn: 20 }))
+```
+
+| word | what it does |
+|---|---|
+| `light(name, { at, to or along, up, color, strength, reach, size, cone })` | a light that stands still in the scene. It needs no `show` |
+| `.light(name, { at, ... })` on a solid | one that goes with the solid, `at` being in the coordinates the solid is in there. It comes after `.colored`, `.glowing` and what else is for a solid, since what it gives is a machine with no joints, which `.at`, `.turned` and `show` take |
+| `.light(name, { on, at, ... })` on a machine | one on the part `on`, or the one added last, as for `.camera` |
+| `room({ light, background })` | how much of the scene's ordinary light there is, from 0 for none to 1, and what is seen where there is nothing. A script says it once |
+
+- **`strength`** is 1 unless said, from 0, for a light that is off, to 100. **At 1 it shows a surface in its own colour a quarter of its reach away**, where that faces it. Nearer is brighter and farther darker, by the square of the
+  distance, and gently to nothing at the end of its **`reach`**, 500 mm unless said and at most 100 000: `strength * (0.25 / part)² * (1 - part⁴)²`, where `part` is the distance divided by the reach. So twice the reach is a lamp that lights
+  a larger room and not a brighter lamp.
+- **`size`** is how large across the ball is that the light comes from, 10 mm unless said and no more than a twentieth of the reach then. A larger one has softer edges to its shadows. **Nothing inside that ball casts a shadow**, so a bulb's own
+  glass does not if the size is as large as the bulb.
+- **With `to`, a point, or `along`, a way, it shines in a cone**, `cone` degrees wide from side to side, 1 to 170 and 60 unless said. The middle of it has all of the light and the rim less and less. Without them it shines all round.
+- **A glowing part lights nothing unless it has a light too.** `.glowing` says how a part looks, and a light needs a place, a reach and a size, which would be guesses from a shape; each costs time and there is an end to how many there are, so a
+  sign of a hundred glowing letters must not become a hundred lights; and a script that glows is drawn as it was. The word is the same one on a solid, on a machine and by itself.
+- **Lights add up as light does.** The sum is worked out in numbers that go with the light and not in those of a picture, of which twice as much is not twice as bright. What comes to more than half of white goes ever nearer to white and never to the
+  end of it, so nothing is burnt out to one flat patch. `room`'s `light` is in the same numbers: 0.25 is a quarter of the light, and looks half as bright.
+- **It goes with what carries it** as a camera does (§ Cameras in the scene): a joint, `.at` and `.turned`, and the item in a document, moved, grouped or played. A stretch leaves its reach and size.
+- **A script has up to 16 lights**, and a scene of several scripts up to 64 that shine. Past the 16 the script is refused, and past the 64 a picture is, each in a sentence; the window shows the first 64. One that is off is none.
+- **Several scripts in one document**: the darkest `light` holds and the first `background`. Two lights by one name are `a` and `a 2`.
+- **A scene without a word of this is drawn as it was, byte for byte**, and so is one whose lights are all off in a `room` of 1.
+
+**It changes as glow does**: with a played parameter, from which the script works out a strength or a colour, and no solid is joined again for it; and in a scene that runs by `light?name=desk&to=0&in=0.5` (§ A scene that runs).
+
+**On the command line** `--light 0.1` and `--background 101018` go before what the script says, with `--picture` and `--frames`. `--report` ends with the `lights`, where there are any. A camera's own `background` goes before the room's.
+
+**In the file** there is nothing new. Lights are the script's, as cameras are, and are there again when the file is opened. So Ungroup and Edit Mesh, which drop the script, drop them.
+
+**Shadows** are in pictures, films and what a camera sees, always, however dark the creases are. Each pixel looks for the ball of each light through the trees that the creases use (`renderer/lamp_shaders`, `seen_of`): 32 ways, and the four
+pixels that are averaged into one have different ones, so 128. They are the same ways everywhere, so a soft edge goes over in even steps, has no grain and does not stir in a film. A ball that stands half under the horizon of a face lights
+it by half of itself, which makes the edge of the lit side of a round thing soft. `seen_of` takes any ball: one far off and large is the sun, or the scene's ordinary light.
+
+**The window has the lights and no shadows.** @@COST@@
+
+`script/desk_lamp.sl` is a desk lamp with a jointed arm in a dim room, with sliders, a sweep to play and a camera.
+
+What it does badly:
+
+- **Light does not come back from what it falls on.** What only the ceiling or the desk would light is as dark as the room, so the inside of a shade and what is in a shadow need a little of `room`'s `light`. Coloured things throw no colour on others, and nothing shines or mirrors.
+- **In the window light goes through walls**, and a lamp's shade holds nothing back: only its cone does.
+- **The ground of a picture takes no light**, since it is clear there: the black of `--shadow` and `--contact` neither gets brighter nor has the shadows of these lights. A scene with lamps needs a floor or a desk of its own. The ground of the window is lit.
+- The scene's ordinary light still casts no shadow of one part on another.
+- A solid of few flat faces shows them more under a near lamp than under the ordinary light. More `sides` is the cure; a surface that is smooth has none of it.
+- A light whose ball is partly inside a part that is larger than it, as a bulb larger than `size`, is shut in by that part.
+- What hides a light far thinner than the light's ball, as a wire before a large lamp, has a shadow in a few faint bands.
+- `.light` on a solid makes a machine, which `+`, `-` and `.colored` do not take: it comes last.
+- `--views`, which is for the shape, has neither lights nor `room`, and every STL, 3MF and OBJ knows nothing of them.
 
 ## Files
 
@@ -1182,6 +1232,7 @@ measure.
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
 | `.pictured("map.png", { wrap: "ball" })` | a PNG beside the script wrapped round the solid, `"ball"` or `"round"`, or laid on it, `"flat"`, with `axis`, `turn`, `repeat` and `move`, and with `glow`, another PNG, where it glows (§ Pictures on parts) |
 | `.glowing(0.5)`, `.glowing("#ffd080")`, `.glowing("#ffd080", 2)` | light of its own, from 0 for none to 10, where at 1 it shows its colour whatever the light; in another colour if one is given (§ Parts that glow) |
+| `.light(name, { at, color, strength, reach, size })` | a light on it, which lights what is around (§ Lights) |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
 | `.find(question)` | a list of the faces, edges or corners that answer, each a record of its facts |
@@ -1765,6 +1816,7 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
 | `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
 | `.camera(name, { on, at, to or along, up, fov, size, background, creases, halo })` | a camera on the part `on` (§ Cameras in the scene) |
+| `.light(name, { on, at, to or along, up, color, strength, reach, size, cone })` | a light on the part `on` (§ Lights) |
 | `.range_finder(name, { on, at, to or along, up, reach, rays, spread })` | a range finder on the part `on` (§ Range finders in the scene) |
 
 `script/robot_arm.sl` is an example, with its target on three sliders.
@@ -2063,12 +2115,16 @@ release?thing=crate
 glow?name=lamp&to=1
 glow?name=lamp&to=0.2&color=ff8a2a&in=0.5
 color?name=sign&to=c8553d&in=1
+light?name=desk&to=0&in=0.5
+light?name=desk&to=2&color=ff8a2a
 ```
 
 - `name`, `id` and `joint` say what, as for `move` and `joints`. A thing is taken with its joints and what goes with it, but for what has a name of its own.
 - **`glow`** takes `to`, from 0 to 10 (§ Parts that glow), or `color`, what it glows in, or both. **Where the script says of some faces how they glow, be it 0, those alone are switched**, so the cap of a lamp
   that is one solid with its glass stays dark. Otherwise all of it is.
 - **`color`** takes `to`, six hexadecimal digits. It is the colour of all of it. A picture stays over it.
+- **`light`** is for a light (§ Lights), by its `name`, which may be left out where there is one: `to` is its strength, from 0 to 100, and `color` what it shines in. It changes the light alone, and the glass that glows round it is switched by `glow`.
+  The state has the `lights` as they shine now.
 - **`in`** is how many seconds it fades for, eased unless `ease=no`; without it it is there at once. A command for what is fading goes on from what is seen. `halt` leaves it as it stands.
 - A thing counts as at rest once it has faded, for `wait` and for the end of a film.
 
@@ -2473,7 +2529,7 @@ Everything runs without a window, so a test or an agent can use the application 
   - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
     angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much;
     **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs);
-    **`/tekton/run/take?joint=hand&thing=crate&within=2`** has a part take hold of a thing that is near enough, and **`/tekton/run/release?thing=crate`** let it go; **`/tekton/run/glow?name=lamp&to=1`** and **`/tekton/run/color?name=sign&to=c8553d`** change its light and colour; and
+    **`/tekton/run/take?joint=hand&thing=crate&within=2`** has a part take hold of a thing that is near enough, and **`/tekton/run/release?thing=crate`** let it go; **`/tekton/run/glow?name=lamp&to=1`** and **`/tekton/run/color?name=sign&to=c8553d`** change its light and colour; **`/tekton/run/light?name=desk&to=0`** switch a light; and
     **`/tekton/run/halt?name=crate`** stops a thing with its joints, `&joint=boom` one joint, and nothing named everything. `in` is the seconds it takes, 1 where nothing is said and 0 for at once, and `speed`
     the millimetres or degrees a second it goes at its fastest. A thing is named by `id`, by the `name` its script shows it by, or by both where two have one name.
   - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. **With `&wait=yes` it answers when that is there**, and
