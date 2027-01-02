@@ -12,14 +12,17 @@ import sysl.encoding.json.quoted
 // **What is held stands where the hand has it in the scene**, whatever carries it goes on doing, and what stands on it goes with it. To take a thing ends the
 // command that was moving it, and no other: its joints, what stands on it and everything else go on. Until it is let go it is not to be moved or turned by a
 // command (`free_of_hand`). Let go, it goes with what carries it again, from where it is.
+//
+// **What a part or a thing holds is taken from it**, and it has let go of that for good.
 
-// What is held: since which step, where it was taken and where it is, both in the scene, and whether a command was moving it.
+// What is held: since which step, where it was taken and where it is, both in the scene, whether a command was moving it, and what held it until then.
 struct Held
     body: int
     since: long
     from: Place
     place: Place
     took_over: bool
+    taken_from: Option[Grip]
 end Held
 
 // What was let go, at which step, and where.
@@ -29,6 +32,7 @@ struct LetGo
     from: Place
     place: Place
     took_over: bool
+    taken_from: Option[Grip]
 end LetGo
 
 struct Hand
@@ -124,29 +128,31 @@ take_in_hand(r: &Running, body: int)
     val b = r.bodies[usize(body)]
     val place = r.place_of(body)
 
-    r.hand.held = Some(Held(body, r.steps, place, place, !b.has_arrived()))
+    r.hand.held = Some(Held(body, r.steps, place, place, !b.has_arrived(), b.held.map(h -> h.by)))
     r.hand.chosen = Some(body)
     b.glide = None
     b.turning = None
+    b.held = None
     rest_at(r, body, place)
+    look_at_waits(r, Ended.TakenByHand)
 end take_in_hand
 
 // Have what is held stand here in the scene, or do nothing where nothing is held.
 hold_at(r: &Running, place: Place)
     if r.hand.held is Some(h)
-        r.hand.held = Some(Held(h.body, h.since, h.from, place, h.took_over))
+        r.hand.held = Some(Held(h.body, h.since, h.from, place, h.took_over, h.taken_from))
         rest_at(r, h.body, place)
 end hold_at
 
-// Let go of what is held, which stays where it is on what carries it. **It is told of where the hand changed something**: where it moved the thing, or ended a
-// command that did.
+// Let go of what is held, which stays where it is on what carries it. **It is told of where the hand changed something**: where it moved the thing, ended a
+// command that did, or took it from what held it.
 let_go_of_hand(r: &Running)
     if r.hand.held is Some(h)
         r.hand.held = None
         rest_at(r, h.body, h.place)
 
-        if h.took_over || h.place != h.from
-            r.hand.let_go = Some(LetGo(h.body, r.steps, h.from, h.place, h.took_over))
+        if h.took_over || h.taken_from.is_some() || h.place != h.from
+            r.hand.let_go = Some(LetGo(h.body, r.steps, h.from, h.place, h.took_over, h.taken_from))
             r.hand.times += 1
 end let_go_of_hand
 
@@ -166,13 +172,15 @@ private[running] free_of_hand(r: &Running, body: int) -> Result[unit, Declined]
 
 // What the hand does and did, as JSON:
 //
-// - `holds`, `null` or the `id` and the `name` of what is held, as `things` has them, `since` which second, and whether it `took_over` from a command;
+// - `holds`, `null` or the `id` and the `name` of what is held, as `things` has them, `since` which second, whether it `took_over` from a command, and what held it
+//   until then, `taken_from`, as `held_by` has that, or `null`;
 // - `let_go`, `null` or the same of what was last let go, the second `at` which it was, where it was taken, `from`, and where it was left, `position` and `rotation`;
 // - `times`, how many times something was let go.
 private[running] hand_json(r: &Running) -> string
     val who = (body: int) -> s"\"id\":${r.bodies[usize(body)].item},\"name\":${quoted(r.bodies[usize(body)].name)}"
-    val holds = r.hand.held.map(h -> s"{${who(h.body)},\"since\":${number(seconds_of(h.since))},\"took_over\":${h.took_over}}").unwrap_or("null")
-    val left = r.hand.let_go.map(l -> s"{${who(l.body)},\"at\":${number(seconds_of(l.at))},\"took_over\":${l.took_over},\"from\":${vector(l.from.at)}," +
+    val before = (by: Option[Grip]) -> by.map(one -> grip_json(r, one)).unwrap_or("null")
+    val holds = r.hand.held.map(h -> s"{${who(h.body)},\"since\":${number(seconds_of(h.since))},\"took_over\":${h.took_over},\"taken_from\":${before(h.taken_from)}}").unwrap_or("null")
+    val left = r.hand.let_go.map(l -> s"{${who(l.body)},\"at\":${number(seconds_of(l.at))},\"took_over\":${l.took_over},\"taken_from\":${before(l.taken_from)},\"from\":${vector(l.from.at)}," +
                                       s"\"position\":${vector(l.place.at)},\"rotation\":${turn(l.place.turn)}}").unwrap_or("null")
 
     s"{\"holds\":${holds},\"let_go\":${left},\"times\":${r.hand.times}}"

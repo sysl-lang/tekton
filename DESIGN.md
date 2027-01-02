@@ -1109,7 +1109,7 @@ measure.
 | `jointed(solid)` | a machine of solids on joints, to which `.hinge` and its like add (§ Machines) |
 | `skinned(solid)`, `skinned(surface)` | one solid with joints put inside it, which bends as one skin (§ One solid with joints in it) |
 | `egg(...)`, `limb(points)`, `soft(lumps)` | lumps, and the solid they melt into (§ Soft shapes) |
-| `show(solid, { name })` | hand over a part; a script calls it at least once. A machine is as many parts as it has solids. By its `name`, which no other has, it can be sent somewhere by itself while the scene runs (§ A scene that runs) |
+| `show(solid, { name, fixed })` | hand over a part; a script calls it at least once. A machine is as many parts as it has solids. By its `name`, which no other has, it can be sent somewhere by itself while the scene runs, and with `fixed: true` it stays put there (§ A scene that runs) |
 
 Every word answers a new solid and changes none. A shape that is scaled keeps the radius of its edges and the thickness
 of its wall in millimetres, as one resized by hand does; inside a combination they are scaled with it. A stretch across a
@@ -1755,6 +1755,9 @@ aim?range_finder=tip&thing=crate&in=1
 - **Nothing is avoided**: the chain goes through what is in its way, itself too.
 - A straight line is refused where the joints cannot follow it from the setting they are in, though the end of it could be reached another way.
 
+**What a script shows with `fixed: true` stays put**, with a name or without: a board, a wall, a machine that is bolted down, whose joints move all the same. No command moves, turns or takes it, and a
+drag on it turns the view. What it is in stays put too, so without a name that is all of the script's that has none. The state has `fixed` for each of the `things`. It changes nothing where no scene runs.
+
 **A part takes hold of a thing and lets it go** (`running/holding`):
 
 ```
@@ -1770,7 +1773,8 @@ release?thing=crate
   a tenth of a second where there are a quarter of a million triangles.
 - **The answer** has where it is held, `at`: its origin in the part's own coordinates, which is a `point` that `reach` takes, so `reach?joint=hand&point=<at>&to=50,0,20` sets it down there. And the
   `distance` where `within` was given, and `taken_from`.
-- **What another holds is handed over**, and `taken_from` names who had it. **Nothing takes itself or what carries it**, or would carry it again once let go.
+- **What another holds is handed over**, and `taken_from` names who had it. **A person's hand takes it from the part too**, for good, and the state's `hand` has the same `taken_from`; what a hand has,
+  nothing else takes until that lets go. **Nothing takes itself or what carries it**, or would carry it again once let go.
 - **What is held is not sent anywhere**: `move` and `turn` are refused, naming who holds it. One that is moving when it is taken is taken where it is, and that movement is over.
 - **A part that is stretched or a mirror image of itself** holds as well. What it holds is never stretched: its origin goes with the part as a point of it, and it turns as the part's axes do.
 - `release?joint=hand` lets go of all that the part holds, `release?name=arm` of all that the thing and its joints do, and `release` alone of everything. The answer has the names, `let_go`.
@@ -1787,7 +1791,7 @@ wait?name=crane&limit=20
 - **`wait=yes`** beside any command waits for what that command sends. **`wait`** by itself waits until a thing with its joints and all that goes with it is at rest, or a `joint`, or with nothing named
   everything, whatever is told meanwhile. `limit` is the most seconds; without it that is the time it takes and ten more.
 - **The answer is the state**, in which `arrived` is whether what was waited for has, `arrives_in` being everything's still, and then what the command itself tells. `ended_by` is its `arrival`, or the
-  `limit`, or what left nothing to wait for: another `command` that sends it elsewhere or stops it, a `pause`, or the `stop` or the end of the scene. Those answer at once, with `arrived` false.
+  `limit`, or what left nothing to wait for: another `command` that sends it elsewhere or stops it, a person's `hand` that took it, a `pause`, or the `stop` or the end of the scene. Those answer at once, with `arrived` false.
 - The window goes on drawing and others are answered meanwhile (`running/waiting`).
 
 `script/pointer.sl` and `script/pointer.txt` are an example. A command takes 1 to 3 ms on a chain of 7 joints and 3 to 11 on one of 20, a straight line among them.
@@ -2141,7 +2145,7 @@ Everything runs without a window, so a test or an agent can use the application 
   - **`POST /tekton/run`** runs the scene (§ A scene that runs), or goes on with one that is paused; `/tekton/run/pause` holds it and `/tekton/run/stop` ends it. Each
     answers what `GET /tekton/run` does: the `time`, whether all has `arrived` and in how many seconds it will, `arrives_in`; the `things`, each with its
     `position`, `rotation`, `velocity`, `spin`, `target`, who it is `held_by` and whether it is `fixed`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`;
-    and `hand`: what a person `holds`, `null` or its `id` and `name`, `since` when and whether it `took_over` from a command, what was last `let_go`, `at` which second, `from` where
+    and `hand`: what a person `holds`, `null` or its `id` and `name`, `since` when and whether it `took_over` from a command or from what held it, `taken_from`, what was last `let_go`, `at` which second, `from` where
     and its `position` and `rotation` now, and how many `times` something was. `/drag` and `/click` move things as a person's mouse does.
   - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
     angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much;
