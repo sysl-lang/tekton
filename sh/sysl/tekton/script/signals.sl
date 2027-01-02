@@ -11,7 +11,7 @@ val lamps = [
     { name: "blue", color: "#4c8dff", every: 3 }]
 
 // On for the first half of every so many seconds. All of them come out even in the six that are played, so that the end goes on into the beginning.
-blinking(every) = if time % every < every / 2 then bright else 0
+blinking(every) = if time / every - floor(time / every) < 0.5 then bright else 0
 
 // From nothing to all and back in every so many seconds.
 fading(every) = bright * (1 - cos(2 * PI * time / every)) / 2
