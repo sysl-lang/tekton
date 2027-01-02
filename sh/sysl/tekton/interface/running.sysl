@@ -1,0 +1,139 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.Document
+import sh.sysl.tekton.running.{Declined, Running, STEPS_A_SECOND, command, seconds_of, start_running}
+import sh.sysl.ui.*
+import sh.sysl.ui_sdl.redraw
+import sysl.buf.{Buf, buf}
+
+// A scene that runs in the window (`running/`), and the control that starts and stops it.
+//
+// **What is drawn, seen by the cameras and measured while it runs is the running scene**, and the document stands as it was until it is stopped.
+// Nothing is dragged meanwhile: a drag turns the view.
+//
+// **It runs for the document as it is when it starts.** Whatever changes that, a script's parameter too, ends it, and the document is shown with the change.
+// What was running would be of things that are no longer so.
+//
+// Its time is the clock's and not the frames', so it goes as fast where pictures are slow, and however long the window slept.
+
+// Why the scene cannot be run just now, where it cannot.
+private why_not_run(w: &Workspace) -> Option[string] =
+    if why_not_now(w) is Some(why) then Some(why)
+    elif w.is_reshaping() then Some("An object is being edited: press Done there first")
+    else None
+
+// Begin to run the scene, or go on with one that is paused; or say why not.
+run_scene(w: &Workspace) -> Result[unit, string]
+    keep_up(w)
+
+    if w.running is Some(r)
+        if r.paused
+            r.paused = false
+            w.run_clock = (w.clock)()
+            w.changed()
+
+        return Ok(())
+    end if
+
+    if why_not_run(w) is Some(why) then return Err(why)
+
+    w.finish_typing()
+    pause(w)
+    let_stand(w)
+    w.running = Some(start_running(w.doc)?)
+    w.run_clock = (w.clock)()
+    w.run_ended = ""
+    w.changed()
+    Ok(())
+end run_scene
+
+// Hold the scene where it is.
+pause_scene(w: &Workspace) -> Result[unit, string]
+    keep_up(w)
+
+    val r = w.running.ok_or(not_running(w))?
+
+    r.paused = true
+    w.changed()
+    Ok(())
+end pause_scene
+
+// End it. The document is seen again as it is.
+stop_scene(w: &Workspace, why: string = "")
+    if w.running.is_some()
+        w.running = None
+        w.run_ended = why
+        w.changed()
+end stop_scene
+
+// Why there is no scene to do something to.
+not_running(w: &Workspace) -> string =
+    if w.run_ended == "" then "The scene is not running: POST /tekton/run starts it" else s"The scene is not running: ${w.run_ended}. POST /tekton/run starts it again"
+
+// Tell the running scene something, and answer how many seconds it takes.
+tell_scene(w: &Workspace, word: string, parameters: string) -> Result[real, Declined]
+    keep_up(w)
+
+    val r = w.running.ok_or(Declined(409, not_running(w)))?
+    val steps = command(r, word, parameters)?
+
+    redraw()
+    Ok(seconds_of(steps))
+end tell_scene
+
+// Bring the scene to this moment, or end it where the document is another than it runs for.
+keep_up(w: &Workspace)
+    val r = w.running match
+        Some(one) -> one
+        None -> return
+
+    if !r.holds(w.doc) then return stop_scene(w, "the document was changed while it ran")
+    if w.is_apart() then return stop_scene(w, "an object was opened to be edited")
+    if r.paused then return
+
+    val steps = long(((w.clock)() - w.run_clock) * real(STEPS_A_SECOND))
+
+    if steps <= 0 then return
+
+    w.run_clock += seconds_of(steps)
+
+    val moved = !r.has_arrived()
+
+    r.run(steps)
+
+    if moved then redraw()
+end keep_up
+
+// Whether pictures have to follow one another for it.
+scene_moves(w: &Workspace) -> bool = w.running.map(r -> !r.paused && !r.has_arrived()).unwrap_or(false)
+
+// What is there to be seen and measured: the running scene, or the document.
+scene_now(w: &Workspace) -> &Document = w.running.map(r -> r.scene()).unwrap_or(w.doc)
+
+// Whether there is something in the scene for this control: a thing that is selected whose script gave it joints, or names.
+private[interface] run_row(w: &Workspace) -> &View
+    val buttons: Buf[&View] = buf()
+
+    buttons.push(button(if w.running.is_some() then "Stop" else "Run", () -> toggle_scene(w), Role.Primary, if w.running.is_some() then Variant.Filled else Variant.Soft)
+        .tooltip(if w.running.is_some() then "End it: everything is back where the document has it" else "Let time pass in the scene, so that things in it can be sent to places")
+        .named("scene.run"))
+
+    if w.running is Some(r)
+        buttons.push(button(if r.paused then "Go On" else "Pause", () -> toggle_scene_pause(w), Role.Primary, Variant.Soft).named("scene.pause"))
+
+    buttons.push(text(if w.running is Some(r) then (if r.paused then "Paused" else "Running") elif w.run_ended != "" then "Ended by a change" else "").font_size(11.0).named("scene.state"))
+    row(buttons.view(), 8)
+end run_row
+
+// What the button and the menu do.
+toggle_scene(w: &Workspace)
+    if w.running.is_some()
+        stop_scene(w)
+    elif run_scene(w) is Err(why)
+        w.problem.set(why)
+        w.changed()
+end toggle_scene
+
+private toggle_scene_pause(w: &Workspace)
+    if w.running is Some(r) then _ = if r.paused then run_scene(w) else pause_scene(w)
+end toggle_scene_pause

@@ -1,6 +1,6 @@
 module sh.sysl.tekton.facts
 
-import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Node, Step, Transform, name_as_mesh}
+import sh.sysl.tekton.document.{Affine, Document, FLOATS_PER_VERTEX, Node, Step, Transform, name_as_mesh}
 import sh.sysl.tekton.lens.{NamedFinder, stand_json}
 import sh.sysl.tekton.space.{Aabb, Ray, Vec3}
 import sysl.buf.{Buf, buf}
@@ -67,9 +67,19 @@ struct Loose
     name: string
     joints: []const string
 
+// What a thing of a document that shows a scene that runs is in the document it was made from: the thing it belongs to there, what that is called,
+// and, where it is a part of a script by itself, which one, from 1, and the joint that is on.
+struct Owner
+    item: int
+    name: string
+    part: Option[int]
+    joint: string
+end Owner
+
 // What each of these finders finds in a document. `shown` is an item that is as a step has it, in the place of what it is in the document;
-// which part of it is met is not known then.
-ranges_of(doc: &Document, finders: []const NamedFinder, shown: Option[(int, &sync Step)] = None, loose: Option[Loose] = None) -> Buf[Ranged]
+// which part of it is met is not known then. `owners` says for a document that shows a scene that runs what each of its things is.
+ranges_of(doc: &Document, finders: []const NamedFinder, shown: Option[(int, &sync Step)] = None, loose: Option[Loose] = None,
+          owners: []const Owner = []) -> Buf[Ranged]
     val out: Buf[Ranged] = buf()
 
     if finders.len == 0 then return out
@@ -83,7 +93,7 @@ ranges_of(doc: &Document, finders: []const NamedFinder, shown: Option[(int, &syn
     for item in doc.items()
         if !item.hole then scene.bodies.push(body_of(doc, item, shown.filter(s -> s.0 == item.id).map(s -> s.1)))
 
-    for f in finders do out.push(scene.found(f, shown.map(s -> s.0), loose))
+    for f in finders do out.push(scene.found(f, shown.map(s -> s.0), loose, owners))
 
     out
 end ranges_of
@@ -141,10 +151,44 @@ private struct Skin
     tree: Option[&Tree]
 end Skin
 
+// Where a thing stands, as its transform has it, or as a scene that runs does.
+private enum Standing
+    ByTransform(t: Transform)
+    ByAffine(a: Affine, back: Affine)
+
+    // A point of the thing's own space in the scene, and a point and a direction of the scene in the thing's own space.
+    apply(self, p: Vec3) -> Vec3 =
+        self match
+            ByTransform(t) -> t.apply(p)
+            ByAffine(a, _) -> a.apply(p)
+
+    unapply(self, p: Vec3) -> Vec3 =
+        self match
+            ByTransform(t) -> t.unapply(p)
+            ByAffine(_, back) -> back.apply(p)
+
+    unmapped(self, v: Vec3) -> Vec3 =
+        self match
+            ByTransform(t) -> t.unmapped(v)
+            ByAffine(_, back) -> back.turned(v)
+
+    // Which way a face looks in the scene that looks this way in the thing's own space.
+    facing(self, n: Vec3) -> Vec3 =
+        self match
+            ByTransform(t) -> t.turned(Vec3(n.x / t.scale.x, n.y / t.scale.y, n.z / t.scale.z)).unit()
+            ByAffine(a, _) -> a.facing(n)
+
+    // How far along each axis of the thing's own space something may be that is this near in the scene.
+    near(self, by: real) -> Vec3 =
+        self match
+            ByTransform(t) -> Vec3(by / t.scale.x, by / t.scale.y, by / t.scale.z)
+            ByAffine(a, _) -> a.reach() * by
+end Standing
+
 // A solid thing where it stands.
 private struct Body
     item: &Node
-    place: Transform
+    place: Standing
     skins: Buf[&Skin]
 
     private into(self, r: Ray) -> Ray = Ray(self.place.unapply(r.origin), self.place.unmapped(r.direction))
@@ -162,14 +206,8 @@ private struct Body
 
             if found is Some((at, _)) && best.map(b -> at < b.0).unwrap_or(true) then best = found
 
-        best.map(b -> (b.0, self.outward(b.1)))
+        best.map(b -> (b.0, self.place.facing(b.1)))
     end first
-
-    // Which way a face looks in the scene that looks this way in the thing's own space.
-    private outward(self, n: Vec3) -> Vec3
-        val s = self.place.scale
-
-        self.place.turned(Vec3(n.x / s.x, n.y / s.y, n.z / s.z)).unit()
 
     // How many times the surface of the thing goes around a point: 1 inside, 0 outside, a half on a face.
     around(self, p: Vec3) -> real
@@ -192,8 +230,7 @@ private struct Body
     // The ways the faces look that a point is on, each once.
     faces_at(self, p: Vec3, out: Buf[Vec3])
         val q = self.place.unapply(p)
-        val s = self.place.scale
-        val near = Vec3(TOUCHING / s.x, TOUCHING / s.y, TOUCHING / s.z)
+        val near = self.place.near(TOUCHING)
         val far = near.x.max(near.y).max(near.z)
 
         for skin in self.skins.view()
@@ -212,7 +249,7 @@ private struct Body
                 if off * off > far * far * n.dot(n) then continue
 
                 if is_on(p, self.place.apply(a), self.place.apply(b), self.place.apply(c))
-                    val way = self.outward(n)
+                    val way = self.place.facing(n)
 
                     if !out.view().any(w -> w.dot(way) > 0.999999) then out.push(way)
             end while
@@ -230,8 +267,13 @@ private body_of(doc: &Document, item: &Node, step: Option[&sync Step]) -> Body
 
             if mesh.indices.len() > 0 then skins.push(Skin(mesh.vertices.view(), mesh.indices.view(), box_round(mesh.vertices.view()), None))
 
-    Body(item, item.transform, skins)
+    Body(item, standing_of(doc, item), skins)
 end body_of
+
+private standing_of(doc: &Document, item: &Node) -> Standing =
+    doc.stand_of(item.id) match
+        Some(a) -> ByAffine(a, a.undone())
+        None -> ByTransform(item.transform)
 
 private box_round(vertices: []const f32) -> Aabb
     var box = Aabb(corner(vertices, 0), corner(vertices, 0))
@@ -311,7 +353,7 @@ private struct Scene
     bodies: Buf[Body]
     trees: bool
 
-    private found(self, of: NamedFinder, stepped: Option[int], loose: Option[Loose]) -> Ranged
+    private found(self, of: NamedFinder, stepped: Option[int], loose: Option[Loose], owners: []const Owner) -> Ranged
         val f = of.finder
         val (from, off) = self.clear_of(f.stand.at)
         val inside = self.inside(from)
@@ -336,7 +378,7 @@ private struct Scene
                             if nearest.map(n -> told < n.0).unwrap_or(true) then nearest = Some((told, body, ray, along))
                     None -> distances.push(None)
 
-        val met = nearest.map(n -> self.named(n.1, n.2, n.3, n.0, f.stand.at, stepped, loose))
+        val met = nearest.map(n -> self.named(n.1, n.2, n.3, n.0, f.stand.at, stepped, loose, owners))
 
         Ranged(of, distances, met)
     end found
@@ -413,9 +455,13 @@ private struct Scene
     end out_of
 
     // What a ray met at `along`, with its name.
-    private named(self, body: usize, ray: Ray, along: real, distance: real, stands: Vec3, stepped: Option[int], loose: Option[Loose]) -> Met
+    private named(self, body: usize, ray: Ray, along: real, distance: real, stands: Vec3, stepped: Option[int], loose: Option[Loose], owners: []const Owner) -> Met
         val item = self.bodies[body].item
         val at = stands + ray.direction * distance
+        val place = place_of(self.doc, item)
+        val whose = if place < owners.len then Some(owners[place]) else None
+
+        if whose is Some(o) && o.part.is_some() then return Met(distance, at, o.item, o.name, o.part, o.joint)
 
         if loose is Some(script)
             // The things of the document that come after the parts are no script's.
@@ -428,6 +474,9 @@ private struct Scene
 
         val (owner, part) = owner_of(self.doc, item, ray, along)
         val joint = if (owner.script, part) is (Some(script), Some(n)) then script.joints.get(usize(n) - 1).unwrap_or("") else ""
+
+        // A thing of a scene that runs has an id of its own there, and what is in it has the one it has in the document.
+        if whose is Some(o) && owner.id == item.id then return Met(distance, at, o.item, o.name, part, joint)
 
         Met(distance, at, owner.id, name_as_mesh(owner), part, joint)
     end named
@@ -454,7 +503,7 @@ end place_of
 private owner_of(doc: &Document, node: &Node, ray: Ray, along: real) -> (&Node, Option[int])
     if !node.is_group || node.is_hollow then return (node, None)
 
-    val t = node.transform
+    val t = standing_of(doc, node)
     val own = unreflected(doc, node, Ray(t.unapply(ray.origin), t.unmapped(ray.direction)))
 
     for i in 0..<node.children.len()

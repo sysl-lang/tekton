@@ -24,6 +24,7 @@ import sh.sysl.tekton.printer.{CORE_ONE, Printer}
 import sh.sysl.tekton.profile.{Loop, MAX_REACH, Profile, read_profile}
 import sh.sysl.tekton.glyphs.*
 import sh.sysl.tekton.renderer.{Renderer, SHAPE_COLORS, draw_through, new_renderer, next_color, shape_color, tint_color}
+import sh.sysl.tekton.running.Running
 import sh.sysl.tekton.script.{add_script, run_script, script_item_document}
 import sh.sysl.tekton.settings.{MAX_INSPECTOR_WIDTH, MAX_LIBRARY_WIDTH, MAX_OBJECTS_HEIGHT, MIN_INSPECTOR_WIDTH, MIN_LIBRARY_WIDTH,
                                 MIN_OBJECTS_HEIGHT, Scheme, Settings, default_settings, save_settings}
@@ -36,6 +37,7 @@ import sh.sysl.ui_sdl.{Appearance, VIEWPORT_COLOR_FORMAT, Viewport, appearance, 
 import sysl.fs.metadata
 import sysl.buf.{Buf, buf, Frozen}
 import sysl.math.{max, min}
+import sysl.time.monotonic
 import sysl.path.file_name
 import sysl.text.{parse_real, split, to_lower}
 
@@ -315,6 +317,12 @@ struct Workspace
     playing: Option[&Playing]
     play_limit: usize
 
+    // The scene that runs, the clock's seconds its last step was at, what that clock is, and why the last one ended that nobody stopped.
+    running: Option[&Running]
+    run_clock: real
+    clock: &Fn() -> real
+    run_ended: string
+
     // What the fields of the selected sketch's outline and of the one at its top show.
     written_outline: WrittenOutline
     written_top: WrittenOutline
@@ -494,6 +502,7 @@ struct Workspace
 
         advance_slide(self)
         advance_play(self, seconds)
+        keep_up(self)
 
         // After a rest the seconds hold the whole of the sleep, and a view that has only just set out has had one
         // frame of it at most.
@@ -525,6 +534,10 @@ struct Workspace
         self.rested = idle
 
         if !idle then return Pace.Running
+
+        if scene_moves(self)
+            self.rested = false
+            return Pace.Running
 
         if play_pace(self) is Some(soon)
             if soon == 0.0
@@ -696,6 +709,8 @@ struct Workspace
         close_reshaping(self)
         forget_scripts(self)
         forget_playing(self)
+        stop_scene(self)
+        self.run_ended = ""
         self.told = buf()
         self.doc = doc
         self.file = file
@@ -808,7 +823,7 @@ struct Workspace
 
     private export_picture_to(&self, file: string, shadow: bool)
         val made = if looked_through(self) is Some(c) then write_lens_picture(self, c, file)
-                   else document_shown(self).and_then(doc -> write_picture(doc, file, self.camera, shadow))
+                   else (if self.running.is_some() then Ok(scene_now(self)) else document_shown(self)).and_then(doc -> write_picture(doc, file, self.camera, shadow))
 
         made match
             Ok(_) -> self.problem.set("")
@@ -1601,7 +1616,12 @@ struct Workspace
 
         val ray = self.camera.ray(lx, ly, real(r.w), real(r.h))
 
-        pick(self.doc, ray) match
+        // While the scene runs a thing is where it is seen.
+        val picked = self.running match
+            Some(r) -> r.met_by(ray)
+            None -> pick(self.doc, ray)
+
+        picked match
             Some(id) -> if adding then self.doc.toggle_selected(id) else self.doc.select(Some(id))
             None -> if !adding then self.doc.select(None)
 
@@ -1622,6 +1642,11 @@ struct Workspace
         val h = real(r.h)
 
         if view_cube(self.camera, w, h).holds(lx, ly)
+            self.gesture = Gesture.Orbit
+
+            return
+
+        if self.running.is_some()
             self.gesture = Gesture.Orbit
 
             return
@@ -1895,12 +1920,12 @@ struct Workspace
                 val back = self.look().palette.background
 
                 return draw_through(self.renderer, f.device, f.cmd, f.color, f.depth, viewport_depth_format(f.device), VIEWPORT_COLOR_FORMAT,
-                                    self.doc, c.lens, c.lens.half_height_in(w, h), w, h,
+                                    scene_now(self), c.lens, c.lens.half_height_in(w, h), w, h,
                                     if c.lens.ground == CLEAR then [back[0], back[1], back[2], 1.0] else ground_of(c.lens),
                                     shown_step(self), self.overlay.strokes.view(), scale)
 
             self.renderer.draw(f.device, f.cmd, f.color, f.depth, viewport_depth_format(f.device), VIEWPORT_COLOR_FORMAT,
-                               self.doc, self.camera, real(f.rect.w), real(f.rect.h), scale, self.overlay.strokes.view(),
+                               scene_now(self), self.camera, real(f.rect.w), real(f.rect.h), scale, self.overlay.strokes.view(),
                                self.printer, self.show_volume, self.look().palette,
                                self.reshaping.map(e -> reshaping_scene(e)), shown_step(self))
         , (c, r) -> self.input(c, r), live = false)
@@ -2090,6 +2115,8 @@ struct Workspace
                                toggle("Orthographic", () -> self.toggle_orthographic(), self.camera.orthographic, "Cmd+P", enabled = sees && !through)])
         views.extend(camera_rows(self, free && !self.is_editing()).view())
         views.extend([separator(),
+                               item(if self.running.is_some() then "Stop the Scene" else "Run the Scene", () -> toggle_scene(self), enabled = free && doc.items().len > 0),
+                               separator(),
                                toggle("Build Volume", () -> self.toggle_volume(), self.show_volume, enabled = sees),
                                toggle("Dimensions", () -> self.toggle_dimensions(), self.show_dimensions, enabled = sees),
                                separator(),
@@ -2503,6 +2530,7 @@ struct Workspace
         if self.problem.read() != "" then self.problem.read()
         elif self.board_word() != "" then self.board_word()
         elif self.outline_problem() != "" then self.outline_problem()
+        elif self.running.is_some() then "The scene runs. Stop puts everything back where the document has it."
         elif looked_through(self) is Some(c) then s"Looking through the camera ${c.name}. Escape goes back."
         else
             self.board match
@@ -3495,7 +3523,7 @@ end box_strokes
 
 new_workspace() -> &Workspace =
     Workspace(new_document(), new_camera(), new_renderer(), None, signal(0), 0, 0, false, Gesture.Idle, DEFAULT_GRID,
-              None, Rect(0, 0, 0, 0), None, 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), new_script_panel(), None, MAX_KEPT_BYTES, WrittenOutline(None, ""), WrittenOutline(None, ""), buf(),
+              None, Rect(0, 0, 0, 0), None, 1, layout(new_document(), new_camera(), 0.0, 0.0), buf(), new_script_panel(), None, MAX_KEPT_BYTES, None, 0.0, () -> real(monotonic().us) / 1.0e6, "", WrittenOutline(None, ""), WrittenOutline(None, ""), buf(),
               signal(""), buf(), None, false, signal(NO_MENU), false,
               () -> stop(), "", None, 0.0, None,
               (title, parent) -> ask(title, QUESTION_DETAIL, question_buttons().view(), MessageKind.Warning, parent),

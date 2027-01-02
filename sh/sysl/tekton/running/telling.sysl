@@ -1,0 +1,102 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.facts.ranges_json
+import sh.sysl.tekton.joints.{DEGREE, Joint, Kind, Place}
+import sh.sysl.tekton.lens.lenses_json
+import sh.sysl.tekton.script.ANGLES
+import sh.sysl.tekton.space.Vec3
+import sysl.encoding.json.quoted
+import sysl.text.str_builder
+
+// A scene that runs as JSON.
+
+// A number without the last digits that turning leaves in it, and `null` for one JSON cannot spell.
+private number(x: real) -> string = if x.is_finite() then s"${(x * 1.0e6).round() / 1.0e6 + 0.0}" else "null"
+
+private vector(v: Vec3) -> string = s"[${number(v.x)},${number(v.y)},${number(v.z)}]"
+
+private turn(q: Quaternion[real]) -> string
+    val u = if q.w < 0.0 then -q else q
+
+    s"[${number(u.w)},${number(u.x)},${number(u.y)},${number(u.z)}]"
+end turn
+
+// The scene at this moment, on one line:
+//
+// - `time`, the seconds it has run, whether it is `paused`, whether all has `arrived` and in how many seconds it will have, `arrives_in`;
+// - `things`, each thing on the ground and each that a script shows by a name, which has the `id` of the thing it is in: its `position` in the scene in millimetres
+//   and its `rotation` as `[w,x,y,z]`, its `speed` in millimetres a second and as a `velocity`, and its `turning` in degrees a second and as a `spin` about an
+//   axis, whether it has `arrived`, and as `target` the position and the rotation it is on its way to, or `null`;
+// - `joints`, each that is not fixed: the `id` and the `name` of the thing it is in, its own name as `joint`, its `kind`, its `value`, its range as `from` and `to`, which
+//   are `null` where it has no end, its `speed`, whether it has `arrived`, and its `target`, or `null`. A ball has three of each, by the names of its angles, and
+//   its `cone`.
+//
+// With `found` it has the scene's `cameras` and what its `range_finders` find too.
+running_json(r: &Running, found: bool = false) -> string
+    var out = str_builder()
+
+    out.push(s"{\"running\":true,\"paused\":${r.paused},\"time\":${number(r.seconds)},\"arrived\":${r.has_arrived()},\"arrives_in\":${number(seconds_of(r.left()))},\"things\":[")
+
+    for i in 0..<int(r.bodies.len())
+        if i > 0 then out.push(",")
+
+        out.push(body_json(r, i))
+
+    out.push("],\"joints\":[")
+
+    var first = true
+
+    for f in r.figures.view()
+        for k in 0..<f.tree.len()
+            if f.tree.joints[usize(k)].kind != Kind.Fixed
+                if !first then out.push(",")
+
+                first = false
+                out.push(joint_json(r, f, k))
+
+    out.push("]")
+
+    if found then out.push(s",\"cameras\":${lenses_json(r.cameras_now().view())},\"range_finders\":${ranges_json(r.ranges_now().view())}")
+
+    out.push("}")
+    out.finish()
+end running_json
+
+private body_json(r: &Running, i: int) -> string
+    val b = r.bodies[usize(i)]
+    val m = r.motion_of(i)
+    var out = s"{\"id\":${b.item},\"name\":${quoted(b.name)},\"position\":${vector(m.place.at)},\"rotation\":${turn(m.place.turn)},"
+
+    out += s"\"speed\":${number(m.speed.length())},\"velocity\":${vector(m.speed)},\"turning\":${number(m.spin.length() / DEGREE)},\"spin\":${vector(m.spin * (1.0 / DEGREE))},"
+
+    if b.has_arrived() then return out + "\"arrived\":true,\"target\":null}"
+
+    // What goes with another thing is on its way to a place on that, which is where that is now.
+    val own = Place(b.glide.map(g -> g.to).unwrap_or(b.now.place.at), b.turning.map(t -> t.to).unwrap_or(b.now.place.turn))
+    val goal = b.on.map(under -> r.place_of(under).carrying(own)).unwrap_or(own)
+
+    out + s"\"arrived\":false,\"target\":{\"position\":${vector(goal.at)},\"rotation\":${turn(goal.turn)}}}"
+end body_json
+
+private joint_json(r: &Running, f: &Jointing, k: int) -> string
+    val j = f.tree.joints[usize(k)]
+    val b = r.bodies[usize(f.body)]
+    val kind = j.kind match
+        Hinge -> "hinge"
+        Slider -> "slider"
+        Ball -> "ball"
+        Fixed -> "fixed"
+    val goal = f.swings[usize(k)].map(s -> values_json(j, s.to)).unwrap_or("null")
+    val cone = if j.kind == Kind.Ball then s",\"cone\":${number(j.cone)}" else ""
+
+    s"{\"id\":${f.item},\"name\":${quoted(b.name)},\"joint\":${quoted(j.name)},\"kind\":\"${kind}\",\"value\":${values_json(j, f.of(k))}," +
+    s"\"from\":${values_json(j, j.low)},\"to\":${values_json(j, j.high)}${cone},\"speed\":${values_json(j, f.rate_of(k))}," +
+    s"\"arrived\":${goal == "null"},\"target\":${goal}}"
+end joint_json
+
+private values_json(j: Joint, v: [3]real) -> string
+    if j.kind != Kind.Ball then return number(v[0])
+
+    s"{\"${ANGLES[0]}\":${number(v[0])},\"${ANGLES[1]}\":${number(v[1])},\"${ANGLES[2]}\":${number(v[2])}}"
+end values_json

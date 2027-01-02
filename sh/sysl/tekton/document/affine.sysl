@@ -1,0 +1,131 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.tekton.joints.Place
+import sh.sysl.tekton.space.{Aabb, Mat4, Vec3}
+import sysl.buf.Buf
+
+// Where something stands that one `Transform` cannot say, which may be stretched, slanted and reflected: what each of its axes becomes, and its
+// origin. A part that is turned inside something stretched is slanted, and one inside something reflected is a mirror image of itself.
+struct Affine derives Eq
+    x: Vec3
+    y: Vec3
+    z: Vec3
+    at: Vec3
+
+    // Whether what is put here is a mirror image of itself.
+    reflects(self) -> bool = self.x.cross(self.y).dot(self.z) < 0.0
+
+    // A point, and a direction, of its own space in the space it stands in.
+    apply(self, p: Vec3) -> Vec3 = self.at + self.turned(p)
+    turned(self, v: Vec3) -> Vec3 = self.x * v.x + self.y * v.y + self.z * v.z
+
+    // This one after another: where something stands that is at `inner` in this one's own space.
+    after(self, inner: Affine) -> Affine =
+        Affine(self.turned(inner.x), self.turned(inner.y), self.turned(inner.z), self.at + self.turned(inner.at))
+
+    // What undoes this. Nothing here is flattened, so there always is one.
+    undone(self) -> Affine
+        val (a, b, c) = self.across()
+        val rows = Affine(Vec3(a.x, b.x, c.x), Vec3(a.y, b.y, c.y), Vec3(a.z, b.z, c.z), Vec3(0.0, 0.0, 0.0))
+
+        Affine(rows.x, rows.y, rows.z, rows.turned(self.at) * -1.0)
+    end undone
+
+    // The rows of what undoes the turn of this, which are also where the normals of its own axes go.
+    private across(self) -> (Vec3, Vec3, Vec3)
+        val k = 1.0 / self.x.cross(self.y).dot(self.z)
+
+        (self.y.cross(self.z) * k, self.z.cross(self.x) * k, self.x.cross(self.y) * k)
+    end across
+
+    // Which way a face looks there that looks this way in its own space, at length one.
+    facing(self, n: Vec3) -> Vec3
+        val (a, b, c) = self.across()
+
+        (a * n.x + b * n.y + c * n.z).unit()
+    end facing
+
+    // How far along each of its own axes something may be that is no farther than one from here.
+    reach(self) -> Vec3
+        val (a, b, c) = self.across()
+
+        Vec3(a.length(), b.length(), c.length())
+    end reach
+
+    // The transforms a shader takes a mesh's positions and its normals through.
+    matrix(self) -> Mat4 =
+        Mat4([self.x.x, self.x.y, self.x.z, 0.0, self.y.x, self.y.y, self.y.z, 0.0, self.z.x, self.z.y, self.z.z, 0.0, self.at.x, self.at.y, self.at.z, 1.0])
+
+    normal_matrix(self) -> Mat4
+        val (a, b, c) = self.across()
+
+        Mat4([a.x, a.y, a.z, 0.0, b.x, b.y, b.z, 0.0, c.x, c.y, c.z, 0.0, 0.0, 0.0, 0.0, 1.0])
+    end normal_matrix
+
+    // The smallest box that holds a box put here.
+    private[document] box_of(self, b: Aabb) -> Aabb
+        var out = Aabb(self.apply(b.min), self.apply(b.min))
+
+        for x in [b.min.x, b.max.x]
+            for y in [b.min.y, b.max.y]
+                for z in [b.min.z, b.max.z]
+                    val p = self.apply(Vec3(x, y, z))
+
+                    out = out.joined(Aabb(p, p))
+
+        out
+    end box_of
+
+    // The box round a mesh put here.
+    private[document] box_round(self, mesh: &Mesh) -> Aabb
+        if mesh.vertex_count() == 0 then return Aabb(self.at, self.at)
+
+        var box = Aabb(self.apply(mesh.position(0)), self.apply(mesh.position(0)))
+
+        for i in 1..<mesh.vertex_count()
+            val p = self.apply(mesh.position(u32(i)))
+
+            box = box.joined(Aabb(p, p))
+
+        box
+    end box_round
+
+    // How far apart two are, squared.
+    private[document] apart(self, other: Affine) -> real
+        val (a, b, c, d) = (self.x - other.x, self.y - other.y, self.z - other.z, self.at - other.at)
+
+        a.dot(a) + b.dot(b) + c.dot(c) + d.dot(d)
+    end apart
+
+    // A number for which no two are further apart than they are themselves.
+    private[document] measure(self) -> real = (self.at.x * 0.48 + self.at.y * 0.6 + self.at.z * 0.64 + self.x.x * 0.48 + self.y.y * 0.6 + self.z.z * 0.64) * 0.7
+end Affine
+
+val UNMOVED: Affine = Affine(Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0))
+
+// Where a transform puts a thing.
+affine_of(t: Transform) -> Affine =
+    Affine(t.turned(Vec3(t.scale.x, 0.0, 0.0)), t.turned(Vec3(0.0, t.scale.y, 0.0)), t.turned(Vec3(0.0, 0.0, t.scale.z)), t.translation)
+
+// The same of a thing that is turned and moved.
+affine_at(p: Place) -> Affine =
+    Affine(p.direction(Vec3(1.0, 0.0, 0.0)), p.direction(Vec3(0.0, 1.0, 0.0)), p.direction(Vec3(0.0, 0.0, 1.0)), p.at)
+
+// A reflection through the planes that meet at `c`.
+reflection(m: Mirror, c: Vec3) -> Affine
+    val s = (on: bool) -> if on then -1.0 else 1.0
+
+    Affine(Vec3(s(m.x), 0.0, 0.0), Vec3(0.0, s(m.y), 0.0), Vec3(0.0, 0.0, s(m.z)),
+           Vec3(if m.x then 2.0 * c.x else 0.0, if m.y then 2.0 * c.y else 0.0, if m.z then 2.0 * c.z else 0.0))
+end reflection
+
+// Where each thing on the ground of a document stands, in the order they are in, **instead of where its own transform has it**. It is how the parts of a
+// scene that runs are moved without a node being made or a solid built.
+//
+// The ids of such a document's things go up by one from `first`.
+struct Stands
+    first: int
+    at: Buf[Affine]
+
+    of(&self, id: int) -> Option[Affine] = if id >= self.first && id - self.first < int(self.at.len()) then Some(self.at[usize(id - self.first)]) else None
+end Stands

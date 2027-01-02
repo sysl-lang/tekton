@@ -3,9 +3,9 @@ module sh.sysl.tekton.script
 import sh.sysl.manifold.Manifold
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.document.{Edges, MAX_SIZE, MIN_SCALE, Making, NO_MIRROR, NO_SHELL, Node, Operation, PALETTE_SIDE,
-                                POSITION_LIMIT, Primitive, SHARP_EDGES, Shell, TORUS_TUBE, Transform, altered,
+                                POSITION_LIMIT, Primitive, SHARP_EDGES, Shell, TORUS_TUBE, Transform, altered, carried_transform,
                                 clamped_edge_radius, composed, identity_transform, model_nodes, relabeled, restored_group,
-                                restored_mesh, restored_shape, restored_sketch, takes_edges, turned_back}
+                                restored_mesh, restored_shape, restored_sketch, settled_turn, takes_edges, turned_back}
 import sh.sysl.tekton.joints.Place
 import sh.sysl.tekton.models.{Model, smooth_shape}
 import sh.sysl.tekton.profile.Profile
@@ -41,9 +41,19 @@ private[script] struct Solid
     // Which of its faces, edges and corners were last changed, where that was the last thing done to its shape.
     picked: Option[Picked] = None
 
+    // Which joint of a jointed thing it was put on with `.hold`, where that was the last thing done to it but for colouring it.
+    held: Option[Held] = None
+
     // How many nodes making something of this solid's parts goes through.
     parts -> long = long(self.node.children.len()) + 1
 end Solid
+
+// A joint of a jointed thing as it is set and stands, and where a solid is on it.
+private[script] struct Held
+    by: &Jointed
+    joint: int
+    own: Transform
+end Held
 
 // How wide, deep and high each shape is before its transform sizes it.
 private own_size(p: Primitive) -> Vec3 =
@@ -127,14 +137,12 @@ private[script] turned(s: &Solid, angles: Vec3) -> Result[&Solid, string]
     val t = s.node.transform
     val at = Transform(Vec3(0.0, 0.0, 0.0), q, Vec3(1.0, 1.0, 1.0)).turned(t.translation)
 
-    placed(s, Transform(at, settled(q * t.rotation), t.scale))
+    placed(s, Transform(at, settled_turn(q * t.rotation), t.scale))
 end turned
 
 // Turned and then moved, as what stands on another thing is.
 private[script] carried(s: &Solid, by: Place) -> Result[&Solid, string]
-    val t = s.node.transform
-
-    placed(s, Transform(by.apply(t.translation), settled(by.turn * t.rotation), t.scale))
+    placed(s, carried_transform(s.node.transform, by))
 
 // Turned about `middle`, a point of the solid's own space, which stays where it stands.
 private[script] turned_in_place(s: &Solid, angles: Vec3, middle: Vec3) -> Result[&Solid, string]
@@ -172,20 +180,12 @@ private[script] repeated(s: &Solid, count: int, copy: int -> Result[&Solid, stri
     Ok(Solid(group(parts.view(), false, s.node.tint), count * s.nodes + 1, s.depth + 1, usize(count) * s.triangles))
 end repeated
 
-// A turn of length one with its sign chosen, so that one turn is always the same four numbers.
-private settled(q: Quaternion[real]) -> Quaternion[real]
-    val unit = q.normalize()
-    val out = if unit.w < 0.0 then -unit else unit
-
-    Quaternion(out.w + 0.0, out.x + 0.0, out.y + 0.0, out.z + 0.0)
-end settled
-
 // Stretched along x, y and z from the origin. A stretch across a turned solid shears it, which one transform cannot
 // say, so there the solid goes into a group that is stretched.
 private[script] scaled(s: &Solid, by: Vec3) -> Result[&Solid, string]
     val stretch = Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), by)
     val out = composed(stretch, s.node.transform) match
-        Some(t) -> placed(s, Transform(t.translation, settled(t.rotation), t.scale))?
+        Some(t) -> placed(s, Transform(t.translation, settled_turn(t.rotation), t.scale))?
         None ->
             val inside = Solid(group([s.node], false, s.node.tint), s.nodes + 1, s.depth + 1, s.triangles)
 
@@ -257,7 +257,7 @@ end reflected
 private reflected_transform(t: Transform, axis: int) -> Transform
     val at = t.translation.with_axis(axis, 0.0 - t.translation.axis(axis))
 
-    Transform(at, settled(half_turn(axis) * t.rotation * half_turn(1)), t.scale)
+    Transform(at, settled_turn(half_turn(axis) * t.rotation * half_turn(1)), t.scale)
 
 private half_turn(axis: int) -> Quaternion[real]
     val a = Vec3(0.0, 0.0, 0.0).with_axis(axis, 1.0)
@@ -265,7 +265,7 @@ private half_turn(axis: int) -> Quaternion[real]
     Quaternion(0.0, a.x, a.y, a.z)
 
 private[script] colored(s: &Solid, tint: int) -> &Solid =
-    Solid(remade(s.node, s.node.transform, tint, false, s.node.shell), s.nodes, s.depth, s.triangles, s.picked)
+    Solid(remade(s.node, s.node.transform, tint, false, s.node.shell), s.nodes, s.depth, s.triangles, s.picked, s.held)
 
 private[script] hollow(s: &Solid, shell: Shell) -> &Solid =
     Solid(remade(s.node, s.node.transform, s.node.tint, false, shell), s.nodes, s.depth, s.triangles)

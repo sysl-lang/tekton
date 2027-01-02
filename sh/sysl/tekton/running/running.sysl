@@ -1,0 +1,515 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Affine, Document, Node, Operation, Script, Stands, StandShown, Transform, UNMOVED, affine_at, affine_of, cameras_in, carried_transform,
+                                finders_in, name_as_mesh, reflection, restored_document, shows_parts, staged, turned_back}
+import sh.sysl.tekton.facts.{Owner, Ranged, ranges_of}
+import sh.sysl.tekton.joints.{DEGREE, GROUND, Joint, Kind, Place, Pose, Tree}
+import sh.sysl.tekton.lens.{NamedFinder, NamedLens, RangeFinder, Stand, standing}
+import sh.sysl.tekton.space.{Ray, Vec3}
+import sysl.buf.{Buf, buf}
+
+// A scene that runs: time passes in it, its things can be sent to other places and its joints set while they are looked at, and its cameras and
+// range finders go on answering.
+//
+// **It is made from a document, which it never changes.** It is not saved, exported or undone, and when it is let go of the document is there as it
+// was. What is drawn is a document made aside, the stage, whose things are the parts as the document has them, with the very same solids and
+// triangles. A moment is only where each of them stands (`Stands`), so no script is run and no solid is built while it runs.
+//
+// **Time goes in steps of one length**, `STEPS_A_SECOND`, whoever drives it, so the same commands at the same steps give the same numbers.
+//
+// What is moved by itself is a `Body`: each thing on the ground, and each thing that a script shows by a name of its own, which goes with the
+// script's item. Every one is rigid. It has a place and a turn and how fast both change, and a step changes nothing else of it.
+
+// How many things on the ground and parts of them there may be for the numbers of the stage's things to be nobody else's.
+private const FIRST_ON_STAGE: int = 0x1000000
+
+struct Body
+    // The thing on the ground it is or belongs to, what it is called, and whether a script called it so.
+    item: int
+    name: string
+    named: bool
+
+    // The body it goes with, if it is not free.
+    on: Option[int]
+    now: Motion
+    glide: Option[Glide]
+    turning: Option[Turning]
+
+    has_arrived(&self) -> bool = self.glide.is_none() && self.turning.is_none()
+
+    // How many steps it is from where it was sent.
+    left(&self, now: long) -> long =
+        self.glide.map(g -> g.course.left(now)).unwrap_or(0).max(self.turning.map(t -> t.course.left(now)).unwrap_or(0))
+
+    private step(&self, now: long)
+        if self.glide is Some(g)
+            val (at, speed) = g.at(now)
+
+            self.now = Motion(Place(at, self.now.place.turn), speed, self.now.spin)
+
+            if g.course.is_over(now) then self.glide = None
+
+        if self.turning is Some(t)
+            val (turn, spin) = t.at(now)
+
+            self.now = Motion(Place(self.now.place.at, turn), self.now.speed, spin)
+
+            if t.course.is_over(now) then self.turning = None
+    end step
+end Body
+
+// The joints of a jointed thing, as they are now.
+struct Jointing
+    // Which body it goes with, and which thing on the ground that is part of.
+    body: int
+    item: int
+    tree: &Tree
+    place: Place
+
+    // Three numbers a joint, as a `Pose` has them, and how fast each changes.
+    values: Buf[real]
+    rates: Buf[real]
+    swings: Buf[Option[Swing]]
+
+    of(&self, joint: int) -> [3]real = three(self.values, joint)
+    rate_of(&self, joint: int) -> [3]real = three(self.rates, joint)
+
+    private[running] set(&self, joint: int, value: [3]real, rate: [3]real)
+        for k in 0..<3
+            self.values[usize(joint * 3 + k)] = value[k]
+            self.rates[usize(joint * 3 + k)] = rate[k]
+    end set
+
+    private step(&self, now: long)
+        for i in 0..<self.swings.len()
+            if self.swings[i] is Some(s)
+                val (value, rate) = s.at(now, self.tree.joints[i])
+
+                self.set(int(i), value, rate)
+
+                if s.course.is_over(now) then self.swings[i] = None
+    end step
+
+    // Where the space of a joint is in that of the script, or of what stands still.
+    private at(&self, places: Buf[Place], joint: int) -> Place = if joint == GROUND then self.place else self.place.carrying(places[usize(joint)])
+end Jointing
+
+private three(all: Buf[real], joint: int) -> [3]real
+    val i = usize(joint) * 3
+
+    [all[i], all[i + 1], all[i + 2]]
+end three
+
+// Something that stands in the scene on a body: `within` takes the space it is placed in, which is its script's or the scene's own as the scene was at
+// the start, to that of the body.
+private struct Mount
+    body: int
+    within: Affine
+
+    // The jointed thing and the joint it is on, if it is on one.
+    figure: Option[int]
+    joint: int
+end Mount
+
+// A part on the stage: where it is on its joint, or else in its space, and what its triangles were reflected by to begin with.
+private struct Part
+    mount: Mount
+    own: Transform
+    fix: Affine
+end Part
+
+private struct Eye
+    mount: Mount
+    own: Stand
+end Eye
+
+struct Running
+    doc: &Document
+
+    // The document's root as it was at the start, and so what tells whether it has been changed since.
+    root: &Node
+    bodies: Buf[&Body]
+    figures: Buf[&Jointing]
+
+    // How many steps it has run, and whether it is held.
+    steps: long
+    paused: bool
+
+    private stage: &Document
+    private parts: Buf[Part]
+    private owners: Buf[Owner]
+    private cameras: Buf[NamedLens]
+    private camera_eyes: Buf[Eye]
+    private finders: Buf[NamedFinder]
+    private finder_eyes: Buf[Eye]
+
+    // The joints that cannot be moved here, each with the thing it is in.
+    private[running] bending: Buf[(int, string)]
+
+    // The step the stage was last set for, or one that never comes.
+    private set_for: long
+
+    seconds -> real = seconds_of(self.steps)
+
+    // Whether the document is still what this was made from.
+    holds(&self, doc: &Document) -> bool = self.doc === doc && self.root === doc.root
+
+    has_arrived(&self) -> bool = self.left() == 0
+
+    // How many steps it is until everything has arrived.
+    left(&self) -> long
+        var most: long = 0
+
+        for b in self.bodies.view() do most = most.max(b.left(self.steps))
+
+        for f in self.figures.view()
+            for s in f.swings.view() do if s is Some(one) then most = most.max(one.course.left(self.steps))
+
+        most
+    end left
+
+    // Let so many steps pass.
+    run(&self, steps: long)
+        if self.paused then return
+
+        for done in 0..<steps
+            // Where nothing moves a step is only time.
+            if self.has_arrived()
+                self.steps += steps - done
+                return
+
+            self.steps += 1
+
+            for b in self.bodies.view() do b.step(self.steps)
+            for f in self.figures.view() do f.step(self.steps)
+    end run
+
+    // Something was set otherwise than by a step.
+    private[running] touched(&self) = self.set_for = -1
+
+    // Where a body stands in the scene.
+    place_of(&self, body: int) -> Place
+        val b = self.bodies[usize(body)]
+
+        b.on match
+            Some(under) -> self.place_of(under).carrying(b.now.place)
+            None -> b.now.place
+    end place_of
+
+    // How fast a body goes in the scene, in millimetres a second, and about which axis it turns there, as long as the radians a second it does.
+    motion_of(&self, body: int) -> Motion
+        val b = self.bodies[usize(body)]
+
+        b.on match
+            None -> b.now
+            Some(under) ->
+                val m = self.motion_of(under)
+                val arm = m.place.direction(b.now.place.at)
+
+                Motion(m.place.carrying(b.now.place), m.speed + m.spin.cross(arm) + m.place.direction(b.now.speed), m.spin + m.place.direction(b.now.spin))
+    end motion_of
+
+    // The scene as it is at this moment, to be drawn and measured as any document is. It is one and the same document from the start to the end.
+    scene(&self) -> &Document
+        if self.set_for == self.steps then return self.stage
+
+        val moment = self.moment()
+        val at = self.stage.stands.unwrap().at
+
+        for i in 0..<self.parts.len()
+            val p = self.parts[i]
+            val own = if p.mount.figure.is_some() then affine_of(carried_transform(p.own, moment.on(self, p.mount))) else affine_of(p.own)
+
+            at[i] = moment.space(p.mount).after(own).after(p.fix)
+
+        self.set_for = self.steps
+        self.stage
+    end scene
+
+    private moment(&self) -> Moment
+        val bodies: Buf[Affine] = buf()
+        val joints: Buf[Buf[Place]] = buf()
+
+        for i in 0..<int(self.bodies.len()) do bodies.push(affine_at(self.place_of(i)))
+        for f in self.figures.view() do joints.push(f.tree.places(Pose(f.values)))
+
+        Moment(bodies, joints)
+    end moment
+
+    // The cameras where they are now, by the names the document has them by.
+    cameras_now(&self) -> Buf[NamedLens]
+        val out: Buf[NamedLens] = buf()
+
+        if self.cameras.len() == 0 then return out
+
+        val moment = self.moment()
+
+        for i in 0..<self.cameras.len()
+            val c = self.cameras[i]
+
+            out.push(NamedLens(c.name, c.lens.placed(moment.stand(self, self.camera_eyes[i])), c.item, c.own))
+
+        out
+    end cameras_now
+
+    // The range finders where they are now.
+    finders_now(&self) -> Buf[NamedFinder]
+        val out: Buf[NamedFinder] = buf()
+
+        if self.finders.len() == 0 then return out
+
+        val moment = self.moment()
+
+        for i in 0..<self.finders.len()
+            val f = self.finders[i]
+
+            out.push(NamedFinder(f.name, f.finder.placed(moment.stand(self, self.finder_eyes[i])), f.item, f.own))
+
+        out
+    end finders_now
+
+    // What they find now.
+    ranges_now(&self) -> Buf[Ranged] = ranges_of(self.scene(), self.finders_now().view(), owners = self.owners.view())
+
+    // The thing on the ground that a ray meets first, as the scene is now.
+    met_by(&self, ray: Ray) -> Option[int]
+        val eye = NamedFinder("", RangeFinder(standing(ray.origin, ray.direction, Vec3(0.0, 0.0, 1.0)), real.infinity(), 1, 1, 0.0, 0.0), 0, "")
+        val scene = self.scene()
+        val met = ranges_of(scene, [eye], owners = self.owners.view())[0].met?
+
+        // What is met in a group is named by its own number, and what is picked is the group.
+        self.doc.items().find(item -> item.find(met.item).is_some()).map(item -> item.id)
+    end met_by
+end Running
+
+// Where every body and every joint is at one step.
+private struct Moment
+    bodies: Buf[Affine]
+    joints: Buf[Buf[Place]]
+
+    private space(self, m: Mount) -> Affine = self.bodies[usize(m.body)].after(m.within)
+
+    private on(self, r: &Running, m: Mount) -> Place
+        val f = usize(m.figure.unwrap())
+
+        r.figures[f].at(self.joints[f], m.joint)
+    end on
+
+    private stand(self, r: &Running, e: Eye) -> Stand
+        val s = if e.mount.figure.is_some()
+                    val p = self.on(r, e.mount)
+
+                    Stand(p.apply(e.own.at), p.direction(e.own.ahead), p.direction(e.own.up))
+                else e.own
+        val space = self.space(e.mount)
+
+        standing(space.apply(s.at), space.turned(s.ahead), space.turned(s.up))
+    end stand
+end Moment
+
+// Begin to run a document as it is now, or say why it cannot be.
+start_running(doc: &Document) -> Result[&Running, string]
+    if doc.fault() is Some(why) then return Err(why)
+    if doc.items().len == 0 then return Err("There is nothing in the scene yet")
+
+    val b = Building(doc, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+
+    for item in doc.items()
+        val t = item.transform
+        val body = int(b.bodies.len())
+
+        b.bodies.push(Body(item.id, name_as_mesh(item), false, None, still(Place(t.translation, t.rotation)), None, None))
+        b.take(item, Around(item, body, UNMOVED, affine_at(Place(t.translation, t.rotation)).undone(), true, None))
+    end for
+
+    val stage = restored_document(b.nodes, FIRST_ON_STAGE + int(b.nodes.len()), None, doc.next_revision, doc.rigid)
+    val at: Buf[Affine] = buf()
+
+    for _ in 0..<b.nodes.len() do at.push(UNMOVED)
+
+    stage.stands = Some(Stands(FIRST_ON_STAGE, at))
+
+    // The triangles are all there before the first picture, and no mesh that is made later has the number of one of them.
+    for node in stage.items() do _ = stage.mesh_of(node)
+
+    doc.count_in(stage)
+    Ok(Running(doc, doc.root, b.bodies, b.figures, 0, false, stage, b.parts, b.owners, cameras_in(doc), b.camera_eyes, finders_in(doc), b.finder_eyes, b.bending, -1))
+end start_running
+
+private still(p: Place) -> Motion = Motion(p, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
+
+// What a node is found in on the way down from the ground.
+private struct Around
+    ground: &Node
+    body: int
+
+    // Where the space the node stands in is in the scene, and the same in the space of its body.
+    space: Affine
+    to_body: Affine
+
+    // Whether what it is in is opened, so that its parts are on the stage by themselves, and the one colour that is drawn in, if it is.
+    open: bool
+    tint: Option[int]
+end Around
+
+private struct Building
+    doc: &Document
+    nodes: Buf[&Node]
+    bodies: Buf[&Body]
+    figures: Buf[&Jointing]
+    parts: Buf[Part]
+    owners: Buf[Owner]
+    camera_eyes: Buf[Eye]
+    finder_eyes: Buf[Eye]
+    bending: Buf[(int, string)]
+
+    // Put a node and what is in it on the stage.
+    //
+    // **Only what can be moved by itself is taken out of what it is in**: a script's parts where it has joints or names for them, and what is around such
+    // a script where that is a group that does nothing but hold. Anything else is one thing, with the triangles it has in the document.
+    private take(self, node: &Node, around: Around)
+        val inside = around.space.after(affine_of(node.transform)).after(
+            if node.mirror.any then reflection(node.mirror, self.doc.local_bounds(node).center()) else UNMOVED)
+        val opens = around.open && is_only_holder(node) && has_moving(node)
+        val own = Around(around.ground, around.body, inside, around.to_body, opens, if around.tint.is_some() || shows_parts(node) then around.tint else Some(node.tint))
+
+        if around.open && !opens then self.put(node, Mount(around.body, around.to_body.after(around.space), None, GROUND), self.doc.cut_transform(node), around, None, "")
+
+        if node.script is Some(script)
+            self.take_script(node, script, own)
+        else
+            for child in node.children.view() do self.take(child, own)
+    end take
+
+    private take_script(self, node: &Node, script: &Script, around: Around)
+        val showing = script.showing
+        val whole = Mount(around.body, around.to_body.after(around.space), None, GROUND)
+        val mounts: Buf[Mount] = buf()
+
+        // Each thing that was shown has its own body where it has a name, and its joints where it has some.
+        for i in 0..<showing.exhibits.len()
+            val e = showing.exhibits[i]
+
+            if !around.open
+                mounts.push(whole)
+                continue
+
+            val body = if e.name == "" then around.body else int(self.bodies.len())
+
+            if e.name != ""
+                val origin = e.figure match
+                    Some(f) -> f.place
+                    None -> first_part(script, i).map(t -> Place(t.translation, t.rotation)).unwrap_or(Place(Vec3(0.0, 0.0, 0.0), Quaternion.identity()))
+                val under = self.bodies[usize(around.body)].now.place
+                val stands = Place(around.space.apply(origin.at), turn_in(node, around) * origin.turn)
+
+                self.bodies.push(Body(around.ground.id, e.name, true, Some(around.body), still(under.undone().carrying(stands)), None, None))
+                mounts.push(Mount(body, affine_at(stands).undone().after(around.space), None, GROUND))
+            else
+                mounts.push(whole)
+
+            for name in e.bending.view() do self.bending.push((around.ground.id, name))
+
+            if e.figure is Some(f)
+                val m = mounts[i]
+                val rates: Buf[real] = buf()
+                val swings: Buf[Option[Swing]] = buf()
+
+                for _ in 0..<f.pose.values.len() do rates.push(0.0)
+                for _ in 0..<f.tree.joints.len() do swings.push(None)
+
+                mounts[i] = Mount(m.body, m.within, Some(int(self.figures.len())), GROUND)
+                self.figures.push(Jointing(body, around.ground.id, f.tree, f.place, f.pose.values.copy(), rates, swings))
+        end for
+
+        if around.open
+            for i in 0..<showing.parts.len()
+                val p = showing.parts[i]
+                val m = p.figure match
+                    Some(k) -> Mount(mounts[usize(k)].body, mounts[usize(k)].within, mounts[usize(k)].figure, p.joint)
+                    None -> Mount(mounts[usize(p.of)].body, mounts[usize(p.of)].within, None, GROUND)
+
+                self.put(node.children[i], m, p.own, around, Some((node, int(i) + 1)), script.joints[i])
+
+        val eye = (s: StandShown) ->
+            if (s.figure, around.open) is (Some(k), true) then Eye(Mount(mounts[usize(k)].body, mounts[usize(k)].within, mounts[usize(k)].figure, s.joint), s.own)
+            else Eye(whole, s.own)
+
+        for i in 0..<script.cameras.len()
+            val e = eye(showing.cameras[i])
+
+            self.camera_eyes.push(if e.mount.figure.is_some() then e else Eye(whole, script.cameras[i].lens.stand))
+
+        for i in 0..<script.finders.len()
+            val e = eye(showing.finders[i])
+
+            self.finder_eyes.push(if e.mount.figure.is_some() then e else Eye(whole, script.finders[i].finder.stand))
+    end take_script
+
+    // Put one node on the stage as it is, `own` being where it is in the space it is in. What stands there as its own mirror image is made of triangles that are
+    // reflected, as the document would make it, and so the rest of what it stands by is no reflection.
+    private put(self, node: &Node, mount: Mount, own: Transform, around: Around, part: Option[(&Node, int)], joint: string)
+        val id = FIRST_ON_STAGE + int(self.nodes.len())
+        var shown = node
+        var fix = UNMOVED
+
+        if around.space.reflects()
+            val middle = self.doc.local_bounds(node).center()
+            val turned = turned_back(node, node.transform)
+            val flip = Affine(Vec3(1.0, 0.0, 0.0), Vec3(0.0, -1.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 2.0 * middle.y, 0.0))
+
+            shown = turned
+            fix = flip.after(affine_of(node.transform).undone()).after(affine_of(turned.transform))
+        end if
+
+        self.nodes.push(staged(shown, id, around.tint))
+        self.parts.push(Part(mount, own, fix))
+        self.owners.push(part match
+            Some((script, number)) -> Owner(script.id, name_as_mesh(script), Some(number), joint)
+            None -> Owner(node.id, name_as_mesh(node), None, ""))
+    end put
+end Building
+
+// How what stands in the space of a node is turned in the scene, a stretch and a reflection left aside.
+private turn_in(node: &Node, around: Around) -> Quaternion[real]
+    val path_ = path_to(around.ground, node.id).unwrap_or(buf())
+    var out: Quaternion[real] = Quaternion.identity()
+
+    for n in path_.view() do out = out * n.transform.rotation
+
+    out
+end turn_in
+
+// The nodes from one down to another, both of them among them.
+private path_to(from: &Node, id: int) -> Option[Buf[&Node]]
+    val out: Buf[&Node] = buf()
+
+    out.push(from)
+
+    if from.id == id then return Some(out)
+
+    for child in from.children.view()
+        if path_to(child, id) is Some(rest)
+            out.extend(rest.view())
+            return Some(out)
+
+    None
+end path_to
+
+private first_part(script: &Script, exhibit: usize) -> Option[Transform]
+    for p in script.showing.parts.view() do if p.of == int(exhibit) then return Some(p.own)
+
+    None
+
+// Whether a node does nothing to what is in it but hold it together, so that it looks the same with each of its parts by itself.
+private is_only_holder(node: &Node) -> bool =
+    node.operation match
+        Group(intersect) -> !intersect && !node.hole && !node.is_hollow && !node.children.view().any(c -> c.hole)
+        _ -> false
+
+// Whether a script in it has something to move by itself.
+private has_moving(node: &Node) -> bool =
+    node.script match
+        Some(script) -> script.showing.moves() && script.showing.parts.len() == node.children.len()
+        None -> node.children.view().any(c -> has_moving(c))

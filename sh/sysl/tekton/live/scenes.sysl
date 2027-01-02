@@ -1,0 +1,57 @@
+module sh.sysl.tekton.live
+
+import sh.sysl.sdl3.control.{Request, Response, error_response, json}
+import sh.sysl.tekton.interface.{Workspace, pause_scene, run_scene, stop_scene, tell_scene}
+import sh.sysl.tekton.running.running_json
+import sysl.encoding.json.quoted
+import sysl.text.from_utf8
+
+// A scene that runs, over the control socket.
+
+private const ROOT: string = "/tekton/run"
+
+// `GET /tekton/run` answers the scene as `running_json` has it, or `running` as false with why it `ended`, if it ended of itself. `POST /tekton/run` starts it, or
+// goes on with one that is paused, `/tekton/run/pause` holds it, and `/tekton/run/stop` ends it, and each answers the same.
+//
+// `POST /tekton/run/move`, `/turn`, `/joints` and `/halt` are its commands (`running/commands.sysl`), whose parameters go in the query or the body. Each
+// answers at once: the `time` it was taken at and in how many seconds it will have arrived, `arrives_in`.
+private[live] scene_route(w: &Workspace, req: Request) -> Option[Response]
+    if req.path != ROOT && !req.path.starts_with(ROOT + "/") then return None
+
+    if req.path == ROOT && req.method == "GET" then return Some(json(200, whole_json(w) + "\n"))
+    if req.method != "POST" then return Some(error_response(405, s"${req.path} takes POST"))
+
+    if req.path == ROOT then return Some(after(w, run_scene(w)))
+
+    val word = req.path[ROOT.len + 1..]
+
+    if word == "pause" then return Some(after(w, pause_scene(w)))
+
+    if word == "stop"
+        stop_scene(w)
+        return Some(after(w, Ok(())))
+
+    val body = from_utf8(req.body.view()) match
+        Ok(text) -> text
+        Err(_) -> return Some(error_response(400, "The parameters must be UTF-8"))
+
+    Some(tell_scene(w, word, if req.query == "" then body.trim() else s"${req.query}&${body.trim()}") match
+        Ok(seconds) -> json(200, s"{\"ok\":true,\"time\":${number(w.running.unwrap().seconds)},\"arrives_in\":${number(seconds)}}\n")
+        Err(why) -> error_response(why.status, why.why))
+end scene_route
+
+private after(w: &Workspace, done: Result[unit, string]) -> Response =
+    done match
+        Ok(_) -> json(200, whole_json(w) + "\n")
+        Err(why) -> error_response(409, why)
+
+private whole_json(w: &Workspace) -> string =
+    w.running match
+        Some(r) -> running_json(r)
+        None -> s"{\"running\":false,\"ended\":${if w.run_ended == "" then "null" else quoted(w.run_ended)}}"
+
+// What the state of the window says of it: the `time` it has run, whether it is `paused`, and whether all has `arrived`; or `null`.
+private[live] scene_json(w: &Workspace) -> string =
+    w.running match
+        Some(r) -> s"{\"time\":${number(r.seconds)},\"paused\":${r.paused},\"arrived\":${r.has_arrived()}}"
+        None -> "null"

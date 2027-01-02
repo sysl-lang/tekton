@@ -1,0 +1,124 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.joints.{DEGREE, Joint, Place, about, held, rotated}
+import sh.sysl.tekton.space.Vec3
+
+// How things and joints go from where they are to where they are told to be.
+//
+// **Every movement is worked out from the step it began at**, and never from the step before, so nothing adds up over a long run and the same
+// commands always give the same numbers. One that begins while a thing is moving begins at the place, and where it eases at the speed, that it has.
+
+// How many steps a second of a scene that runs is cut into.
+const STEPS_A_SECOND: int = 120
+
+// The seconds so many steps take.
+seconds_of(steps: long) -> real = real(steps) / real(STEPS_A_SECOND)
+
+// How far a movement has come: the part of the way, and the seconds of its first speed that are in the place, each with how fast that changes.
+struct Along
+    way: real
+    lead: real
+    way_rate: real
+    lead_rate: real
+
+// When a movement began, how many steps it takes, and whether it goes evenly and does not ease.
+struct Course derives Eq
+    start: long
+    steps: long
+    even: bool
+
+    is_over(self, now: long) -> bool = now - self.start >= self.steps
+
+    left(self, now: long) -> long = (self.start + self.steps - now).max(0)
+
+    at(self, now: long) -> Along
+        val whole = seconds_of(self.steps)
+        val u = real(now - self.start) / real(self.steps)
+
+        if self.even then Along(u, 0.0, 1.0 / whole, 0.0)
+        else Along(u * u * (3.0 - 2.0 * u), whole * u * (1.0 - u) * (1.0 - u), 6.0 * u * (1.0 - u) / whole, (1.0 - u) * (1.0 - 3.0 * u))
+    end at
+end Course
+
+// How many times its mean speed an eased movement from standing goes at its fastest.
+const EASED_PEAK: real = 1.5
+
+// A movement from one place straight to another. `speed` is what it had when it began, in millimetres a second.
+struct Glide
+    course: Course
+    from: Vec3
+    by: Vec3
+    speed: Vec3
+    to: Vec3
+
+    // Where it is, and how fast it goes.
+    at(self, now: long) -> (Vec3, Vec3)
+        if self.course.is_over(now) then return (self.to, Vec3(0.0, 0.0, 0.0))
+
+        val a = self.course.at(now)
+
+        (self.from + self.by * a.way + self.speed * a.lead, self.by * a.way_rate + self.speed * a.lead_rate)
+    end at
+end Glide
+
+// A turn by so many degrees about an axis of length one, which may be any number of times round. `spin` is what it had when it began: the
+// axis it turned about, as long as the radians a second it did.
+//
+// What is left of that first turning is a turn by itself, under the one that was asked for, which has gone when it arrives.
+struct Turning
+    course: Course
+    from: Quaternion[real]
+    axis: Vec3
+    angle: real
+    spin: Vec3
+    to: Quaternion[real]
+
+    // How it is turned, and how fast it turns.
+    at(self, now: long) -> (Quaternion[real], Vec3)
+        if self.course.is_over(now) then return (self.to, Vec3(0.0, 0.0, 0.0))
+
+        val a = self.course.at(now)
+        val asked = about(self.axis, self.angle * a.way)
+        val speed = self.spin.length()
+        val first = if speed == 0.0 then self.from else about(self.spin * (1.0 / speed), speed * a.lead / DEGREE) * self.from
+
+        ((asked * first).normalize(), self.axis * (self.angle * DEGREE * a.way_rate) + rotated(asked, self.spin) * a.lead_rate)
+    end at
+end Turning
+
+// A movement of a joint: the three numbers it is set by, in degrees or millimetres.
+struct Swing
+    course: Course
+    from: [3]real
+    by: [3]real
+    speed: [3]real
+    to: [3]real
+
+    // What the joint is set to, and how fast that changes. **It is never past the joint's range**, whatever speed it began with.
+    at(self, now: long, joint: Joint) -> ([3]real, [3]real)
+        if self.course.is_over(now) then return (self.to, [0.0, 0.0, 0.0])
+
+        val a = self.course.at(now)
+        var value: [3]real = [0.0; 3]
+        var rate: [3]real = [0.0; 3]
+
+        for k in 0..<3
+            value[k] = self.from[k] + self.by[k] * a.way + self.speed[k] * a.lead
+            rate[k] = self.by[k] * a.way_rate + self.speed[k] * a.lead_rate
+
+        val within = held(joint, value)
+
+        for k in 0..<3 do if within[k] != value[k] then rate[k] = 0.0
+
+        (within, rate)
+    end at
+end Swing
+
+// Where a thing stands, how fast it goes and how fast it turns, each in the space of what carries it. It is all that a step of a running scene
+// changes of a thing.
+struct Motion
+    place: Place
+    speed: Vec3
+    spin: Vec3
+end Motion

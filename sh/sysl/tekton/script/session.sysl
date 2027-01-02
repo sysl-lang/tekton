@@ -3,7 +3,8 @@ module sh.sysl.tekton.script
 import dev.slatelang.slate.host.{Canceller, HostValue, Ref}
 import sh.sysl.manifold.Manifold
 import sh.sysl.tekton.data.DataFile
-import sh.sysl.tekton.document.{Contents, Document, Drawings, FileKind, MAX_NESTING, Node, Parameter, ScriptFile, Setting, new_document, new_drawings, restored_document, script_file}
+import sh.sysl.tekton.document.{Contents, Document, Drawings, Exhibit, Figure, FileKind, MAX_NESTING, Node, Parameter, PartShown, ScriptFile, Setting, Showing, StandShown, Transform, new_document, new_drawings, restored_document, script_file}
+import sh.sysl.tekton.joints.GROUND
 import sh.sysl.tekton.lens.{Lens, MAX_RAYS, NamedFinder, NamedLens, RangeFinder}
 import sh.sysl.tekton.models.{MAX_TRIANGLES, Model}
 import sh.sysl.tekton.profile.Profile
@@ -177,6 +178,13 @@ private[script] struct Session
     // The range finders in the scene, and the joint each of the solids that are shown is on, or nothing.
     finders: Buf[NamedFinder]
     joints: Buf[string]
+
+    // What each `show` put there, what each of the solids came of, the joint `.hold` put it on, and the joints of the cameras and the range finders.
+    exhibits: Buf[Exhibit]
+    parts_shown: Buf[PartShown]
+    holds: Buf[Option[Held]]
+    cameras_shown: Buf[StandShown]
+    finders_shown: Buf[StandShown]
 
     // A solid as slate holds it: its number here, and the words it answers to.
     kept(&self, s: &Solid) -> Result[HostValue, string]
@@ -482,7 +490,16 @@ private[script] struct Session
         Ok(())
     end charge
 
-    show(&self, s: &Solid, joint: string = "") -> Result[unit, string]
+    // Begin what one `show` puts in the scene, by a name no other there has or by none.
+    exhibit(&self, name: string, figure: Option[&Figure], bending: Buf[string]) -> Result[unit, string]
+        if name != "" && self.exhibits.view().any(e -> e.name == name) then return Err(taken_in_scene("thing", name))
+
+        self.exhibits.push(Exhibit(name, figure, bending))
+        Ok(())
+    end exhibit
+
+    // Show a solid as a part of what was begun last. `on` is the joint of that it is on, and where it is there.
+    show(&self, s: &Solid, joint: string = "", on: Option[(int, Transform)] = None) -> Result[unit, string]
         if self.shown_nodes + s.nodes > MAX_NODES
             return Err(s"a script may show at most ${MAX_NODES} shapes and combinations altogether")
 
@@ -493,22 +510,46 @@ private[script] struct Session
         self.shown_triangles += s.triangles
         self.shown.push(s)
         self.joints.push(joint)
+        self.holds.push(if on.is_some() then None else s.held)
+
+        val of = int(self.exhibits.len()) - 1
+
+        self.parts_shown.push(on match
+            Some((number, own)) -> PartShown(of, Some(of), number, own)
+            None -> PartShown(of, None, GROUND, s.node.transform))
         Ok(())
     end show
 
+    // What is to be told of what was shown. A solid that was put on a joint with `.hold` is on that joint where the same jointed thing is
+    // shown too, set and standing as it was then, unless the solid has a name of its own.
+    showing(&self) -> &Showing
+        val parts = self.parts_shown.copy()
+
+        for i in 0..<parts.len()
+            if self.holds[i] is Some(h) && self.exhibits[usize(parts[i].of)].name == ""
+                for k in 0..<self.exhibits.len()
+                    if self.exhibits[k].figure is Some(f) && f.tree === h.by.machine.tree && f.pose == h.by.machine.pose && f.place == h.by.place
+                        parts[i] = PartShown(parts[i].of, Some(int(k)), h.joint, h.own)
+                        break
+        end for
+
+        Showing(self.exhibits, parts, self.cameras_shown, self.finders_shown)
+    end showing
+
     // Put a camera in the scene, by a name no other there has.
-    place_camera(&self, name: string, lens: Lens) -> Result[unit, string]
+    place_camera(&self, name: string, lens: Lens, shown: StandShown) -> Result[unit, string]
         for c in self.cameras.view()
             if c.name == name then return Err(taken_in_scene("camera", name))
 
         if self.cameras.len() == MAX_CAMERAS then return Err(s"a script may have at most ${MAX_CAMERAS} cameras")
 
         self.cameras.push(NamedLens(name, lens, 0, name))
+        self.cameras_shown.push(shown)
         Ok(())
     end place_camera
 
     // The same of a range finder.
-    place_finder(&self, name: string, finder: RangeFinder) -> Result[unit, string]
+    place_finder(&self, name: string, finder: RangeFinder, shown: StandShown) -> Result[unit, string]
         var rays = finder.rays
 
         for f in self.finders.view()
@@ -520,6 +561,7 @@ private[script] struct Session
         if rays > MAX_RAYS then return Err(s"the range finders of a script may send at most ${MAX_RAYS} rays altogether, and with `${name}` these send ${rays}")
 
         self.finders.push(NamedFinder(name, finder, 0, name))
+        self.finders_shown.push(shown)
         Ok(())
     end place_finder
 
@@ -560,5 +602,5 @@ private[script] new_session(set: []const (string, Setting), stop: &sync Cancelle
         Some(root) -> drawings.keep(root)
         None -> ()
 
-    Session(buf(), buf(), buf(), buf(), buf(), buf(), map(), 0, buf(), buf(), map(), 0, 0, 0, 0.0, buf(), buf(), buf(), buf(), 0.0, 0, 0, 0, 0, 0, new_document(), 0, 0, 0, drawings, stop, None, set, buf(), find, map(), buf(), 0, buf(), 0, false, buf(), buf(), buf(), buf())
+    Session(buf(), buf(), buf(), buf(), buf(), buf(), map(), 0, buf(), buf(), map(), 0, 0, 0, 0.0, buf(), buf(), buf(), buf(), 0.0, 0, 0, 0, 0, 0, new_document(), 0, 0, 0, drawings, stop, None, set, buf(), find, map(), buf(), 0, buf(), 0, false, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
 end new_session

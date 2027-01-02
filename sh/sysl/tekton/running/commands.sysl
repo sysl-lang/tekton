@@ -1,0 +1,419 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.sdl3.control.form_decode
+import sh.sysl.tekton.document.POSITION_LIMIT
+import sh.sysl.tekton.joints.{DEGREE, Joint, Kind, Place, about, rotated, turning}
+import sh.sysl.tekton.script.{ANGLES, joint_refusal, plain}
+import sh.sysl.tekton.space.{Vec3, vec3}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.{Json, parse as parse_json, quoted}
+import sysl.text.{parse_int, parse_real, split}
+
+// What a scene that runs can be told, in the words that a request and a line of a file of commands both have: `move`, `turn`, `joints` and `halt`, each with
+// its parameters as a form has them, `name=crate&to=100,0,0&in=2`.
+//
+// **A command is taken whole or not at all.** One that is refused changes nothing, and says why in a sentence.
+//
+// A number that is past a joint's range is refused, as it is in a script. What is worked out on the way is held at the range.
+
+// The longest a movement may take, in seconds, and how long one takes where nobody said.
+const MOST_SECONDS: real = 3600.0
+const USUAL_SECONDS: real = 1.0
+
+// The most degrees a thing is turned by at once.
+private const MOST_DEGREES: real = 1000000.0
+
+// How many names a sentence lists.
+private const MOST_LISTED: usize = 12
+
+// Why a command was not taken, with the status a request for it is answered with.
+struct Declined
+    status: int
+    why: string
+
+private bad[T](why: string) -> Result[T, Declined] = Err(Declined(400, why))
+
+impl Display for Declined
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.why, out, fmt)
+
+// The parameters of a command, each once and every one of them one the command has.
+private struct Given
+    word: string
+    all: Buf[(string, string)]
+
+    of(&self, name: string) -> Option[string]
+        for (n, value) in self.all.view() do if n == name then return Some(value)
+
+        None
+    end of
+
+    number(&self, name: string) -> Result[Option[real], Declined] =
+        self.of(name) match
+            Some(text) -> Ok(Some(number_from(text, s"`${name}`")?))
+            None -> Ok(None)
+
+    // Three numbers with commas between them.
+    triple(&self, name: string) -> Result[Option[Vec3], Declined]
+        val text = self.of(name) match
+            Some(t) -> t
+            None -> return Ok(None)
+
+        Ok(Some(triple_from(text, name)?))
+    end triple
+end Given
+
+private triple_from(text: string, name: string) -> Result[Vec3, Declined]
+    val parts = split(text, ",")
+
+    if parts.len != 3 then return bad(s"`${name}` is written x,y,z, and this is ${quoted(text)}")
+
+    var out: [3]real = [0.0; 3]
+
+    for i in 0..<3 do out[i] = number_from(parts[i].trim(), s"each of the three numbers of `${name}`")?
+
+    Ok(vec3(out))
+end triple_from
+
+private number_from(text: string, what: string) -> Result[real, Declined] =
+    Ok(parse_real(text).ok().filter(n -> n.is_finite()).ok_or(Declined(400, s"${what} must be a number, and this is ${quoted(text)}"))?)
+
+private given(word: string, text: string, known: []const string) -> Result[&Given, Declined]
+    val out: &Given = Given(word, buf())
+
+    for pair in split(text, "&")
+        if pair == "" then continue
+
+        val at = pair.index_of("=").ok_or(Declined(400, s"The parameters of `${word}` are written name=value, and this is ${quoted(pair)}"))?
+        val name = form_decode(pair[0..<at].bytes).ok_or(Declined(400, "The parameters must be UTF-8"))?
+        val value = form_decode(pair[at + 1..].bytes).ok_or(Declined(400, "The parameters must be UTF-8"))?
+
+        if !known.contains(name) then return bad(s"`${word}` has no parameter ${quoted(name)}: it has ${said_names(known)}")
+        if out.of(name).is_some() then return bad(s"`${name}` is given twice")
+
+        out.all.push((name, value))
+    end for
+
+    Ok(out)
+end given
+
+private said_names(names: []const string) -> string
+    var out = ""
+
+    for i in 0..<names.len.min(MOST_LISTED) do out = s"${out}${if i == 0 then "" else ", "}`${names[i]}`"
+
+    if names.len > MOST_LISTED then s"${out} and ${names.len - MOST_LISTED} more" else out
+end said_names
+
+// Do what one command says at this moment, and answer how many steps it takes until that has arrived.
+command(r: &Running, word: string, parameters: string) -> Result[long, Declined] =
+    word match
+        "move" -> move_thing(r, given(word, parameters, ["id", "name", "to", "by", "in", "speed", "ease"])?)
+        "turn" -> turn_thing(r, given(word, parameters, ["id", "name", "to", "by", "axis", "in", "speed", "ease"])?)
+        "joints" -> set_joints(r, given(word, parameters, ["id", "name", "to", "by", "in", "speed", "ease"])?)
+        "halt" -> halt(r, given(word, parameters, ["id", "name", "joint"])?)
+        _ -> Err(Declined(404, s"There is no command ${quoted(word)}: there are `move`, `turn`, `joints` and `halt`"))
+
+// ## Who is meant
+
+private asked_id(g: &Given) -> Result[Option[int], Declined] =
+    g.of("id") match
+        Some(text) -> Ok(Some(parse_int(text).ok().ok_or(Declined(400, s"`id` is the number of a thing, and this is ${quoted(text)}"))?))
+        None -> Ok(None)
+
+// The body that `id` and `name` say: a thing on the ground by its number, one that a script shows by its name, or with both, the one of that name in that
+// thing. Without either it is the only thing there is, if there is only one.
+private body_meant(r: &Running, g: &Given) -> Result[int, Declined]
+    val (id, name) = (asked_id(g)?, g.of("name"))
+    val found: Buf[int] = buf()
+
+    for i in 0..<r.bodies.len()
+        val b = r.bodies[i]
+
+        if id.map(n -> b.item == n).unwrap_or(true) && name.map(n -> b.name == n).unwrap_or(!b.named) then found.push(int(i))
+
+    if found.len() == 1 then return Ok(found[0])
+
+    val names: Buf[string] = buf()
+
+    for b in r.bodies.view() do if id.map(n -> b.item == n).unwrap_or(true) then names.push(b.name)
+
+    (id, name) match
+        (Some(n), _) if names.len() == 0 -> Err(Declined(404, s"There is no thing ${n} on the ground"))
+        (_, Some(called)) if found.len() == 0 -> Err(Declined(404, s"Nothing${id.map(n -> s" in ${n}").unwrap_or("")} is called ${quoted(called)}: there is ${said_names(names.view())}"))
+        // A thing on the ground may have the name of one that its script shows, and is then meant where there is no more than one.
+        (Some(_), Some(called)) -> Ok(found.view().find(i -> r.bodies[usize(i)].named).unwrap_or(found[0]))
+        (None, Some(called)) -> bad(s"${found.len()} things are called ${quoted(called)}: say which with `id` too, the number of the thing it is in, here ${ids_of(r, found)}")
+        _ -> bad("Say which thing with `id`, its number, or `name`")
+end body_meant
+
+private ids_of(r: &Running, found: Buf[int]) -> string
+    var out = ""
+
+    for i in found.view() do out = s"${out}${if out == "" then "" else ", "}${r.bodies[usize(i)].item}"
+
+    out
+end ids_of
+
+// The jointed thing and the joint in it of this name, among those of the thing that is meant, or of all where none is said.
+private joint_meant(r: &Running, body: Option[int], name: string) -> Result[(int, int), Declined]
+    val whose = body.map(i -> r.bodies[usize(i)])
+    val within = (f: &Jointing) -> whose match
+        Some(b) -> if b.named then body == Some(f.body) else b.item == f.item
+        None -> true
+    var found: Option[(int, int)] = None
+    val names: Buf[string] = buf()
+
+    for i in 0..<r.figures.len()
+        val f = r.figures[i]
+
+        if !within(f) then continue
+
+        for j in f.tree.joints.view() do if j.kind != Kind.Fixed then names.push(j.name)
+
+        if f.tree.find(name) is Some(k)
+            if found.is_some() then return bad(s"More than one thing has a joint `${name}`: say which thing with `id` or `name`")
+
+            found = Some((int(i), k))
+    end for
+
+    if found is Some((i, k))
+        if r.figures[usize(i)].tree.joints[usize(k)].kind == Kind.Fixed then return bad(s"`${name}` is fixed, so there is nothing to set")
+
+        return Ok((i, k))
+
+    for (item, bends) in r.bending.view()
+        if bends == name && whose.map(b -> b.item == item).unwrap_or(true)
+            return Err(Declined(409, s"`${name}` bends a solid, which would have to be made again, so it cannot be moved while the scene runs"))
+
+    Err(Declined(404, if names.len() == 0 then s"There is no joint `${name}`, nor any other" else s"There is no joint `${name}`: there is ${said_names(names.view())}"))
+end joint_meant
+
+// ## How long it takes
+
+// What was said of the time of a movement: how long it takes, or how fast it goes at its fastest.
+private enum Pace
+    Within(seconds: real)
+    Fast(speed: real)
+
+private pace_of(g: &Given) -> Result[(Pace, bool), Declined]
+    val even = g.of("ease") match
+        None -> false
+        Some("yes") -> false
+        Some("no") -> true
+        Some(text) -> return bad(s"`ease` is yes or no, and this is ${quoted(text)}")
+    val pace = (g.number("in")?, g.number("speed")?) match
+        (Some(_), Some(_)) -> return bad("`in`, the seconds it takes, and `speed` both say how long it takes: give one of them")
+        (Some(seconds), None) ->
+            if seconds < 0.0 || seconds > MOST_SECONDS then return bad(s"`in` is from 0 to ${plain(MOST_SECONDS)} seconds, and this is ${plain(seconds)}")
+
+            Within(seconds)
+        (None, Some(speed)) ->
+            if speed <= 0.0 then return bad(s"`speed` must be more than 0, and this is ${plain(speed)}")
+
+            Fast(speed)
+        (None, None) -> Within(USUAL_SECONDS)
+
+    Ok((pace, even))
+end pace_of
+
+// The steps a way of this length takes: none at all where no time was given for it, and otherwise one at the least.
+private steps_for(pace: Pace, even: bool, way: real) -> Result[long, Declined]
+    val seconds = pace match
+        Within(s) -> s
+        Fast(speed) -> way / speed * (if even then 1.0 else EASED_PEAK)
+
+    if !(seconds <= MOST_SECONDS) then return bad(s"At that speed it takes longer than ${plain(MOST_SECONDS)} seconds, the most that a movement may")
+    if seconds == 0.0 then Ok(0) else Ok(long((seconds * real(STEPS_A_SECOND)).round()).max(1))
+end steps_for
+
+// What of `to` and `by` is given, one of which has to be.
+private target[T](to: Option[T], by: Option[T], word: string) -> Result[(T, bool), Declined] =
+    (to, by) match
+        (Some(t), None) -> Ok((t, true))
+        (None, Some(b)) -> Ok((b, false))
+        (Some(_), Some(_)) -> bad(s"`${word}` takes `to` or `by`, and this gives it both")
+        _ -> bad(s"`${word}` needs `to` or `by`")
+
+// ## What they do
+
+private move_thing(r: &Running, g: &Given) -> Result[long, Declined]
+    val body = body_meant(r, g)?
+    val (v, whole) = target(g.triple("to")?, g.triple("by")?, "move")?
+    val (pace, even) = pace_of(g)?
+    val b = r.bodies[usize(body)]
+    val stands = r.place_of(body).at
+    val goal = if whole then v else stands + v
+
+    for axis in 0..<3
+        if goal.axis(axis).abs() > POSITION_LIMIT then return bad(s"A thing may stand at most ${plain(POSITION_LIMIT)} mm from the origin along each axis, and this is ${plain(goal.axis(axis))}")
+
+    // What goes with another thing is sent to where that place is on it now.
+    val to = b.on.map(under -> r.place_of(under).undone().apply(goal)).unwrap_or(goal)
+    val from = b.now.place.at
+    val steps = steps_for(pace, even, (to - from).length())?
+
+    r.touched()
+
+    if steps == 0
+        b.glide = None
+        b.now = Motion(Place(to, b.now.place.turn), Vec3(0.0, 0.0, 0.0), b.now.spin)
+    else
+        b.glide = Some(Glide(Course(r.steps, steps, even), from, to - from, if even then Vec3(0.0, 0.0, 0.0) else b.now.speed, to))
+
+    Ok(steps)
+end move_thing
+
+private turn_thing(r: &Running, g: &Given) -> Result[long, Declined]
+    val body = body_meant(r, g)?
+    val (degrees, whole) = target(g.number("to")?, g.number("by")?, "turn")?
+
+    if degrees.abs() > MOST_DEGREES then return bad(s"A thing is turned by at most ${plain(MOST_DEGREES)} degrees at once, and this is ${plain(degrees)}")
+
+    val axis = g.of("axis") match
+        None -> Vec3(0.0, 0.0, 1.0)
+        Some("x") -> Vec3(1.0, 0.0, 0.0)
+        Some("y") -> Vec3(0.0, 1.0, 0.0)
+        Some("z") -> Vec3(0.0, 0.0, 1.0)
+        Some(text) ->
+            val v = triple_from(text, "axis")?
+
+            if !(v.length() > 1.0e-9 && v.length().is_finite()) then return bad(s"`axis` must point somewhere, and this is ${quoted(text)}")
+
+            v.unit()
+    val (pace, even) = pace_of(g)?
+    val b = r.bodies[usize(body)]
+    val from = b.now.place.turn
+    val under = b.on.map(i -> r.place_of(i).turn.conjugate())
+
+    // To an angle it goes the short way, and by one the whole of it, all the times round that there are.
+    val (about_, angle, to) = if whole
+                                  val goal = under.map(back -> back * about(axis, degrees)).unwrap_or(about(axis, degrees))
+                                  val way = turning(goal * from.conjugate())
+                                  val size = way.length()
+
+                                  (if size < 1.0e-12 then axis else way.unit(), size / DEGREE, goal)
+                              else
+                                  val own = under.map(back -> rotated(back, axis)).unwrap_or(axis)
+
+                                  (own, degrees, (about(own, degrees) * from).normalize())
+    val steps = steps_for(pace, even, angle.abs())?
+
+    r.touched()
+
+    if steps == 0
+        b.turning = None
+        b.now = Motion(Place(b.now.place.at, to), b.now.speed, Vec3(0.0, 0.0, 0.0))
+    else
+        b.turning = Some(Turning(Course(r.steps, steps, even), from, about_, angle, if even then Vec3(0.0, 0.0, 0.0) else b.now.spin, to))
+
+    Ok(steps)
+end turn_thing
+
+private struct Setting
+    figure: int
+    joint: int
+    to: [3]real
+    way: real
+end Setting
+
+private set_joints(r: &Running, g: &Given) -> Result[long, Declined]
+    val whose = if g.of("id").is_some() || g.of("name").is_some() then Some(body_meant(r, g)?) else None
+    val (text, whole) = target(g.of("to"), g.of("by"), "joints")?
+    val (pace, even) = pace_of(g)?
+    val asked = parse_json(text).ok().ok_or(Declined(400, s"The joints are written {\"elbow\":90,\"neck\":{\"bend\":10}}, and this is ${quoted(text)}"))?
+    val members = asked match
+        Obj(m) -> m
+        _ -> return bad(s"The joints are written {\"elbow\":90,\"neck\":{\"bend\":10}}, and this is ${quoted(text)}")
+
+    if members.len() == 0 then return bad("No joint is named")
+
+    val wanted: Buf[Setting] = buf()
+
+    for m in members.view()
+        val (i, k) = joint_meant(r, whose, m.key)?
+
+        if wanted.view().any(s -> s.figure == i && s.joint == k) then return bad(s"`${m.key}` is given twice")
+
+        val f = r.figures[usize(i)]
+        val joint = f.tree.joints[usize(k)]
+        val was = f.of(k)
+        val to = joint_asked(joint, m.key, m.value, was, whole)?
+
+        if joint_refusal(joint, m.key, to) is Some(why) then return bad(why)
+
+        var way = 0.0
+
+        for n in 0..<3 do way = way.max((to[n] - was[n]).abs())
+
+        wanted.push(Setting(i, k, to, way))
+    end for
+
+    // All of them take as long as the one that has the longest way.
+    val steps = steps_for(pace, even, wanted.view().map(s -> s.way).fold(0.0, (a, b) -> a.max(b)))?
+
+    r.touched()
+
+    for s in wanted.view()
+        val f = r.figures[usize(s.figure)]
+        val (was, rate) = (f.of(s.joint), f.rate_of(s.joint))
+
+        if steps == 0
+            f.swings[usize(s.joint)] = None
+            f.set(s.joint, s.to, [0.0; 3])
+        else
+            f.swings[usize(s.joint)] = Some(Swing(Course(r.steps, steps, even), was, [s.to[0] - was[0], s.to[1] - was[1], s.to[2] - was[2]],
+                                                  if even then [0.0; 3] else rate, s.to))
+    end for
+
+    Ok(steps)
+end set_joints
+
+// What a joint is to be set to. A number is the first of what it has, and a ball's angles may be given by their names, one that is not staying as it is.
+private joint_asked(j: Joint, name: string, v: Json, was: [3]real, whole: bool) -> Result[[3]real, Declined]
+    val put = (k: int, n: real) -> if whole then n else was[k] + n
+    var out = was
+
+    v match
+        Obj(fields) ->
+            if j.kind != Kind.Ball then return bad(s"`${name}` is set by one number")
+
+            for f in fields.view()
+                val k = ANGLES[..].index_of(f.key).ok_or(Declined(400, s"`${name}` has no angle `${f.key}`: it has ${said_names(ANGLES[..])}"))?
+
+                out[int(k)] = put(int(k), f.value.as_real().filter(n -> n.is_finite()).ok_or(Declined(400, s"`${f.key}` of `${name}` must be a number"))?)
+        _ -> out[0] = put(0, v.as_real().filter(n -> n.is_finite()).ok_or(Declined(400, s"`${name}` must be set to a number"))?)
+
+    Ok(out)
+end joint_asked
+
+// Everything that is meant stays where it is at this moment: a thing with all of its joints and what is in it, one joint, or with nothing said, the whole scene.
+private halt(r: &Running, g: &Given) -> Result[long, Declined]
+    val whose = if g.of("id").is_some() || g.of("name").is_some() then Some(body_meant(r, g)?) else None
+
+    if g.of("joint") is Some(name)
+        val (i, k) = joint_meant(r, whose, name)?
+
+        halt_joint(r.figures[usize(i)], k)
+        return Ok(0)
+
+    val within = (body: int) -> whose match
+        Some(w) -> body == w || r.bodies[usize(body)].on == Some(w)
+        None -> true
+
+    for i in 0..<r.bodies.len()
+        if within(int(i))
+            val b = r.bodies[i]
+
+            b.glide = None
+            b.turning = None
+            b.now = Motion(b.now.place, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
+
+    for f in r.figures.view() do if within(f.body) then for k in 0..<int(f.swings.len()) do halt_joint(f, k)
+
+    Ok(0)
+end halt
+
+private halt_joint(f: &Jointing, k: int)
+    f.swings[usize(k)] = None
+    f.set(k, f.of(k), [0.0; 3])
+end halt_joint
