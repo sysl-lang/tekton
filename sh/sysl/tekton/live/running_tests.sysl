@@ -1,7 +1,7 @@
 module sh.sysl.tekton.live
 @tests
 
-import sh.sysl.sdl3.control.{Request, Respond}
+import sh.sysl.sdl3.control.{Later, Request, Respond, Response}
 import sh.sysl.tekton.interface.{Workspace, new_workspace}
 import sh.sysl.tekton.script.add_script
 import sh.sysl.ui.*
@@ -112,3 +112,102 @@ a_reach_and_an_aim_answer_what_they_found()
     assert_eq(asked(w, "POST", "/tekton/run/reach", "joint=arm&to=0,0,1").0, 404)
     assert_eq(asked(w, "GET", "/tekton/run/reach", "joint=low&to=0,0,1").0, 405)
 end a_reach_and_an_aim_answer_what_they_found
+
+// A request that is to be answered later: what is asked whether there is an answer yet, and how many milliseconds at most.
+private later(w: &Workspace, path: string, body: string) -> (&Fn(bool) -> Option[Response], long)
+    val sent: Buf[u8] = buf()
+
+    sent.extend(body.bytes)
+
+    routes(w, Request("POST", path, "", buf(), sent)) match
+        Later(check, limit) -> (check, limit)
+        Respond(r) -> panic(s"answered at once: ${from_utf8_lossy(r.body.view())}")
+        _ -> panic("expected to wait")
+end later
+
+private answer(r: Option[Response]) -> string = from_utf8_lossy(r.unwrap().body.view())
+
+@test
+what_waits_is_answered_with_the_state_when_it_is_there_and_others_meanwhile()
+    val time = signal(0.0)
+    val w = yard(time)
+
+    asked(w, "POST", "/tekton/run")
+
+    val (crate, limit) = later(w, "/tekton/run/move", "name=crate&by=0,0,40&in=2&wait=yes&limit=5")
+    val (all, usual) = later(w, "/tekton/run/wait", "")
+
+    assert_eq((limit, usual), (5000, 12000))
+    assert(crate(false).is_none() && all(false).is_none())
+    time.set(1.0)
+    assert(asked(w, "POST", "/tekton/run/joints", "to={\"low\":90}&in=4").1.contains("\"arrives_in\":4"), "others are answered")
+    time.set(1.9)
+    assert(crate(false).is_none())
+    time.set(2.1)
+
+    // Nothing but the check itself brings the scene to now.
+    val there = answer(crate(false))
+
+    assert(there.contains("\"running\":true") && there.contains("\"arrived\":true,\"arrives_in\":2.9") && there.contains("\"position\":[60,0,90]"), there)
+    assert(there.ends_with(",\"ended_by\":\"arrival\"}\n") && parse(there).is_ok(), there)
+    assert(all(false).is_none(), "everything is not at rest yet")
+
+    val late = answer(all(true))
+
+    assert(late.contains("\"arrived\":false") && late.ends_with(",\"ended_by\":\"limit\"}\n"), late)
+    time.set(5.1)
+    assert(answer(all(true)).contains("\"arrived\":true"), "there at the last moment")
+end what_waits_is_answered_with_the_state_when_it_is_there_and_others_meanwhile
+
+@test
+what_waits_is_told_what_else_ended_it()
+    val time = signal(0.0)
+    val w = yard(time)
+    val moves = () -> later(w, "/tekton/run/move", "name=crate&by=0,0,40&in=2&wait=yes").0
+    val ends = (check: &Fn(bool) -> Option[Response], by: string) ->
+        val told = answer(check(false))
+
+        assert(told.contains("\"arrived\":false") && told.contains(s"\"ended_by\":\"${by}\"") && parse(told).is_ok(), told)
+
+    assert_eq(asked(w, "POST", "/tekton/run/wait").0, 409, "nothing runs")
+    asked(w, "POST", "/tekton/run")
+
+    var check = moves()
+
+    asked(w, "POST", "/tekton/run/halt", "name=crate")
+    ends(check, "command")
+    check = moves()
+    asked(w, "POST", "/tekton/run/pause")
+    ends(check, "pause")
+    ends(moves(), "pause")
+    asked(w, "POST", "/tekton/run")
+    check = moves()
+    asked(w, "POST", "/tekton/run/stop")
+    ends(check, "stop")
+    asked(w, "POST", "/tekton/run")
+    ends(check, "stop")
+    check = moves()
+    w.doc.undo()
+
+    val told = answer(check(false))
+
+    assert_eq(told, "{\"running\":false,\"arrived\":false,\"ended\":\"the document was changed while it ran\",\"ended_by\":\"stop\"}\n")
+end what_waits_is_told_what_else_ended_it
+
+@test
+a_reach_that_waits_answers_what_it_found_too()
+    val time = signal(0.0)
+    val w = yard(time)
+
+    asked(w, "POST", "/tekton/run")
+
+    val (check, _) = later(w, "/tekton/run/aim", "range_finder=down&thing=crate&in=2&wait=yes")
+
+    time.set(2.0)
+
+    val told = answer(check(false))
+
+    assert(told.contains("\"ended_by\":\"arrival\",\"joint\":\"low\"") && told.contains("\"reached\":true") && parse(told).is_ok(), told)
+    assert_eq(asked(w, "GET", "/tekton/run/wait").0, 405)
+    assert_eq(asked(w, "POST", "/tekton/run/wait", "name=boat").0, 404)
+end a_reach_that_waits_answers_what_it_found_too

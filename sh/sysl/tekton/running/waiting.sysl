@@ -1,0 +1,167 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.tekton.script.plain
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.text.split
+
+// Waiting in a scene that runs: for what one command sent to be there, or for a thing, a joint or everything to be at rest.
+//
+// **Nothing here reads a clock or holds anything up.** A `Wait` is looked at whenever something happens to the scene and keeps how it ended. Who waits, and
+// how long at most, is for who asked.
+
+// How long is waited where nobody said, past the time it takes, in seconds.
+private const PATIENCE: real = 10.0
+
+// How a wait ended: it is there, or another command has it go elsewhere or stop.
+enum Ended
+    Arrived
+    TakenOver
+
+// One movement as a command began it. Another command puts another in its place.
+private[running] enum Movement
+    Glides(body: int, way: Glide)
+    Turns(body: int, way: Turning)
+    Swings(figure: int, joint: int, way: Swing)
+
+private[running] enum Awaited
+    // What one command sent, all of it with one course.
+    These(all: Buf[Movement])
+
+    // That a joint is at rest, or a body with its joints and what goes with it, or everything.
+    JointRests(figure: int, joint: int)
+    BodyRests(body: int)
+    AllRests
+
+struct Wait
+    private what: Awaited
+    private[running] ended: Option[Ended]
+
+    how_it_ended(&self) -> Option[Ended] = self.ended
+end Wait
+
+// A wait that was asked for, and the most seconds it is to take.
+struct Waiting
+    wait: &Wait
+    limit: real
+end Waiting
+
+// Do what `command` does, and with `wait=yes` among the parameters, wait for what it sends. `limit` is the most seconds of that.
+command_awaited(r: &Running, word: string, parameters: string) -> Result[(Told, Option[Waiting]), Declined]
+    val (rest, waits, limit) = without_waiting(parameters)?
+    val told = command(r, word, rest)?
+
+    if !waits then return Ok((told, None))
+
+    Ok((told, Some(Waiting(begun(r, These(r.sent.copy())), limit.unwrap_or(seconds_of(told.steps) + PATIENCE)))))
+end command_awaited
+
+// Wait until something is at rest, whatever sends it about meanwhile: the joint or the thing that the parameters name, a thing with its joints and all that goes with
+// it, or everything.
+wait_for(r: &Running, parameters: string) -> Result[Waiting, Declined]
+    val g = given("wait", parameters, ["id", "name", "joint", "limit"])?
+    val limit = limit_of(g.of("limit"))?
+    val whose = if g.of("id").is_some() || g.of("name").is_some() then Some(body_meant(r, g)?) else None
+    val what = g.of("joint") match
+        Some(name) ->
+            val (i, k) = joint_meant(r, whose, name)?
+
+            JointRests(i, k)
+        None -> whose.map(body -> BodyRests(body)).unwrap_or(AllRests)
+
+    Ok(Waiting(begun(r, what), limit.unwrap_or(seconds_of(left_of(r, what)) + PATIENCE)))
+end wait_for
+
+private begun(r: &Running, what: Awaited) -> &Wait
+    val wait: &Wait = Wait(what, None)
+
+    r.waits.push(wait)
+    look_at_waits(r, false)
+    wait
+end begun
+
+// The parameters without `wait` and `limit`, and what those say.
+private without_waiting(parameters: string) -> Result[(string, bool, Option[real]), Declined]
+    var rest = ""
+    val own: Buf[string] = buf()
+
+    for pair in split(parameters, "&")
+        if pair.starts_with("wait=") || pair.starts_with("limit=") then own.push(pair)
+        elif pair != "" then rest = s"${rest}${if rest == "" then "" else "&"}${pair}"
+
+    var all = ""
+
+    for pair in own.view() do all = s"${all}&${pair}"
+
+    val g = given("wait", all, ["wait", "limit"])?
+    val waits = g.of("wait") match
+        None -> false
+        Some("yes") -> true
+        Some("no") -> false
+        Some(text) -> return bad(s"`wait` is yes or no, and this is ${quoted(text)}")
+
+    if !waits && g.of("limit").is_some() then return bad("`limit` is the most seconds to wait, and nothing waits without `wait=yes`")
+
+    Ok((rest, waits, limit_of(g.of("limit"))?))
+end without_waiting
+
+private limit_of(text: Option[string]) -> Result[Option[real], Declined]
+    val limit = text match
+        Some(t) -> number_from(t, "`limit`")?
+        None -> return Ok(None)
+
+    if limit < 0.0 || limit > MOST_SECONDS then return bad(s"`limit` is from 0 to ${plain(MOST_SECONDS)} seconds, and this is ${plain(limit)}")
+
+    Ok(Some(limit))
+end limit_of
+
+// Keep how each wait ended that has, and let go of it. Time has `passed` since they were last looked at, or else something was told.
+//
+// **It is looked at before time passes, after it has, and after each command.** So a movement that is no longer there was ended by what was told where no time has
+// passed, and has arrived where some has, however long there was between two pictures.
+private[running] look_at_waits(r: &Running, passed: bool)
+    var i = 0usize
+
+    while i < r.waits.len()
+        val w = r.waits[i]
+
+        w.ended = w.what match
+            These(all) ->
+                if all.view().all(m -> is_under_way(r, m)) && all.len() > 0 then None
+                elif passed || all.len() == 0 then Some(Ended.Arrived)
+                else Some(Ended.TakenOver)
+            _ -> if left_of(r, w.what) == 0 then Some(Ended.Arrived) else None
+
+        if w.ended.is_some()
+            r.waits[i] = r.waits[r.waits.len() - 1]
+            r.waits.pop()
+        else
+            i += 1
+    end while
+end look_at_waits
+
+private is_under_way(r: &Running, m: Movement) -> bool =
+    m match
+        Glides(body, way) -> r.bodies[usize(body)].glide.map(g -> g == way).unwrap_or(false)
+        Turns(body, way) -> r.bodies[usize(body)].turning.map(t -> t == way).unwrap_or(false)
+        Swings(figure, joint, way) -> r.figures[usize(figure)].swings[usize(joint)].map(s -> s.course == way.course && s.to == way.to).unwrap_or(false)
+
+// How many steps it is until what is waited for is at rest.
+private left_of(r: &Running, what: Awaited) -> long
+    val swing = (f: &Jointing, k: int) -> f.swings[usize(k)].map(s -> s.course.left(r.steps)).unwrap_or(0)
+
+    what match
+        These(_) -> 0
+        AllRests -> r.left()
+        JointRests(figure, joint) -> swing(r.figures[usize(figure)], joint)
+        BodyRests(body) ->
+            var most: long = 0
+
+            for i in 0..<int(r.bodies.len()) do if r.is_on(i, body) then most = most.max(r.bodies[usize(i)].left(r.steps))
+
+            for f in r.figures.view()
+                if r.is_on(f.body, body)
+                    for k in 0..<int(f.swings.len()) do most = most.max(swing(f, k))
+
+            most
+end left_of

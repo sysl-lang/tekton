@@ -1,0 +1,138 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.tekton.document.new_document
+import sh.sysl.tekton.script.add_script
+
+// Waiting in a scene that runs: what ends it, and how.
+
+private const YARD: string = "show(jointed(box(30, 30, 10)).hinge(\"low\", box(8, 8, 60), { axis: \"y\", from: -90, to: 90 }).slider(\"up\", box(4, 4, 20), { on: \"low\", at: [0, 0, 60], from: 0, to: 30 })" +
+                             ", { name: \"arm\" })\nshow(box(9, 9, 9).at(60, 0, 0), { name: \"crate\" })"
+
+private yard() -> &Running
+    val doc = new_document()
+
+    add_script(doc, "yard.sl", YARD).unwrap()
+    start_running(doc).unwrap()
+end yard
+
+private sent(r: &Running, word: string, parameters: string) -> Waiting =
+    command_awaited(r, word, parameters).map_err(why -> s"${word}?${parameters}: ${why.why}").unwrap().1.unwrap()
+
+private waits(r: &Running, parameters: string) -> Waiting = wait_for(r, parameters).map_err(why -> s"${parameters}: ${why.why}").unwrap()
+
+private tell(r: &Running, word: string, parameters: string) = command(r, word, parameters).map_err(why -> why.why).unwrap()
+
+private ends(w: Waiting, how: Ended, why: string) = assert(w.wait.how_it_ended() == Some(how), why)
+private goes_on(w: Waiting, why: string) = assert(w.wait.how_it_ended().is_none(), why)
+
+@test
+what_a_command_sent_has_arrived_at_its_last_step_and_not_before()
+    val r = yard()
+
+    for (word, parameters) in [("move", "name=crate&by=0,0,9&in=0.5&wait=yes"), ("turn", "wait=yes&name=crate&by=720&in=0.5"), ("joints", "to={\"low\":30,\"up\":5}&wait=yes&in=0.5"),
+                               ("reach", "joint=up&point=0,0,20&to=40,0,60&in=0.5&wait=yes&near=yes")]
+        val w = sent(r, word, parameters)
+
+        assert_eq(w.limit, 10.5, "half a second and ten beside")
+        r.run(59)
+        goes_on(w, s"${word}, a step before the end")
+        r.run(1)
+        ends(w, Ended.Arrived, s"${word}, at the end")
+        assert_eq(r.waits.len(), 0)
+end what_a_command_sent_has_arrived_at_its_last_step_and_not_before
+
+@test
+what_is_there_at_once_has_arrived()
+    val r = yard()
+
+    ends(sent(r, "move", "name=crate&by=0,0,9&in=0&wait=yes"), Ended.Arrived, "sent there in no time")
+    ends(sent(r, "halt", "wait=yes"), Ended.Arrived, "nothing is sent anywhere")
+    ends(waits(r, ""), Ended.Arrived, "everything is at rest")
+    assert(command_awaited(r, "move", "name=crate&by=0,0,9&wait=no").unwrap().1.is_none())
+end what_is_there_at_once_has_arrived
+
+@test
+another_command_for_the_same_takes_over_and_one_for_something_else_does_not()
+    val r = yard()
+    val moved = sent(r, "move", "name=crate&by=0,0,9&in=1&wait=yes")
+    val turned = sent(r, "turn", "name=crate&by=9&in=1&wait=yes")
+    val joints = sent(r, "joints", "to={\"low\":30,\"up\":5}&in=1&wait=yes")
+
+    r.run(10)
+    goes_on(moved, "a turn is apart from a way")
+    tell(r, "move", "name=crate&by=0,0,1&in=1")
+    ends(moved, Ended.TakenOver, "it goes elsewhere")
+    goes_on(turned, "which is no turn")
+    tell(r, "halt", "joint=up")
+    ends(joints, Ended.TakenOver, "one of two was stopped")
+    tell(r, "turn", "name=crate&by=1&in=0")
+    ends(turned, Ended.TakenOver, "it was turned at once")
+end another_command_for_the_same_takes_over_and_one_for_something_else_does_not
+
+// However many steps go by between two looks at it, and whatever is told then.
+@test
+what_arrived_before_it_was_told_again_has_arrived()
+    val r = yard()
+    val w = sent(r, "move", "name=crate&by=0,0,9&in=0.5&wait=yes")
+
+    r.run(500)
+    tell(r, "move", "name=crate&by=0,0,9&in=0.5")
+    ends(w, Ended.Arrived, "a long picture")
+
+    // What moves it otherwise than by a command is seen before time passes.
+    val other = sent(r, "move", "name=crate&by=0,0,9&in=0.5&wait=yes")
+
+    r.bodies[2].glide = None
+    r.run(500)
+    ends(other, Ended.TakenOver, "it was let stand without a command")
+end what_arrived_before_it_was_told_again_has_arrived
+
+@test
+a_thing_a_joint_and_everything_are_waited_for_until_they_rest()
+    val r = yard()
+
+    tell(r, "move", "name=crate&by=0,0,9&in=1")
+    tell(r, "joints", "to={\"low\":30}&in=2")
+    tell(r, "joints", "to={\"up\":5}&in=3")
+
+    val (crate, arm, low, all, item) = (waits(r, "name=crate"), waits(r, "name=arm"), waits(r, "joint=low"), waits(r, "limit=2.5"), waits(r, "id=1"))
+
+    assert_eq((crate.limit, arm.limit, low.limit, all.limit, item.limit), (11.0, 13.0, 12.0, 2.5, 13.0))
+    r.run(120)
+    ends(crate, Ended.Arrived, "a thing by itself")
+    r.run(120)
+    ends(low, Ended.Arrived, "one joint")
+    goes_on(arm, "a thing waits for its joints")
+
+    // What is told meanwhile is waited for too.
+    tell(r, "joints", "to={\"up\":9}&in=2")
+    r.run(239)
+    goes_on(arm, "sent on")
+    goes_on(all, "and everything")
+    goes_on(item, "and what it is in")
+    r.run(1)
+    ends(arm, Ended.Arrived, "there")
+    ends(all, Ended.Arrived, "and everything")
+    ends(item, Ended.Arrived, "and what it is in")
+end a_thing_a_joint_and_everything_are_waited_for_until_they_rest
+
+@test
+a_wait_that_cannot_be_read_refuses_the_command_with_it()
+    val r = yard()
+    val why = (word: string, parameters: string) ->
+        val before = running_json(r)
+        val text = command_awaited(r, word, parameters).map(_ -> parameters).unwrap_err().why
+
+        assert_eq(running_json(r), before, s"${parameters} changed something")
+        text
+
+    assert_eq(why("move", "name=crate&by=0,0,9&wait=3"), "`wait` is yes or no, and this is \"3\"")
+    assert_eq(why("move", "name=crate&by=0,0,9&limit=3"), "`limit` is the most seconds to wait, and nothing waits without `wait=yes`")
+    assert_eq(why("move", "name=crate&by=0,0,9&wait=yes&wait=yes"), "`wait` is given twice")
+    assert_eq(why("move", "name=crate&by=0,0,9&wait=yes&limit=-1"), "`limit` is from 0 to 3600 seconds, and this is -1")
+    assert_eq(why("move", "name=crate&by=0,0,9&wait=yes&limit=nan"), "`limit` must be a number, and this is \"nan\"")
+    assert_eq(wait_for(r, "name=boat").map(_ -> 0).unwrap_err().status, 404)
+    assert_eq(wait_for(r, "joint=boat").map(_ -> 0).unwrap_err().status, 404)
+    assert_eq(wait_for(r, "in=2").map(_ -> 0).unwrap_err().status, 400)
+end a_wait_that_cannot_be_read_refuses_the_command_with_it

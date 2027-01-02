@@ -1,8 +1,8 @@
 module sh.sysl.tekton.live
 
-import sh.sysl.sdl3.control.{Request, Response, error_response, json}
-import sh.sysl.tekton.interface.{Workspace, pause_scene, run_scene, stop_scene, tell_scene}
-import sh.sysl.tekton.running.{running_json, seconds_of}
+import sh.sysl.sdl3.control.{Later, Request, Respond, Response, Routed, error_response, json}
+import sh.sysl.tekton.interface.{Workspace, keep_up, pause_scene, run_scene, stop_scene, tell_scene, wait_for_scene}
+import sh.sysl.tekton.running.{Ended, Waiting, running_json, seconds_of}
 import sysl.encoding.json.quoted
 import sysl.text.from_utf8
 
@@ -15,41 +15,76 @@ private const ROOT: string = "/tekton/run"
 //
 // `POST /tekton/run/move`, `/turn`, `/joints`, `/reach`, `/aim` and `/halt` are its commands (`running/commands.sysl`), whose parameters go in the query or the body. Each
 // answers at once: the `time` it was taken at and in how many seconds it will have arrived, `arrives_in`, and `/reach` and `/aim` what they found too (`running/reaching.sysl`).
-private[live] scene_route(w: &Workspace, req: Request) -> Option[Response]
+//
+// With `wait=yes` a command is answered when what it sent is there, and `POST /tekton/run/wait` when a thing, a joint or everything is at rest, or either after `limit`
+// seconds (`when_ended`). The window draws and answers others meanwhile.
+private[live] scene_route(w: &Workspace, req: Request) -> Option[Routed]
     if req.path != ROOT && !req.path.starts_with(ROOT + "/") then return None
 
-    if req.path == ROOT && req.method == "GET" then return Some(json(200, whole_json(w) + "\n"))
-    if req.method != "POST" then return Some(error_response(405, s"${req.path} takes POST"))
+    if req.path == ROOT && req.method == "GET" then return Some(Respond(json(200, whole_json(w) + "\n")))
+    if req.method != "POST" then return Some(Respond(error_response(405, s"${req.path} takes POST")))
 
-    if req.path == ROOT then return Some(after(w, run_scene(w)))
+    if req.path == ROOT then return Some(Respond(after(w, run_scene(w))))
 
     val word = req.path[ROOT.len + 1..]
 
-    if word == "pause" then return Some(after(w, pause_scene(w)))
+    if word == "pause" then return Some(Respond(after(w, pause_scene(w))))
 
     if word == "stop"
         stop_scene(w)
-        return Some(after(w, Ok(())))
+        return Some(Respond(after(w, Ok(()))))
 
     val body = from_utf8(req.body.view()) match
         Ok(text) -> text
-        Err(_) -> return Some(error_response(400, "The parameters must be UTF-8"))
+        Err(_) -> return Some(Respond(error_response(400, "The parameters must be UTF-8")))
 
-    Some(tell_scene(w, word, if req.query == "" then body.trim() else s"${req.query}&${body.trim()}") match
-        Ok(told) -> json(200, s"{\"ok\":true,\"time\":${number(w.running.unwrap().seconds)},\"arrives_in\":${number(seconds_of(told.steps))}" +
-                              s"${if told.more == "" then "" else s",${told.more}"}}\n")
-        Err(why) -> error_response(why.status, why.why))
+    val parameters = if req.query == "" then body.trim() else s"${req.query}&${body.trim()}"
+
+    if word == "wait"
+        return Some(wait_for_scene(w, parameters) match
+            Ok(waiting) -> when_ended(w, waiting, "")
+            Err(why) -> Respond(error_response(why.status, why.why)))
+
+    Some(tell_scene(w, word, parameters) match
+        Ok((told, Some(waiting))) -> when_ended(w, waiting, told.more)
+        Ok((told, None)) -> Respond(json(200, s"{\"ok\":true,\"time\":${number(w.running.unwrap().seconds)},\"arrives_in\":${number(seconds_of(told.steps))}" +
+                                              s"${if told.more == "" then "" else s",${told.more}"}}\n"))
+        Err(why) -> Respond(error_response(why.status, why.why)))
 end scene_route
+
+// The state of the scene once it has come to what is waited for, or the time is up, or there is nothing more to wait for. `arrived` says whether what was waited for has,
+// and `ended_by` what ended the wait: its `arrival`, the `limit`, another `command` that has it go elsewhere or stop, or a `pause` or the `stop` of the scene, in
+// which nothing arrives. `more` is what the command that is waited for has to tell beside.
+private when_ended(w: &Workspace, waiting: Waiting, more: string) -> Routed
+    val scene = w.running.unwrap()
+    val told = (arrived: bool, by: string) ->
+        val state = whole_json(w, Some(arrived))
+
+        Some(json(200, s"${state[0..<state.len - 1]},\"ended_by\":${quoted(by)}${if more == "" then "" else s",${more}"}}\n"))
+
+    Later(last ->
+        keep_up(w)
+
+        waiting.wait.how_it_ended() match
+            Some(Ended.Arrived) -> told(true, "arrival")
+            Some(Ended.TakenOver) -> told(false, "command")
+            None ->
+                if !w.running.map(now -> now === scene).unwrap_or(false) then told(false, "stop")
+                elif scene.paused then told(false, "pause")
+                elif last then told(false, "limit")
+                else None,
+        long((waiting.limit * 1000.0).ceil()))
+end when_ended
 
 private after(w: &Workspace, done: Result[unit, string]) -> Response =
     done match
         Ok(_) -> json(200, whole_json(w) + "\n")
         Err(why) -> error_response(409, why)
 
-private whole_json(w: &Workspace) -> string =
+private whole_json(w: &Workspace, arrived: Option[bool] = None) -> string =
     w.running match
-        Some(r) -> running_json(r)
-        None -> s"{\"running\":false,\"ended\":${if w.run_ended == "" then "null" else quoted(w.run_ended)}}"
+        Some(r) -> running_json(r, arrived = arrived)
+        None -> s"{\"running\":false,${arrived.map(a -> s"\"arrived\":${a},").unwrap_or("")}\"ended\":${if w.run_ended == "" then "null" else quoted(w.run_ended)}}"
 
 // What the state of the window says of it: the `time` it has run, whether it is `paused`, and whether all has `arrived`; or `null`.
 private[live] scene_json(w: &Workspace) -> string =

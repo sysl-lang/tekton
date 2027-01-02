@@ -1734,6 +1734,19 @@ aim?range_finder=tip&thing=crate&in=1
 - **Nothing is avoided**: the chain goes through what is in its way, itself too.
 - A straight line is refused where the joints cannot follow it from the setting they are in, though the end of it could be reached another way.
 
+**A program can be answered when something has arrived**, over the socket:
+
+```
+move?name=cart&to=150,-60,0&in=2&wait=yes
+wait?name=crane&limit=20
+```
+
+- **`wait=yes`** beside any command waits for what that command sends. **`wait`** by itself waits until a thing with its joints and all that goes with it is at rest, or a `joint`, or with nothing named
+  everything, whatever is told meanwhile. `limit` is the most seconds; without it that is the time it takes and ten more.
+- **The answer is the state**, in which `arrived` is whether what was waited for has, `arrives_in` being everything's still, and then what the command itself tells. `ended_by` is its `arrival`, or the
+  `limit`, or what left nothing to wait for: another `command` that sends it elsewhere or stops it, a `pause`, or the `stop` or the end of the scene. Those answer at once, with `arrived` false.
+- The window goes on drawing and others are answered meanwhile (`running/waiting`).
+
 `script/pointer.sl` and `script/pointer.txt` are an example. A command takes 1 to 3 ms on a chain of 7 joints and 3 to 11 on one of 20, a straight line among them.
 
 What it does not do: the joints of `skinned` bend one solid, which would have to be made again, so they stand as the script set them and a command for one is
@@ -1750,7 +1763,7 @@ Parts that touch are drawn each by itself, so two faces in one place may show th
 
 `./tekton --run yard.txt yard.sl` prints the state once all has arrived, or with `--at 3` after three seconds, with what the cameras and range finders have then. `--picture`
 draws that moment and `--frames` all of it, 30 pictures a second, through `--camera` too. A line that is refused is named, and nothing is written. An empty line and one
-that begins with `#` say nothing. `script/yard.sl` and `script/yard.txt` are an example.
+that begins with `#` say nothing. Nothing waits there, since each line has its time. `script/yard.sl` and `script/yard.txt` are an example.
 
 ## Skins on joints
 
@@ -2090,8 +2103,8 @@ Everything runs without a window, so a test or an agent can use the application 
     **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs); and
     **`/tekton/run/halt?name=crate`** stops a thing with its joints, `&joint=boom` one joint, and nothing named everything. `in` is the seconds it takes, 1 where nothing is said and 0 for at once, and `speed`
     the millimetres or degrees a second it goes at its fastest. A thing is named by `id`, by the `name` its script shows it by, or by both where two have one name.
-  - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. So a program sends one `POST /wait?ms=` of that length, which
-    the window goes on drawing through, and then reads `GET /tekton/run`.
+  - **Each answers at once with `arrives_in`**, the seconds until it is there, which is known beforehand and not a guess. **With `&wait=yes` it answers when that is there**, and
+    **`/tekton/run/wait?name=crate&limit=20`** when a thing, a joint or everything is at rest, either with the state and whether it has `arrived` (§ A scene that runs).
   - `POST /tekton/play` and `/tekton/pause` do what the button at a script's parameter does (§ Playing a parameter), and
     answer `playing` as the state has it: `null`, or the `item`, the `parameter`, whether it is `playing`, the `value` shown, and how
     many steps are `prepared`, `of` how many, and whether that is `done`. To play where there is nothing to play is a 409.
