@@ -1,0 +1,261 @@
+module sh.sysl.tekton.renderer
+
+// The shaders that find how much of what is round a place is near to it, and those that draw with that. They come after `SHADERS`, whose
+// uniforms and surface they use.
+//
+// Three textures hold the scene. `nodes` is the trees of all meshes one after another, as `tree_of` lays them out, `faces` their triangles, a
+// corner and the two edges from it, and `stands` the tree of the things that stand in the scene and then, five texels each, what takes a
+// point of the scene into the thing's own space, where its nodes and faces begin, and whether it is a mirror image of itself.
+val CREASE_SHADERS: string = raw"""
+    struct Creases {
+        float4 about;       // how far the darkness reaches, 1 where the ground is there, how many ways are looked each pixel, and how strong it is
+        float4 stands;      // where in `stands` the things begin, in texels
+    };
+
+    static float4 texel(texture2d<float> t, uint i) {
+        return t.read(uint2(i & 4095u, i >> 12));
+    }
+
+    static bool meets(float3 low, float3 high, float3 from, float3 over, float far, thread float& near) {
+        float3 a = (low - from) * over;
+        float3 b = (high - from) * over;
+        float3 in = min(a, b);
+        float3 out = max(a, b);
+
+        near = max(max(in.x, in.y), max(in.z, 0.0));
+        return near <= min(min(out.x, out.y), min(out.z, far)) * 1.000001;
+    }
+
+    static float3 one_over(float3 d) {
+        return 1.0 / select(d, float3(1.0e-18), abs(d) < float3(1.0e-18));
+    }
+
+    // The nearest front of a face of one mesh before `far`, which becomes how far off that is, `facing` the way it faces. **The back of a face is
+    // passed through**, as it is not drawn: so a ray that starts a hair under the surface it is on is not stopped by it.
+    static void look_in(texture2d<float> nodes, texture2d<float> faces, uint node, uint face, float mirror, float3 from, float3 along,
+                        thread float& far, thread float3& facing, thread bool& found) {
+        uint waiting[64];
+        int held = 0;
+        uint at = 0;
+        float3 over = one_over(along);
+
+        while (true) {
+            uint t = (node + at) * 4;
+            float4 a0 = texel(nodes, t);
+            float4 a1 = texel(nodes, t + 1);
+            float4 b0 = texel(nodes, t + 2);
+            float4 b1 = texel(nodes, t + 3);
+            float near_a, near_b;
+            bool a = a1.w >= 0.0 && meets(a0.xyz, a1.xyz, from, over, far, near_a);
+            bool b = b1.w >= 0.0 && meets(b0.xyz, b1.xyz, from, over, far, near_b);
+
+            for (int side = 0; side < 2; side++) {
+                float4 low = side == 0 ? a0 : b0;
+                float4 high = side == 0 ? a1 : b1;
+
+                if (!(side == 0 ? a : b) || high.w <= 0.0) continue;
+
+                uint first = uint(low.w);
+                uint count = uint(high.w);
+
+                for (uint i = first; i < first + count; i++) {
+                    float3 corner = texel(faces, (face + i) * 3).xyz;
+                    float3 e = texel(faces, (face + i) * 3 + 1).xyz;
+                    float3 f = texel(faces, (face + i) * 3 + 2).xyz;
+                    float3 n = cross(e, f);
+                    float against = -dot(along, n) * mirror;
+
+                    if (against <= 0.0) continue;
+
+                    float3 p = cross(along, f);
+                    float whole = dot(e, p);
+                    float3 s = from - corner;
+                    float u = dot(s, p) / whole;
+                    float3 q = cross(s, e);
+                    float v = dot(along, q) / whole;
+                    float d = dot(f, q) / whole;
+
+                    if (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > 0.0 && d < far) {
+                        far = d;
+                        facing = n * mirror;
+                        found = true;
+                    }
+                }
+            }
+
+            a = a && a1.w == 0.0;
+            b = b && b1.w == 0.0;
+
+            if (a && b) {
+                bool first = near_a <= near_b;
+
+                waiting[held++] = uint(first ? b0.w : a0.w);
+                at = uint(first ? a0.w : b0.w);
+            } else if (a) at = uint(a0.w);
+            else if (b) at = uint(b0.w);
+            else if (held > 0) at = waiting[--held];
+            else return;
+        }
+    }
+
+    // How much of what is round a place on a surface is near to it, from 0 where there is nothing to 1. The ways it looks are the same for
+    // every place of the scene, and only the four pixels that are averaged into one have different ones. **So it is a matter of
+    // the scene alone**: nothing of it stirs when the view turns, and there is no grain in it.
+    static float near_things(float3 from, float3 facing, float3 smooth, uint2 pixel, constant Creases& c, texture2d<float> nodes,
+                             texture2d<float> faces, texture2d<float> stands) {
+        const int ways = int(c.about.z);
+        const float reach = c.about.x;
+        const float turn = float((pixel.x & 1u) + 2u * (pixel.y & 1u));
+        float all = 0.0;
+        float dark = 0.0;
+
+        for (int k = 0; k < ways; k++) {
+            float z = 1.0 - (2.0 * float(k) + 0.25 + 0.5 * turn) / float(ways);
+            float r = sqrt(max(1.0 - z * z, 0.0));
+            float angle = 2.39996323 * float(k) + 1.5707963 * turn * 0.618;
+            float3 along = float3(r * cos(angle), r * sin(angle), z);
+            float weight = dot(smooth, along);
+
+            if (weight <= 0.0) continue;
+
+            all += weight;
+
+            if (dot(facing, along) <= 0.0) continue;
+
+            float far = reach;
+            float3 met = float3(0.0);
+            bool found = false;
+            float3 over = one_over(along);
+            uint waiting[64];
+            int held = 0;
+            uint at = 0;
+
+            if (c.about.y > 0.5 && from.z >= 0.0 && along.z < 0.0 && -from.z / along.z < far) {
+                far = -from.z / along.z;
+                met = float3(0.0, 0.0, 1.0);
+                found = true;
+            }
+
+            while (true) {
+                uint t = at * 4;
+                float4 box[4] = { texel(stands, t), texel(stands, t + 1), texel(stands, t + 2), texel(stands, t + 3) };
+                int next = -1;
+
+                for (int side = 0; side < 2; side++) {
+                    float4 low = box[side * 2];
+                    float4 high = box[side * 2 + 1];
+                    float near;
+
+                    if (high.w < 0.0 || !meets(low.xyz, high.xyz, from, over, far, near)) continue;
+
+                    if (high.w == 0.0) {
+                        if (next >= 0) waiting[held++] = uint(next);
+
+                        next = int(low.w);
+                        continue;
+                    }
+
+                    for (uint i = uint(low.w); i < uint(low.w) + uint(high.w); i++) {
+                        uint stand = uint(c.stands.x) + i * 5;
+                        float3 x = texel(stands, stand).xyz;
+                        float3 y = texel(stands, stand + 1).xyz;
+                        float3 zz = texel(stands, stand + 2).xyz;
+                        float3 o = texel(stands, stand + 3).xyz;
+                        float4 where = texel(stands, stand + 4);
+                        float3 own = float3(0.0);
+                        bool here = false;
+
+                        look_in(nodes, faces, uint(where.x), uint(where.y), where.z, x * from.x + y * from.y + zz * from.z + o,
+                                x * along.x + y * along.y + zz * along.z, far, own, here);
+
+                        if (here) {
+                            met = float3(dot(x, own), dot(y, own), dot(zz, own));
+                            found = true;
+                        }
+                    }
+                }
+
+                if (next >= 0) at = uint(next);
+                else if (held > 0) at = waiting[--held];
+                else break;
+            }
+
+            if (!found) continue;
+
+            // A face that turns but little from this one is the same surface going on, and no wall beside it.
+            float same = smoothstep(0.85, 0.97, dot(normalize(met), facing));
+            float close = 1.0 - far / reach;
+
+            dark += weight * close * close * (1.0 - same);
+        }
+
+        return all > 0.0 ? dark / all : 0.0;
+    }
+
+    fragment float4 nothing_fragment() {
+        return float4(0.0);
+    }
+
+    [[early_fragment_tests]]
+    fragment float4 crease_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                    texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]],
+                                    texture2d<float> stands [[texture(2)]]) {
+        float3 n = normalize(cross(dfdx(in.world), dfdy(in.world)));
+
+        if (dot(n, u.eye.xyz - in.world) < 0.0) n = -n;
+
+        float3 smooth = u.size.w > 0.5 ? normalize(in.normal) : n;
+
+        // Where two walls meet a pixel may be found a hair behind the other one, which then would not darken it. The way to the eye is open, so
+        // a part of a pixel nearer to that it is before both.
+        float hair = 0.02 * length(fwidth(in.world)) + 0.000002 * length(in.world);
+        float3 from = in.world + normalize(u.eye.xyz - in.world) * hair;
+
+        return float4(near_things(from, n, smooth, uint2(in.position.xy), c, nodes, faces, stands), 0.0, 0.0, 1.0);
+    }
+
+    // The ground, farther than everything and nearer than nothing, so that it is found only where nothing else is.
+    vertex Ground far_ground_vertex(uint id [[vertex_id]], constant Uniforms& u [[buffer(0)]]) {
+        Ground out = ground_vertex_at(id, u);
+
+        out.position.z = out.position.w * 0.99999994;
+        return out;
+    }
+
+    fragment float4 ground_crease_fragment(Ground in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                           texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]],
+                                           texture2d<float> stands [[texture(2)]]) {
+        if (u.eye.z <= 0.0) return float4(0.0);
+
+        float3 up = float3(0.0, 0.0, 1.0);
+
+        return float4(near_things(float3(in.plan, 0.0), up, up, uint2(in.position.xy), c, nodes, faces, stands), 0.0, 0.0, 1.0);
+    }
+
+    // The surface with its creases. **Light that is kept from a place by what is near comes back to it in part from that**, the more the
+    // brighter it is, and so a white thing is grey in its creases only a little and a red one goes to a deeper red. A place with nothing
+    // near has the colour it has without this, to the last bit.
+    fragment float4 creased_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                     texture2d<float> dark [[texture(0)]]) {
+        float4 lit = lit_surface(in, u);
+        float near = dark.read(uint2(in.position.xy)).r;
+
+        if (near <= 0.0) return lit;
+
+        float3 left = (1.0 - near) / (1.0 - 0.8 * u.color.rgb * near);
+
+        return float4(lit.rgb * mix(float3(1.0), left, c.about.w), lit.a);
+    }
+
+    vertex float4 screen_vertex(uint id [[vertex_id]], constant Uniforms& u [[buffer(0)]]) {
+        const float2 corners[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+
+        return float4(corners[id], 0.0, 1.0);
+    }
+
+    // What is darker on the ground under things. Where there is something before the ground it is drawn over.
+    fragment float4 contact_fragment(float4 at [[position]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                     texture2d<float> dark [[texture(0)]]) {
+        return float4(u.color.rgb, dark.read(uint2(at.xy)).r * c.about.w);
+    }
+    """

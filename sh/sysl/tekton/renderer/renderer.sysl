@@ -87,6 +87,9 @@ struct GpuMesh
     index_count: u32
     smooth: bool
 
+    // Its triangles again, as a picture's creases are worked out from.
+    private[renderer] body: &Body
+
     // What it is drawn in where its node shows the colours of its parts, and the tints that was worked out for. A piece of a
     // step comes with it.
     colors: Option[&Colors]
@@ -143,6 +146,10 @@ struct Renderer
     // What a camera in the scene draws with (`draw_through`).
     lens: Option[LensPipeline]
 
+    // What creases are drawn with, and the trees of the meshes of the last picture that had them.
+    private[renderer] crease: Buf[CreasePipelines]
+    private[renderer] laid: Option[Laid]
+
     // What the document is otherwise drawn with, for these formats, made when it is first needed.
     private[renderer] ordinary(&self, device: &GpuDevice, color_format: i32, depth_format: i32) -> Pipelines
         self.pipelines match
@@ -164,10 +171,12 @@ struct Renderer
     // What `under` names is under the pointer, and has a fainter outline than what is selected.
     //
     // **The item `shown` names is drawn as its step has it**, selected or not as it is, and its own mesh stays on the GPU.
+    //
+    // `dark` is what `creases` answered for this same picture, where it is to have them.
     draw(&self, device: &GpuDevice, cmd: GpuCommandBuffer, color: &GpuTexture, depth: &GpuTexture, depth_format: i32,
          color_format: i32, doc: &Document, camera: &Camera, width: real, height: real, scale: real,
          strokes: []const Stroke = [], printer: Printer = CORE_ONE, volume: bool = true,
-         palette: Palette = LIGHT_PALETTE, editing: Option[EditScene] = None, shown: Option[Shown] = None, under: []const int = [])
+         palette: Palette = LIGHT_PALETTE, editing: Option[EditScene] = None, shown: Option[Shown] = None, under: []const int = [], dark: Option[Dark] = None)
         val p = self.ordinary(device, color_format, depth_format)
 
         self.upload(device, cmd, doc, shown, editing.is_some())
@@ -184,18 +193,19 @@ struct Renderer
         val pass = cmd.render_pass_depth([color_target_clear(color, back[0], back[1], back[2], 1.0)],
                                          depth_target_clear(depth, 1.0)).expect("a render pass")
         val eye = camera.eye()
-        val reach = camera.distance * 5.0 + 600.0
         val unmoved = identity_transform()
-        var u = Uniforms(camera.view_projection(width / height).floats(), unmoved.matrix().floats(),
-                         unmoved.normal_matrix().floats(),
-                         [f32(eye.x), f32(eye.y), f32(eye.z), 0.0],
-                         [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0],
-                         opaque(back),
-                         [f32(camera.target.x), f32(camera.target.y), 0.0, f32(reach)],
-                         [f32(width), f32(height), OUTLINE_POINTS * f32(scale), 0.0],
-                         [f32(printer.width * 0.5), f32(printer.depth * 0.5), 0.0, 0.0],
-                         opaque(palette.plane), opaque(palette.fine), opaque(palette.coarse), opaque(palette.off_bed),
-                         opaque(palette.border), opaque(palette.axis_x), opaque(palette.axis_y))
+        var u = camera_uniforms(camera, width, height)
+
+        u.color = opaque(back)
+        u.size[2] = OUTLINE_POINTS * f32(scale)
+        u.bed = [f32(printer.width * 0.5), f32(printer.depth * 0.5), 0.0, 0.0]
+        u.plane = opaque(palette.plane)
+        u.fine = opaque(palette.fine)
+        u.coarse = opaque(palette.coarse)
+        u.off_bed = opaque(palette.off_bed)
+        u.border = opaque(palette.border)
+        u.axis_x = opaque(palette.axis_x)
+        u.axis_y = opaque(palette.axis_y)
 
         push(cmd, &u)
         pass.bind_pipeline(p.ground)
@@ -214,7 +224,17 @@ struct Renderer
                 push(cmd, &u)
                 draw_mesh(pass, m)
 
-        pass.bind_pipeline(p.surface)
+        val creased = dark.map(d -> (d, self.crease_pipelines(device, color_format, depth_format, false)))
+
+        if creased is Some((d, with)) && d.contact > 0.0
+            u.color = [palette.shadow[0], palette.shadow[1], palette.shadow[2], 1.0]
+            push(cmd, &u)
+            bind_dark(pass, cmd, with, with.contact, d, d.contact)
+            pass.draw(3)
+
+        creased match
+            Some((d, with)) -> bind_dark(pass, cmd, with, with.surface, d, d.strength)
+            None -> pass.bind_pipeline(p.surface)
 
         for m in meshes.view()
             if solid(m.id)
@@ -398,7 +418,7 @@ struct Renderer
                     now.put(mesh.revision, sent)
                     sent
 
-            kept.push(GpuMesh(item.id, mesh.revision, m.vertices, m.indices, m.index_count, m.smooth,
+            kept.push(GpuMesh(item.id, mesh.revision, m.vertices, m.indices, m.index_count, m.smooth, m.body,
                               Some(one_color(m.index_count, leaf.tint)), buf(), None, Some(leaf.space), Some(apart)))
         end for
 
@@ -406,7 +426,7 @@ struct Renderer
             val last = kept[kept.len() - 1]
             val faces = upload_slice(device, copying(), GPU_BUFFERUSAGE_VERTEX, apart.covering.view())
 
-            kept.push(GpuMesh(item.id, 0, last.vertices, last.indices, 0, last.smooth, Some(Colors(buf(), buf(), apart.covers)), buf(), Some(faces),
+            kept.push(GpuMesh(item.id, 0, last.vertices, last.indices, 0, last.smooth, last.body, Some(Colors(buf(), buf(), apart.covers)), buf(), Some(faces),
                               Some(UNMOVED), Some(apart)))
     end upload_parts
 
@@ -434,7 +454,7 @@ struct Renderer
         for piece in s.step.pieces.view()
             val (_, m) = self.steps.get(piece.digest).expect("a piece that has gone up")
 
-            out.push(GpuMesh(s.id, 0, m.vertices, m.indices, m.index_count, m.smooth, m.colors, m.tints, m.covering))
+            out.push(GpuMesh(s.id, 0, m.vertices, m.indices, m.index_count, m.smooth, m.body, m.colors, m.tints, m.covering))
 
     // Let go of the meshes of all steps.
     forget_steps(&self) = self.steps = map()
@@ -454,7 +474,7 @@ struct Renderer
     end volume_buffer
 end Renderer
 
-new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, map(), None, None)
+new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, map(), None, None, buf(), None)
 
 // How many vertices the build volume's outline is drawn with: two for each of its twelve edges.
 const VOLUME_VERTICES: usize = 24
@@ -469,8 +489,21 @@ volume_vertices(printer: Printer) -> Buf[f32]
     out
 end volume_vertices
 
+// What the shaders are told of a view through this camera in a target of these sides, with all colours and the bed left out.
+private[renderer] camera_uniforms(camera: &Camera, width: real, height: real) -> Uniforms
+    val eye = camera.eye()
+    val reach = camera.distance * 5.0 + 600.0
+    val unmoved = identity_transform()
+    val none: [4]f32 = [0.0; 4]
+
+    Uniforms(camera.view_projection(width / height).floats(), unmoved.matrix().floats(), unmoved.normal_matrix().floats(),
+             [f32(eye.x), f32(eye.y), f32(eye.z), 0.0], [f32(LIGHT_X), f32(LIGHT_Y), f32(LIGHT_Z), 0.0], none,
+             [f32(camera.target.x), f32(camera.target.y), 0.0, f32(reach)], [f32(width), f32(height), 0.0, 0.0],
+             none, none, none, none, none, none, none, none)
+end camera_uniforms
+
 // Put where a mesh is drawn in the uniforms: a hole as large as it cuts.
-private place(u: *Uniforms, doc: &Document, m: &GpuMesh)
+private[renderer] place(u: *Uniforms, doc: &Document, m: &GpuMesh)
     if stand_in(doc, m) is Some(stand)
         u.model = stand.matrix().floats()
         u.normals = stand.normal_matrix().floats()
@@ -646,7 +679,7 @@ private draw_edited(pass: GpuRenderPass, cmd: GpuCommandBuffer, p: Pipelines, u:
             draw(dots, MARK_DOT_RADIUS + more, opaque(tone), MARK_LIFT)
 end draw_edited
 
-private push(cmd: GpuCommandBuffer, u: *Uniforms)
+private[renderer] push(cmd: GpuCommandBuffer, u: *Uniforms)
     cmd.push_vertex_uniforms(0, ptr_cast(u), u32(sizeof(Uniforms)))
     cmd.push_fragment_uniforms(0, ptr_cast(u), u32(sizeof(Uniforms)))
 
@@ -654,7 +687,7 @@ private upload_mesh(device: &GpuDevice, pass: GpuCopyPass, id: int, mesh: &Mesh)
     val vertices = upload_slice(device, pass, GPU_BUFFERUSAGE_VERTEX, mesh.vertices.view())
     val indices = upload_slice(device, pass, GPU_BUFFERUSAGE_INDEX, mesh.indices.view())
 
-    GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()), mesh.smooth, None, buf(), None)
+    GpuMesh(id, mesh.revision, vertices, indices, u32(mesh.indices.len()), mesh.smooth, Body(Corners.Own(mesh), None), None, buf(), None)
 end upload_mesh
 
 private upload_kept(device: &GpuDevice, pass: GpuCopyPass, piece: &sync KeptMesh) -> &GpuMesh
@@ -666,7 +699,7 @@ private upload_kept(device: &GpuDevice, pass: GpuCopyPass, piece: &sync KeptMesh
 
     runs.extend(piece.runs.view())
     covers.extend(piece.covers.view())
-    GpuMesh(0, 0, vertices, indices, u32(piece.indices.len()), piece.smooth, Some(Colors(runs, buf(), covers)), buf(), covering)
+    GpuMesh(0, 0, vertices, indices, u32(piece.indices.len()), piece.smooth, Body(Corners.Kept(piece), None), Some(Colors(runs, buf(), covers)), buf(), covering)
 end upload_kept
 
 private[renderer] upload_slice[T](device: &GpuDevice, pass: GpuCopyPass, usage: u32, data: []const T) -> &GpuBuffer

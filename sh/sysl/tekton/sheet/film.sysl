@@ -3,8 +3,8 @@ module sh.sysl.tekton.sheet
 import sh.sysl.sdl3.GpuDevice
 import sh.sysl.tekton.camera.{Camera, new_camera}
 import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Step, affine_of}
-import sh.sysl.tekton.renderer.{LIGHT_X, LIGHT_Y, LIGHT_Z, Renderer, Shown, new_renderer}
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.renderer.{Creases, LIGHT_X, LIGHT_Y, LIGHT_Z, Renderer, Shown, new_renderer, usual_creases, usual_reach}
+import sh.sysl.tekton.space.{Aabb, Vec3}
 
 // Pictures of the steps of something that moves, all of one size and seen through one camera, so that they can be joined into
 // a film in which what stands still does not stir. Each is otherwise as `picture_of` draws one, but is not trimmed.
@@ -23,11 +23,12 @@ struct Film
     width: int
     height: int
     private shadow: bool
+    private creases: &Creases
 
     // One step's picture.
     picture(&self, step: &sync Step) -> Result[Picture, string]
         val drawn = clear_picture(self.dev, self.doc, self.camera, self.width, self.height, self.shadow,
-                                  Some(Shown(self.item, step, bare = true)), self.renderer)
+                                  self.creases, self.renderer, Some(Shown(self.item, step, bare = true)))
 
         // What the steps have in common goes to the device again for each, so that it never holds more than one of them.
         self.renderer.forget_steps()
@@ -35,20 +36,20 @@ struct Film
     end picture
 
     // All of the document as it stands now.
-    now(&self) -> Result[Picture, string] = clear_picture(self.dev, self.doc, self.camera, self.width, self.height, self.shadow, renderer = self.renderer)
+    now(&self) -> Result[Picture, string] = clear_picture(self.dev, self.doc, self.camera, self.width, self.height, self.shadow, self.creases, self.renderer)
 end Film
 
 // A film of the only item of a document, through a camera that `Framing` found, or why there can be none.
-new_film(doc: &Document, camera: &Camera, width: int, height: int, shadow: bool) -> Result[&Film, string]
+new_film(doc: &Document, camera: &Camera, width: int, height: int, shadow: bool, creases: &Creases = usual_creases()) -> Result[&Film, string]
     if width < LEAST_SIDE || height < LEAST_SIDE || width > MOST_SIDE || height > MOST_SIDE
         return Err(s"A picture is from ${LEAST_SIDE} to ${MOST_SIDE} pixels a side")
 
-    Ok(Film(drawing_device()?, new_renderer(), doc, doc.items()[0].id, camera, width, height, shadow))
+    Ok(Film(drawing_device()?, new_renderer(), doc, doc.items()[0].id, camera, width, height, shadow, creases))
 end new_film
 
 // A film of everything in a scene whose things are moved where they stand, but for its loose holes. `Film.now` draws it.
-new_scene_film(scene: &Document, camera: &Camera, width: int, height: int, shadow: bool) -> Result[&Film, string] =
-    new_film(solid_things(scene)?, camera, width, height, shadow)
+new_scene_film(scene: &Document, camera: &Camera, width: int, height: int, shadow: bool, creases: &Creases = usual_creases()) -> Result[&Film, string] =
+    new_film(solid_things(scene)?, camera, width, height, shadow, creases)
 
 // Finds the place nearest to everything that a camera looking a certain way can stand and have all of it in its picture.
 //
@@ -66,6 +67,11 @@ struct Framing
     private sides: [4]Vec3
     private reach: [4]real
     private depth: real
+
+    // The creases of the film, which reach as far in each of its pictures, and the box round everything.
+    private creases: &Creases
+    private least: Vec3
+    private most: Vec3
 
     // Take note of a step, and with a shadow of what it casts on the ground.
     add(&self, step: &sync Step)
@@ -92,6 +98,8 @@ struct Framing
 
     private holds(&self, p: Vec3)
         self.reaches(p)
+        self.least = Vec3(self.least.x.min(p.x), self.least.y.min(p.y), self.least.z.min(p.z))
+        self.most = Vec3(self.most.x.max(p.x), self.most.y.max(p.y), self.most.z.max(p.z))
 
         if self.shadow then self.reaches(Vec3(p.x - LIGHT_X * p.z / LIGHT_Z, p.y - LIGHT_Y * p.z / LIGHT_Z, 0.0))
     end holds
@@ -101,9 +109,18 @@ struct Framing
 
         self.depth = self.depth.max(p.dot(self.camera.forward()))
 
-    // The camera that has all of what was added, or nothing where there was nothing.
+    // The camera that has all of what was added, and what is darker on the ground round it, or nothing where there was nothing. The creases are
+    // given the reach that suits all of it, if they have none.
     found(&self) -> Option[&Camera]
         if !self.depth.is_finite() then return None
+
+        val reach = self.creases.reach.unwrap_or(usual_reach(Aabb(self.least, self.most)))
+
+        self.creases.reach = Some(reach)
+
+        if self.creases.contact && self.least.z < reach && self.most.z > 0.0
+            for x in [self.least.x - reach, self.most.x + reach]
+                for y in [self.least.y - reach, self.most.y + reach] do self.reaches(Vec3(x, y, 0.0))
 
         val c = new_camera()
         val (right, left, up, down) = (self.reach[0], self.reach[1], self.reach[2], self.reach[3])
@@ -119,11 +136,12 @@ struct Framing
 end Framing
 
 // For a picture of this size from the way this camera looks.
-new_framing(looking: &Camera, width: int, height: int, shadow: bool) -> &Framing
+new_framing(looking: &Camera, width: int, height: int, shadow: bool, creases: &Creases) -> &Framing
     val high = (looking.fov * 0.5).tan() * FILLED
     val wide = high * real(width) / real(height)
     val (r, u, f) = (looking.right(), looking.up(), looking.forward())
     val none = -real.infinity()
 
-    Framing(looking, shadow, wide, high, [r - f * wide, r * -1.0 - f * wide, u - f * high, u * -1.0 - f * high], [none, none, none, none], none)
+    Framing(looking, shadow, wide, high, [r - f * wide, r * -1.0 - f * wide, u - f * high, u * -1.0 - f * high], [none, none, none, none], none, creases,
+            Vec3(-none, -none, -none), Vec3(none, none, none))
 end new_framing
