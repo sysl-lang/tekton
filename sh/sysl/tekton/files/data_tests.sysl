@@ -1,7 +1,7 @@
 module sh.sysl.tekton.files
 @tests
 
-import sh.sysl.tekton.data.data_file
+import sh.sysl.tekton.data.{byte_file, data_file}
 import sh.sysl.tekton.document.{Contents, Document, FileKind, Script, Setting, new_document}
 import sh.sysl.tekton.models.read_model
 import sh.sysl.tekton.script.{Finder, add_script, set_parameter}
@@ -25,6 +25,7 @@ private holding(text: string) -> Finder =
     (kind, name) -> kind match
         AsModel -> read_model("roof.obj", PYRAMID.bytes).map(m -> Contents.OfModel(m))
         AsData -> data_file(text).map(d -> Contents.OfData(d))
+        AsBytes -> byte_file(text.bytes).map(b -> Contents.OfBytes(b))
 
 private document_of(source: string, text: string = SIZES) -> &Document
     val doc = new_document()
@@ -154,6 +155,51 @@ what_a_file_says_of_its_data_is_not_taken_on_trust()
 
     assert_eq(only_script(broken).fault.unwrap().sentence, "\"size.csv\" cannot be used. Line 3: \"x\" is not a finite number")
 end what_a_file_says_of_its_data_is_not_taken_on_trust
+
+// ## Files of any bytes
+
+// A document whose script holds the file `a.bin` of these bytes in base64, and another that is text.
+private with_bytes(base64: string) -> string =
+    s"tekton = 14\nnext = 2\nnodes = [\n  {\n    id = 1\n    kind = script\n    tint = 0\n    hole = false\n    at = [0.0, 0.0, 0.0]\n" +
+    s"    turn = [1.0, 0.0, 0.0, 0.0]\n    scale = [1.0, 1.0, 1.0]\n    name = \"part.sl\"\n    files = [1, 2]\n" +
+    s"    source = \"\"\"show(box(1, 1, 1)) // a.bin b.txt\"\"\"\n  }\n]\nfiles = [\n  {\n    id = 1\n    name = \"a.bin\"\n    bytes = \"${base64}\"\n" +
+    s"  }\n  {\n    id = 2\n    name = \"b.txt\"\n    text = \"\"\"1\"\"\"\n  }\n]\n"
+
+@test
+any_bytes_come_back_as_they_were_with_no_file_to_find()
+    val given = [0u8, 255u8, 128u8, 10u8, 34u8]
+    val back = document_from_text(with_bytes("AP+ACiI=")).unwrap()
+    val held = only_script(back).files
+
+    assert(only_script(back).fault.is_none())
+    assert_eq((held.len(), held[0].kind, held[1].kind), (2usize, FileKind.AsBytes, FileKind.AsData))
+    assert(held[0].bytes().unwrap().bytes.view() == given[..])
+
+    val text = document_text(back)
+
+    assert(text.starts_with("tekton = 14\n") && text.contains("    name = \"a.bin\"\n    bytes = \"AP+ACiI=\"\n"), text)
+    assert_eq(document_text(document_from_text(text).unwrap()), text, "the same text again")
+    assert_eq(only_script(document_from_text(with_bytes("")).unwrap()).files[0].bytes().unwrap().bytes.len(), 0, "a file with nothing in it")
+end any_bytes_come_back_as_they_were_with_no_file_to_find
+
+@test
+what_a_file_says_of_its_bytes_is_not_taken_on_trust()
+    val good = with_bytes("AP+ACiI=")
+    val bad = (from: string, to: string) ->
+        assert(good.contains(from), from)
+        wrong(replace_all(good, from, to))
+
+    for cut in ["AP+ACiI", "AP+ACi", "AP+AC"] do assert(wrong(with_bytes(cut)).contains(": `bytes` is not base64"), cut)
+    for none in ["AP*ACiI=", "====", "AP+A CiI="] do assert(wrong(with_bytes(none)).contains(": `bytes` is not base64"), none)
+
+    ends(bad("bytes = \"AP+ACiI=\"", "bytes = 7"), ": `bytes` must be base64 in quotes")
+    ends(bad("    bytes = ", "    text = \"\"\"x\"\"\"\n    bytes = "), ": unknown key `bytes`")
+    ends(bad("    bytes = ", "    format = stl\n    bytes = "), ": unknown key `format`")
+    ends(bad("\"a.bin\"", "\"../a.bin\""), ": no script can use a file called \"../a.bin\"")
+    ends(bad("files = [1, 2]", "files = [2]"), ": no script holds file 1")
+    ends(wrong("tekton = 14\nnext = 1\nnodes = []\nmodels = [{ id = 1, name = \"a.stl\", bytes = \"AA==\" }]\n"), "line 4: unknown key `bytes`")
+    ends(wrong(with_bytes(repeat("AAAA", 16 * 1024 * 1024 / 3 + 1))), ": this file cannot be used. The file is larger than 16 MB, which is the most a data file may be")
+end what_a_file_says_of_its_bytes_is_not_taken_on_trust
 
 // A model among `files`, with no data there, is as good as one among `models`.
 @test

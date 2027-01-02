@@ -295,7 +295,7 @@ nothing else about it is different: selecting, moving, snapping, contact, measur
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts, `14` when a script holds a file of any bytes), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -440,6 +440,9 @@ models = [
   ]
   ```
 
+- **A file of any bytes stands in that list too**, for a word that reads what is neither a model nor text, a font for one. It has
+  its `bytes` in base64 where a data file has its `text`, goes by the same rule for its name, and counts against the same limits:
+  16 MB for one, and 64 MB for a script with its data files.
 - **Opening reads no model and no data from the disk.** A name the document has nothing for is the script's failure, like any other.
 - A name no script could give (one with `..` in it), a model that is not there or that no script holds, two of one name in one
   script, a place that is none, and models that place more than 100 million triangles altogether are refused with their line.

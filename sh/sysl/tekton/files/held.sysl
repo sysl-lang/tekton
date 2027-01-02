@@ -3,7 +3,7 @@ module sh.sysl.tekton.files
 import sh.sysl.hocon.Value
 import sh.sysl.parsing.{Source, Span}
 import sh.sysl.quaternion.Quaternion
-import sh.sysl.tekton.data.{DataFile, data_file}
+import sh.sysl.tekton.data.{ByteFile, DataFile, byte_file, data_file}
 import sh.sysl.tekton.document.{Contents, Node, ScriptFile, Transform, color_from, held_files, held_place, script_file, too_many_held}
 import sh.sysl.tekton.models.{Model, ORIGIN, Part, Place, format_key, model_of, parse_format}
 import sh.sysl.tekton.script.{data_name, model_name}
@@ -46,10 +46,15 @@ import sysl.text.StrBuilder
 //     0,0
 //     """
 //       }
+//       { id = 3, name = "label.ttf", bytes = "AAEAAAAKAIAAAwAg" }
 //     ]
+//
+// A file of any bytes, which a script's words read as what they need, has its `bytes` in base64 where a data file has its text.
+// The list is called `files` where there is one of those too.
 
 private const MODELS: string = "models"
 private const FILES: string = "files"
+private const BYTES: string = "bytes"
 
 // The files of a document being written, the first with the id 1.
 private[files] struct Files
@@ -63,8 +68,14 @@ private[files] struct Files
         false
     end any_data
 
+    any_bytes(&self) -> bool
+        for f in self.all.view() do if f.bytes().is_some() then return true
+
+        false
+    end any_bytes
+
     // What the list is called, in the document and in a script.
-    key(&self) -> string = if self.any_data() then FILES else MODELS
+    key(&self) -> string = if self.any_data() || self.any_bytes() then FILES else MODELS
 
     // The ids of these, as a script says them.
     ids_of(&self, files: []const &ScriptFile) -> string
@@ -84,6 +95,7 @@ private[files] struct Files
             self.all[i].contents match
                 OfModel(model) -> write_model(b, model, shapes)
                 OfData(data) -> b.push(s"    text = ${whole_text(data.text)}\n")
+                OfBytes(file) -> write_base64(b, BYTES, file.bytes.view())
 
             b.push("  }\n")
 
@@ -183,9 +195,12 @@ private[files] kept_files(root: Value, src: Source, shapes: &KeptShapes) -> Resu
 
     for v in listed.items().view()
         val is_data = key == FILES && v.is_obj() && v.get("text").is_some()
+        val is_bytes = key == FILES && v.is_obj() && !is_data && v.get(BYTES).is_some()
         val what = s"this ${out.noun}"
 
-        check_keys(v, src, s"a ${out.noun}", if is_data then ["id", "name", "text"][..] else ["id", "name", "format", "notes", "parts"][..])?
+        check_keys(v, src, s"a ${out.noun}", if is_data then ["id", "name", "text"][..]
+                                             elif is_bytes then ["id", "name", BYTES][..]
+                                             else ["id", "name", "format", "notes", "parts"][..])?
 
         val given = needed_of(v, src, "id", what)?
         val id = given.as_long().unwrap_or(0)
@@ -196,10 +211,12 @@ private[files] kept_files(root: Value, src: Source, shapes: &KeptShapes) -> Resu
 
         val name = text_of(v, src, "name", what)?
 
-        if (if is_data then data_name("text", name) else model_name(name)) != Ok(name)
+        if (if is_data || is_bytes then data_name("text", name) else model_name(name)) != Ok(name)
             return refused(src, v.get("name").unwrap().span, s"no script can use a ${out.noun} called ${quoted(name)}")
 
-        val contents = if is_data then Contents.OfData(data_of(v, src, what)?) else Contents.OfModel(model_in(v, src, shapes, s"${out.noun} ${id}", &placed)?)
+        val contents = if is_data then Contents.OfData(data_of(v, src, what)?)
+                       elif is_bytes then Contents.OfBytes(bytes_of(v, src, what)?)
+                       else Contents.OfModel(model_in(v, src, shapes, s"${out.noun} ${id}", &placed)?)
 
         out.all.push(KeptFile(id, src.locate(v.span.start).line, script_file(name, contents), false))
     end for
@@ -210,6 +227,11 @@ end kept_files
 private data_of(v: Value, src: Source, what: string) -> Result[&DataFile, string] =
     data_file(text_of(v, src, "text", what)?) match
         Ok(data) -> Ok(data)
+        Err(why) -> refused(src, v.span, s"${what} cannot be used. ${why}")
+
+private bytes_of(v: Value, src: Source, what: string) -> Result[&ByteFile, string] =
+    byte_file(unpacked(v, src, BYTES, 1, what)?) match
+        Ok(file) -> Ok(file)
         Err(why) -> refused(src, v.span, s"${what} cannot be used. ${why}")
 
 // The model in an entry, `called` in a sentence, which adds what it places to what those before it do.
