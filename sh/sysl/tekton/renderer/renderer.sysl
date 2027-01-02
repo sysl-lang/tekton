@@ -7,7 +7,7 @@ import sh.sysl.sdl3.{GpuBuffer, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPip
                      GPU_SHADERSTAGE_VERTEX, GPU_TRANSFERBUFFERUSAGE_UPLOAD, GPU_VERTEXELEMENTFORMAT_FLOAT3}
 import sh.sysl.tekton.camera.Camera
 import sh.sysl.tekton.document.{Affine, Apart, ColorRun, Colors, Document, FLOATS_PER_VERTEX, KeptMesh, Mesh, Node, Step, UNMOVED, affine_of, colors_of, exact_color,
-                                identity_transform, look_of, tints_of}
+                                identity_transform, look_of, shows_pictures, tints_of}
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
 import sh.sysl.tekton.printer.{CORE_ONE, Printer}
@@ -150,6 +150,9 @@ struct Renderer
     private[renderer] crease: Buf[CreasePipelines]
     private[renderer] laid: Option[Laid]
 
+    // The pictures on the parts of what was drawn last.
+    private[renderer] gallery: &Gallery
+
     // What the document is otherwise drawn with, for these formats, made when it is first needed.
     private[renderer] ordinary(&self, device: &GpuDevice, color_format: i32, depth_format: i32) -> Pipelines
         self.pipelines match
@@ -232,9 +235,12 @@ struct Renderer
             bind_dark(pass, cmd, with, with.contact, d, d.contact)
             pass.draw(3)
 
-        creased match
+        val plain = () -> creased match
             Some((d, with)) -> bind_dark(pass, cmd, with, with.surface, d, d.strength)
             None -> pass.bind_pipeline(p.surface)
+        val brush = self.brush(device, color_format, depth_format, false, creased, plain)
+
+        plain()
 
         for m in meshes.view()
             if solid(m.id)
@@ -243,7 +249,7 @@ struct Renderer
                 place(&u, doc, m)
                 u.size[3] = if m.smooth then 1.0 else 0.0
                 draw_colored(pass, cmd, &u, doc, m, palette, base -> [base[0] + (1.0 - base[0]) * lift, base[1] + (1.0 - base[1]) * lift,
-                                                                      base[2] + (1.0 - base[2]) * lift, 1.0])
+                                                                      base[2] + (1.0 - base[2]) * lift, 1.0], brush = brush.map(b -> (self, device, b)))
 
         u.size[3] = 0.0
 
@@ -361,7 +367,7 @@ struct Renderer
         // An item that is shown by a step of it has its colours with that.
         for m in kept.view()
             if doc.find(m.id) is Some(node)
-                if m.space.is_none() && node.own_colors && !node.hole && !shown.map(s -> s.id == m.id).unwrap_or(false) && color(m, doc, node) && m.colors.unwrap().covering.len() > 0
+                if m.space.is_none() && is_parted(node) && !shown.map(s -> s.id == m.id).unwrap_or(false) && color(m, doc, node) && m.colors.unwrap().covering.len() > 0
                     val pass = copy match
                         Some(open) -> open
                         None ->
@@ -383,9 +389,22 @@ struct Renderer
                             copy = Some(opened)
                             opened
 
-                    self.steps.put(piece.digest, (piece, upload_kept(device, pass, piece)))
+                    val sent = upload_kept(device, pass, piece)
+
+                    self.steps.put(piece.digest, (piece, sent))
+                    self.send_pictures(device, copying, sent.colors.unwrap(), buf())
                     self.uploads += 1
         end if
+
+        // The pictures of what is there now, and of every step that is kept.
+        val seen: Buf[(u64, u64)] = buf()
+
+        for m in kept.view()
+            if (m.space.is_some() || doc.find(m.id).map(node -> is_parted(node)).unwrap_or(false)) && m.colors is Some(colors) then self.send_pictures(device, copying, colors, seen)
+
+        if self.gallery.pictures.len() > 0 then for (_, (_, m)) in self.steps do if m.colors is Some(colors) then self.send_pictures(device, copying, colors, seen)
+
+        self.keep_pictures(seen)
 
         copy match
             Some(open) -> open.finish()
@@ -418,8 +437,10 @@ struct Renderer
                     now.put(mesh.revision, sent)
                     sent
 
+            val covering = leaf.colors.filter(c -> c.covering.len() > 0).map(c -> upload_slice(device, copying(), GPU_BUFFERUSAGE_VERTEX, c.covering.view()))
+
             kept.push(GpuMesh(item.id, mesh.revision, m.vertices, m.indices, m.index_count, m.smooth, m.body,
-                              Some(one_color(m.index_count, leaf.tint)), buf(), None, Some(leaf.space), Some(apart)))
+                              Some(leaf.colors.unwrap_or(one_color(m.index_count, leaf.tint))), buf(), covering, Some(leaf.space), Some(apart)))
         end for
 
         if apart.colors.covering.len() > 0
@@ -474,7 +495,7 @@ struct Renderer
     end volume_buffer
 end Renderer
 
-new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, map(), None, None, buf(), None)
+new_renderer() -> &Renderer = Renderer(None, buf(), 0, None, map(), None, None, buf(), None, new_gallery())
 
 // How many vertices the build volume's outline is drawn with: two for each of its twelve edges.
 const VOLUME_VERTICES: usize = 24
@@ -596,18 +617,34 @@ private color(m: &GpuMesh, doc: &Document, node: &Node) -> bool
     true
 end color
 
+// Whether a node is drawn by what its parts are drawn in, and not all of it in one colour.
+private is_parted(node: &Node) -> bool = (node.own_colors || shows_pictures(node)) && !node.hole
+
 // Draw a mesh in the colours of its node, or of the node's parts where it shows those, or of a hole, each made into what
-// reaches the shader by `toned`. Where depth runs backwards from a `near` limit, a face that covers another is drawn nearer by
+// reaches the shader by `toned`, and with the pictures on it where there is a `brush` for them. Where depth runs backwards from a `near` limit, a face that covers another is drawn nearer by
 // that limit being farther off for it.
 private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, m: &GpuMesh, palette: Palette,
-                     toned: &Fn([3]f32) -> [4]f32, near: Option[f32] = None)
-    val parted = m.space.is_some() || doc.find(m.id).map(node -> node.own_colors && !node.hole).unwrap_or(false)
+                     toned: &Fn([3]f32) -> [4]f32, near: Option[f32] = None, brush: Option[(&Renderer, &GpuDevice, Brush)] = None)
+    val parted = m.space.is_some() || doc.find(m.id).map(node -> is_parted(node)).unwrap_or(false)
 
     if (parted, m.colors) is (true, Some(colors))
         bind_mesh(pass, m)
 
+        var held = false
+        val take = (run: ColorRun) ->
+            (brush, run.laid) match
+                (Some((r, device, b)), Some(l)) ->
+                    r.take_picture(device, pass, cmd, b, l, toned([0.0, 0.0, 0.0])[0])
+                    held = true
+                (Some((_, _, b)), None) ->
+                    if held then b.plain()
+
+                    held = false
+                _ -> ()
+
         for run in colors.runs.view()
             u.color = toned(tint_color(run.tint))
+            take(run)
             push(cmd, u)
             pass.draw_indexed(run.count, first_index = run.first)
 
@@ -627,12 +664,15 @@ private[renderer] draw_colored(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *U
                     None -> u.eye[3] = lift
 
                 u.color = toned(tint_color(run.tint))
+                take(run)
                 push(cmd, u)
                 pass.draw(run.count, first_vertex = run.first)
 
             u.eye[3] = 0.0
 
             if near is Some(limit) then u.view_projection[14] = limit
+
+        if held && brush is Some((_, _, b)) then b.plain()
     else
         u.color = toned(if is_hole(doc, m.id) then palette.hole else shape_color(doc, m.id))
         push(cmd, u)

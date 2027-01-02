@@ -1,0 +1,472 @@
+module sh.sysl.tekton.renderer
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET,
+                     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, GpuDevice, INIT_VIDEO, gpu_device, init}
+import sh.sysl.tekton.document.{Document, Mirror, NO_MIRROR, Node, Primitive, Transform, exact_tint, identity_transform, pictured, relabeled, restored_document, restored_group,
+                                restored_shape}
+import sh.sysl.tekton.lens.{CLEAR, Lens, standing, usual_up}
+import sh.sysl.tekton.picture.{Picture, Pictured, Wrap, read_picture}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Pictures on parts, looked at straight on through a lens, and named by the hue that is seen at a known place.
+
+private const SIDE: int = 240
+
+private device() -> &GpuDevice
+    assert(init(INIT_VIDEO), "SDL started")
+    gpu_device(GPU_SHADERFORMAT_MSL).unwrap()
+
+// The colours pictures here are made of. What is none of them is a grey or a shade between two.
+private enum Hue derives Eq
+    Red
+    Green
+    Blue
+    Yellow
+    Cyan
+    Magenta
+    Grey
+
+impl Display for Hue
+    display(self, out: *Writer, fmt: FormatSpec) =
+        display_str(self match
+            Red -> "red"
+            Green -> "green"
+            Blue -> "blue"
+            Yellow -> "yellow"
+            Cyan -> "cyan"
+            Magenta -> "magenta"
+            Grey -> "grey", out, fmt)
+
+private bytes_of(h: Hue) -> [4]u8 =
+    h match
+        Red -> [230, 20, 20, 255]
+        Green -> [20, 200, 20, 255]
+        Blue -> [20, 20, 230, 255]
+        Yellow -> [220, 200, 20, 255]
+        Cyan -> [20, 200, 210, 255]
+        Magenta -> [220, 20, 210, 255]
+        Grey -> [0, 0, 0, 0]
+
+// Which hue a pixel is, by which of its channels are far above its least.
+private hue_of(r: u8, g: u8, b: u8) -> Hue
+    val (x, y, z) = (int(r), int(g), int(b))
+    val most = x.max(y).max(z)
+    val least = x.min(y).min(z)
+
+    if most - least < 50 then return Grey
+
+    val above = (v: int) -> v - least > (most - least) * 6 / 10
+
+    (above(x), above(y), above(z)) match
+        (true, false, false) -> Red
+        (false, true, false) -> Green
+        (false, false, true) -> Blue
+        (true, true, false) -> Yellow
+        (false, true, true) -> Cyan
+        _ -> Magenta
+end hue_of
+
+// A picture of these many pixels, each as `at` says, where grey is clear.
+private drawn(width: usize, height: usize, at: (usize, usize) -> Hue) -> &sync Picture
+    val rows: Buf[u8] = buf()
+
+    for y in 0..<height do for x in 0..<width do rows.extend(bytes_of(at(x, y))[..])
+
+    read_picture(encode(image(width, height, 6, 8, rows.view()).unwrap()).unwrap().freeze()).unwrap()
+end drawn
+
+// Four columns and two rows of colour, each of many pixels: from the left red, green, blue and yellow above, and cyan, magenta, red and green below.
+private squares() -> &sync Picture =
+    drawn(256, 128, (x, y) -> [[Red, Green, Blue, Yellow], [Cyan, Magenta, Red, Green]][y / 64][x / 64])
+
+private on(picture: &sync Picture, wrap: Wrap, axis: int = 2, turn: real = 0.0, across: int = 1, down: int = 1, right: real = 0.0, up: real = 0.0) -> &sync Pictured =
+    Pictured(picture, wrap, axis, turn, across, down, right, up, [false, false, false])
+
+private const PLAIN: int = 0x909090
+
+// A palette shape of this size about the origin, 20 mm being its own.
+private shape(p: Primitive, size: Vec3, picture: Option[&sync Pictured], at: Vec3 = Vec3(0.0, 0.0, 0.0), turn: Quaternion[real] = Quaternion.identity(), hole: bool = false) -> &Node
+    val t = Transform(at + Transform(Vec3(0.0, 0.0, 0.0), turn, Vec3(1.0, 1.0, 1.0)).turned(Vec3(0.0, 0.0, -size.z / 2.0)), turn, size * (1.0 / 20.0))
+
+    pictured(restored_shape(0, p, t, exact_tint(PLAIN), hole, 96), picture)
+end shape
+
+private document(nodes: []const &Node) -> &Document
+    val items: Buf[&Node] = buf()
+    var id = 1
+
+    for n in nodes do items.push(numbered(n, &id))
+
+    restored_document(items, id, None, 1, false)
+end document
+
+private numbered(n: &Node, id: *int) -> &Node
+    val own = *id
+    val parts: Buf[&Node] = buf()
+
+    *id += 1
+
+    for child in n.children.view() do parts.push(numbered(child, id))
+
+    relabeled(n, own, n.tint, parts)
+end numbered
+
+private group(parts: []const &Node, intersect: bool = false) -> &Node
+    val held: Buf[&Node] = buf()
+
+    held.extend(parts)
+    restored_group(0, identity_transform(), exact_tint(PLAIN), false, held, NO_MIRROR, intersect)
+end group
+
+// What is seen of a document through a lens, in the middles of its pixels.
+private struct View
+    pixels: Buf[u8]
+    lens: Lens
+
+    color(self, p: Vec3) -> (u8, u8, u8)
+        val (x, y) = self.lens.project(p).expect("a place before the lens")
+        val at = usize((int(y) * SIDE + int(x)) * 4)
+
+        (self.pixels[at], self.pixels[at + 1], self.pixels[at + 2])
+
+    hue(self, p: Vec3) -> Hue
+        val (r, g, b) = self.color(p)
+
+        hue_of(r, g, b)
+end View
+
+// The document seen from `from`, looking at the origin.
+private seen(dev: &GpuDevice, doc: &Document, from: Vec3, creases: bool = false, r: &Renderer = new_renderer(), fov: real = 30.0) -> View
+    val way = from * -1.0
+    val lens = Lens(standing(from, way, usual_up(way.unit())), fov, SIDE, SIDE, CLEAR, None)
+    val (side, half) = (u32(SIDE), lens.half_height())
+    val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, side, side).unwrap()
+    val depth = dev.texture(GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, side, side).unwrap()
+    val readback = dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, side * side * 4).unwrap()
+    val dark = if creases then r.creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Through(lens, half), SIDE, SIDE,
+                                         Creases(Some(1.0), None, false)).unwrap() else None
+    val cmd = dev.command_buffer().unwrap()
+
+    draw_through(r, dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc, lens, half, real(SIDE), real(SIDE), [0.0; 4], dark = dark)
+
+    val out = cmd.copy_pass().unwrap()
+
+    out.download_texture(color, readback)
+    out.finish()
+    assert(cmd.submit_with_fence(dev).unwrap().wait(), "the GPU finished")
+
+    val bytes: *u8 = readback.map()
+    val pixels: Buf[u8] = buf()
+
+    pixels.extend(bytes[0..<usize(side * side * 4)])
+    readback.unmap()
+    View(pixels, lens)
+end seen
+
+// A place on a ball of this radius about the origin, by its longitude and latitude in degrees.
+private on_ball(radius: real, longitude: real, latitude: real) -> Vec3
+    val (l, b) = (longitude * pi / 180.0, latitude * pi / 180.0)
+
+    Vec3(b.cos() * l.cos(), b.cos() * l.sin(), b.sin()) * radius
+end on_ball
+
+private ball(picture: Option[&sync Pictured], size: real = 20.0) -> &Node = shape(Primitive.Sphere, Vec3(size, size, size), picture)
+
+// The hue of `squares` at a longitude and a latitude.
+private there(longitude: real, latitude: real) -> Hue
+    val column = usize((longitude + 180.0) / 90.0)
+
+    if latitude > 0.0 then [Red, Green, Blue, Yellow][column] else [Cyan, Magenta, Red, Green][column]
+end there
+
+@test
+a_ball_has_each_place_of_its_picture_at_its_longitude_and_latitude()
+    if !can_use_gpu("a_ball_has_each_place_of_its_picture") then return
+
+    val dev = device()
+    val doc = document([ball(Some(on(squares(), Ball)))])
+
+    for creases in [false, true]
+        for longitude in [-170.0, -100.0, -80.0, -10.0, 10.0, 80.0, 100.0, 170.0]
+            for latitude in [-60.0, -8.0, 8.0, 60.0]
+                val p = on_ball(10.0, longitude, latitude)
+                val v = seen(dev, doc, p * 6.0, creases)
+
+                assert_eq(v.hue(p), there(longitude, latitude), s"${longitude}, ${latitude}")
+end a_ball_has_each_place_of_its_picture_at_its_longitude_and_latitude
+
+// How far two colours are apart, in the channel where they are furthest.
+private apart(a: (u8, u8, u8), b: (u8, u8, u8)) -> int = (int(a.0) - int(b.0)).abs().max((int(a.1) - int(b.1)).abs()).max((int(a.2) - int(b.2)).abs())
+
+@test
+where_the_two_sides_of_a_picture_meet_on_a_ball_there_is_no_line()
+    if !can_use_gpu("where_the_two_sides_of_a_picture_meet") then return
+
+    val dev = device()
+
+    // Blue for a good way on both sides of where the sides meet, and red for the rest, which is what a pixel that took in the whole picture would be of.
+    val doc = document([ball(Some(on(drawn(512, 256, (x, _) -> if x < 128 || x >= 384 then Blue else Red), Ball)))])
+
+    for creases in [false, true]
+        val v = seen(dev, doc, Vec3(-60.0, 0.0, 0.0), creases)
+
+        for k in -30..30
+            val (x, y) = v.lens.project(on_ball(10.0, 180.0, real(k) * 2.0)).unwrap()
+
+            for dx in -4..4
+                val at = (usize(y) * usize(SIDE) + usize(int(x) + dx)) * 4
+                val (r, b) = (v.pixels[at], v.pixels[at + 2])
+
+                assert(hue_of(r, v.pixels[at + 1], b) == Blue && int(b) > int(r) * 4, s"${dx} pixels from the line at ${k * 2}: ${r}, ${v.pixels[at + 1]}, ${b}")
+end where_the_two_sides_of_a_picture_meet_on_a_ball_there_is_no_line
+
+@test
+a_pole_has_the_top_row_all_round_it()
+    if !can_use_gpu("a_pole_has_the_top_row") then return
+
+    val dev = device()
+
+    // Green to 15 degrees from the north pole, yellow as near to the south one, and red between.
+    val doc = document([ball(Some(on(drawn(720, 360, (_, y) -> if y < 30 then Green elif y >= 330 then Yellow else Red), Ball)))])
+
+    for (from, latitude, hue) in [(Vec3(0.0, 0.0, 60.0), 90.0, Green), (Vec3(0.0, 0.0, -60.0), -90.0, Yellow)]
+        val v = seen(dev, doc, from)
+
+        for off in [0.0, 1.0, 3.0, 6.0, 11.0]
+            for longitude in [0.0, 45.0, 130.0, 200.0, 290.0]
+                assert_eq(v.hue(on_ball(10.0, longitude, if latitude > 0.0 then latitude - off else latitude + off)), hue, s"${off} from ${latitude}, at ${longitude}")
+
+        assert_eq(v.hue(on_ball(10.0, 77.0, if latitude > 0.0 then 70.0 else -70.0)), Red)
+
+    // Quarters that meet in the pole are told apart to a few pixels from it.
+    val quarters = seen(dev, document([ball(Some(on(squares(), Ball)))]), Vec3(0.0, 0.0, 60.0))
+
+    for off in [6.0, 20.0, 50.0]
+        for longitude in [-135.0, -45.0, 45.0, 135.0]
+            assert_eq(quarters.hue(on_ball(10.0, longitude, 90.0 - off)), there(longitude, 10.0), s"${off} from the pole, at ${longitude}")
+end a_pole_has_the_top_row_all_round_it
+
+@test
+a_picture_goes_with_a_part_that_is_moved_turned_stretched_and_put_in_groups()
+    if !can_use_gpu("a_picture_goes_with_a_part") then return
+
+    val dev = device()
+    val turn = Quaternion.from_axis_angle([0.6, 0.0, 0.8], 1.1)
+    val stood = Transform(Vec3(0.0, 0.0, 0.0), turn, Vec3(1.0, 1.0, 1.0))
+    val p = Some(on(squares(), Ball))
+
+    // A ball that is turned, one stretched to an egg, and the egg in a group that is turned itself.
+    val egg = Vec3(14.0, 24.0, 18.0)
+    val held = restored_group(0, stood, exact_tint(PLAIN), false, parts_of([shape(Primitive.Sphere, egg, p)]))
+
+    for (node, size, what) in [(shape(Primitive.Sphere, Vec3(20.0, 20.0, 20.0), p, turn = turn), Vec3(20.0, 20.0, 20.0), "turned"),
+                               (shape(Primitive.Sphere, egg, p, turn = turn), egg, "an egg"), (held, egg, "an egg in a group")]
+        val doc = document([node])
+
+        for longitude in [-100.0, -80.0, 30.0, 100.0]
+            for latitude in [-25.0, 25.0]
+                val at = stood.turned(on_ball(1.0, longitude, latitude).times(size * 0.5))
+
+                assert_eq(seen(dev, doc, at.unit() * 60.0).hue(at), there(longitude, latitude), s"${what}: ${longitude}, ${latitude}")
+
+    // One that is its own mirror image along x has east where west was.
+    val image = restored_shape(0, Primitive.Sphere, Transform(Vec3(0.0, 0.0, -10.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)), exact_tint(PLAIN), false, 96, Mirror(true, false, false))
+    val doc = document([pictured(image, p)])
+
+    for longitude in [-100.0, -80.0, 30.0, 100.0]
+        val at = on_ball(10.0, longitude, 25.0)
+
+        assert_eq(seen(dev, doc, at * 6.0).hue(at), there(if longitude < 0.0 then -180.0 - longitude else 180.0 - longitude, 25.0), s"a mirror image at ${longitude}")
+end a_picture_goes_with_a_part_that_is_moved_turned_stretched_and_put_in_groups
+
+private parts_of(nodes: []const &Node) -> Buf[&Node]
+    val out: Buf[&Node] = buf()
+
+    out.extend(nodes)
+    out
+end parts_of
+
+@test
+a_cut_leaves_the_picture_where_it_was_and_shows_the_plain_colour_inside()
+    if !can_use_gpu("a_cut_leaves_the_picture") then return
+
+    val dev = device()
+    val corner = shape(Primitive.Box, Vec3(20.0, 20.0, 20.0), None, at = Vec3(10.0, -10.0, 10.0), hole = true)
+
+    // The picture is on the ball and then on the ball with the corner cut out of it, which is the same to see.
+    for cut in [group([ball(Some(on(squares(), Ball))), corner]), pictured(group([ball(None), corner]), Some(on(squares(), Ball)))]
+        val doc = document([cut])
+
+        for (longitude, latitude) in [(45.0, 30.0), (135.0, 30.0), (-135.0, 30.0), (-45.0, -30.0), (45.0, -30.0)]
+            val at = on_ball(10.0, longitude, latitude)
+
+            assert_eq(seen(dev, doc, at * 6.0).hue(at), there(longitude, latitude), s"outside at ${longitude}, ${latitude}")
+
+        val inside = seen(dev, doc, on_ball(60.0, -45.0, 35.0))
+
+        for at in [Vec3(4.0, -4.0, 0.0), Vec3(4.0, 0.0, 4.0), Vec3(0.0, -4.0, 4.0)] do assert_eq(inside.hue(at), Grey, "inside")
+end a_cut_leaves_the_picture_where_it_was_and_shows_the_plain_colour_inside
+
+@test
+parts_that_are_joined_keep_their_own_pictures()
+    if !can_use_gpu("parts_that_are_joined_keep") then return
+
+    val dev = device()
+    val one = drawn(8, 8, (_, _) -> Green)
+    val other = drawn(8, 8, (_, _) -> Magenta)
+    val size = Vec3(12.0, 12.0, 12.0)
+    val doc = document([group([shape(Primitive.Box, size, Some(on(one, Flat)), at = Vec3(-10.0, 0.0, 0.0)), shape(Primitive.Box, Vec3(10.0, 8.0, 8.0), None),
+                               shape(Primitive.Box, size, Some(on(other, Flat)), at = Vec3(10.0, 0.0, 0.0))])])
+    val v = seen(dev, doc, Vec3(0.0, 0.0, 90.0))
+
+    assert_eq((v.hue(Vec3(-10.0, 0.0, 6.0)), v.hue(Vec3(0.0, 0.0, 4.0)), v.hue(Vec3(10.0, 0.0, 6.0))), (Green, Grey, Magenta))
+
+    // Where two have a face in one plane the first one's is seen, with its picture.
+    val over = document([group([shape(Primitive.Box, size, Some(on(one, Flat))), shape(Primitive.Box, size, Some(on(other, Flat)), at = Vec3(6.0, 0.0, 0.0))])])
+    val flush = seen(dev, over, Vec3(0.0, 0.0, 90.0))
+
+    assert_eq((flush.hue(Vec3(3.0, 0.0, 6.0)), flush.hue(Vec3(9.0, 0.0, 6.0))), (Green, Magenta), "in one plane")
+
+    // What two share has the picture where the surface is of the one that has it.
+    val shared = document([group([shape(Primitive.Box, size, Some(on(one, Flat))), shape(Primitive.Box, size, None, at = Vec3(0.0, 0.0, -3.0))], true)])
+
+    assert_eq(seen(dev, shared, Vec3(0.0, 0.0, 60.0)).hue(Vec3(0.0, 0.0, 3.0)), Grey, "the top is the other's")
+end parts_that_are_joined_keep_their_own_pictures
+
+// The hues at the middles of the squares of `squares` on a face, from its top left, given where its picture's middle, right side and top are.
+private face(v: View, middle: Vec3, right: Vec3, up: Vec3) -> Buf[Hue]
+    val out: Buf[Hue] = buf()
+
+    for row in [0.5, -0.5] do for column in [-0.75, -0.25, 0.25, 0.75] do out.push(v.hue(middle + right * column + up * row))
+
+    out
+end face
+
+@test
+a_flat_picture_fills_the_side_it_is_laid_on_and_no_other()
+    if !can_use_gpu("a_flat_picture_fills") then return
+
+    val dev = device()
+    val all: []Hue = [Red, Green, Blue, Yellow, Cyan, Magenta, Red, Green]
+    val size = Vec3(24.0, 20.0, 16.0)
+    val (x, y, z) = (Vec3(12.0, 0.0, 0.0), Vec3(0.0, 10.0, 0.0), Vec3(0.0, 0.0, 8.0))
+    val zero = Vec3(0.0, 0.0, 0.0)
+
+    for (axis, out, right, up) in [(2, z, x, y), (0, x, y, z), (1, zero - y, x, z)]
+        val doc = document([shape(Primitive.Box, size, Some(on(squares(), Flat, axis = axis)))])
+
+        assert(face(seen(dev, doc, out.unit() * 70.0), out, right, up).view() == all[..], s"along axis ${axis}")
+
+        for side in [x, y, z, zero - x, zero - y, zero - z]
+            if side != out then assert_eq(seen(dev, doc, side.unit() * 70.0).hue(side), Grey, s"along axis ${axis}, on another side")
+
+    // Turned by a quarter to the left its right side is up.
+    val turned = document([shape(Primitive.Box, size, Some(on(squares(), Flat, turn = 90.0)))])
+
+    assert(face(seen(dev, turned, z * 9.0), z, y, zero - x).view() == all[..], "turned")
+
+    // Twice from side to side, and moved a quarter of itself to the right.
+    val twice = seen(dev, document([shape(Primitive.Box, size, Some(on(squares(), Flat, across = 2)))]), z * 9.0)
+    val moved = seen(dev, document([shape(Primitive.Box, size, Some(on(squares(), Flat, right = 0.25)))]), z * 9.0)
+
+    for k in 0..<8 do assert_eq(twice.hue(Vec3(-12.0 + 3.0 * (real(k) + 0.5), 5.0, 8.0)), all[k % 4], s"twice: ${k}")
+    for k in 0..<4 do assert_eq(moved.hue(Vec3(-12.0 + 6.0 * (real(k) + 0.5), 5.0, 8.0)), all[(k + 3) % 4], s"moved: ${k}")
+
+    assert_eq(seen(dev, document([shape(Primitive.Box, size, Some(on(squares(), Flat, up = 0.5)))]), z * 9.0).hue(Vec3(-9.0, 5.0, 8.0)), Cyan, "moved up by half of itself")
+end a_flat_picture_fills_the_side_it_is_laid_on_and_no_other
+
+@test
+a_round_picture_goes_once_round_and_from_end_to_end()
+    if !can_use_gpu("a_round_picture_goes_once_round") then return
+
+    val dev = device()
+    val doc = document([shape(Primitive.Cylinder, Vec3(20.0, 20.0, 30.0), Some(on(squares(), Round)))])
+    val place = (longitude: real, z: real) -> on_ball(10.0 * 0.999, longitude, 0.0) + Vec3(0.0, 0.0, z)
+
+    for longitude in [-170.0, -100.0, -80.0, -10.0, 10.0, 80.0, 100.0, 170.0]
+        for z in [-14.0, -1.0, 1.0, 14.0]
+            val p = place(longitude, z)
+
+            assert_eq(seen(dev, doc, Vec3(p.x, p.y, 0.0) * 7.0).hue(p), there(longitude, z), s"${longitude}, ${z}")
+
+    for z in [15.0, -15.0] do for x in [0.0, 5.0] do assert_eq(seen(dev, doc, Vec3(0.0, 0.0, z * 5.0)).hue(Vec3(x, 1.0, z)), Grey, "its ends are plain")
+
+    val turned = document([shape(Primitive.Cylinder, Vec3(20.0, 20.0, 30.0), Some(on(squares(), Round, turn = 90.0)))])
+
+    assert_eq(seen(dev, turned, Vec3(50.0, 50.0, 0.0)).hue(place(45.0, 5.0)), there(-45.0, 5.0), "turned by a quarter")
+
+    val along = document([shape(Primitive.Box, Vec3(30.0, 20.0, 20.0), Some(on(squares(), Round, axis = 0)))])
+
+    assert_eq(seen(dev, along, Vec3(0.0, 0.0, 70.0)).hue(Vec3(7.0, 5.0, 10.0)), there(63.0, 5.0), "about x, longitude goes from y to z")
+end a_round_picture_goes_once_round_and_from_end_to_end
+
+@test
+where_a_picture_is_clear_the_colour_of_the_part_shows()
+    if !can_use_gpu("where_a_picture_is_clear") then return
+
+    val dev = device()
+    val half = drawn(64, 32, (x, _) -> if x < 32 then Red else Grey)
+    val without = seen(dev, document([ball(None)]), Vec3(60.0, 40.0, 0.0))
+    val with_ = seen(dev, document([ball(Some(on(half, Ball)))]), Vec3(60.0, 40.0, 0.0))
+
+    for (longitude, latitude) in [(20.0, 10.0), (60.0, -30.0), (80.0, 0.0)]
+        val p = on_ball(10.0, longitude, latitude)
+
+        assert(apart(with_.color(p), without.color(p)) <= 1, s"${longitude}: as if it had none")
+
+    assert_eq(with_.hue(on_ball(10.0, -20.0, 0.0)), Red)
+end where_a_picture_is_clear_the_colour_of_the_part_shows
+
+@test
+a_picture_of_one_pixel_and_one_of_very_many_are_drawn()
+    if !can_use_gpu("a_picture_of_one_pixel") then return
+
+    val dev = device()
+    val one = drawn(1, 1, (_, _) -> Magenta)
+
+    for w in [Wrap.Ball, Wrap.Round, Wrap.Flat] do assert_eq(seen(dev, document([ball(Some(on(one, w)))]), Vec3(3.0, 2.0, 50.0)).hue(Vec3(0.0, 0.0, 10.0)), Magenta, "one pixel")
+
+    // Columns one pixel wide, white and black in turn, which are far too fine to be seen and so are a grey with nothing stirring in it.
+    val rows: Buf[u8] = buf()
+
+    for y in 0..<2048 do for x in 0..<4096 do rows.push(if x % 2 == 0 then 255 else 0)
+
+    val fine = read_picture(encode(image(4096, 2048, 0, 8, rows.view()).unwrap()).unwrap().freeze()).unwrap()
+    val v = seen(dev, document([ball(Some(on(fine, Ball)))]), Vec3(60.0, 0.0, 0.0))
+    val flat = seen(dev, document([ball(Some(on(drawn_grey(), Ball)))]), Vec3(60.0, 0.0, 0.0))
+
+    for longitude in [-60.0, -20.0, 0.0, 33.0, 60.0]
+        for latitude in [-60.0, 0.0, 41.0]
+            val p = on_ball(10.0, longitude, latitude)
+
+            assert(apart(v.color(p), flat.color(p)) <= 2, s"${longitude}, ${latitude}")
+end a_picture_of_one_pixel_and_one_of_very_many_are_drawn
+
+private drawn_grey() -> &sync Picture = read_picture(encode(image(1, 1, 0, 8, [u8(128)]).unwrap()).unwrap().freeze()).unwrap()
+
+@test
+a_picture_is_sent_once_and_let_go_when_nothing_has_it()
+    if !can_use_gpu("a_picture_is_sent_once") then return
+
+    val dev = device()
+    val r = new_renderer()
+    val picture = squares()
+    val two = document([ball(Some(on(picture, Ball))), shape(Primitive.Box, Vec3(4.0, 4.0, 4.0), Some(on(picture, Flat)), at = Vec3(20.0, 0.0, 0.0))])
+
+    for _ in 0..<3 do seen(dev, two, Vec3(60.0, 0.0, 0.0), r = r)
+
+    assert_eq((r.gallery.sent, r.gallery.pictures.len()), (1, 1usize))
+
+    // With nothing that has a picture nothing is made for any.
+    val none = new_renderer()
+
+    seen(dev, document([ball(None)]), Vec3(60.0, 0.0, 0.0), r = none)
+    assert_eq((none.gallery.sent, none.gallery.pipelines.len()), (0, 0usize))
+    seen(dev, document([ball(None)]), Vec3(60.0, 0.0, 0.0), r = r)
+    assert_eq(r.gallery.pictures.len(), 0usize, "let go")
+end a_picture_is_sent_once_and_let_go_when_nothing_has_it

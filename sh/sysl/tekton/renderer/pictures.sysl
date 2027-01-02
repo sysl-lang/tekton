@@ -1,0 +1,290 @@
+module sh.sysl.tekton.renderer
+
+import sh.sysl.sdl3.c
+import sh.sysl.sdl3.{GPU_COMPAREOP_GREATER, GPU_COMPAREOP_INVALID, GPU_COMPAREOP_LESS, GPU_CULLMODE_BACK, GPU_FILTER_LINEAR, GPU_SAMPLECOUNT_1, GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                     GPU_SAMPLERADDRESSMODE_REPEAT, GPU_SAMPLERMIPMAPMODE_LINEAR, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT,
+                     GPU_SHADERSTAGE_VERTEX, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTURETYPE_2D, GPU_TEXTUREUSAGE_SAMPLER, GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                     GPU_VERTEXELEMENTFORMAT_FLOAT3, GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPipeline, GpuRenderPass, GpuSampler, GpuTexture, vertex_attribute,
+                     vertex_buffer}
+import sh.sysl.tekton.document.{Colors, FLOATS_PER_VERTEX, LaidPicture}
+import sh.sysl.tekton.picture.{Level, Picture, Wrap, levels_of}
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.raw.ptr_cast
+
+// Drawing the pictures that parts have on them.
+//
+// **Which place of a picture a pixel shows is worked out at the pixel**, from where on the part it is, so nothing of a picture is in a mesh, and a part that is
+// joined or cut has it where it had it before. How much of the picture a pixel takes in comes from how fast that place changes across the screen, and that is worked
+// out from the slopes of the position and not from those of the place itself: a longitude jumps from 180 to -180 degrees, and a position does not.
+//
+// Nothing here is made or sent until something with a picture is drawn.
+
+// The shaders, which come after those for creases and use theirs.
+private val PICTURE_SHADERS: string = raw"""
+    struct Pictures {
+        float4 right;       // what takes a place of the mesh to the picture's right, or to where longitude is 0, from -1 to 1 across the part
+        float4 up;          // the same up, or to where longitude is 90 degrees east
+        float4 along;       // the same along the axis
+        float4 laid;        // how often the picture is there, across and down, and then how far it is moved
+        float4 how;         // 0 for a ball, 1 for round and 2 for flat; how much of white is mixed in
+    };
+
+    struct PictureSurface {
+        float4 position [[position]];
+        float3 world;
+        float3 normal;
+        float3 place;
+        float3 axis;        // which way the picture's axis looks in the world
+    };
+
+    vertex PictureSurface picture_vertex(Vertex in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Pictures& p [[buffer(1)]]) {
+        Surface plain = surface_at(in, u);
+        PictureSurface out;
+        float4 at = float4(in.position, 1.0);
+
+        out.position = plain.position;
+        out.world = plain.world;
+        out.normal = plain.normal;
+        out.place = float3(dot(p.right, at), dot(p.up, at), dot(p.along, at));
+        out.axis = (u.normals * float4(p.along.xyz, 0.0)).xyz;
+        return out;
+    }
+
+    // The colour here: that of the part, and over it that of the picture as far as that is solid.
+    static float3 pictured(PictureSurface in, constant Uniforms& u, constant Pictures& p, texture2d<float> picture, sampler s) {
+        const float turn = 0.15915494;
+        float3 dx = dfdx(in.place);
+        float3 dy = dfdy(in.place);
+        float3 n = normalize(cross(dfdx(in.world), dfdy(in.world)));
+        float faces = dot(n, normalize(in.axis));
+        float3 q = in.place;
+        float2 at, ax, ay;
+
+        if (dot(n, u.eye.xyz - in.world) < 0.0) faces = -faces;
+
+        if (p.how.x > 1.5) {
+            // What looks away from where the picture is laid on from, or along it, has none of it.
+            if (faces < 0.02) return u.color.rgb;
+
+            at = float2(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y);
+            ax = float2(0.5, -0.5) * dx.xy;
+            ay = float2(0.5, -0.5) * dy.xy;
+        } else {
+            float rr = max(dot(q.xy, q.xy), 1.0e-12);
+            float r = sqrt(rr);
+
+            at.x = 0.5 + turn * atan2(q.y, q.x);
+            ax.x = turn * (q.x * dx.y - q.y * dx.x) / rr;
+            ay.x = turn * (q.x * dy.y - q.y * dy.x) / rr;
+
+            if (p.how.x > 0.5) {
+                // The ends, which look straight along the axis, have none of it.
+                if (abs(faces) > 0.999) return u.color.rgb;
+
+                at.y = 0.5 - 0.5 * q.z;
+                ax.y = -0.5 * dx.z;
+                ay.y = -0.5 * dy.z;
+            } else {
+                float far = max(rr + q.z * q.z, 1.0e-12);
+
+                at.y = 2.0 * turn * atan2(r, q.z);
+                ax.y = 2.0 * turn * (q.z * dot(q.xy, dx.xy) / r - r * dx.z) / far;
+                ay.y = 2.0 * turn * (q.z * dot(q.xy, dy.xy) / r - r * dy.z) / far;
+            }
+
+            // At a pole a pixel has all longitudes in it.
+            ax.x = clamp(ax.x, -0.5, 0.5);
+            ay.x = clamp(ay.x, -0.5, 0.5);
+        }
+
+        float4 c = picture.sample(s, at * p.laid.xy + p.laid.zw, gradient2d(ax * p.laid.xy, ay * p.laid.xy));
+
+        return c.rgb + (c.a - c.rgb) * p.how.y + u.color.rgb * (1.0 - c.a);
+    }
+
+    static Surface plain_of(PictureSurface in) {
+        Surface out;
+
+        out.position = in.position;
+        out.world = in.world;
+        out.normal = in.normal;
+        return out;
+    }
+
+    fragment float4 picture_fragment(PictureSurface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Pictures& p [[buffer(1)]],
+                                     texture2d<float> picture [[texture(0)]], sampler s [[sampler(0)]]) {
+        return lit_in(plain_of(in), u, pictured(in, u, p, picture, s));
+    }
+
+    fragment float4 creased_picture_fragment(PictureSurface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
+                                             constant Pictures& p [[buffer(2)]], texture2d<float> dark [[texture(0)]], texture2d<float> picture [[texture(1)]],
+                                             sampler s [[sampler(1)]]) {
+        return creased(plain_of(in), u, c, dark, pictured(in, u, p, picture, s));
+    }
+    """
+
+// LaidPicture out as the shaders' `Pictures`.
+private struct PictureUniforms
+    right: [4]f32
+    up: [4]f32
+    along: [4]f32
+    laid: [4]f32
+    how: [4]f32
+end PictureUniforms
+
+// What a surface with a picture is drawn with, for these formats, for depth that runs forwards or backwards, and with creases or without.
+private[renderer] struct PicturePipeline
+    color_format: i32
+    depth_format: i32
+    backwards: bool
+    creased: bool
+    surface: &GpuPipeline
+end PicturePipeline
+
+// What a picture is read with: whether it goes on past its sides, across and down.
+private[renderer] struct PictureSampler
+    across: bool
+    down: bool
+    sampler: &GpuSampler
+
+// The pictures on the device, by their marks, and what they are drawn with.
+private[renderer] struct Gallery
+    pictures: Map[(u64, u64), &GpuTexture]
+    pipelines: Buf[PicturePipeline]
+    samplers: Buf[PictureSampler]
+
+    // How many times a picture has gone to the device.
+    sent: int
+end Gallery
+
+private[renderer] new_gallery() -> &Gallery = Gallery(map(), buf(), buf(), 0)
+
+// What a pass draws surfaces with. `plain` binds what one with no picture is drawn with, and all that needs.
+private[renderer] struct Brush
+    plain: &Fn() -> unit
+    pictured: &GpuPipeline
+    dark: Option[(Dark, CreasePipelines)]
+end Brush
+
+impl Renderer
+    // Have the pictures of these colours on the device. The list `seen` is given the marks of them.
+    private[renderer] send_pictures(&self, device: &GpuDevice, copying: &Fn() -> GpuCopyPass, colors: &Colors, seen: Buf[(u64, u64)])
+        for runs in [colors.runs, colors.covers]
+            for run in runs.view()
+                if run.laid is Some(l)
+                    val picture = l.picture.picture
+
+                    if !seen.view().contains(picture.mark) then seen.push(picture.mark)
+
+                    if self.gallery.pictures.get(picture.mark).is_none()
+                        self.gallery.pictures.put(picture.mark, send_picture(device, copying(), picture))
+                        self.gallery.sent += 1
+    end send_pictures
+
+    // Let go of the pictures that are on nothing any more.
+    private[renderer] keep_pictures(&self, seen: Buf[(u64, u64)])
+        if self.gallery.pictures.len() <= seen.len() then return
+
+        val kept: Map[(u64, u64), &GpuTexture] = map()
+
+        for mark in seen.view() do kept.put(mark, self.gallery.pictures.get(mark).unwrap())
+
+        self.gallery.pictures = kept
+    end keep_pictures
+
+    // The brush of a pass where something has a picture, or nothing where nothing does.
+    private[renderer] brush(&self, device: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool, dark: Option[(Dark, CreasePipelines)],
+                            plain: &Fn() -> unit) -> Option[Brush]
+        if self.gallery.pictures.len() == 0 then return None
+
+        for p in self.gallery.pipelines.view()
+            if p.color_format == color_format && p.depth_format == depth_format && p.backwards == backwards && p.creased == dark.is_some()
+                return Some(Brush(plain, p.surface, dark))
+
+        val made = picture_pipeline(device, color_format, depth_format, backwards, dark.is_some())
+
+        self.gallery.pipelines.push(PicturePipeline(color_format, depth_format, backwards, dark.is_some(), made))
+        Some(Brush(plain, made, dark))
+    end brush
+
+    // Bind all that a surface with this picture is drawn with. `lift` is how much of white is mixed in.
+    private[renderer] take_picture(&self, device: &GpuDevice, pass: GpuRenderPass, cmd: GpuCommandBuffer, b: Brush, l: &sync LaidPicture, lift: f32)
+        val p = l.picture
+        val into = l.into
+        val row = (i: int) -> [f32(into.x.axis(i)), f32(into.y.axis(i)), f32(into.z.axis(i)), f32(into.at.axis(i))]
+        val laid = p.laid()
+        val (across, down) = p.goes_on()
+        val kind: f32 = p.wrap match
+            Ball -> 0.0
+            Round -> 1.0
+            Flat -> 2.0
+        var u = PictureUniforms(row(0), row(1), row(2), [f32(laid[0]), f32(laid[1]), f32(laid[2]), f32(laid[3])], [kind, lift, 0.0, 0.0])
+        val (slot, texture) = if b.dark.is_some() then (2u32, 1u32) else (1u32, 0u32)
+
+        pass.bind_pipeline(b.pictured)
+
+        if b.dark is Some((dark, with)) then pass.bind_fragment_sampler(0, dark.near, with.sampler)
+
+        pass.bind_fragment_sampler(texture, self.gallery.pictures.get(p.picture.mark).expect("a picture that has gone up"), self.sampler_for(device, across, down))
+        cmd.push_vertex_uniforms(1, ptr_cast(&u), u32(sizeof(PictureUniforms)))
+        cmd.push_fragment_uniforms(slot, ptr_cast(&u), u32(sizeof(PictureUniforms)))
+    end take_picture
+
+    private sampler_for(&self, device: &GpuDevice, across: bool, down: bool) -> &GpuSampler
+        for s in self.gallery.samplers.view() do if s.across == across && s.down == down then return s.sampler
+
+        val past = (on: bool) -> if on then GPU_SAMPLERADDRESSMODE_REPEAT else GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE
+
+        // Near a pole a pixel takes in many longitudes and few latitudes, which is what looking along it sixteen times is for.
+        var info = c.GPUSamplerCreateInfo(GPU_FILTER_LINEAR, GPU_FILTER_LINEAR, GPU_SAMPLERMIPMAPMODE_LINEAR, past(across), past(down), GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                                          0.0, 16.0, GPU_COMPAREOP_INVALID, 0.0, 1000.0, true, false, 0, 0, 0)
+        val h = c.create_gpu_sampler(device.handle, &info)
+
+        assert(h != null, "a picture's sampler")
+
+        val made: &GpuSampler = GpuSampler(device, h)
+
+        self.gallery.samplers.push(PictureSampler(across, down, made))
+        made
+    end sampler_for
+end Renderer
+
+// A picture on the device, at all its sizes.
+private send_picture(device: &GpuDevice, pass: GpuCopyPass, picture: &sync Picture) -> &GpuTexture
+    val levels = levels_of(picture)
+    val (width, height) = (u32(picture.width), u32(picture.height))
+    var info = c.GPUTextureCreateInfo(GPU_TEXTURETYPE_2D, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_SAMPLER, width, height, 1, u32(levels.len()), GPU_SAMPLECOUNT_1, 0)
+    val texture = device.texture_from(&info, width, height).expect("a picture's texture")
+
+    for i in 0..<levels.len()
+        val l = levels[i]
+        val staging = device.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_UPLOAD, u32(l.pixels.len())).expect("a staging buffer")
+        val to: *u8 = ptr_cast(staging.map())
+        val from = l.pixels.view()
+
+        for k in 0..<from.len do to[k] = from[k]
+
+        staging.unmap()
+
+        var source = c.GPUTextureTransferInfo(staging.handle, 0, u32(l.width), u32(l.height))
+        var goal = c.GPUTextureRegion(texture.handle, u32(i), 0, 0, 0, 0, u32(l.width), u32(l.height), 1)
+
+        c.upload_to_gpu_texture(pass.handle, &source, &goal, false)
+    end for
+
+    texture
+end send_picture
+
+private picture_pipeline(dev: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool, creased: bool) -> &GpuPipeline
+    val code = SHADERS + CREASE_SHADERS + PICTURE_SHADERS
+    val buffers = [vertex_buffer(0, u32(FLOATS_PER_VERTEX * sizeof(f32)))]
+    val attributes = [vertex_attribute(0, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
+                      vertex_attribute(1, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 12)]
+    val shape = dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "picture_vertex", uniform_buffers = 2).expect("the vertex shader of a surface with a picture")
+    val (entry, textures, uniforms) = if creased then ("creased_picture_fragment", 2u32, 3u32) else ("picture_fragment", 1u32, 2u32)
+    val shaded = dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, entry, samplers = textures, uniform_buffers = uniforms).expect("the shader of a picture")
+
+    dev.pipeline(shape, shaded, buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,
+                 depth_compare = if backwards then GPU_COMPAREOP_GREATER else GPU_COMPAREOP_LESS).expect("the pipeline of a surface with a picture")
+end picture_pipeline
