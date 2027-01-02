@@ -1,0 +1,235 @@
+module sh.sysl.tekton.threads
+
+import sh.sysl.manifold.{Manifold, Op, Vec2 as Point, batch, cross_section}
+import sh.sysl.tekton.kernel.{exact, solid_of_mesh}
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Screw threads as solids: a rod with a thread round it, or the room such a rod turns in, which is cut out of something.
+//
+// **Both stand on z = 0 about the z axis, and at z = 0 the middle of a crest is where y is 0 and x is more than 0.** So one
+// fits the other as they are made, and after any move along z by h with a turn of 360 h / pitch degrees.
+//
+// **The surface is made of rows**: each corner of the profile, drawn once a pitch, winds round the axis as a line of
+// straight pieces, `sides` to a turn, and between two such lines are flat triangles. It is made longer than asked at both ends, and a
+// body turned about the axis cuts it to length and chamfers it.
+
+// The basic profile of ISO 68-1, or crests and grooves that are equal arcs, which meet where the flanks are steepest.
+enum Form
+    Metric
+    Round
+
+struct Thread
+    form: Form
+
+    // Across the crests of the outside thread, whichever of the two this is.
+    diameter: real
+    pitch: real
+    length: real
+    inside: bool
+
+    // How far the surface of an inside thread is from that of the outside one it fits, everywhere and square to both.
+    clearance: real
+    left: bool
+    sides: int
+
+    // How far the grooves of the outside thread are below its crests.
+    depth -> real =
+        self.form match
+            Metric -> METRIC_DEPTH * self.pitch
+            Round -> ARC * self.pitch
+end Thread
+
+// The most triangles one thread may be.
+const MAX_THREAD_TRIANGLES: int = 500000
+
+// The clearance of an inside thread that is given none, in millimetres and as a part of its pitch: the lesser of the two.
+const USUAL_CLEARANCE: real = 0.15
+const USUAL_PART: real = 0.2
+
+// The most a clearance may be, as a part of the pitch. Beyond it a round thread hardly holds.
+const MOST_PART: real = 0.25
+
+// The most a pitch may be, as a part of the diameter. The rod within an outside thread is then over a quarter of the diameter.
+const COARSEST: real = 1.0 / 3.0
+
+private const ROOT3: real = 1.7320508075688772
+
+// Of ISO 68-1, in pitches: the height of the sharp triangle is H = √3 / 2, and 5/8 of it is left between the flats, which are an eighth
+// of a pitch on the crest of an outside thread and a quarter in its groove.
+private const METRIC_DEPTH: real = 0.625 * ROOT3 / 2.0
+private const HALF_CREST: real = 1.0 / 16.0
+
+// The radius of a round thread's arcs, in pitches, and its depth: two arcs of 120 degrees, whose chords are half a pitch.
+private const ARC: real = 0.5 / ROOT3
+
+// How many straight pieces an arc is, each of 20 degrees.
+private const PIECES: int = 6
+
+// How far past the thread a chamfer begins and ends, in pitches, so that no edge of the one lies in the other.
+private const PAST: real = 0.05
+
+// Threads of ISO 262 with their coarse pitch.
+private val COARSE = [("M1.6", 1.6, 0.35), ("M2", 2.0, 0.4), ("M2.5", 2.5, 0.45), ("M3", 3.0, 0.5), ("M3.5", 3.5, 0.6), ("M4", 4.0, 0.7), ("M5", 5.0, 0.8),
+                      ("M6", 6.0, 1.0), ("M8", 8.0, 1.25), ("M10", 10.0, 1.5), ("M12", 12.0, 1.75), ("M14", 14.0, 2.0), ("M16", 16.0, 2.0),
+                      ("M18", 18.0, 2.5), ("M20", 20.0, 2.5), ("M22", 22.0, 2.5), ("M24", 24.0, 3.0), ("M27", 27.0, 3.0), ("M30", 30.0, 3.5),
+                      ("M33", 33.0, 3.5), ("M36", 36.0, 4.0), ("M39", 39.0, 4.0), ("M42", 42.0, 4.5), ("M45", 45.0, 4.5), ("M48", 48.0, 5.0),
+                      ("M52", 52.0, 5.0), ("M56", 56.0, 5.5), ("M60", 60.0, 5.5), ("M64", 64.0, 6.0)]
+
+// The diameter and the coarse pitch of a metric size by its name, such as M8.
+metric_size(name: string) -> Option[(real, real)]
+    for (known, diameter, pitch) in COARSE do if known == name then return Some((diameter, pitch))
+
+    None
+end metric_size
+
+usual_clearance(pitch: real) -> real = USUAL_CLEARANCE.min(USUAL_PART * pitch)
+
+// How many triangles the thread is made of before its ends are cut, which is a little more than it has in the end.
+triangle_count(t: Thread) -> real = 2.0 * real(t.sides) * real(rows(t).len()) * (turns(t) + 1.0)
+
+private turns(t: Thread) -> real = (t.length / t.pitch).ceil() + 2.0
+
+// The thread as the kernel's solid. Its pitch is at most `COARSEST` of its diameter, its length at least a pitch and its
+// clearance at most `MOST_PART` of a pitch.
+solid_of(t: Thread) -> Result[&Manifold, string]
+    val wound = winding(t)?
+    val made = if t.inside then batch([batch([wound, mouths(t)], Op.Add), ends(t)], Op.Intersect) else batch([wound, ends(t)], Op.Intersect)
+
+    Ok(exact(if t.left then made.mirror(0.0, 1.0, 0.0) else made))
+end solid_of
+
+// The radius a corner has for a surface this far from the axis. The flat pieces of an outside thread have their corners on the
+// surface, and those of an inside one their middles, so that neither is in the way of the other.
+private widened(t: Thread, r: real) -> real = if t.inside then r / (pi / real(t.sides)).cos() else r
+
+// One pitch of the profile, from a place just before a crest: how far along the axis each corner is from the middle
+// of the crest, and how far from the axis.
+private rows(t: Thread) -> Buf[Point] =
+    t.form match
+        Metric -> metric_rows(t)
+        Round -> round_rows(t)
+
+private metric_rows(t: Thread) -> Buf[Point]
+    val p = t.pitch
+    val c = if t.inside then t.clearance else 0.0
+    val crest = t.diameter / 2.0
+    val out: Buf[Point] = buf()
+
+    // A flank is 60 degrees from the axis, so moved out by c square to itself it is 2 c farther out.
+    val edge = HALF_CREST * p + c / ROOT3
+    val foot = edge + (t.depth / ROOT3)
+
+    if foot < 0.5 * p
+        out.extend([Point(-foot, crest + c - t.depth), Point(-edge, crest + c), Point(edge, crest + c), Point(foot, crest + c - t.depth)])
+    else
+        // The flanks meet before the flat between them is reached.
+        out.extend([Point(-edge, crest + c), Point(edge, crest + c), Point(0.5 * p, crest + c - (0.5 * p - edge) * ROOT3)])
+
+    out
+end metric_rows
+
+private round_rows(t: Thread) -> Buf[Point]
+    val p = t.pitch
+    val r = ARC * p
+    val crest = t.diameter / 2.0
+    val step = 2.0 * pi / 3.0 / real(PIECES)
+
+    // Each straight piece goes out by the clearance, so the corners between them go a little farther.
+    val c = if t.inside then t.clearance / (step / 2.0).cos() else 0.0
+    val out: Buf[Point] = buf()
+
+    for i in 0..PIECES
+        val a = real(i) * step - pi / 3.0
+
+        out.push(Point((r + c) * a.sin(), crest - r + (r + c) * a.cos()))
+
+    // The arc of the groove, without its ends, which are the crests'.
+    for i in 1..<PIECES
+        val a = real(i) * step - pi / 3.0
+
+        out.push(Point(0.5 * p + (r - c) * a.sin(), crest - (r - c) * a.cos()))
+
+    out
+end round_rows
+
+// The thread wound longer than it is asked for, closed at each end by triangles to a point on the axis.
+private winding(t: Thread) -> Result[&Manifold, string]
+    val row = rows(t)
+    val across = row.len()
+    val n = usize(t.sides)
+    val last = across * usize(turns(t))
+    val points: Buf[f64] = buf()
+    val corners: Buf[u64] = buf()
+
+    // Corner j of the line at side k. The line at the end of a turn is the one at its beginning, a pitch up, so
+    // that one goes on for a pitch more.
+    val per = last + 1
+    val at = (k: usize, j: usize) -> if k == n then u64(j + across) elif k == 0 then u64(j) else u64(across + k * per + j)
+    val triangle = (a: u64, b: u64, c: u64) -> corners.extend([a, b, c])
+
+    for k in 0..<n
+        val a = 2.0 * pi * real(k) / real(n)
+        val (x, y) = (a.cos(), a.sin())
+
+        for j in 0..<(if k == 0 then per + across else per)
+            val p = row[j % across]
+            val r = widened(t, p.y)
+
+            points.extend([r * x, r * y, p.x + t.pitch * (real(j / across) - 1.0 + real(k) / real(n))])
+    end for
+
+    for k in 0..<n
+        for j in 0..<last
+            triangle(at(k, j), at(k + 1, j), at(k + 1, j + 1))
+            triangle(at(k, j), at(k + 1, j + 1), at(k, j + 1))
+
+    val (under, over) = (u64(points.len() / 3), u64(points.len() / 3 + 1))
+    val low = row[0].x - 0.5 * t.pitch
+
+    points.extend([0.0, 0.0, low, 0.0, 0.0, low + t.pitch * turns(t)])
+
+    for k in 0..<n
+        triangle(under, at(k + 1, 0), at(k, 0))
+        triangle(over, at(k, last), at(k + 1, last))
+
+    for j in 0..<across
+        triangle(under, at(0, j), at(0, j + 1))
+        triangle(over, at(0, last + j + 1), at(0, last + j))
+
+    solid_of_mesh(points.view(), corners.view()).map_err(status -> s"this thread cannot be made: ${status.describe()}")
+end winding
+
+// What cuts the winding to its length. An outside thread is chamfered at 45 degrees, from just under its grooves at each end to just
+// over its crests.
+private ends(t: Thread) -> &Manifold
+    val (l, past) = (t.length, PAST * t.pitch)
+    val crest = t.diameter / 2.0 + past
+
+    if t.inside
+        val wide = 2.0 * (crest + t.clearance)
+
+        return turned([Point(0.0, 0.0), Point(wide, 0.0), Point(wide, l), Point(0.0, l)], t.sides)
+    end if
+
+    val foot = t.diameter / 2.0 - t.depth - past
+    val rise = crest - foot
+
+    if 2.0 * rise < l then turned([Point(0.0, 0.0), Point(foot, 0.0), Point(crest, rise), Point(crest, l - rise), Point(foot, l), Point(0.0, l)], t.sides)
+    else turned([Point(0.0, 0.0), Point(foot, 0.0), Point(foot + l / 2.0, l / 2.0), Point(foot, l), Point(0.0, l)], t.sides)
+end ends
+
+// The room a chamfer leaves at each end of an inside thread, from just over the crests of the thread at the end inwards at 45 degrees to just under its
+// grooves. Each goes on past the end, where it is cut off.
+private mouths(t: Thread) -> &Manifold
+    val past = PAST * t.pitch
+    val crest = widened(t, t.diameter / 2.0 + t.clearance + past)
+    val foot = widened(t, t.diameter / 2.0 + t.clearance - t.depth - past)
+    val (rise, l) = (crest - foot, t.length)
+
+    batch([turned([Point(0.0, -rise), Point(crest + rise, -rise), Point(foot, rise), Point(0.0, rise)], t.sides),
+           turned([Point(0.0, l - rise), Point(foot, l - rise), Point(crest + rise, l + rise), Point(0.0, l + rise)], t.sides)], Op.Add)
+end mouths
+
+// An outline of distances from the axis and heights, turned about the axis.
+private turned(outline: []const Point, sides: int) -> &Manifold = cross_section([outline]).revolve(sides)
