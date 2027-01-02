@@ -68,6 +68,8 @@ for file in $root/sh/sysl/tekton/script/*(.)
 do
     [[ $file == *.sysl ]] || cp $file $work/$name/share/tekton/examples/
 done
+# What examples import is in folders there, whose scripts are no examples and show nothing.
+for folder in $root/sh/sysl/tekton/script/*(/N) do cp -R $folder $work/$name/share/tekton/examples/; done
 tar -czf $out/$name-darwin-arm64.tar.gz -C $work $name
 
 # The unpacked copy, away from the repository.

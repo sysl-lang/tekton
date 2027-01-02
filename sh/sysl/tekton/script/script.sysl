@@ -3,7 +3,7 @@ module sh.sysl.tekton.script
 import dev.slatelang.slate.host.{Failure as Stop, Ref, Slate, restricted}
 import sh.sysl.tekton.document.{Document, Fault, Node, NO_SHELL, Parameter, ScriptFile, Setting, altered, restored_document, shared_items}
 import sysl.buf.{Buf, buf}
-import sysl.text.{from_utf8, is_char_boundary, lines, parse_int, replace_all}
+import sysl.text.{from_utf8, is_char_boundary, lines, replace_all}
 
 // Running a slate script that describes a part, and answering the part as nodes of a document.
 //
@@ -14,7 +14,7 @@ import sysl.text.{from_utf8, is_char_boundary, lines, parse_int, replace_all}
 // Nothing here changes a document: a run answers values, and whoever asked for it decides what becomes of them.
 //
 // **A script is not trusted.** It runs in an interpreter of its own that reaches no file, network, process, clock or
-// module, and that holds only so much memory and takes only so many steps. A run that is stopped is a failure like any
+// module but what its `Finder` answers, and that holds only so much memory and takes only so many steps. A run that is stopped is a failure like any
 // other, and the next one starts afresh.
 //
 // **The same script and values always answer the same parts**: `random()` answers the same numbers every run, and
@@ -34,7 +34,7 @@ const MAX_SOURCE: usize = 256 * 1024
 private const SEED: u64 = 1
 
 // What slate calls a script in its diagnostics, whatever the caller calls it.
-private const SCRIPT: string = "script"
+private[script] const SCRIPT: string = "script"
 
 // Every module a restricted script is otherwise given. None is needed to model with, and some answer the time or
 // numbers nobody chose.
@@ -62,13 +62,13 @@ end Run
 
 // Why a script made nothing.
 struct Failure
-    // What the caller called the script.
+    // What the caller called the script, or the file it imported that this is about.
     name: string
 
     // What went wrong, in one sentence.
     sentence: string
 
-    // The line of the script it is about, from 1, where there is one.
+    // The line of that file it is about, from 1, where there is one.
     line: Option[int]
 
     // What the script printed before it.
@@ -124,9 +124,9 @@ private[script] run_after(worked: usize, source: string, name: string, values: [
 
     ended match
         Err(stop) ->
-            val (sentence, line) = explained(stop)
+            val (sentence, file, line) = explained(stop, name)
 
-            Err(Failure(name, sentence, line, session.printed(), session.parameters))
+            Err(Failure(file, sentence, line, session.printed(), session.parameters))
         Ok(_) ->
             if session.shown.len() == 0
                 Err(Failure(name, "This script shows nothing: call `show` with a solid to make it a part", None, session.printed(),
@@ -154,6 +154,7 @@ private started(values: []const (string, Setting), like: Option[&Node], find: Fi
     for name in MODULES do s.deny(name).unwrap_or(())
 
     s.on_output(line -> session.print(line))
+    s.sources((from, wanted) -> imported(session, from, wanted))?
     s.seed(SEED)
     define_words(s, session)?
     s.eval("words", WRAPPING).map_err(stop -> stop.message)?
@@ -172,9 +173,9 @@ private const TOO_LONG: string = "The script was stopped because it had too much
 
 private word(s: &Slate, name: string) -> Result[Ref, string] = s.global(name).ok_or(s"`${name}` is missing")
 
-// How a run ended, in one sentence, and the line of the script it had reached.
-private explained(stop: Stop) -> (string, Option[int])
-    val (said, line) = read_diagnostic(stop.message)
+// How a run of the script `name` ended: in one sentence, with what the file it had reached is called and the line there.
+private explained(stop: Stop, name: string) -> (string, string, Option[int])
+    val said = sentence_of(stop.message)
     val sentence = stop.outcome match
         StepLimit -> TOO_LONG
         Cancelled -> TOO_LONG
@@ -182,7 +183,11 @@ private explained(stop: Stop) -> (string, Option[int])
         Exited -> "The script ended itself before it was finished"
         Failed -> if said == "" then "The script stopped without saying why" else shortened(said)
 
-    (sentence, line)
+    // A file it imported is named as it was found, with its ending; the programs run here have names without one.
+    val in_import = stop.file.ends_with(".sl")
+    val line = if stop.line > 0 && (in_import || stop.file == SCRIPT) then Some(int(stop.line)) else None
+
+    (sentence, if in_import then name_beside(name, stop.file) else name, line)
 end explained
 
 // The most of a script's own words a sentence repeats, in bytes.
@@ -198,37 +203,28 @@ private shortened(text: string) -> string
     s"${text[0..<end]}..."
 end shortened
 
-// The sentence and the line of the first thing slate's diagnostic says, which is laid out as
+// The first thing slate's diagnostic says, on one line, which is laid out as
 //
 //     error: what went wrong, over as
 //            many lines as it takes
 //      --> name:line:column
 //
-// with the line of the program under it. A line of another program than the script is not the script's.
-private read_diagnostic(message: string) -> (string, Option[int])
+// with the line of the program under it.
+private sentence_of(message: string) -> string
     var sentence = ""
 
     for text in lines(message)
         val part = text.trim()
 
-        if part.starts_with("--> ")
-            val at = part[4..]
-
-            if !at.starts_with(SCRIPT + ":") then return (sentence, None)
-
-            val place = at[SCRIPT.len + 1..]
-            val end = place.index_of(":").unwrap_or(place.len)
-
-            return (sentence, parse_int(place[0..<end]).ok())
-        end if
+        if part.starts_with("--> ") then return sentence
 
         val words = if sentence == "" && part.starts_with("error:") then part[6..].trim() else part
 
         if words != "" then sentence = if sentence == "" then words else s"${sentence} ${words}"
     end for
 
-    (sentence, None)
-end read_diagnostic
+    sentence
+end sentence_of
 
 // The parts as a document of their own, each a thing on its ground, or a sentence saying which could not stand there and
 // why. **This is where the kernel first builds them**, sharing what equal nodes under `like` have already derived. What

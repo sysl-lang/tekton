@@ -1222,6 +1222,27 @@ show(section.pulled_up(4))
 
 `script/wing_rib.sl` is an example, a rib of a wing whose outline is the file of points beside it.
 
+**A script may import others** (`script/importing.sysl`), to keep what several scripts use in one place:
+
+```slate
+import { countersunk, post } from "./shared/screws.sl"
+```
+
+- **An imported file is a data file**, found by the same code under the same rule: in the script's folder or below it, not hidden, no
+  link that leads out. It counts among the files and megabytes of data one script may use, and a document holds it in `files` as any
+  other, so a document opens anywhere. It is read when the script is opened, added or reloaded, and Reload reads it again.
+- **The name goes by the folder of the file the import is in.** `../` at its beginning climbs from there, but never out of the script's
+  folder. The name in `text`, `table`, `model` and `surface` goes by the script's folder wherever it is written.
+- **It has every word the script has, and they work for the same part**: what it shows is shown, before what the script shows, and its
+  `param`s are the script's, listed before the script's own, set by `--set` and in the panel, and declared once however many files
+  import it. Two files that declare one name are refused.
+- **What goes wrong in it is told with its name and its line**: `shared/screws.sl:3: ...`, in the panel "Line 3 of shared/screws.sl",
+  and over the socket as the failure's `file`. Files that import each other are refused.
+- It may be 256 KB, as a script may. slate takes a step for each byte it imports and 64 bytes of the script's memory, so all a script
+  imports may come to somewhat under 1 MB.
+
+`script/board_mount.sl` is an example. What it imports is in a folder, because every `.sl` right beside the examples is run as one.
+
 **Surfaces in a script.** Where `model` answers a solid, `surface` answers what somebody drew (§ Surfaces as they were drawn),
 to measure by its groups and to change by numbers (`script/surface_words.sysl`):
 
@@ -1347,13 +1368,13 @@ of one at the line that made it. A word written in slate would be blamed at its 
 script. The price is that their arguments cannot be named (`box(w = 3)`), so what is optional is in a record at the end.
 
 **A script is not trusted**, since one may come in a file somebody sent. Each run has an interpreter of its own, in slate's
-restricted mode, with every module and every timer taken away and `random()` seeded, so the same script and values
+restricted mode, with every module of slate's and every timer taken away and `random()` seeded, so the same script and values
 always answer the same parts. A run is held to 64 MB of slate's memory, 5 million steps, 500,000 calls of a word, 2000
 nodes, combinations nested 100 deep, 256 KB of source and 64 KB of printing. Each limit ends in a sentence, and none is
 near what a real part needs: the hook takes under 2 ms, and the slowest endless loop tried was stopped within a second.
 **The limits do not bound the kernel**, which runs after the script and may be slow on a model a file could equally hold.
 
-What slate needed first it has had since 0.6.0: a way to stop a run (a step limit and a cancel), a restricted mode, and
+What slate needed first it has had since 0.6.0, and the import of files Tekton hands it since 0.8.0: a way to stop a run (a step limit and a cancel), a restricted mode, and
 a build without OpenSSL. Tekton carries libuv, which slate cannot be built without.
 
 **The panel** (`interface/script_panel.sysl`). With one scripted item selected, the panel is headed by the script's name
@@ -1848,7 +1869,7 @@ tekton --save hook.tekton hook.sl
 - **Standard output is one line of JSON or nothing**: `--report` alone is the facts as they are for a document,
   `--parameters` alone is `{"parameters":[...]}`, and both are `{"parameters":[...],"report":{...}}`.
 - **`--save part.tekton`** writes a document that holds the script as one scripted item with the values `--set` gave it,
-  standing where the script put it, and the model files the script used, so the window can open it and go on. Ungroup gives its plain parts. Like an export
+  standing where the script put it, and the files the script used, so the window can open it and go on. Ungroup gives its plain parts. Like an export
   it replaces what is there. No option may write over the script itself, or a model it uses, by any name or link they have.
 - **What the script prints goes to standard error**, and so does a failure, after it, as one line with status 1:
   ``error: hook.sl:3: the width of `box` must be more than 0, and this is 0``. Nothing is written then: everything is

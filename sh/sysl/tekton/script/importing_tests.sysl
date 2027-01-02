@@ -1,0 +1,266 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.data_file
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Script, Setting, new_document}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{from_utf8, repeat, replace_all}
+
+// Scripts that import others: which may be, what they share with the script, what goes wrong in them and where it is said to
+// be, and how a scripted item holds them.
+
+// A folder of files by their text, which may be changed, and what has been asked of it.
+private struct Folder
+    files: Map[string, string]
+    asked: Buf[string]
+
+    put(&self, name: string, text: string) = self.files.put(name, text)
+
+    finder(&self) -> Finder = (kind, name) ->
+        self.asked.push(name)
+
+        val text = self.files.get(name).ok_or(s"there is no \"${name}\" in the script's folder")?
+
+        data_file(text).map(d -> Contents.OfData(d))
+    end finder
+
+    heard(&self) -> string
+        var out = ""
+
+        for name in self.asked.view() do out = s"${out}[${name}]"
+
+        out
+    end heard
+end Folder
+
+private folder(files: []const (string, string)) -> &Folder
+    val f: &Folder = Folder(map(), buf())
+
+    for (name, text) in files do f.put(name, text)
+
+    f
+end folder
+
+private const SHOWN: string = "\nshow(box(1, 1, 1))"
+
+private printed(source: string, f: &Folder) -> string =
+    run_script(source + SHOWN, "main.sl", find = f.finder()).map_err(why -> s"${why}").unwrap().printed
+
+private refusal(source: string, f: &Folder, name: string = "main.sl") -> string =
+    run_script(source + SHOWN, name, find = f.finder()) match
+        Ok(_) -> panic(s"expected a refusal of ${source}")
+        Err(why) -> s"${why}"
+
+// ## What an imported file may do
+
+@test
+an_imported_file_has_every_word_the_script_has()
+    val f = folder([("words.sl", "export val lid = (box(20, 20, 4) - cylinder(6, 99)).at(0, 0, 2)\n" +
+                                 "export val sheet = outline([[0, 0], [5, 0], [0, 5]]).pulled_up(3)\n" +
+                                 "export wide(t) = table(\"n.csv\").at(0, \"w\") * t\nprint(text(\"n.csv\").length)\n" +
+                                 "show(box(7, 8, 9).colored(\"#102030\"))"), ("n.csv", "w\n4\n")])
+    val run = run_script("import { lid, sheet, wide } from \"./words.sl\"\nshow(lid + sheet)\nshow(box(wide(3), 1, 1))", "main.sl", find = f.finder()).unwrap()
+    val doc = script_document(run).unwrap()
+
+    assert_eq((run.printed, doc.items().len), ("4\n", 3), "what it shows is shown, before what the script does")
+    assert_eq(doc.bounds_of(doc.items()[0]).size(), Vec3(7.0, 8.0, 9.0))
+    assert_eq(doc.bounds_of(doc.items()[2]).size(), Vec3(12.0, 1.0, 1.0))
+    assert_eq(f.heard(), "[words.sl][n.csv]")
+end an_imported_file_has_every_word_the_script_has
+
+@test
+a_parameter_of_an_imported_file_is_one_of_the_scripts()
+    val f = folder([("size.sl", "export val wide = param(\"wide\", 10, { min: 5, max: 50 })")])
+    val source = "import { wide } from \"./size.sl\"\nval deep = param(\"deep\", 3)\nshow(box(wide, deep, 1))"
+    val run = run_script(source, "main.sl", [("wide", Setting.Number(30.0))], find = f.finder()).unwrap()
+
+    assert_eq((run.parameters.len(), run.parameters[0].name, run.parameters[1].name), (2, "wide", "deep"), "those of an import first")
+    assert_eq(script_document(run).unwrap().solid_bounds().unwrap().size(), Vec3(30.0, 3.0, 1.0), "set from outside as any is")
+    assert_eq(refusal("import { wide } from \"./size.sl\"\nparam(\"wide\", 1)", f), "main.sl:2: there is already a `param` called \"wide\"")
+
+    // Imported by two files, it is declared once.
+    f.put("other.sl", "import { wide } from \"./size.sl\"\nexport val twice = wide * 2")
+    assert_eq(printed("import { twice } from \"./other.sl\"\nimport { wide } from \"./size.sl\"\nprint(wide, twice)", f), "10 20\n")
+end a_parameter_of_an_imported_file_is_one_of_the_scripts
+
+@test
+an_import_that_shows_nothing_is_no_failure_and_shows_for_a_script_that_does_not()
+    val f = folder([("part.sl", "show(box(2, 2, 2))"), ("quiet.sl", "export val n = 1"), ("empty.sl", "")])
+
+    assert_eq(run_script("import * as p from \"./part.sl\"", "main.sl", find = f.finder()).unwrap().parts.len(), 1)
+    run_script("import { n } from \"./quiet.sl\"", "main.sl", find = f.finder()) match
+        Ok(_) -> panic("nothing was shown")
+        Err(why) -> assert(s"${why}".starts_with("main.sl: This script shows nothing"), s"${why}")
+
+    assert_eq(printed("import * as e from \"./empty.sl\"", f), "")
+end an_import_that_shows_nothing_is_no_failure_and_shows_for_a_script_that_does_not
+
+// ## Which file it is
+
+@test
+an_import_is_from_the_folder_of_the_file_it_is_in()
+    val f = folder([("a/one.sl", "import { two } from \"./b/two.sl\"\nexport val one = two + 1"),
+                    ("a/b/two.sl", "import { three } from \"../../c/three.sl\"\nimport { four } from \"four.sl\"\nexport val two = three * four"),
+                    ("a/b/four.sl", "export val four = 4"), ("c/three.sl", "export val three = 3")])
+
+    assert_eq(printed("import { one } from \"./a/one.sl\"\nprint(one)", f), "13\n")
+    assert_eq(f.heard(), "[a/one.sl][a/b/two.sl][c/three.sl][a/b/four.sl]")
+
+    // One file by three ways of writing its name is one, and looked for once.
+    f.asked.clear()
+    assert_eq(printed("import { four } from \"a/b/four.sl\"\nimport { four as same } from \".//a/./b/four.sl\"\nimport { one } from \"./a/one.sl\"\nprint(four + same)", f), "8\n")
+    assert_eq(f.heard(), "[a/b/four.sl][a/one.sl][a/b/two.sl][c/three.sl]")
+end an_import_is_from_the_folder_of_the_file_it_is_in
+
+@test
+only_files_in_the_scripts_folder_that_are_not_hidden_are_imported()
+    val f = folder([])
+    val out = "`import` reads files beside the script or in a folder there, "
+
+    for (name, why) in [("../a.sl", "and \"../a.sl\" leads out of it"), ("./a/../../b.sl", "and \"a/../../b.sl\" leads out of it"),
+                        ("/etc/a.sl", "so \"/etc/a.sl\" must be named from the script's folder"),
+                        ("~/a.sl", "so \"~/a.sl\" must be named from the script's folder")]
+        assert_eq(refusal(s"import { a } from \"${name}\"", f), s"main.sl:1: ${out}${why}")
+
+    assert_eq(refusal("import { a } from \"./.git/a.sl\"", f),
+              "main.sl:1: `import` reads no hidden files, whose names begin with a dot, and \".git/a.sl\" is one or is in one")
+    assert(refusal("import { a } from \"a\\\\b.sl\"", f).contains("are parted by `/`"))
+    assert_eq(f.heard(), "", "and nothing was looked for")
+
+    f.put("in/a.sl", "\nimport { b } from \"../../b.sl\"")
+    assert_eq(refusal("import * as a from \"./in/a.sl\"", f), s"in/a.sl:2: ${out}and \"../b.sl\" leads out of it", "from a folder below it too")
+end only_files_in_the_scripts_folder_that_are_not_hidden_are_imported
+
+// ## What goes wrong
+
+@test
+what_goes_wrong_in_an_imported_file_is_said_at_its_name_and_line()
+    val f = folder([("bad.sl", "val a = 1\nval b = )"), ("loads.sl", "\n\nexport val b = box(0, 1, 1)"),
+                    ("called.sl", "export make(w) =\n    box(w, 1, 1)"), ("in/deep.sl", "import { b } from \"../loads.sl\""),
+                    ("endless.sl", "export go() =\n    while true\n        1")])
+
+    assert(refusal("import { b } from \"./bad.sl\"", f).starts_with("bad.sl:2: expected an expression"), refusal("import { b } from \"./bad.sl\"", f))
+
+    val zero = "the width of `box` must be more than 0, and this is 0"
+
+    assert_eq(refusal("import { b } from \"./loads.sl\"", f), s"loads.sl:3: ${zero}")
+    assert_eq(refusal("import * as d from \"./in/deep.sl\"", f), s"loads.sl:3: ${zero}")
+    assert_eq(refusal("import { make } from \"./called.sl\"\nmake(0)", f), s"called.sl:2: ${zero}", "when it is called")
+    assert(refusal("import { go } from \"./endless.sl\"\ngo()", f).starts_with("endless.sl:"), "where it was stopped")
+    assert_eq(refusal("import { b } from \"./loads.sl\"", f, "a/b/main.sl"), s"a/b/loads.sl:3: ${zero}", "from where the script is from")
+
+    // What is wrong with the import is the line's that has it.
+    assert_eq(refusal("\nimport { b } from \"./gone.sl\"", f), "main.sl:2: there is no \"gone.sl\" in the script's folder")
+    assert(refusal("import { nobody } from \"./called.sl\"", f).starts_with("main.sl:1: `./called.sl` does not export `nobody`"), refusal("import { nobody } from \"./called.sl\"", f))
+end what_goes_wrong_in_an_imported_file_is_said_at_its_name_and_line
+
+@test
+files_that_import_each_other_are_refused_as_slate_does()
+    val f = folder([("a.sl", "import { b } from \"./b.sl\"\nexport val a = 1"), ("b.sl", "\nimport { a } from \"./a.sl\"\nexport val b = 1"),
+                    ("main.sl", "import { a } from \"./main.sl\"")])
+
+    assert(refusal("import { a } from \"./a.sl\"", f).starts_with("b.sl:2: this import closes a circle: a.sl imports b.sl imports a.sl"))
+    assert(refusal("import { a } from \"./main.sl\"", f).starts_with("main.sl:1: this import closes a circle: main.sl imports main.sl"))
+
+@test
+an_imported_file_is_as_long_as_a_script_may_be_and_no_longer()
+    val line = "// a line of a long script\n"
+    val most = repeat(line, MAX_SOURCE / line.len)
+    val f = folder([("most.sl", most), ("more.sl", most + line)])
+
+    assert_eq(printed("import * as m from \"./most.sl\"", f), "")
+    assert_eq(refusal("import * as m from \"./more.sl\"", f), "main.sl:1: \"more.sl\" is too long: a script may be at most 256 KB")
+
+    // All of them together count against the steps and the memory a run may take.
+    val many = folder([])
+    var source = ""
+
+    for i in 0..<10
+        many.put(s"m${i}.sl", most)
+        source = s"${source}import * as m${i} from \"./m${i}.sl\"\n"
+
+    val why = refusal(source, many)
+
+    assert(why.contains("The script was stopped because it"), why)
+end an_imported_file_is_as_long_as_a_script_may_be_and_no_longer
+
+@test
+an_imported_file_reaches_no_more_than_the_script()
+    val f = folder([("a.sl", "import { readFile } from slate:fs"), ("b.sl", "export go() = sleep(1)")])
+
+    assert(refusal("import * as a from \"./a.sl\"", f).starts_with("a.sl:1: "), refusal("import * as a from \"./a.sl\"", f))
+    assert_eq(refusal("import { go } from \"./b.sl\"\ngo()", f), "b.sl:1: a script may not wait, so it has no `sleep`")
+
+// ## In a document
+
+private const PART: string = "import { wide } from \"./in/size.sl\"\nshow(box(wide, param(\"deep\", 3, { min: 1, max: 9 }), 1))"
+
+private script_in(doc: &Document, id: int) -> &Script = doc.find(id).unwrap().script.unwrap()
+
+private held(doc: &Document, id: int) -> string
+    var out = ""
+
+    for f in script_in(doc, id).files.view() do out = s"${out}[${f.name}]"
+
+    out
+end held
+
+@test
+an_item_holds_what_its_script_imports_and_a_change_reads_none()
+    val f = folder([("in/size.sl", "import { n } from \"./n.sl\"\nexport val wide = n * param(\"times\", 2, { min: 1, max: 5 })"), ("in/n.sl", "export val n = 10")])
+    val doc = new_document()
+    val id = add_script(doc, "main.sl", PART, find = f.finder()).map_err(why -> s"${why}").unwrap()
+
+    assert_eq(held(doc, id), "[in/size.sl][in/n.sl]")
+    f.asked.clear()
+    set_parameter(doc, id, "times", Number(4.0)).map_err(why -> s"${why}").unwrap()
+    assert_eq((doc.solid_bounds().unwrap().size(), f.heard()), (Vec3(40.0, 3.0, 1.0), ""))
+
+    // The script is as it was and a file it imports is not: reloading is a step.
+    f.put("in/n.sl", "export val n = 5")
+    replace_source(doc, id, PART, find = f.finder()).map_err(why -> s"${why}").unwrap()
+    assert_eq(doc.solid_bounds().unwrap().size(), Vec3(20.0, 3.0, 1.0), "run again, its value kept")
+    doc.undo()
+    assert_eq(doc.solid_bounds().unwrap().size(), Vec3(40.0, 3.0, 1.0), "and back with what it held")
+
+    // One that goes wrong changes nothing.
+    f.put("in/n.sl", "export val n = nobody")
+    assert(s"${replace_source(doc, id, PART, find = f.finder()).err().unwrap()}".starts_with("in/n.sl:1: "))
+    assert_eq(doc.solid_bounds().unwrap().size(), Vec3(40.0, 3.0, 1.0))
+end an_item_holds_what_its_script_imports_and_a_change_reads_none
+
+// A file that only an imported file names, and asks for while a parameter is on, is held while it is off.
+@test
+a_file_named_in_an_imported_file_waits_with_the_script()
+    val f = folder([("lib.sl", "export rows() = table(\"rows.csv\").rows"), ("rows.csv", "1\n2\n")])
+    val source = "import { rows } from \"./lib.sl\"\nshow(box(if param(\"on\", true) then rows() else 7, 1, 1))"
+    val doc = new_document()
+    val id = add_script(doc, "main.sl", source, find = f.finder()).map_err(why -> s"${why}").unwrap()
+
+    set_parameter(doc, id, "on", Flag(false)).map_err(why -> s"${why}").unwrap()
+    f.put("rows.csv", "1\n2\n3\n")
+    replace_source(doc, id, source, find = f.finder()).map_err(why -> s"${why}").unwrap()
+    assert_eq(held(doc, id), "[lib.sl][rows.csv]")
+    set_parameter(doc, id, "on", Flag(true)).map_err(why -> s"${why}").unwrap()
+    assert_eq(doc.solid_bounds().unwrap().size().x, 3.0, "as it was when it was reloaded")
+end a_file_named_in_an_imported_file_waits_with_the_script
+
+// ## The example
+
+@test
+the_board_mount_stands_at_every_size_with_what_it_imports()
+    val f = folder([("shared/screws.sl", from_utf8(embed("shared/screws.sl")).unwrap())])
+    val source = from_utf8(embed("board_mount.sl")).unwrap()
+
+    for (size, across, rise) in [("M2", 20.0, 3.0), ("M2.5", 58.0, 6.0), ("M4", 150.0, 30.0)]
+        val run = run_script(source, "board_mount.sl", [("size", Setting.Choice(size)), ("across", Setting.Number(across)), ("rise", Setting.Number(rise))],
+                             find = f.finder()).map_err(why -> s"${why}").unwrap()
+        val doc = script_document(run).unwrap()
+
+        assert_eq(doc.items().len, 1)
+        assert_near(doc.solid_bounds().unwrap().size().x, across + 14.0, 1.0e-3, size)
+        assert_near(doc.solid_bounds().unwrap().size().z, rise + 4.0, 1.0e-3, size)
+    end for
+end the_board_mount_stands_at_every_size_with_what_it_imports

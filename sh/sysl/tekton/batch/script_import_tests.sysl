@@ -1,0 +1,95 @@
+module sh.sysl.tekton.batch
+@tests
+
+import sh.sysl.tekton.options.parse_options
+import sysl.fs.{make_dir, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, symlink, write_text}
+import sysl.text.repeat
+
+// A script on the command line that imports others from its folder.
+
+private const PART: string = "import { block } from \"./parts/block.sl\"\nshow(block(param(\"deep\", 20, { min: 1, max: 90, play: 1 })))"
+private const BLOCK: string = "import { high } from \"../high.sl\"\nexport val wide = param(\"wide\", 30)\nexport block(deep) =\n    box(wide, deep, high)"
+
+private told(args: []const string) -> Result[string, string] = batch_command(parse_options(args).unwrap(), text -> ())
+
+private with_script(body: (string, string) -> unit)
+    val dir = make_temp_dir("tekton-script-import").unwrap()
+
+    make_dir(s"${dir}/in").unwrap()
+    make_dir(s"${dir}/in/parts").unwrap()
+    write_text(s"${dir}/in/part.sl", PART).unwrap()
+    write_text(s"${dir}/in/parts/block.sl", BLOCK).unwrap()
+    write_text(s"${dir}/in/high.sl", "export val high = 5").unwrap()
+    body(s"${dir}/in", s"${dir}/in/part.sl")
+    remove_dir_all(dir).unwrap()
+end with_script
+
+@test
+private a_script_that_imports_is_measured_set_exported_and_saved()
+    with_script((dir, script) ->
+        val saved = s"${dir}/part.tekton"
+        val one = told(["tekton", "--report", "--set", "wide=40", "--set", "deep=7", "--export", s"${dir}/part.stl", "--save", saved, script])
+
+        assert(one.unwrap().starts_with("{\"size\":[40,7,5],"), one.unwrap())
+        assert(metadata(s"${dir}/part.stl").unwrap().size > 84)
+        assert(told(["tekton", "--parameters", script]).unwrap().starts_with("{\"parameters\":[{\"name\":\"wide\","), "its own after those of what it imports")
+
+        // The document needs none of them.
+        remove_dir_all(s"${dir}/parts").unwrap()
+        remove_file(s"${dir}/high.sl").unwrap()
+        assert_eq(told(["tekton", "--report", saved]), one)
+        assert_eq(told(["tekton", "--report", script]), Err(s"${script}:1: there is no \"parts/block.sl\" in the script's folder")))
+end a_script_that_imports_is_measured_set_exported_and_saved
+
+@test
+private what_goes_wrong_in_an_imported_file_is_told_with_its_path()
+    with_script((dir, script) ->
+        assert_eq(told(["tekton", "--report", "--set", "wide=0", script]),
+                  Err(s"${dir}/parts/block.sl:4: the width of `box` must be more than 0, and this is 0"))
+        assert(told(["tekton", "--frames", s"${dir}/out", "--steps", "4", "--set", "wide=0", script]).unwrap_err().contains(s"${dir}/parts/block.sl:4: "))
+        write_text(s"${dir}/high.sl", "export val high = (").unwrap()
+
+        val why = told(["tekton", "--report", script]).unwrap_err()
+
+        assert(why.starts_with(s"${dir}/high.sl:1: "), why)
+        write_text(s"${dir}/high.sl", "import { block } from \"./parts/block.sl\"\nexport val high = 5").unwrap()
+        assert(told(["tekton", "--report", script]).unwrap_err()
+                   .starts_with(s"${dir}/high.sl:1: this import closes a circle: parts/block.sl imports high.sl imports parts/block.sl")))
+end what_goes_wrong_in_an_imported_file_is_told_with_its_path
+
+@test
+private an_import_reaches_what_a_data_file_may_be_and_no_more()
+    with_script((dir, script) ->
+        write_text(s"${dir}/../secret.sl", "export val n = 1").unwrap()
+        symlink("../secret.sl", s"${dir}/up.sl").unwrap()
+        symlink("high.sl", s"${dir}/near.sl").unwrap()
+        write_text(s"${dir}/.keys.sl", "export val n = 1").unwrap()
+        symlink(".keys.sl", s"${dir}/open.sl").unwrap()
+        make_dir(s"${dir}/folder.sl").unwrap()
+        write_text(s"${dir}/long.sl", repeat("// a long line\n", 20000)).unwrap()
+
+        val why = (name: string) ->
+            write_text(script, s"import * as it from \"${name}\"\nshow(box(1, 1, 1))").unwrap()
+            told(["tekton", "--report", script]).err().unwrap_or("")
+
+        assert_eq(why("./near.sl"), "", "a link to a file in the folder")
+        assert_eq(why("./up.sl"), s"${script}:1: \"up.sl\" is a link that leads out of the script's folder")
+        assert_eq(why("./open.sl"), s"${script}:1: \"open.sl\" is a link that leads to a hidden file")
+        assert_eq(why("./folder.sl"), s"${script}:1: \"folder.sl\" is not a file")
+        assert_eq(why("./long.sl"), s"${script}:1: \"long.sl\" is too long: a script may be at most 256 KB")
+        assert(why("../secret.sl").ends_with("leads out of it"), why("../secret.sl"))
+        assert(why(s"${dir}/high.sl").ends_with("must be named from the script's folder"), why(s"${dir}/high.sl")))
+end an_import_reaches_what_a_data_file_may_be_and_no_more
+
+@test
+private nothing_is_written_over_a_script_that_is_imported()
+    with_script((dir, script) ->
+        symlink("high.sl", s"${dir}/out.stl").unwrap()
+        assert_eq(told(["tekton", "--export", s"${dir}/out.stl", script]),
+                  Err(s"--export would write over high.sl, a script the script uses: ${dir}/out.stl"))
+        assert_eq(read_text(s"${dir}/high.sl").unwrap(), "export val high = 5"))
+end nothing_is_written_over_a_script_that_is_imported
+
+@test
+private every_example_that_imports_runs_where_it_stands()
+    assert(told(["tekton", "--report", "sh/sysl/tekton/script/board_mount.sl"]).unwrap().starts_with("{\"size\":[72,37,10],"))

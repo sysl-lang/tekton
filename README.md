@@ -58,7 +58,7 @@ sysl build . && ./tekton
 - **File > Add Script…** adds a part described by a [slate](https://github.com/slate-language/slate) script. Its parameters
   are sliders, fields, check boxes and options in the panel, and changing one runs the script again. **Reload script…**
   takes the script from its file again, keeping the values. A script may use model files that stand beside it
-  (`model("mount.stl")`), and files of text and numbers (`text("label.txt")`, `table("points.csv")`), and surfaces as they were drawn (`surface("bottle.obj")`), and the document keeps them, so it opens anywhere. `./tekton hook.sl` opens a new document that holds that script.
+  (`model("mount.stl")`), and files of text and numbers (`text("label.txt")`, `table("points.csv")`), surfaces as they were drawn (`surface("bottle.obj")`), and other scripts (`import { post } from "./shared/screws.sl"`), and the document keeps them, so it opens anywhere. `./tekton hook.sl` opens a new document that holds that script.
 - **File > Import Model…** brings in an `.stl`, `.obj` or `.3mf` file another program wrote. The panel says what was mended
   or left out of it. An STL or OBJ does not say what unit it is in, so one that would be very small or very large in
   millimetres is asked about. `./tekton part.stl`, or File > Open, opens a new document that holds the model; saving asks
