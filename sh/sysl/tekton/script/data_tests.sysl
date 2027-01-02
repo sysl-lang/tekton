@@ -1,7 +1,8 @@
 module sh.sysl.tekton.script
 @tests
 
-import sh.sysl.tekton.data.{data_file, read_data}
+import dev.slatelang.slate.host.restricted
+import sh.sysl.tekton.data.{MAX_DATA_BYTES, byte_file, data_file, read_data}
 import sh.sysl.tekton.document.{Contents, Document, FileKind, Script, Setting, new_document}
 import sh.sysl.tekton.kernel.surfaces_of
 import sh.sysl.tekton.models.read_model
@@ -29,6 +30,7 @@ private struct Shelf
         kind match
             AsModel -> read_model(name, text.bytes).map(m -> Contents.OfModel(m))
             AsData -> data_file(text).map(d -> Contents.OfData(d))
+            AsBytes -> byte_file(text.bytes).map(b -> Contents.OfBytes(b))
     end finder
 end Shelf
 
@@ -43,6 +45,38 @@ private shelf() -> &Shelf
     s.put("roof.obj", PYRAMID)
     s
 end shelf
+
+private session_with(find: Finder) -> &Session = new_session([], restricted(1000000).unwrap().canceller, None, find)
+
+@test
+the_bytes_of_a_file_are_found_once_and_held_as_such()
+    val s = shelf()
+    val session = session_with(s.finder())
+    val held = session.bytes_named("note.txt").unwrap()
+
+    assert(held === session.bytes_named("note.txt").unwrap() && held.bytes.view() == "hello\nthere \"you\"\n".bytes)
+    assert_eq(s.asked.len(), 1)
+    assert_eq(session.data_named("note.txt").unwrap().text.len, held.bytes.len(), "and as text, which is another")
+    assert_eq((session.files.len(), session.files[0].kind, session.files[1].kind), (2usize, FileKind.AsBytes, FileKind.AsData))
+    assert(!session.files[0].same_as(session.files[1]))
+    assert_eq(session.bytes_named("gone").err(), Some("there is no \"gone\" in the script's folder"))
+end the_bytes_of_a_file_are_found_once_and_held_as_such
+
+@test
+bytes_and_text_count_against_one_limit()
+    val most = repeat("1", MAX_DATA_BYTES)
+    val find: Finder = (kind, name) ->
+        if kind == FileKind.AsData then data_file(most).map(d -> Contents.OfData(d))
+        else byte_file((if name == "small" then "1" else most).bytes).map(b -> Contents.OfBytes(b))
+    val session = session_with(find)
+
+    session.data_named("a").unwrap()
+    session.data_named("b").unwrap()
+    session.bytes_named("c").unwrap()
+    session.bytes_named("d").unwrap()
+    assert_eq(session.bytes_named("small").err(), Some("the data files of a script may come to at most 64 MB altogether, and with \"small\" these come to more"))
+    assert(session.data_named("e").is_err())
+end bytes_and_text_count_against_one_limit
 
 private printed(source: string, find: Finder = shelf().finder()) -> string =
     run_script(source + "\nshow(box(1, 1, 1))", "test.sl", find = find).map_err(why -> s"${why}").unwrap().printed
