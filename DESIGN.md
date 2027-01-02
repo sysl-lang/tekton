@@ -327,7 +327,9 @@ show(sphere(120).pictured("globe.png", { wrap: "ball" }).turned(0, 23.4, 0))
   the solid, so they would be another kind of `Wrap`, with numbers beside the corners.
 - **A solid without a picture is drawn by the shaders it always was**, and every solid without one costs one test.
 
-A document holds the PNG as it was read (§ Files). The picture is unpacked once for as long as the document holds the file.
+A document holds the PNG as it was read (§ Files). The picture is unpacked once for as long as the document holds the
+file, and once more by a thread that joins an item or works out the steps of a played parameter, since it reads the document for itself. A map of 4096 x 2048
+pixels in a file of 12 MB makes a `--picture` 0.7 seconds longer.
 
 ## Files
 
