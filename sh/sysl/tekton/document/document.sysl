@@ -9,7 +9,7 @@ import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.skin.{Edited, Picked, Skin}
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
 import sysl.buf.{Buf, buf, Frozen}
-import sysl.container.{Set, set}
+import sysl.container.{Map, Set, map, set}
 import sysl.math.{max, min, pi}
 import sysl.text.{replace_all, to_lower}
 
@@ -303,6 +303,15 @@ struct Derived
 
     // Which solids the faces of `local` came from, where somebody has asked.
     sources: Option[&Sources] = None
+
+    // The box of `local` in its own space, where its parts told it (`apart.sysl`).
+    box: Option[Aabb] = None
+
+    // The joined triangles that were made elsewhere.
+    given: Option[&Given] = None
+
+    // The triangles as they are drawn in an item that is smooth, or that stands reflected, and which of the two that is.
+    other: Option[(bool, bool, &Mesh)] = None
 end Derived
 
 private[document] underived() -> &Derived = Derived(None, None, None)
@@ -389,6 +398,9 @@ struct Node
     // Whether a group is drawn in the colours of its parts, and not all of it in its own (`colors.sysl`). It says nothing
     // of any other node, and the solid is the same either way.
     own_colors: bool = false
+
+    // The parts it is drawn from while it is not joined. Where the whole stands makes no difference to them.
+    apart: Option[&Apart] = None
 
     local = self.derived.local
 
@@ -493,7 +505,7 @@ struct Node
     // This node somewhere else: the same triangles, unless they were built at a size `t` changes.
     private with_transform(&self, t: Transform) -> &Node =
         Node(self.id, self.operation, t, self.mirror, self.tint, self.hole, self.clearance, self.shell, self.script,
-             self.children, self.derived_at(t), None, None, self.own_colors)
+             self.children, self.derived_at(t), None, None, self.own_colors, self.apart)
 
     // This node reflected otherwise and placed by `t`: its own solid is another, made of the same outline.
     //
@@ -696,6 +708,9 @@ struct Document
 
     // How many times an outline has been made into a solid, which for a loft is most of the work.
     outlines_made: int
+
+    // How many times two solids or more were joined or shared into one, so a test can see what does without it.
+    joins: int
     next_revision: int
 
     undos: Buf[DocumentState]
@@ -720,6 +735,9 @@ struct Document
 
     // Where its things stand where that is not what their transforms say: only of a document made aside to show a scene that runs.
     stands: Option[&Stands] = None
+
+    // What the parts of its items have in one plane with one another, by the ids of the items, as they were last drawn from their parts.
+    covered: Map[int, &Covered] = map()
 
     // Whether the tree differs from what was last saved. Undoing back to it is not a difference, and neither
     // is an edit that puts every number back.
@@ -813,6 +831,9 @@ struct Document
 
             if solids == 0 then return Some((node.id, "A group needs a solid part"))
 
+            // Each part is looked at by itself, and whether the kernel can join them is seen by what needs them joined.
+            if opens(node) then return self.part_problem(node)
+
             val joined = self.local_of(node)
 
             joined.status() match
@@ -833,6 +854,23 @@ struct Document
 
         None
     end node_problem
+
+    // What is wrong with the solids of a group that `opens`, if anything is, without joining them.
+    private part_problem(&self, node: &Node) -> Option[(int, string)]
+        for child in node.children.view()
+            if !opens(child)
+                self.local_of(child).status() match
+                    NoError -> ()
+                    _ -> return Some((child.id, "The kernel could not make this part"))
+
+        if box_of_parts(self, node).is_none() then Some((node.id, "There is nothing in this group: all of its parts are empty")) else None
+    end part_problem
+
+    // Why the kernel cannot join what is in this node, if it cannot.
+    join_problem(&self, node: &Node) -> Option[string] =
+        self.local_of(node).status() match
+            NoError -> None
+            _ -> Some("The kernel could not join this group")
 
     // Why the kernel makes no solid of this sketch, if it makes none.
     private unmade_why(&self, node: &Node, profile: &Profile, segments: int, making: Making) -> Option[string]
@@ -859,6 +897,8 @@ struct Document
     // The box of a node's own solid, before its transform, asked of the kernel without making triangles of it; or nothing
     // where the solid is empty. The node may be in no document.
     solid_box(&self, node: &Node) -> Option[Aabb]
+        if opens(node) then return box_of_parts(self, node)
+
         val solid = self.local_of(node)
 
         if solid.is_empty() then None else Some(bounds_of_solid(solid))
@@ -2626,6 +2666,8 @@ struct Document
 
         for child in group.children.view() do if !child.hole then solids.push(self.solid_of(child))
 
+        if solids.len() > 1 then self.joins += 1
+
         if solids.len() == 0 then empty() else batch(solids.view(), if intersect then Op.Intersect else Op.Add)
     end solids_combined
 
@@ -2742,8 +2784,37 @@ struct Document
         m
     end mesh_of
 
+    // A node's triangles as they are in an item that is drawn `smooth`, or stands `reflected`, whose own x is then turned round.
+    private[document] mesh_as(&self, node: &Node, smooth: bool, reflected: bool) -> &Mesh
+        val plain = self.mesh_of(node)
+        val rounded = smooth && !plain.smooth
+
+        if !rounded && !reflected then return plain
+
+        if node.derived.other is Some((s, r, m)) && s == rounded && r == reflected then return m
+
+        var made = plain
+
+        if rounded then made = smooth_mesh(self.local_of(node).to_mesh(), plain.bounds, self.next_revision)
+        if reflected then made = reflected_mesh(made, self.next_revision)
+
+        self.next_revision += 1
+        node.derived.other = Some((rounded, reflected, made))
+        made
+    end mesh_as
+
     // A node's box in its own space, before its transform.
-    local_bounds(&self, node: &Node) -> Aabb = self.mesh_of(node).bounds
+    local_bounds(&self, node: &Node) -> Aabb
+        if !opens(node) then return self.mesh_of(node).bounds
+
+        if node.derived.box.is_none() then node.derived.box = Some(box_of_parts(self, node).unwrap_or(Aabb(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))))
+
+        node.derived.box.unwrap()
+    end local_bounds
+
+    // The box round a node's triangles were it placed by `t`, which is tight however that turns them.
+    bounds_at(&self, node: &Node, t: Transform) -> Aabb =
+        if opens(node) then parts_bounds_after(self, node, t) else self.mesh_of(node).bounds_after(t)
 
     // A node's box where it stands, from its triangles and its transform, so an edit never needs the
     // kernel to answer it.
@@ -2754,7 +2825,7 @@ struct Document
             Some(b) -> return b
             None -> ()
 
-        val b = self.mesh_of(node).bounds_after(node.transform)
+        val b = self.bounds_at(node, node.transform)
 
         node.bounds = Some(b)
         b
@@ -2789,7 +2860,7 @@ restored_document(items: Buf[&Node], next_id: int, last_placed: Option[int], nex
     val root = Node(0, Operation.Group(false), identity_transform(), NO_MIRROR, 0, false, 0.0, NO_SHELL, None, items.freeze(),
                     underived(), None, None)
 
-    Document(root, buf(), last_placed, next_id, rigid, 0, 0, next_revision, buf(), buf(), false, None, HISTORY_MESH_BYTES,
+    Document(root, buf(), last_placed, next_id, rigid, 0, 0, 0, next_revision, buf(), buf(), false, None, HISTORY_MESH_BYTES,
              model_text(root), root, false, rigid, None, buf())
 end restored_document
 
@@ -2892,6 +2963,9 @@ private mesh_bytes(node: &Node, seen: Set[int]) -> usize
                 // Every edit of an editable mesh makes another skin.
                 total += node.skin.map(s -> s.bytes()).unwrap_or(0)
         None -> ()
+
+    for m in [node.derived.given.and_then(g -> g.made.ok()).map(m -> m.0), node.derived.other.map(o -> o.2)]
+        if m is Some(mesh) && seen.add(mesh.revision) then total += mesh.vertices.len() * sizeof(f32) + mesh.indices.len() * sizeof(u32)
 
     for child in node.children.view() do total += mesh_bytes(child, seen)
 
@@ -3354,7 +3428,7 @@ clamped_tube_wall(w: real) -> real = w.min(MAX_TUBE_WALL).max(MIN_TUBE_WALL)
 const TORUS_RING: real = 7.0
 const TORUS_TUBE: real = 3.0
 
-private bounds_of_solid(m: &Manifold) -> Aabb
+private[document] bounds_of_solid(m: &Manifold) -> Aabb
     if m.is_empty() then return Aabb(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0))
 
     val b = m.bounding_box()

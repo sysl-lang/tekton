@@ -39,6 +39,22 @@ private struct Unders
 
     // The last triangle there is in each cell.
     cells: Map[u64, int]
+
+    // Lay down a triangle of a part that may be covered in these rooms, if it reaches into one. One that is `turned` has its corners the
+    // other way round.
+    private lay(&self, rooms: &Rooms, owner: int, tint: int, a: Vec3, b: Vec3, c: Vec3, turned: bool)
+        val box = Aabb(least(a, b, c), greatest(a, b, c))
+
+        if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f)
+            val k = cells_of(f)
+            val key = key_of(k[0].floor(), k[1].floor(), k[2].floor(), k[3].floor())
+            val before = self.cells.get(key).unwrap_or(-1)
+
+            self.cells.put(key, int(self.links.len()))
+            self.links.push(Link(owner, tint, before))
+            self.boxes.push(box)
+            self.faces.push(f)
+    end lay
 end Unders
 
 // Rooms, and the smallest box that holds them all.
@@ -82,8 +98,6 @@ private key_of(x: real, y: real, z: real, far: real) -> u64 =
 // What of the first parts' faces covers those of later ones in a mesh, as vertices, and the runs of it in one colour each, the
 // first part's last. `owners` has the part of each run of the mesh.
 private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owners: Buf[int], parts: *Buf[Shown]) -> (Buf[f32], Buf[ColorRun])
-    var out: Buf[f32] = buf()
-    var runs: Buf[ColorRun] = buf()
     val (over, under) = meetings(doc, parts)
     val u: &Unders = Unders(buf(), buf(), buf(), map())
     val (vertices, indices) = (mesh.vertices.view(), mesh.indices.view())
@@ -97,26 +111,18 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
 
         if rooms.each.len() == 0 then continue
 
-        val tint = parts[usize(owners[r])].part.tint
+        val tint = parts[usize(owners[r])].tint
         var i = usize(of.starts[r])
 
         while i < usize(of.starts[r + 1])
             val (a, b, c) = (corner(i), corner(i + 1), corner(i + 2))
 
-            val box = Aabb(least(a, b, c), greatest(a, b, c))
-
-            if rooms.hold(box) && face_of(a, b, c) is Some(f)
-                val k = cells_of(f)
-                val key = key_of(k[0].floor(), k[1].floor(), k[2].floor(), k[3].floor())
-                val before = u.cells.get(key).unwrap_or(-1)
-
-                u.cells.put(key, int(u.links.len()))
-                u.links.push(Link(owners[r], tint, before))
-                u.boxes.push(box)
-                u.faces.push(f)
-
+            u.lay(rooms, owners[r], tint, a, b, c, false)
             i += 3
     end for
+
+    var out: Buf[f32] = buf()
+    var runs: Buf[ColorRun] = buf()
 
     if u.links.len() == 0 then return (out, runs)
 
@@ -128,22 +134,10 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
 
         if rooms.each.len() == 0 || pairs > MOST_PAIRS then continue
 
-        val tint = parts[q].part.tint
-        val turned = parts[q].space.reflects()
-        val from = faces_of(doc, parts, q).at.view()
+        val tint = parts[q].tint
         val began = out.len()
-        var t = 0usize
 
-        while t < from.len
-            val (a, b, c) = (from[t], from[t + 1], from[t + 2])
-
-            val box = Aabb(least(a, b, c), greatest(a, b, c))
-
-            // A reflection turns the corners of every triangle the other way round.
-            if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f)
-                cover_all(f, box, int(q), tint, u, &pairs, &out)
-
-            t += 3
+        lay_over(faces_of(doc, parts, q).at.view(), parts[q].space.reflects(), rooms, int(q), tint, u, &pairs, &out)
 
         if out.len() > began
             val first = u32(began / FLOATS_PER_VERTEX)
@@ -153,6 +147,142 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
 
     (out, runs)
 end covering_faces
+
+// What one part has in one plane with a later one in another colour, as it was worked out once: the faces, as vertices, with both parts standing
+// where they stood then. It holds wherever the two stand, as long as they stand so to one another.
+struct Shared
+    place: Affine
+    other: Affine
+    faces: Buf[f32]
+end Shared
+
+// What was worked out for the pairs of parts of an item when it was last drawn from them, by the numbers of their two meshes. Of a part that is on a
+// joint little but the joint itself is looked at again.
+struct Covered
+    pairs: Map[(int, int), Buf[&Shared]]
+
+// How much two placements may differ that are the same but for the rounding of a chain of joints, in millimetres over the parts.
+private const SAME_STAND: real = 1.0e-6
+
+// The same for parts that are not joined, all of whose faces are there to be covered. What is inside of another part is covered too, and as
+// little seen as before, as long as it is drawn hardly nearer: a part is one step nearer than those it covers that cover others
+// themselves, and no more. `before` is what was found for the item last time, and what was found now is answered with the faces.
+private[document] covering_parts(doc: &Document, parts: *Buf[Shown], before: Option[&Covered]) -> (&Colors, &Covered)
+    val boxes = boxes_of(doc, parts)
+    val now: &Covered = Covered(map())
+    val out: Buf[f32] = buf()
+    val runs: Buf[ColorRun] = buf()
+    val steps: Buf[int] = buf()
+    val step_of: []int = [0; parts.len()]
+
+    for back in 1..<parts.len()
+        val q = parts.len() - 1 - back
+        val began = out.len()
+
+        for r in q + 1..<parts.len()
+            if room_of(parts, boxes, q, r) is Some(room)
+                val key = (doc.mesh_of(parts[q].part).revision, doc.mesh_of(parts[r].part).revision)
+                val found = known_shared(before, key, parts[q].space, parts[r].space) match
+                    Some(s) -> s
+                    None -> shared_faces(doc, parts, q, r, room)
+
+                if now.pairs.get(key).is_none() then now.pairs.put(key, buf())
+
+                now.pairs.get(key).unwrap().push(found)
+                put_faces(out, found, parts[q].space)
+
+                if found.faces.len() > 0 then step_of[q] = step_of[q].max(step_of[r] + 1)
+
+        if out.len() > began
+            val first = u32(began / FLOATS_PER_VERTEX)
+
+            runs.push(ColorRun(first, u32(out.len() / FLOATS_PER_VERTEX) - first, parts[q].tint))
+            steps.push(step_of[q])
+    end for
+
+    (Colors(buf(), out, runs, steps), now)
+end covering_parts
+
+// What was found for two parts that stood to one another as these two do.
+private known_shared(before: Option[&Covered], key: (int, int), place: Affine, other: Affine) -> Option[&Shared]
+    for s in before?.pairs.get(key)?.view()
+        if s.place == place && s.other == other then return Some(s)
+
+        // Where the other would stand had the two not moved.
+        val moved = s.place.after(place.undone()).after(other)
+
+        if moved.apart(s.other) < SAME_STAND * SAME_STAND then return Some(s)
+
+    None
+end known_shared
+
+// Add what was found, where the part it is of stands now.
+private put_faces(out: Buf[f32], found: &Shared, place: Affine)
+    if found.place == place then return out.extend(found.faces.view())
+
+    val moved = place.after(found.place.undone())
+    val v = found.faces
+    var i = 0usize
+
+    while i < v.len()
+        val p = moved.apply(Vec3(real(v[i]), real(v[i + 1]), real(v[i + 2])))
+        val n = moved.facing(Vec3(real(v[i + 3]), real(v[i + 4]), real(v[i + 5])))
+
+        out.extend([f32(p.x), f32(p.y), f32(p.z), f32(n.x), f32(n.y), f32(n.z)])
+        i += FLOATS_PER_VERTEX
+end put_faces
+
+private shared_faces(doc: &Document, parts: *Buf[Shown], q: usize, r: usize, room: Aabb) -> &Shared
+    for i in [q, r] do if parts[i].faces.is_none() then parts[i].faces = Some(faces_at(doc.mesh_of(parts[i].part), parts[i].space))
+
+    val rooms: &Rooms = Rooms(buf(), room)
+    val u: &Unders = Unders(buf(), buf(), buf(), map())
+    val under = parts[r].faces.unwrap().at.view()
+    val over = parts[q].faces.unwrap().at.view()
+    var out: Buf[f32] = buf()
+    var pairs = 0
+    var t = 0usize
+
+    rooms.add(room)
+
+    val turned = parts[r].space.reflects()
+
+    while t < under.len
+        u.lay(rooms, 1, parts[r].tint, under[t], under[t + 1], under[t + 2], turned)
+        t += 3
+
+    if u.links.len() > 0 then lay_over(over, parts[q].space.reflects(), rooms, 0, parts[q].tint, u, &pairs, &out)
+
+    Shared(parts[q].space, parts[r].space, out)
+end shared_faces
+
+// Cover what these triangles of a part, three corners to each, share with those of later ones that were laid down.
+private lay_over(from: []const Vec3, turned: bool, rooms: &Rooms, q: int, tint: int, u: &Unders, pairs: *int, out: *Buf[f32])
+    var t = 0usize
+
+    while t < from.len
+        val (a, b, c) = (from[t], from[t + 1], from[t + 2])
+        val box = Aabb(least(a, b, c), greatest(a, b, c))
+
+        // A reflection turns the corners of every triangle the other way round.
+        if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f) then cover_all(f, box, q, tint, u, pairs, out)
+
+        t += 3
+end lay_over
+
+// The triangles of a mesh that stands here.
+private faces_at(mesh: &Mesh, space: Affine) -> &Faces
+    val corners: Buf[Vec3] = buf()
+    val at: Buf[Vec3] = buf()
+
+    corners.reserve(mesh.vertex_count())
+    at.reserve(mesh.indices.len())
+
+    for v in 0..<mesh.vertex_count() do corners.push(space.apply(mesh.position(u32(v))))
+    for i in mesh.indices.view() do at.push(corners[i])
+
+    Faces(at, buf())
+end faces_at
 
 private least(a: Vec3, b: Vec3, c: Vec3) -> Vec3 = Vec3(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y), a.z.min(b.z).min(c.z))
 
@@ -198,27 +328,41 @@ end cover_all
 private meetings(doc: &Document, parts: *Buf[Shown]) -> (Buf[&Rooms], Buf[&Rooms])
     val over: Buf[&Rooms] = buf()
     val under: Buf[&Rooms] = buf()
-    var boxes: Buf[Option[Aabb]] = buf()
+    val boxes = boxes_of(doc, parts)
     val nowhere = Aabb(Vec3(1.0e300, 1.0e300, 1.0e300), Vec3(-1.0e300, -1.0e300, -1.0e300))
 
-    for p in parts.view()
+    for _ in 0..<parts.len()
         over.push(Rooms(buf(), nowhere))
         under.push(Rooms(buf(), nowhere))
-        boxes.push(if p.cut then None else doc.solid_box(p.part).map(b -> p.space.box_of(b)))
 
     for later in 1..<parts.len()
-        if boxes[later] is Some(b)
-            for first in 0..<later
-                if parts[first].part.tint != parts[later].part.tint && boxes[first] is Some(a)
-                    val room = Aabb(Vec3(a.min.x.max(b.min.x) - ONE_PLANE, a.min.y.max(b.min.y) - ONE_PLANE, a.min.z.max(b.min.z) - ONE_PLANE),
-                                    Vec3(a.max.x.min(b.max.x) + ONE_PLANE, a.max.y.min(b.max.y) + ONE_PLANE, a.max.z.min(b.max.z) + ONE_PLANE))
-
-                    if room.min.x <= room.max.x && room.min.y <= room.max.y && room.min.z <= room.max.z
-                        over[first].add(room)
-                        under[later].add(room)
+        for first in 0..<later
+            if room_of(parts, boxes, first, later) is Some(room)
+                over[first].add(room)
+                under[later].add(room)
 
     (over, under)
 end meetings
+
+// The box of each part that is not cut out.
+private boxes_of(doc: &Document, parts: *Buf[Shown]) -> Buf[Option[Aabb]]
+    val boxes: Buf[Option[Aabb]] = buf()
+
+    for p in parts.view() do boxes.push(if p.cut then None else doc.solid_box(p.part).map(b -> p.space.box_of(b)))
+
+    boxes
+end boxes_of
+
+// What the boxes of two parts in different colours share, and a little more, if they do.
+private room_of(parts: *Buf[Shown], boxes: Buf[Option[Aabb]], first: usize, later: usize) -> Option[Aabb]
+    if parts[first].tint == parts[later].tint then return None
+
+    val (a, b) = (boxes[first]?, boxes[later]?)
+    val room = Aabb(Vec3(a.min.x.max(b.min.x) - ONE_PLANE, a.min.y.max(b.min.y) - ONE_PLANE, a.min.z.max(b.min.z) - ONE_PLANE),
+                    Vec3(a.max.x.min(b.max.x) + ONE_PLANE, a.max.y.min(b.max.y) + ONE_PLANE, a.max.z.min(b.max.z) + ONE_PLANE))
+
+    if room.min.x <= room.max.x && room.min.y <= room.max.y && room.min.z <= room.max.z then Some(room) else None
+end room_of
 
 private meet(a: Aabb, b: Aabb) -> bool =
     a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y && a.min.z <= b.max.z && a.max.z >= b.min.z

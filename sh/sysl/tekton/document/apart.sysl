@@ -1,0 +1,251 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.manifold.{Manifold, Vec3 as KernelVec3}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// A scripted item shown by its parts, each by the triangles of its own solid, without joining them.
+//
+// **Joining is for what needs the one solid.** To see an item, to pick it and to know its size, its parts are enough, and a part that is
+// where it was, or only stands elsewhere, has its triangles already. So a changed parameter costs the running of the script and the
+// parts that became others.
+//
+// What the joined solid would not show is not seen here either: what is inside of another part is behind that one's faces, and where two
+// parts of different colours have a face in one plane, the first part's is drawn over the other's (`covering.sysl`).
+
+// A solid of an item as it is drawn.
+struct Leaf
+    mesh: &Mesh
+
+    // Where the mesh's space is in the item's own. It never reflects, since the triangles of what stands reflected are reflected themselves.
+    space: Affine
+    tint: int
+end Leaf
+
+// The parts of an item in their order, and the faces of earlier ones that are drawn over those of later ones, as `Colors` has them, in the item's
+// own space.
+struct Apart
+    leaves: Buf[Leaf]
+    colors: &Colors
+
+// An item's joined triangles and colours that were made elsewhere, for when it is drawn in these tints; or why it could not be joined.
+struct Given
+    tints: Buf[int]
+    made: Result[(&Mesh, &Colors), string]
+end Given
+
+// What a thing on the ground is drawn from: one mesh, with its colours where those are known, or its parts.
+enum Look
+    Joined(mesh: &Mesh, colors: Option[&Colors])
+    Parts(apart: &Apart)
+end Look
+
+// Whether a node is no more than its parts put together, and holds a script: nothing is cut out of it, shared or hollowed.
+opens(node: &Node) -> bool
+    if !node.is_group || node.intersects || node.is_hollow || node.children.len() == 0 then return false
+
+    for child in node.children.view() do if child.hole then return false
+
+    node.script.is_some() || node.children.view().any(child -> opens(child))
+end opens
+
+// What a thing on the ground is drawn from just now. **It is its joined solid where that is there**, made by whatever needed it or given by
+// `give_joined`, and its parts where it is not, for a thing that `opens`. With `whole` it is the joined one in any case, which is then made: what
+// is seen through would show the faces inside it, as a hole would.
+look_of(doc: &Document, node: &Node, whole: bool = false) -> Look
+    if node.derived.local.is_none() && opens(node)
+        if given_for(node) is Some((mesh, colors)) then return Look.Joined(mesh, Some(colors))
+
+        if !whole && !node.hole && apart_of(doc, node) is Some(apart) then return Look.Parts(apart)
+    end if
+
+    Look.Joined(doc.mesh_of(node), None)
+end look_of
+
+// Whether a thing is drawn from its parts, and may be from its joined solid once that is made. One part by itself is as it would be joined.
+awaits_joining(doc: &Document, node: &Node) -> bool
+    if node.derived.given is Some(g) && g.made.is_err() then return false
+
+    look_of(doc, node) match
+        Parts(apart) -> apart.leaves.len() > 1
+        _ -> false
+end awaits_joining
+
+// Have every thing on the ground joined, for a picture that is made once.
+join_items(doc: &Document) = for item in doc.items() do _ = doc.mesh_of(item)
+
+// Draw a thing by these triangles and colours from now on, which are those of its joined solid, made of an equal one in another document, or take
+// note of why there are none. Every thing that is equal has them, and the mesh gets a revision of this document.
+give_joined(doc: &Document, node: &Node, made: Result[(&Mesh, &Colors), string])
+    node.derived.given = Some(Given(tints_of(node), made.map(m ->
+        val mesh: &Mesh = Mesh(m.0.vertices, m.0.indices, m.0.bounds, doc.next_revision, m.0.smooth)
+
+        doc.next_revision += 1
+        (mesh, m.1))))
+end give_joined
+
+// Whether two nodes are of one making, so that what is joined for the one is the other's too.
+same_solid(a: &Node, b: &Node) -> bool = a.derived === b.derived
+
+private given_for(node: &Node) -> Option[(&Mesh, &Colors)]
+    val g = node.derived.given?
+    val (mesh, colors) = g.made.ok()?
+    val tints = tints_of(node)
+
+    if only_tint(tints) is Some(tint) then return Some((mesh, whole(u32(mesh.indices.len()), tint)))
+
+    if tints.view() == g.tints.view() then Some((mesh, colors)) else None
+end given_for
+
+// An item's parts, worked out once for a node, or nothing where one of them has more than one colour.
+private apart_of(doc: &Document, node: &Node) -> Option[&Apart]
+    if node.apart.is_some() then return node.apart
+
+    val leaves: Buf[Leaf] = buf()
+    var parts: Buf[Shown] = buf()
+
+    if !gather_leaves(doc, node, UNMOVED, None, is_smooth(node), leaves, &parts) then return None
+
+    val (colors, found) = covering_parts(doc, &parts, doc.covered.get(node.id))
+
+    doc.covered.put(node.id, found)
+
+    node.apart = Some(Apart(leaves, colors))
+    node.apart
+end apart_of
+
+// Take note of the solids in an item, whose own space stands at `place`, in `tint` where what holds it is in one colour.
+private gather_leaves(doc: &Document, node: &Node, place: Affine, tint: Option[int], smooth: bool, leaves: Buf[Leaf], parts: *Buf[Shown]) -> bool
+    val inside = opened_at(doc, node, place)
+    val over = if tint.is_some() then tint elif shows_parts(node) then None else Some(node.tint)
+
+    for child in node.children.view()
+        val at = inside.after(affine_of(child.transform))
+
+        if opens(child)
+            if !gather_leaves(doc, child, at, over, smooth, leaves, parts) then return false
+
+            continue
+        end if
+
+        val own = over.or_else(() -> only_tint(tints_of(child))) match
+            Some(t) -> t
+            None -> return false
+        val mesh = doc.mesh_as(child, smooth, at.reflects())
+
+        if mesh.indices.len() > 0
+            leaves.push(Leaf(mesh, if at.reflects() then at.after(ACROSS) else at, own))
+            parts.push(Shown(child, at, false, own))
+    end for
+
+    true
+end gather_leaves
+
+// A reflection through the plane where x is 0.
+private val ACROSS: Affine = Affine(Vec3(-1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0))
+
+// Where the parts of a group are placed, whose own space stands at `place`: a reflection of the group is one of all its parts.
+private opened_at(doc: &Document, node: &Node, place: Affine) -> Affine =
+    if node.mirror.any then place.after(reflection(node.mirror, doc.local_bounds(node).center())) else place
+
+// A mesh reflected through the plane where its own x is 0, its triangles turned so that they look outward again.
+private[document] reflected_mesh(mesh: &Mesh, revision: int) -> &Mesh
+    val vertices = mesh.vertices.copy()
+    val indices = mesh.indices.copy()
+    var v = 0usize
+
+    while v < vertices.len()
+        vertices[v] = -vertices[v]
+        vertices[v + 3] = -vertices[v + 3]
+        v += FLOATS_PER_VERTEX
+
+    var t = 0usize
+
+    while t + 2 < indices.len()
+        val second = indices[t + 1]
+
+        indices[t + 1] = indices[t + 2]
+        indices[t + 2] = second
+        t += 3
+
+    val b = mesh.bounds
+
+    Mesh(vertices, indices, Aabb(Vec3(-b.max.x, b.min.y, b.min.z), Vec3(-b.min.x, b.max.y, b.max.z)), revision, mesh.smooth)
+end reflected_mesh
+
+// ---- boxes
+
+// The solids in an item that are not empty, and where each stands in the space `place` is told in. A reflection is left out, since it is
+// through the middle of the item's box and leaves that as it is.
+private solids_in(doc: &Document, node: &Node, place: Affine, out: Buf[(&Node, Affine)])
+    for child in node.children.view()
+        val at = place.after(affine_of(child.transform))
+
+        if opens(child) then solids_in(doc, child, opened_at(doc, child, at), out)
+        elif !doc.local_of(child).is_empty() then out.push((child, at))
+end solids_in
+
+private holds(a: Aabb, b: Aabb) -> bool =
+    a.min.x <= b.min.x && a.min.y <= b.min.y && a.min.z <= b.min.z && a.max.x >= b.max.x && a.max.y >= b.max.y && a.max.z >= b.max.z
+
+// Whether a box put here is a box again, no larger than what is in it.
+private is_square(a: Affine) -> bool = a.x.y == 0.0 && a.x.z == 0.0 && a.y.x == 0.0 && a.y.z == 0.0 && a.z.x == 0.0 && a.z.y == 0.0
+
+// The box of an item that `opens` in its own space, which is that of its joined solid: the smallest that holds its parts. Nothing where
+// they are all empty. A part is only measured corner by corner where the box round its own box reaches out of what is known already.
+private[document] box_of_parts(doc: &Document, node: &Node) -> Option[Aabb]
+    val solids: Buf[(&Node, Affine)] = buf()
+    var box: Option[Aabb] = None
+
+    solids_in(doc, node, UNMOVED, solids)
+
+    for (solid, at) in solids.view()
+        if is_square(at)
+            val own = at.box_of(doc.local_bounds(solid))
+
+            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
+
+    for (solid, at) in solids.view()
+        if !is_square(at) && !box.map(b -> holds(b, at.box_of(doc.local_bounds(solid)))).unwrap_or(false)
+            val own = bounds_of_solid(placed_at(doc.local_of(solid), at))
+
+            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
+
+    box
+end box_of_parts
+
+private placed_at(m: &Manifold, a: Affine) -> &Manifold = m.transform(kernel(a.x), kernel(a.y), kernel(a.z), kernel(a.at))
+
+private kernel(v: Vec3) -> KernelVec3 = KernelVec3(v.x, v.y, v.z)
+
+// The box round an item that `opens` once it is placed by `t`, as tight as `Mesh.bounds_after` of its joined triangles, whose corners have the
+// digits of a short float in the item's own space.
+private[document] parts_bounds_after(doc: &Document, node: &Node, t: Transform) -> Aabb
+    val solids: Buf[(&Node, Affine)] = buf()
+    val around = affine_of(t)
+
+    solids_in(doc, node, opened_at(doc, node, UNMOVED), solids)
+
+    if solids.len() == 0 then return Aabb(t.translation, t.translation)
+
+    if is_square(around)
+        val own = doc.local_bounds(node)
+
+        return around.box_of(Aabb(short(own.min), short(own.max)))
+
+    var box: Option[Aabb] = None
+
+    for (solid, at) in solids.view()
+        if box is Some(b) && holds(b, around.after(at).box_of(doc.local_bounds(solid))) then continue
+
+        val mesh = doc.mesh_of(solid)
+
+        for i in 0..<mesh.vertex_count()
+            val p = t.apply(short(at.apply(mesh.position(u32(i)))))
+
+            box = Some(box.map(b -> b.joined(Aabb(p, p))).unwrap_or(Aabb(p, p)))
+
+    box.unwrap_or(Aabb(t.translation, t.translation))
+end parts_bounds_after
+
+private short(v: Vec3) -> Vec3 = Vec3(real(f32(v.x)), real(f32(v.y)), real(f32(v.z)))

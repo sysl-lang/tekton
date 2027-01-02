@@ -4,7 +4,7 @@ module sh.sysl.tekton.renderer
 import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GpuDevice, INIT_VIDEO, gpu_device, init}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.camera.{Camera, new_camera}
-import sh.sysl.tekton.document.{Document, Node, Primitive, Setting, Transform, colors_of, exact_tint, identity_transform, new_document}
+import sh.sysl.tekton.document.{Document, Node, Primitive, Setting, Transform, colors_of, exact_tint, identity_transform, join_items, new_document}
 import sh.sysl.tekton.files.{document_from_text, document_text}
 import sh.sysl.tekton.script.{add_script, replace_source, run_script, script_document, set_parameter}
 import sh.sysl.tekton.space.Vec3
@@ -104,12 +104,13 @@ private unlike(a: Buf[u8], b: Buf[u8], at: *string) -> int
 end unlike
 
 // A script as an item in a document, standing where the script says, and its parts as things of their own, which is what
-// `--picture` draws of it.
+// `--picture` draws of it. The item is joined.
 private both(source: string) -> (&Document, &Document)
     val run = run_script(source, "a.sl").map_err(why -> s"${why}").unwrap()
     val doc = made(source)
 
     doc.set_transform(doc.items()[0].id, identity_transform())
+    join_items(doc)
     (doc, script_document(run).unwrap())
 end both
 
@@ -367,3 +368,137 @@ a_colour_set_for_a_scripted_item_stays_until_it_is_given_back()
     doc.undo()
     assert_eq(hues(dev, r, doc), [BLUE, BLUE, BLUE], "and undone")
 end a_colour_set_for_a_scripted_item_stays_until_it_is_given_back
+
+// An item drawn from its parts beside the same one joined, neither selected.
+private from_parts_and_joined(dev: &GpuDevice, source: string, camera: &Camera, turned: bool = false, mirrored: bool = false) -> (Buf[u8], Buf[u8])
+    val doc = made(source)
+    val id = doc.items()[0].id
+
+    if mirrored
+        doc.select(Some(id))
+        doc.mirror_selected(0).unwrap()
+        doc.select(None)
+
+    doc.set_transform(id, if turned then Transform(Vec3(3.0, 5.0, 0.0), Quaternion.from_axis_angle([0.0, 0.0, 1.0], 0.4), Vec3(1.2, 0.9, 1.1)) else identity_transform())
+
+    val apart = frame(dev, new_renderer(), doc, camera = camera)
+
+    assert_eq(doc.joins, 0, s"nothing is joined to draw ${source}")
+    join_items(doc)
+    assert_eq(doc.joins, 1, s"and now it is, ${source}")
+    (apart, frame(dev, new_renderer(), doc, camera = camera))
+end from_parts_and_joined
+
+// An item that waits to be joined looks as it does when it is: parts that touch, that go into one another, that lie inside of others, and that have
+// faces in one plane, in whatever order they are shown.
+@test
+an_item_drawn_from_its_parts_looks_as_it_does_joined()
+    if !can_use_gpu("an_item_drawn_from_its_parts") then return
+
+    val dev = real_device()
+    val camera = new_camera()
+    val sources: Buf[string] = buf()
+
+    sources.extend([ROW, piston(7), piston(29),
+        "show(box(20, 20, 20).at(-10, 0, 0).colored(\"#d03020\"))\nshow(box(20, 20, 20).at(10, 0, 0).colored(\"#2050d0\"))",
+        // One inside of another, which nothing is to be seen of.
+        "show(box(10, 10, 10).at(0, 0, 5).colored(\"#d03020\"))\nshow(box(30, 30, 30).colored(\"#2050d0\"))",
+        // One on top of another with the same sides, and a third sunk into both.
+        "show(box(30, 30, 10).colored(\"#d03020\"))\nshow(box(30, 30, 10).at(0, 0, 10).colored(\"#2050d0\"))\nshow(box(10, 50, 15).at(0, 0, 2).colored(\"#20a040\"))",
+        // Three in one place, with their fronts in one plane.
+        "show(box(20, 20, 20).colored(\"#d03020\"))\nshow(box(30, 20, 15).colored(\"#2050d0\"))\nshow(box(15, 20, 30).colored(\"#20a040\"))",
+        // One that the script turned over.
+        "show(box(30, 20, 10).turned(30, 20, 10).at(0, 0, 20).colored(\"#d03020\"))\nshow(cylinder(20, 30).colored(\"#2050d0\"))"])
+
+    for (a, b) in [("box(40, 20, 20).colored(\"#d03020\")", "box(20, 20, 40).at(5, 0, 0).colored(\"#2050d0\")")]
+        sources.push(s"show(${a})\nshow(${b})")
+        sources.push(s"show(${b})\nshow(${a})")
+
+    for source in sources.view()
+        for (turned, mirrored) in [(false, false), (true, false), (false, true), (true, true)]
+            val (apart, joined) = from_parts_and_joined(dev, source, camera, turned, mirrored)
+            var at = ""
+            val wrong = unlike(apart, joined, &at) + unlike(joined, apart, &at)
+
+            assert(wrong <= 4, s"${wrong} pixels of another colour, turned ${turned}, mirrored ${mirrored}, with ${source}:${at}")
+    end for
+end an_item_drawn_from_its_parts_looks_as_it_does_joined
+
+// Faces in one plane just under the surface of another part stay under it, however many others there are to be drawn over one another.
+@test
+what_lies_just_under_a_surface_is_not_drawn_through_it()
+    if !can_use_gpu("what_lies_just_under_a_surface") then return
+
+    val dev = real_device()
+    val (apart, joined) = from_parts_and_joined(dev, """
+show(box(20, 20, 10).colored("#d03020"))
+show(box(12, 12, 10).colored("#2050d0"))
+show(box(30, 30, 10.05).colored("#20a040"))
+for i in 0..<20
+    show(box(4, 4, 4).at(-50 + 5 * i, 30, 0).colored("#d03020"))
+    show(box(2, 2, 4).at(-50 + 5 * i, 30, 0).colored("#2050d0"))
+""", new_camera())
+    var at = ""
+    val wrong = unlike(apart, joined, &at) + unlike(joined, apart, &at)
+
+    assert(wrong <= 4, s"${wrong} pixels of another colour:${at}")
+end what_lies_just_under_a_surface_is_not_drawn_through_it
+
+// The line round a selected item goes round it, and not along where one part of it is flush with the next. An item of one part has every line it has
+// when it is joined, also where it stands close before itself.
+@test
+the_outline_of_an_item_drawn_from_its_parts_has_no_line_between_them()
+    if !can_use_gpu("the_outline_of_an_item") then return
+
+    val dev = real_device()
+
+    for source in ["show(box(30, 30, 20).colored(\"#2050d0\"))\nshow(box(30, 30, 20).at(0, 0, 20).colored(\"#2050d0\"))",
+                   "show((box(40, 40, 4) + box(16, 16, 3).at(0, 0, 4)).colored(\"#2050d0\"))"]
+        val doc = made(source)
+        val camera = new_camera()
+
+        doc.set_transform(doc.items()[0].id, identity_transform())
+        doc.select(Some(doc.items()[0].id))
+
+        val apart = frame(dev, new_renderer(), doc, camera = camera)
+
+        assert_eq(doc.joins, 0)
+        join_items(doc)
+
+        val joined = frame(dev, new_renderer(), doc, camera = camera)
+        var at = ""
+        val wrong = unlike(apart, joined, &at) + unlike(joined, apart, &at)
+
+        assert(wrong <= 4, s"${wrong} pixels of another colour with ${source}:${at}")
+    end for
+end the_outline_of_an_item_drawn_from_its_parts_has_no_line_between_them
+
+// A part that stands elsewhere goes to the device no more, and one that is another does by itself.
+@test
+only_the_parts_that_became_others_are_sent()
+    if !can_use_gpu("only_the_parts_that_became_others") then return
+
+    val dev = real_device()
+    val r = new_renderer()
+    val doc = made("""
+val x = param("x", 0, { min: 0, max: 90 })
+val w = param("w", 5, { min: 1, max: 30 })
+show(box(10, 10, 10))
+show(box(w, 10, 10).rounded(0.4).at(0, 20, 0))
+for i in 0..<4 do show(sphere(8).at(20 + x, 20 * i, 0).turned(0, 0, x))
+""")
+    val id = doc.items()[0].id
+    val to = (name: string, n: real) ->
+        set_parameter(doc, id, name, Setting.Number(n)).map_err(why -> s"${why}").unwrap()
+        _ = frame(dev, r, doc)
+
+    _ = frame(dev, r, doc)
+    assert_eq(r.uploads, 3, "two boxes, and four equal balls once")
+    to("x", 40.0)
+    assert_eq(r.uploads, 3, "what only moves is there")
+    to("w", 7.0)
+    assert_eq(r.uploads, 4, "and a box of another width is sent")
+    _ = frame(dev, r, doc)
+    assert_eq(r.uploads, 4)
+    assert_eq(doc.joins, 0, "nothing was joined")
+end only_the_parts_that_became_others_are_sent

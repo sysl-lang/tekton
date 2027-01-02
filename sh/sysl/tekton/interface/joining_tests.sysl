@@ -1,0 +1,195 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.document.{Node, Setting, awaits_joining, colors_of, look_of}
+import sh.sysl.tekton.files.{document_from_text, document_text}
+import sh.sysl.tekton.picking.pick
+import sh.sysl.tekton.script.{add_script, set_parameter}
+import sh.sysl.tekton.space.{Ray, Vec3}
+import sh.sysl.ui.*
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all}
+import sysl.time.{millis, sleep}
+
+// An item of several parts in the window while a parameter of it changes: what does without the joined solid, what has the right one all the
+// same, and how the joined one comes back into the picture.
+
+private val TALL: Rect = Rect(0, 0, 1280, 3000)
+
+private const PART: string =
+    raw"""
+    val x = param("x", 0, { min: 0, max: 60, step: 1 })
+    show(box(20, 20, 10).colored("#d03020"))
+    show(box(20, 20, 10).at(x, 0, 5).colored("#2050d0"))
+    show(sphere(10).at(0, 40, 0))
+    """
+
+private paint(w: &Workspace, c: *Recorder)
+    c.taps.reset()
+    render(w.tree(), c, TALL)
+
+private turn(w: &Workspace, c: *Recorder, seconds: real = 0.016)
+    w.next_frame(seconds)
+    paint(w, c)
+
+private with_part(source: string = PART) -> (&Workspace, int)
+    val w = new_workspace()
+    val id = add_script(w.doc, "part.sl", source).map_err(why -> s"${why}").unwrap()
+
+    (w, id)
+
+private item(w: &Workspace, id: int) -> &Node = w.doc.find(id).unwrap()
+
+private from_parts(w: &Workspace, id: int) -> bool =
+    look_of(w.doc, item(w, id)) match
+        Parts(_) -> true
+        _ -> false
+
+// Hold the slider of `x` at a part of its way.
+private hold(w: &Workspace, c: *Recorder, part: real)
+    val r = snapshot(w.tree(), c, TALL).find("script.slider.x").unwrap().rect
+
+    c.point(r.x + KNOB / 2 + int(part * real(r.w - KNOB)), r.y + r.h / 2, true)
+    turn(w, c)
+    turn(w, c)
+end hold
+
+private let_go(w: &Workspace, c: *Recorder)
+    val (x, y) = c.pointer()
+
+    c.release(x, y)
+    turn(w, c)
+
+private x_of(w: &Workspace, id: int) -> real =
+    item(w, id).script.unwrap().parameter("x").unwrap().value match
+        Number(n) -> n
+        _ -> -1.0
+
+// Turn the loop until everything is joined.
+private settled(w: &Workspace, c: *Recorder)
+    for _ in 0..<20000
+        turn(w, c, 0.05)
+
+        if w.doc.items().all(i -> !awaits_joining(w.doc, i)) then return
+
+        sleep(millis(1))
+
+    panic("the item was not joined in twenty seconds")
+end settled
+
+@test
+a_drag_of_a_slider_joins_nothing()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    for _ in 0..<3 do turn(w, &c)
+
+    for part in [0.1, 0.35, 0.5, 0.9, 0.2]
+        hold(w, &c, part)
+        assert(from_parts(w, id), "drawn from its parts")
+
+        // What the window asks of an item that is changed.
+        val b = w.doc.bounds_of(item(w, id))
+
+        assert((b.size().x - 20.0 - x_of(w, id)).abs() < 1.0e-4, s"its size at ${x_of(w, id)} is ${b.size().x}")
+
+        // The ball is there to be picked, and what is between it and the boxes is not.
+        val t = item(w, id).transform
+
+        assert_eq(pick(w.doc, Ray(t.apply(Vec3(0.0, 40.0, 100.0)), Vec3(0.0, 0.0, -1.0))), Some(id))
+        assert_eq(pick(w.doc, Ray(t.apply(Vec3(0.0, 25.0, 100.0)), Vec3(0.0, 0.0, -1.0))), None)
+    end for
+
+    let_go(w, &c)
+    assert(x_of(w, id) > 5.0, "it was moved")
+    assert_eq(w.doc.joins, 0, "and nothing was joined")
+    w.undo()
+    turn(w, &c)
+    assert_eq(x_of(w, id), 0.0, "one step")
+    w.redo()
+    turn(w, &c)
+    assert(x_of(w, id) > 5.0)
+    assert_eq(w.doc.joins, 0, "nor by undoing that")
+end a_drag_of_a_slider_joins_nothing
+
+@test
+an_item_that_stands_still_is_joined_aside()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    turn(w, &c)
+    hold(w, &c, 0.2)
+
+    for _ in 0..<5 do turn(w, &c, 0.2)
+
+    assert(w.settling.joining.is_none(), "not while it is held")
+    let_go(w, &c)
+    settled(w, &c)
+    assert_eq(w.doc.joins, 0, "not by the window")
+
+    val (mesh, colors) = look_of(w.doc, item(w, id)) match
+        Joined(m, colors) -> (m, colors.unwrap())
+        Parts(_) -> panic("still from its parts")
+
+    // The same as the document makes of it itself.
+    val own = document_from_text(document_text(w.doc)).unwrap()
+    val joined = own.mesh_of(own.items()[0])
+
+    assert_eq(mesh.triangle_count(), joined.triangle_count())
+    assert((mesh.volume() - joined.volume()).abs() < 1.0e-6)
+    assert(colors.runs.view() == colors_of(own, own.items()[0]).runs.view(), "in the same colours")
+
+    // Every change lets go of it, and undoing that has it again.
+    set_parameter(w.doc, id, "x", Setting.Number(33.0)).map_err(why -> s"${why}").unwrap()
+    assert(from_parts(w, id), "another value")
+    w.undo()
+    assert(!from_parts(w, id), "and back")
+end an_item_that_stands_still_is_joined_aside
+
+// An item that changed while it was joined is not given what it was.
+@test
+what_was_joined_for_another_value_is_let_go()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    for _ in 0..<4 do turn(w, &c, 0.1)
+
+    assert(w.settling.joining.is_some(), "begun")
+    set_parameter(w.doc, id, "x", Setting.Number(50.0)).map_err(why -> s"${why}").unwrap()
+    settled(w, &c)
+
+    look_of(w.doc, item(w, id)) match
+        Joined(m, _) -> assert((m.bounds.size().x - 70.0).abs() < 1.0e-6, s"${m.bounds.size().x}")
+        Parts(_) -> panic("still from its parts")
+end what_was_joined_for_another_value_is_let_go
+
+// What needs the one solid has that of the value the item stands at, in the middle of things and after.
+@test
+an_export_a_save_and_a_report_have_the_value_it_stands_at()
+    val dir = make_temp_dir("tekton-joining").unwrap()
+    val (w, id) = with_part()
+    var c = recorder()
+
+    turn(w, &c)
+    w.file = s"${dir}/part.tekton"
+    hold(w, &c, 0.5)
+    hold(w, &c, 0.25)
+    let_go(w, &c)
+    w.save()
+
+    val at = x_of(w, id)
+
+    assert_eq(w.doc.joins, 0, "a save joins nothing")
+
+    val saved = document_from_text(read_text(w.file).unwrap()).unwrap()
+
+    assert_eq(saved.items()[0].script.unwrap().value("x"), Some(Setting.Number(at)), "it has where the drag ended")
+
+    // Two boxes of 4000 that share what is above the lower half of the one, for as far as they overlap, and a ball beside them.
+    val far = x_of(w, id)
+    val ball = item(w, id).children[2]
+    val want = 8000.0 - (20.0 - far).max(0.0) * 20.0 * 5.0 + w.doc.solid_of(ball).volume()
+    val solid = w.doc.final_solid().unwrap()
+
+    assert((solid.volume() - want).abs() < 1.0e-3, s"${solid.volume()} at ${far}, not ${want}")
+    remove_dir_all(dir).unwrap()
+end an_export_a_save_and_a_report_have_the_value_it_stands_at
