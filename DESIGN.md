@@ -2144,17 +2144,18 @@ are those there are once the solid is divided at its joints; it is asked before 
 1. The joints bend the surface and it is mended, as without any.
 2. Each corner goes out along the way the surface looks there, by as much as the spindle has grown at that place along it. It goes less the farther it was from the spindle at rest, and not at all where
    it faced the spindle, as the next limb does. Where several push one corner, the third root of the sum of their cubes counts, so there is no edge between two of them.
-3. That is evened over the surface twice, over 0.7 of the reach, by the equations that mend given shares (`smoothing.sysl`). Evened once it would leave a point where the push is strongest.
-4. What is given way to is a wall: the triangles whose corners have 0.7 or more of their shares in its parts. Each corner stops on its way out where it would go in through the wall, a little before it. What was stopped is evened
-   and stopped again, twice. A corner with less of its shares in those parts is pushed the less the more it has, so the wall itself stands still and there is no step beside it.
+3. That is spread over the surface twice, over 0.7 of the reach, by the equations that mend given shares (`smoothing.sysl`). Spread once it would leave a point where the push is strongest. It fades out between one reach and two
+   from the bulge, so there is no step where it ends. Ways that go out all round a rod are shorter once they are spread, so how far they go is spread by itself, and each is made as long as that, but never more than 1.6 times what it was: with more, faces turn over on the inside of a bend.
+4. What is given way to is a wall: the triangles whose corners have 0.7 or more of their shares in its parts. Each corner stops on its way out where it would go in through the wall, a little before it. How much it was drawn back by
+   is spread too, over 0.45 of the reach, three times, and last each is stopped once more. Where nothing is pressed nothing changes by that. A corner with less of its shares in those parts is pushed the less the more it has, so the wall itself stands still and there is no step beside it.
 
 - **Nothing of this is done where no bulge has another length than at rest**, and then the surface is to the last bit what it is without them. So is that of a solid that has none.
 - **What moves the surface moves a layer on it**, by the same way as the mending does.
-- **Which corners a bulge has, and by how much, is worked out once**: TIMES_HERE
+- **Which corners a bulge has, and by how much, is worked out once**: about 15 ms on a surface of 45,000 corners. Then each position of it takes about 17 ms longer with six of them and 18 ms with twelve, where it takes 86 ms in all without any.
 
 **What bulges do badly.** No forces are worked out: nothing sags, shakes or slides under the surface, and what is pressed away in one place does not come out in another, so there volume is lost.
-A rod between two blocks that is pressed shorter by a tenth to a half, with a bulge as thick as itself and `swell: 1`, still loses LOST_HERE of what it loses without one, as a spindle is thin at its ends. A bulge is straight from end to end and does not lie round what is between, so one over the outside of a hinge goes through it. Only what is named in `against`
-stops it, and only corners are stopped, so a sharp edge of the wall may show between two. Swollen to several times its thickness it folds the surface in a narrow hollow. The surface that bulges has no more corners for it, so a coarse one bulges in facets.
+A rod between two blocks that is pressed shorter by a tenth to a half, with a bulge as thick as itself and `swell: 1`, still loses between a half and three fifths of what it loses without one, as a spindle is thin at its ends. A bulge is straight from end to end and does not lie round what is between, so one over the outside of a hinge goes through it. Only what is named in `against`
+stops it, and only corners are stopped, so a sharp edge of the wall may show between two. Swollen past its volume it folds the surface in a narrow hollow: on a rod that bends round a bulge no face turns over up to 120 degrees with `swell: 1`, nor up to 60 with `swell: 4`, but from about 75 some do with `swell: 2`. The surface that bulges has no more corners for it, so a coarse one bulges in facets.
 
 **What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
 limb's thickness, and not along the whole limb. Skin has no weight, and a limb bulges only where it was given something that does: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in

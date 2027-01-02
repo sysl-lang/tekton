@@ -1,7 +1,7 @@
 // A soft lever on a stiff foot, with a hinge in it and a bulge on the side it bends to, as a cushion between two boards has. The ends of the bulge come
 // together as the lever bends, and it grows as much thicker as keeps its volume, or more. It gives way to the lever's foot, and a sleeve goes along.
-val bend = param("bend", 75, { min: 0, max: 100, step: 1, label: "Bend" })
-val swell = param("swell", 2, { min: 0, max: 6, step: 0.1, label: "Swell" })
+val bend = param("bend", 75, { min: 0, max: 90, step: 1, label: "Bend" })
+val swell = param("swell", 2, { min: 0, max: 3, step: 0.1, label: "Swell" })
 
 val bar = limb([[0, 0, 0, 44], [0, 0, 70, 38], [0, 0, 130, 34], [0, 0, 230, 26]])
 val foot = egg(90, 90, 40)
