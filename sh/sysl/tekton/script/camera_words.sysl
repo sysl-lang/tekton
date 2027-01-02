@@ -1,37 +1,22 @@
 module sh.sysl.tekton.script
 
 import dev.slatelang.slate.host.{HostValue, Slate}
-import sh.sysl.tekton.joints.{GROUND, HERE, Place}
-import sh.sysl.tekton.lens.{CLEAR, LEAST_FOV, LEAST_LENS_SIDE, Lens, MOST_FOV, MOST_LENS_SIDE, NamedLens, USUAL_FOV, USUAL_LENS_HEIGHT, USUAL_LENS_WIDTH,
-                            upright, usual_up}
-import sh.sysl.tekton.space.Vec3
-import sysl.buf.{Buf, buf}
+import sh.sysl.tekton.lens.{CLEAR, LEAST_FOV, LEAST_LENS_SIDE, Lens, MOST_FOV, MOST_LENS_SIDE, USUAL_FOV, USUAL_LENS_HEIGHT, USUAL_LENS_WIDTH}
 
 // The words for cameras: one that stands in the scene by itself, and one on a joint of something jointed, which is in the scene
 // where that is shown.
-//
-// **A camera is no solid.** It is kept beside the parts of a run and changes none of them.
 
-// The most cameras a script may have in its scene, and the most bytes in the name of one.
+// The most cameras a script may have in its scene.
 const MAX_CAMERAS: usize = 64
-const MAX_CAMERA_NAME: usize = 60
 
-// How far from the origin a camera may stand, and what it looks at may be, along each axis in millimetres.
-private const MAX_CAMERA_REACH: real = 100000.0
-
+private const KIND_OF_CAMERA: string = "camera"
 private val LENS_OPTIONS: [7]string = ["at", "to", "along", "up", "fov", "size", "background"]
 private val JOINT_LENS_OPTIONS: [8]string = ["on", "at", "to", "along", "up", "fov", "size", "background"]
-
-// A camera on a part of a machine, in the part's own space, or on what stands still where `on` is `GROUND`.
-private[script] struct Mounted
-    name: string
-    on: int
-    lens: Lens
 
 private[script] define_cameras(s: &Slate, session: &Session) -> Result[unit, string]
     define(s, session, "camera", args ->
         val c = call(session, "`camera`", args, 0, 1, 1, "a name and options, as in `camera(\"front\", { at: [0, -300, 100], to: [0, 0, 20] })`", LENS_OPTIONS[..])?
-        val name = camera_name(c)?
+        val name = standing_name(c, KIND_OF_CAMERA)?
         val lens = lens_of(c)?
 
         session.charge(1, 0)?
@@ -42,69 +27,22 @@ private[script] define_cameras(s: &Slate, session: &Session) -> Result[unit, str
         val c = call(session, "`.camera`", args, 1, 1, 1, "a name and options, as in `.camera(\"eye\", { on: \"hook\", along: \"z\" })`", JOINT_LENS_OPTIONS[..])?
         val j = jointed_subject(c)?
         val m = j.machine
-        val name = camera_name(c)?
+        val name = standing_name(c, KIND_OF_CAMERA)?
 
-        for other in m.cameras.view() do if other.name == name then return Err(taken(name))
+        for other in m.cameras.view() do if other.name == name then return Err(taken(KIND_OF_CAMERA, name))
 
-        val on = c.option("on") match
-            Some(Text(under)) -> part_named(m, under)?
-            Some(v) -> return Err(s"`on` of `.camera` must be the name of a joint, and this is ${said(session, v)}")
-            None -> m.tree.len() - 1
         val lens = lens_of(c)?
-
-        // One on a joint in a solid is put where it belongs in that, as the joint is.
-        val own = if m.skin.is_none() || on == GROUND then lens else carried_lens(lens, as_made(m.tree)[usize(on)].undone())
+        val (on, stand) = mounted_on(c, m, lens.stand)?
         val all = m.cameras.copy()
 
-        all.push(Mounted(name, on, own))
+        all.push(Mounted(name, on, lens.placed(stand)))
         session.charge(1, long(all.len()))?
-        session.kept_jointed(Jointed(Machine(m.tree, m.pose, m.solids, m.base, m.skin, all), j.place)))
+        session.kept_jointed(Jointed(Machine(m.tree, m.pose, m.solids, m.base, m.skin, all, m.finders), j.place)))
 end define_cameras
-
-// Put the cameras of a jointed thing that is shown in the scene, where its joints have them.
-private[script] place_cameras(session: &Session, j: &Jointed) -> Result[unit, string]
-    if j.machine.cameras.len() == 0 then return Ok(())
-
-    val places = j.machine.places()
-
-    for c in j.machine.cameras.view()
-        session.place_camera(c.name, carried_lens(c.lens, j.place.carrying(if c.on == GROUND then HERE else places[usize(c.on)])))?
-
-    Ok(())
-end place_cameras
-
-private[script] taken(name: string) -> string = s"there is already a camera called `${name}`"
-
-// A lens of the space that stands at this place.
-private carried_lens(lens: Lens, place: Place) -> Lens =
-    if place == HERE then lens else lens.standing(place.apply(lens.at), place.direction(lens.ahead), place.direction(lens.up))
-
-private camera_name(c: Call) -> Result[string, string]
-    val name = c.at(0).as_text().ok_or(s"${c.spoken} takes the name of the camera first, and this is ${c.given(0)}")?
-
-    if name.trim() == "" || name.len > MAX_CAMERA_NAME then return Err(s"the name of a camera must have from 1 to ${MAX_CAMERA_NAME} bytes and not be blank")
-
-    for b in name.bytes do if b < 32u8 || b == 127u8 then return Err("the name of a camera must be on one line, with no tabs in it")
-
-    Ok(name)
-end camera_name
 
 // The lens the options of a call describe, in the space they are in.
 private lens_of(c: Call) -> Result[Lens, string]
-    val at = place_option(c, "at")?.unwrap_or(HERE.at)
-    val to = place_option(c, "to")?
-    val along = direction_option(c, "along")?
-    val way = (to, along) match
-        (Some(_), Some(_)) -> return Err(s"${c.spoken} takes `to`, a point to look at, or `along`, the way to look, and this gives it both")
-        (None, None) -> return Err(s"${c.spoken} needs `to`, a point to look at, or `along`, the way to look")
-        (Some(p), None) ->
-            if (p - at).length() < 1.0e-6 then return Err(s"`to` of ${c.spoken} is where the camera stands, so it says no way to look")
-
-            (p - at).unit()
-        (None, Some(d)) -> d
-    val up = direction_option(c, "up")? match
-        Some(d) -> upright(way, d).ok_or(s"`up` of ${c.spoken} must not be along the way the camera looks")?
-        None -> usual_up(way)
+    val stand = stand_of(c, KIND_OF_CAMERA, "look")?
     val fov = number_option(c, "fov")?.unwrap_or(USUAL_FOV)
 
     if fov < LEAST_FOV || fov > MOST_FOV
@@ -116,19 +54,8 @@ private lens_of(c: Call) -> Result[Lens, string]
         Some(v) -> return Err(s"`background` of ${c.spoken} must be a colour such as \"#ff8800\", and this is ${said(c.session, v)}")
         None -> CLEAR
 
-    Ok(Lens(at, way, up, fov, width, height, ground))
+    Ok(Lens(stand, fov, width, height, ground))
 end lens_of
-
-private place_option(c: Call, name: string) -> Result[Option[Vec3], string]
-    val p = c.option(name) match
-        Some(v) -> place_in(c, v, s"`${name}` of ${c.spoken}")?
-        None -> return Ok(None)
-
-    if p.x.abs().max(p.y.abs()).max(p.z.abs()) > MAX_CAMERA_REACH
-        return Err(s"`${name}` of ${c.spoken} may be at most ${plain(MAX_CAMERA_REACH)} mm from the origin along each axis")
-
-    Ok(Some(p))
-end place_option
 
 private size_option(c: Call) -> Result[(int, int), string]
     val v = c.option("size") match

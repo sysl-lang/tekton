@@ -1,0 +1,142 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.document.{Document, Setting, finders_in, new_document}
+import sh.sysl.tekton.lens.NamedFinder
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.Buf
+import sysl.text.repeat
+
+// Range finders in a script, on joints and by themselves, and in a document: what one is and where it stands. What they find is
+// tested in `facts`.
+
+private val ARM = "val m = jointed(box(40, 40, 10)).hinge(\"low\", box(10, 10, 100), { axis: \"y\" }).hinge(\"high\", box(8, 8, 50), { at: [0, 0, 100], axis: \"y\" })" +
+                  ".range_finder(\"tip\", { at: [5, 0, 50], along: \"z\", up: \"x\" })\n"
+
+private ran(source: string) -> Buf[NamedFinder] = run_script(source, "test.sl").unwrap().finders
+
+private near(a: Vec3, b: Vec3, why: string) = assert((a - b).length() < 1.0e-6, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+private refused(source: string, wanted: string, line: int = 2)
+    val why = failure("show(box(1, 1, 1))\n" + source)
+
+    assert_eq(why.sentence, wanted, source)
+    assert_eq(why.line, Some(line), s"the line of ${source}")
+end refused
+
+@test
+a_range_finder_has_what_it_is_given_or_what_is_usual()
+    val all = ran("range_finder(\"a\", { at: [0, -100, 50], to: [0, 0, 50] })\n" +
+                  "range_finder(\"b\", { along: [0, 0, -2], up: [3, 0, 0], reach: 400, rays: [9, 5], spread: [40, 20] })\n" +
+                  "range_finder(\"c\", { along: \"x\", rays: 7, spread: 360 })\nshow(box(1, 1, 1))")
+    val (a, b, c) = (all[0].finder, all[1].finder, all[2].finder)
+
+    near(a.stand.at, Vec3(0.0, -100.0, 50.0), "where the first is")
+    near(a.stand.ahead, Vec3(0.0, 1.0, 0.0), "the way it points")
+    assert(!a.reach.is_finite() && a.rays == 1, "one ray that goes any distance")
+    near(b.stand.ahead, Vec3(0.0, 0.0, -1.0), "the way the second points")
+    near(b.stand.up, Vec3(1.0, 0.0, 0.0), "what is up to it")
+    assert_eq((b.reach, b.columns, b.rows, b.across, b.down), (400.0, 9, 5, 40.0, 20.0))
+    assert_eq((c.columns, c.rows, c.across, c.down), (7, 1, 360.0, 0.0), "one number is for a row")
+end a_range_finder_has_what_it_is_given_or_what_is_usual
+
+@test
+what_a_range_finder_cannot_be_is_told_at_its_line()
+    refused("range_finder(\"a\")", "`range_finder` needs `to`, a point to aim at, or `along`, the way to aim")
+    refused("range_finder(\"a\", { to: [0, 0, 1], along: \"x\" })", "`range_finder` takes `to`, a point to aim at, or `along`, the way to aim, and this gives it both")
+    refused("range_finder(\"a\", { at: [1, 2, 3], to: [1, 2, 3] })", "`to` of `range_finder` is where the range finder stands, so it says no way to aim")
+    refused("range_finder(\"a\", { along: \"z\", up: \"z\" })", "`up` of `range_finder` must not be along the way the range finder aims")
+    refused("range_finder(\"a\", { along: \"x\", at: [0, 0, 100001] })", "`at` of `range_finder` may be at most 100000 mm from the origin along each axis")
+    refused("range_finder(\"a\", { along: \"x\", reach: 0 })", "`reach` of `range_finder` must be more than 0, and this is 0")
+    refused("range_finder(\"a\", { along: \"x\", reach: 1 / 0.0 })", "`reach` of `range_finder` must be a finite number, and this is infinite")
+    refused("range_finder(\"a\", { along: \"x\", fov: 5 })",
+            "`range_finder` has no option `fov`: it has `at`, `to`, `along`, `up`, `reach`, `rays` and `spread`")
+    refused("range_finder(5, { along: \"x\" })", "`range_finder` takes the name of the range finder first, and this is 5")
+    refused(s"range_finder(\"${repeat("a", 61)}\", { along: \"x\" })", "the name of a range finder must have from 1 to 60 bytes and not be blank")
+
+    val several = "`range_finder` sends several `rays`, so it needs `spread`, the degrees from the first to the last, as in `{ rays: 9, spread: 40 }` or `{ rays: [9, 5], spread: [40, 20] }`"
+
+    refused("range_finder(\"a\", { along: \"x\", rays: 9 })", several)
+    refused("range_finder(\"a\", { along: \"x\", rays: [9, 5], spread: 40 })", several)
+    refused("range_finder(\"a\", { along: \"x\", spread: 40 })", "`range_finder` has a `spread` with one ray in it: say with `rays` how many there are")
+    refused("range_finder(\"a\", { along: \"x\", rays: 2.5, spread: 40 })", "how many `rays` of `range_finder` go side by side must be a whole number from 1 to 10000, and this is 2.5")
+    refused("range_finder(\"a\", { along: \"x\", rays: [2, 0], spread: 40 })", "how many `rays` of `range_finder` go one above another must be a whole number from 1 to 10000, and this is 0")
+    refused("range_finder(\"a\", { along: \"x\", rays: [1, 2, 3], spread: 40 })", "`rays` of `range_finder` must be one number or `[across, down]`, and this has 3 values")
+    refused("range_finder(\"a\", { along: \"x\", rays: 2, spread: 361 })", "`spread` of `range_finder` from side to side must be from 0 to 360 degrees, and this is 361")
+    refused("range_finder(\"a\", { along: \"x\", rays: [2, 2], spread: [90, 181] })", "`spread` of `range_finder` from top to bottom must be from 0 to 180 degrees, and this is 181")
+end what_a_range_finder_cannot_be_is_told_at_its_line
+
+@test
+there_are_only_so_many_and_so_many_rays()
+    assert_eq(ran("for i in 1..64 do range_finder(s\"c${i}\", { along: \"x\" })\nshow(box(1, 1, 1))").len(), 64)
+    refused("for i in 1..65 do range_finder(s\"c${i}\", { along: \"x\" })", "a script may have at most 64 range finders")
+    assert_eq(ran("range_finder(\"a\", { along: \"x\", rays: [100, 100], spread: [90, 90] })\nshow(box(1, 1, 1))").len(), 1)
+    refused("range_finder(\"a\", { along: \"x\", rays: [101, 100], spread: [90, 90] })", "`range_finder` may send at most 10000 rays, and this is 10100")
+    refused("range_finder(\"a\", { along: \"x\", rays: [100, 100], spread: [90, 90] })\nrange_finder(\"b\", { along: \"x\" })",
+            "the range finders of a script may send at most 10000 rays altogether, and with `b` these send 10001", 3)
+end there_are_only_so_many_and_so_many_rays
+
+@test
+a_name_is_for_one_range_finder_and_a_camera_may_have_it_too()
+    val taken = "there is already a range finder called `tip`"
+
+    refused("range_finder(\"tip\", { along: \"x\" })\nrange_finder(\"tip\", { along: \"y\" })", taken + " in the scene: each needs a name of its own", 3)
+    refused(ARM + "m.range_finder(\"tip\", { along: \"x\" })", taken, 3)
+    assert_eq(ran(ARM + "show(m.camera(\"tip\", { along: \"x\" }))\ncamera(\"a\", { along: \"x\" })\nrange_finder(\"a\", { along: \"x\" })").len(), 2)
+end a_name_is_for_one_range_finder_and_a_camera_may_have_it_too
+
+@test
+a_range_finder_goes_with_its_joint()
+    val at = (source: string) -> ran(ARM + source)[0].finder.stand
+
+    assert_eq(ran(ARM + "show(box(1, 1, 1))").len(), 0, "it is in the scene where what carries it is")
+    near(at("show(m)").at, Vec3(5.0, 0.0, 150.0), "at rest")
+    near(at("show(m.set({ high: 90 }))").at, Vec3(50.0, 0.0, 95.0), "set")
+    near(at("show(m.set({ high: 90 }))").ahead, Vec3(1.0, 0.0, 0.0), "the way it points then")
+    near(at("show(m.set({ high: 90 }).turned(0, 0, 90).at(0, 0, 7))").at, Vec3(0.0, 50.0, 102.0), "and the machine turned and moved")
+    near(at("show(m.camera(\"c\", { along: \"x\" }).hinge(\"more\", box(1, 1, 1)).set({ high: 90 }))").at, Vec3(50.0, 0.0, 95.0), "and more on the machine")
+    near(ran("show(skinned(cylinder(20, 200)).hinge(\"low\", { at: [0, 0, 70], end: [0, 0, 200], axis: \"y\" })" +
+             ".range_finder(\"tip\", { at: [0, 0, 200], along: \"z\" }).set({ low: 90 }))")[0].finder.stand.at, Vec3(130.0, 0.0, 70.0), "on a joint in a solid")
+end a_range_finder_goes_with_its_joint
+
+@test
+a_range_finder_changes_nothing_else_of_a_run()
+    val without = run_script("show(box(5, 5, 5))\nshow(box(9, 9, 9))", "test.sl").unwrap()
+    val with_one = run_script("show(box(5, 5, 5))\nrange_finder(\"c\", { along: \"x\" })\nshow(box(9, 9, 9))", "test.sl").unwrap()
+
+    assert_eq((without.parts.len(), without.next_id), (with_one.parts.len(), with_one.next_id))
+    for i in 0..<without.parts.len() do assert(without.parts[i].id == with_one.parts[i].id && without.parts[i].tint == with_one.parts[i].tint, "the same part")
+    assert_eq(failure("range_finder(\"a\", { along: \"x\" })").sentence, "This script shows nothing: call `show` with a solid to make it a part", "it is no part")
+end a_range_finder_changes_nothing_else_of_a_run
+
+@test
+each_part_has_the_joint_it_is_on()
+    val joints = (source: string) ->
+        var out = ""
+
+        for j in run_script(source, "test.sl").unwrap().joints.view() do out = s"${out}[${j}]"
+
+        out
+
+    assert_eq(joints("show(box(9, 9, 9))\n" + ARM + "show(m)"), "[][][low][high]")
+    assert_eq(joints("show(jointed().hinge(\"a\", null).hinge(\"b\", box(5, 5, 5)))"), "[b]", "a joint that carries nothing is no part")
+    assert_eq(joints("show(skinned(cylinder(20, 100)).hinge(\"low\", { at: [0, 0, 50], end: [0, 0, 100], axis: \"y\" }).carry(\"cap\", box(5, 5, 5).at(0, 0, 100), { on: \"low\" }))"),
+              "[][low]", "what bends is on none")
+end each_part_has_the_joint_it_is_on
+
+@test
+a_range_finder_is_kept_with_its_item_and_its_run()
+    val doc = new_document()
+    val id = add_script(doc, "long.sl", "val s = param(\"s\", 50, { min: 10, max: 200 })\nshow(box(100, 20, 10).at(50, 0, 0))\nrange_finder(\"eye\", { at: [s, -50, 5], along: \"y\" })").unwrap()
+
+    doc.move_to(id, Vec3(0.0, 0.0, 0.0)).unwrap()
+    set_parameter(doc, id, "s", Setting.Number(120.0)).unwrap()
+    near(finders_in(doc)[0].finder.stand.at, Vec3(120.0, -50.0, 5.0), "where the parameter has it")
+    assert_eq(finders_in(doc)[0].item, id)
+    replace_source(doc, id, "show(box(9, 9, 9))").unwrap()
+    assert_eq(finders_in(doc).len(), 0, "a script with none")
+    doc.undo()
+    assert_eq(finders_in(doc).len(), 1, "and undone")
+    doc.release_script(id).unwrap()
+    assert_eq(finders_in(doc).len(), 0, "a group that has no script any more has none")
+end a_range_finder_is_kept_with_its_item_and_its_run

@@ -987,7 +987,7 @@ build on an Apple silicon Mac.
 |---|---|
 | kernel | `sysl-lang/manifold`: watertight booleans and primitives |
 | viewport | SDL_GPU through `sysl-lang/sdl3`, with a depth buffer |
-| cameras | `lens`: a camera in the scene as plain numbers, under `script`, `document` and `renderer` (§ Cameras in the scene) |
+| cameras | `lens`: a camera or a range finder in the scene as plain numbers, under `script`, `document`, `facts` and `renderer` (§ Cameras in the scene) |
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
 | model files | `models`: other programs' files into closed solids (§ Reading model files) |
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
@@ -1487,6 +1487,7 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
 | `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
 | `.camera(name, { on, at, to or along, up, fov, size, background })` | a camera on the part `on` (§ Cameras in the scene) |
+| `.range_finder(name, { on, at, to or along, up, reach, rays, spread })` | a range finder on the part `on` (§ Range finders in the scene) |
 
 `script/robot_arm.sl` is an example, with its target on three sliders.
 
@@ -1637,6 +1638,51 @@ with `--frames`, one of each step from where the camera is in it. `--report` end
 (`null` for a script), `at`, `along`, `up`, `fov`, `size` and `background`. A name that is not there is refused with those that are. In the
 window **View > Camera hook** looks through it, with a line where its picture ends, and choosing it again, Escape, Frame All or a named view goes back; nothing is picked or turned
 meanwhile. `script/crane_camera.sl` is an example.
+
+## Range finders in the scene
+
+A script can stand range finders in its scene, each of which says how far it is to the first thing in its way. Where one stands and how it
+is called is as for a camera (`lens`, over what both have in common, `Stand`); what it finds is worked out in `facts`.
+
+```slate
+range_finder("front", { at: [0, -50, 20], along: "y", reach: 400 })
+show(crane.range_finder("hook", { on: "trolley", along: [0, 0, -1], rays: [9, 5], spread: [40, 20] }).set({ boom: 40 }))
+```
+
+| word | what it does |
+|---|---|
+| `range_finder(name, { at, to or along, up, reach, rays, spread })` | a range finder that stands still in the scene. It needs no `show` |
+| `.range_finder(name, { on, at, to or along, up, reach, rays, spread })` | one on a part of a machine or a joint of `skinned`, as `.camera` is |
+
+`reach` is the greatest distance it measures, and without one it measures any. `rays` and `spread` are for several rays at once: how many go
+side by side and how many degrees are between the first and the last, or both as `[across, down]`, at most 360 and 180 degrees. The
+angles between them are equal, the middle one goes `along`, and `up` says which way is up in them. A script has up to 64 range finders, which send
+up to 10000 rays altogether.
+
+- **It is no solid**, and changes no export, size or picture. It goes with what carries it as a camera does, and a stretch leaves its `reach`
+  as it is.
+- **It measures against the triangles that are shown**, with no picture made: every solid where it stands, holes cut, and the one that carries the
+  finder too. A loose hole is not in the way. The corners of the triangles have seven digits, so a distance is good to some microns in a
+  scene of a metre.
+- **Only a face that is turned toward it stops it.** So on a face it measures away from that with nothing in the way, and into
+  that, 0. Within a micron of a face it is on it. Inside a solid it measures out of it, to the first thing beyond, from where it stands.
+- **Solids that touch or press into each other are as one**, as they are to a printer: what is buried is no surface. So a script's parts
+  measure the same whether each stands by itself, as on the command line, or all are joined as one item.
+
+`--report` ends with the `range_finders`, where there are any, and `GET /tekton/range_finder` answers them (§ Driving it without a person):
+
+```json
+{"name":"height","item":null,"at":[-60,0,94],"along":[0,0,-1],"up":[0,1,0],"reach":200,"distance":66,
+ "met":{"at":[-60,0,28],"item":null,"name":"height_gauge","part":4,"joint":null}}
+```
+
+`distance` is `null` with nothing in reach, and so is `met`. In `met`, `item` is the thing that was met, in a group the one in it, and `null` for a script on the
+command line; `part` is which of its script's parts, from 1 in the order they were shown, and `joint` the one that part is on. They are `null` where that is not
+known: on a face that a hole of a group cut, in a mesh that bends, and while a parameter is played. With several rays the `distance` is the
+shortest, and `distances` has them all, a list for each row from the top, each from the left.
+
+**A script is not told what its finders find.** The scene is whole only once the script has ended, so an answer in the script would be of what was shown before that line,
+and each would have the kernel build it once more. `script/height_gauge.sl` is an example.
 
 ## Skins on joints
 
@@ -1941,12 +1987,14 @@ Everything runs without a window, so a test or an agent can use the application 
     (x, y) is at `origin` + (x, -y) times `scale`. `editing` is `null`, or the object whose mesh is being edited: its `id`,
     what is `picked` (`faces`, `edges`, each as its two corners, and `corners`) by their numbers in its skin, the `place` in the middle of them on
     the board and whether the next drag is `extruding`. `cameras` are those in the scene, as `--report` has them, and `through` the
-    name of the one the window looks through, or `null`. A number JSON cannot spell is `null`.
+    name of the one the window looks through, or `null`; `range_finders` is what the range finders in the scene find. A number JSON cannot spell is `null`.
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - **`GET /tekton/camera?name=hook`** answers the PNG through that camera in the scene, as large as it says or as `&size=WxH` does. The name may be left
     out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second. 404 for a
     name that is not there, with those that are, and 400 for a size that cannot be.
+  - **`GET /tekton/range_finder?name=front`** answers what that range finder finds in the scene as it is shown, or without a name what each does,
+    as `{"range_finders":[...]}` (§ Range finders in the scene). No picture is made for it. 404 for a name that is not there, with those that are.
   - **`GET /tekton/mesh`** answers which parts of an object answer the question `find`, `faces` where there is none, and changes
     nothing: the object need not be an editable mesh. `id` is the object, or else the one being edited or the only one selected.
     `POST /tekton/mesh/edit` begins to edit it as Edit Mesh does; `/pick` picks what `find` asks for; `/move` (`by` one number, out, or

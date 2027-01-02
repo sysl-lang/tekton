@@ -1,0 +1,86 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{HostValue, Slate}
+import sh.sysl.tekton.lens.{MAX_RAYS, MOST_ACROSS, MOST_DOWN, RangeFinder}
+
+// The words for range finders: one that stands in the scene by itself, and one on a joint of something jointed, which is in the scene
+// where that is shown. What one finds is known only once the scene is whole, so no word answers it.
+
+// The most range finders a script may have in its scene.
+const MAX_FINDERS: usize = 64
+
+private const KIND: string = "range finder"
+private val FINDER_OPTIONS: [7]string = ["at", "to", "along", "up", "reach", "rays", "spread"]
+private val JOINT_FINDER_OPTIONS: [8]string = ["on", "at", "to", "along", "up", "reach", "rays", "spread"]
+
+private[script] define_finders(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "range_finder", args ->
+        val c = call(session, "`range_finder`", args, 0, 1, 1, "a name and options, as in `range_finder(\"front\", { at: [0, -50, 20], along: \"y\" })`", FINDER_OPTIONS[..])?
+        val name = standing_name(c, KIND)?
+        val finder = finder_of(c)?
+
+        session.charge(1, 0)?
+        session.place_finder(name, finder)?
+        Ok(Null))?
+
+    define(s, session, "jointed_range_finder", args ->
+        val c = call(session, "`.range_finder`", args, 1, 1, 1, "a name and options, as in `.range_finder(\"tip\", { on: \"arm\", along: \"z\" })`", JOINT_FINDER_OPTIONS[..])?
+        val j = jointed_subject(c)?
+        val m = j.machine
+        val name = standing_name(c, KIND)?
+
+        for other in m.finders.view() do if other.name == name then return Err(taken(KIND, name))
+
+        val finder = finder_of(c)?
+        val (on, stand) = mounted_on(c, m, finder.stand)?
+        val all = m.finders.copy()
+
+        all.push(Mounted(name, on, finder.placed(stand)))
+        session.charge(1, long(all.len()))?
+        session.kept_jointed(Jointed(Machine(m.tree, m.pose, m.solids, m.base, m.skin, m.cameras, all), j.place)))
+end define_finders
+
+// The range finder the options of a call describe, in the space they are in.
+private finder_of(c: Call) -> Result[RangeFinder, string]
+    val stand = stand_of(c, KIND, "aim")?
+    val reach = c.option("reach") match
+        Some(v) -> length_in(c.session, v, s"`reach` of ${c.spoken}")?
+        None -> real.infinity()
+    val (columns, rows) = pair_option(c, "rays")? match
+        Some((across, down)) -> (whole_in(c.session, across, s"how many `rays` of ${c.spoken} go side by side", 1, MAX_RAYS)?,
+                                 whole_in(c.session, down.unwrap_or(Int(1)), s"how many `rays` of ${c.spoken} go one above another", 1, MAX_RAYS)?)
+        None -> (1, 1)
+    val (across, down) = pair_option(c, "spread")? match
+        Some((across, down)) -> (angle_up_to(c, across, MOST_ACROSS, "from side to side")?, angle_up_to(c, down.unwrap_or(Int(0)), MOST_DOWN, "from top to bottom")?)
+        None -> (0.0, 0.0)
+
+    if columns > 1 && across == 0.0 || rows > 1 && down == 0.0
+        return Err(s"${c.spoken} sends several `rays`, so it needs `spread`, the degrees from the first to the last, as in `{ rays: 9, spread: 40 }` or `{ rays: [9, 5], spread: [40, 20] }`")
+    if columns == 1 && across > 0.0 || rows == 1 && down > 0.0
+        return Err(s"${c.spoken} has a `spread` with one ray in it: say with `rays` how many there are")
+
+    // Each is at most `MAX_RAYS`, so their product is far within an `int`.
+    if columns * rows > MAX_RAYS then return Err(s"${c.spoken} may send at most ${MAX_RAYS} rays, and this is ${columns * rows}")
+
+    Ok(RangeFinder(stand, reach, columns, rows, across, down))
+end finder_of
+
+// An option that is one value, or a list of two, the second for what goes up and down.
+private pair_option(c: Call, name: string) -> Result[Option[(HostValue, Option[HostValue])], string]
+    val v = c.option(name) match
+        Some(v) -> v
+        None -> return Ok(None)
+    val n = v.as_list() match
+        Some(n) -> n
+        None -> return Ok(Some((v, None)))
+
+    if n.len() != 2 then return Err(s"`${name}` of ${c.spoken} must be one number or `[across, down]`, and this has ${values(n.len())}")
+
+    Ok(Some((n[0], Some(n[1]))))
+end pair_option
+
+private angle_up_to(c: Call, v: HostValue, most: real, way: string) -> Result[real, string]
+    val a = number_in(c.session, v, s"`spread` of ${c.spoken}")?
+
+    if a >= 0.0 && a <= most then Ok(a) else Err(s"`spread` of ${c.spoken} ${way} must be from 0 to ${plain(most)} degrees, and this is ${plain(a)}")
+end angle_up_to

@@ -1,0 +1,100 @@
+module sh.sysl.tekton.script
+
+import sh.sysl.tekton.joints.{GROUND, HERE, Place}
+import sh.sysl.tekton.lens.{Stand, standing, upright, usual_up}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.Buf
+
+// What the words for cameras and range finders have in common: the name of one, where it stands and which way it faces, and how one on
+// a joint goes into the scene.
+//
+// **None of them is a solid.** They are kept beside the parts of a run and change none of them.
+
+// The most bytes in the name of one.
+const MAX_STANDING_NAME: usize = 60
+
+// How far from the origin one may stand, and what it faces may be, along each axis in millimetres.
+private const MAX_STANDING_REACH: real = 100000.0
+
+// A thing on a part of a machine, in the part's own space, or on what stands still where `on` is `GROUND`.
+private[script] struct Mounted[T]
+    name: string
+    on: int
+    thing: T
+
+// The name a call gives first. `kind` is what a sentence calls the thing.
+private[script] standing_name(c: Call, kind: string) -> Result[string, string]
+    val name = c.at(0).as_text().ok_or(s"${c.spoken} takes the name of the ${kind} first, and this is ${c.given(0)}")?
+
+    if name.trim() == "" || name.len > MAX_STANDING_NAME then return Err(s"the name of a ${kind} must have from 1 to ${MAX_STANDING_NAME} bytes and not be blank")
+
+    for b in name.bytes do if b < 32u8 || b == 127u8 then return Err(s"the name of a ${kind} must be on one line, with no tabs in it")
+
+    Ok(name)
+end standing_name
+
+private[script] taken(kind: string, name: string) -> string = s"there is already a ${kind} called `${name}`"
+
+private[script] taken_in_scene(kind: string, name: string) -> string = s"${taken(kind, name)} in the scene: each needs a name of its own"
+
+// Where the options `at`, `to`, `along` and `up` of a call have a thing stand, in the space they are in. `faces` is the word for
+// facing that way, as in "the way to look".
+private[script] stand_of(c: Call, kind: string, faces: string) -> Result[Stand, string]
+    val at = place_option(c, "at")?.unwrap_or(HERE.at)
+    val to = place_option(c, "to")?
+    val along = direction_option(c, "along")?
+    val way = (to, along) match
+        (Some(_), Some(_)) -> return Err(s"${c.spoken} takes `to`, a point to ${faces} at, or `along`, the way to ${faces}, and this gives it both")
+        (None, None) -> return Err(s"${c.spoken} needs `to`, a point to ${faces} at, or `along`, the way to ${faces}")
+        (Some(p), None) ->
+            if (p - at).length() < 1.0e-6 then return Err(s"`to` of ${c.spoken} is where the ${kind} stands, so it says no way to ${faces}")
+
+            (p - at).unit()
+        (None, Some(d)) -> d
+    val up = direction_option(c, "up")? match
+        Some(d) -> upright(way, d).ok_or(s"`up` of ${c.spoken} must not be along the way the ${kind} ${faces}s")?
+        None -> usual_up(way)
+
+    Ok(Stand(at, way, up))
+end stand_of
+
+private place_option(c: Call, name: string) -> Result[Option[Vec3], string]
+    val p = c.option(name) match
+        Some(v) -> place_in(c, v, s"`${name}` of ${c.spoken}")?
+        None -> return Ok(None)
+
+    if p.x.abs().max(p.y.abs()).max(p.z.abs()) > MAX_STANDING_REACH
+        return Err(s"`${name}` of ${c.spoken} may be at most ${plain(MAX_STANDING_REACH)} mm from the origin along each axis")
+
+    Ok(Some(p))
+end place_option
+
+// The joint that the option `on` names, or the one added last, and where a thing that is to stand there stands in that joint's own space.
+// One on a joint in a solid is put where it belongs in that, as the joint is.
+private[script] mounted_on(c: Call, m: Machine, s: Stand) -> Result[(int, Stand), string]
+    val on = c.option("on") match
+        Some(Text(under)) -> part_named(m, under)?
+        Some(v) -> return Err(s"`on` of ${c.spoken} must be the name of a joint, and this is ${said(c.session, v)}")
+        None -> m.tree.len() - 1
+
+    Ok((on, if m.skin.is_none() || on == GROUND then s else carried_stand(s, as_made(m.tree)[usize(on)].undone())))
+end mounted_on
+
+// What stands here in the space that stands at this place.
+private carried_stand(s: Stand, place: Place) -> Stand =
+    if place == HERE then s else standing(place.apply(s.at), place.direction(s.ahead), place.direction(s.up))
+
+// Put the cameras and the range finders of a jointed thing that is shown in the scene, where its joints have them.
+private[script] place_standing(session: &Session, j: &Jointed) -> Result[unit, string]
+    val m = j.machine
+
+    if m.cameras.len() == 0 && m.finders.len() == 0 then return Ok(())
+
+    val places = m.places()
+    val taken_there = (on: int, s: Stand) -> carried_stand(s, j.place.carrying(if on == GROUND then HERE else places[usize(on)]))
+
+    for c in m.cameras.view() do session.place_camera(c.name, c.thing.placed(taken_there(c.on, c.thing.stand)))?
+    for f in m.finders.view() do session.place_finder(f.name, f.thing.placed(taken_there(f.on, f.thing.stand)))?
+
+    Ok(())
+end place_standing

@@ -100,6 +100,9 @@ sysl build . && ./tekton
 - **A script can put [cameras](DESIGN.md#cameras-in-the-scene) in its scene**, standing still or carried by a joint:
   `./tekton --camera hook --picture down.png sh/sysl/tekton/script/crane_camera.sl` draws what the one beside a crane's hook sees. The window looks
   through them from the View menu, and a program asks for `GET /tekton/camera?name=hook`.
+- **It can put [range finders](DESIGN.md#range-finders-in-the-scene) there too**, which say how far it is to the first thing in their way:
+  `./tekton --report sh/sysl/tekton/script/height_gauge.sl` ends with what two on a probe find, and a program asks for
+  `GET /tekton/range_finder?name=height`.
 - A script finds the faces, edges and corners of a solid by asking and changes them, so a bracket is bent up from one box:
   `box(60, 40, 5).extruded("faces back", 5).extruded("faces up furthest back", 30)`. **A program or an AI does the same to an open
   window** over its control socket: `curl --unix-socket tekton.sock http://tekton/tekton/mesh/extrude -d 'find=faces up' -d by=12`.
@@ -135,7 +138,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `skinning` | any closed mesh bent by any tree of joints, loose layers over it, and a smooth seam onto another solid | Manifold, quaternion |
 | `skin` | a solid as a skin of flat faces: finding its faces, edges and corners by a question, and moving, turning, stretching and extruding them | Manifold, quaternion |
 | `camera` | the orbit camera, its clamps, its rays and its matrix | quaternion |
-| `lens` | cameras in the scene: where one stands and looks, its limits, its matrix, and a list of them as JSON | |
+| `lens` | cameras and range finders in the scene: where one stands and which way it faces, its limits, a lens's matrix and a finder's rays, and the cameras as JSON | |
 | `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does; the same for what is picked of an editable mesh | quaternion |
 | `draft` | the rules of drawing and editing an outline: what a drag of a corner, a handle or an arc does, snapping, measures and undo | |
@@ -145,7 +148,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `interface` | the palette, viewport, selection panel and number fields, a script's parameters, what was done to an imported file, the pointer and the shortcuts | syslUI, syslui-sdl |
 | `playing` | the steps of a parameter that is played: which there are, working them out on several threads, and keeping them within a limit | |
 | `scenes` | the documents `--demo` and `--holes` start with | quaternion |
-| `facts` | what can be measured of the finished solid, and those facts as JSON | Manifold |
+| `facts` | what can be measured of the finished solid, what the range finders in a scene find, and both as JSON | Manifold |
 | `sheet` | six views and slices of a document in one PNG | Manifold, SDL_GPU |
 | `batch` | `--export`, `--views`, `--picture` and `--report`: the document the command line names, or the one its script makes, written, drawn or measured with no window; a script's `--set` and `--parameters`; `--frames`, a picture of each step of a played parameter; `--save`; and `--import` of a model file | |
 

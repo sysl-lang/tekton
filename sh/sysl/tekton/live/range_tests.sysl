@@ -1,0 +1,60 @@
+module sh.sysl.tekton.live
+@tests
+
+import sh.sysl.sdl3.control.{Request, Respond}
+import sh.sysl.tekton.interface.{Workspace, new_workspace}
+import sh.sysl.tekton.script.add_script
+import sysl.buf.buf
+import sysl.encoding.json.parse
+import sysl.text.from_utf8_lossy
+
+// `GET /tekton/range_finder`, and what the range finders find in the state and the report.
+
+private const TWO: string = "show(box(10, 10, 10))\nrange_finder(\"front\", { at: [0, -50, 5], along: \"y\" })\nrange_finder(\"top\", { at: [0, 0, 30], along: \"z\" })"
+
+private asked(w: &Workspace, path: string, query: string = "", method: string = "GET") -> (int, string)
+    routes(w, Request(method, path, query, buf(), buf())) match
+        Respond(r) -> (r.status, from_utf8_lossy(r.body.view()))
+        _ -> panic("expected an answer")
+
+private with_scene(source: string = TWO) -> &Workspace
+    val w = new_workspace()
+
+    add_script(w.doc, "a.sl", source).unwrap()
+    w
+
+@test
+private one_is_answered_by_its_name_and_all_without_one()
+    val w = with_scene()
+    val (status, one) = asked(w, "/tekton/range_finder", "name=front")
+
+    assert_eq(status, 200)
+    assert(parse(one).is_ok(), one)
+    assert(one.starts_with("{\"name\":\"front\",\"item\":1,") && one.contains("\"distance\":45,\"met\":{") && one.contains("\"item\":1,\"name\":\"a\",\"part\":1,\"joint\":null}"), one)
+    assert(asked(w, "/tekton/range_finder", "name=top").1.contains("\"distance\":null,\"met\":null"), "nothing above it")
+
+    val (_, all) = asked(w, "/tekton/range_finder")
+
+    assert(parse(all).is_ok(), all)
+    assert(all.starts_with("{\"range_finders\":[{\"name\":\"front\"") && all.contains("{\"name\":\"top\""), all)
+    assert_eq(asked(with_scene("show(box(5, 5, 5))"), "/tekton/range_finder"), (200, "{\"range_finders\":[]}\n"), "none is none, and no fault")
+end one_is_answered_by_its_name_and_all_without_one
+
+@test
+private what_the_route_cannot_answer_says_why()
+    val (status, why) = asked(with_scene(), "/tekton/range_finder", "name=ear")
+
+    assert_eq(status, 404)
+    assert(why.contains("There is no range finder \\\"ear\\\": there are \\\"front\\\", \\\"top\\\""), why)
+    assert_eq(asked(with_scene(), "/tekton/range_finder", "name=front", "POST").0, 405)
+
+@test
+private the_state_and_the_report_have_what_they_find()
+    val w = with_scene()
+    val state = asked(w, "/tekton/state").1
+
+    assert(parse(state).is_ok(), state)
+    assert(state.contains("\"range_finders\":[{\"name\":\"front\",\"item\":1,"), state)
+    assert(asked(w, "/tekton/report").1.contains("\"range_finders\":[{\"name\":\"front\",\"item\":1,"), "the report")
+    assert(asked(with_scene("show(box(5, 5, 5))"), "/tekton/state").1.contains("\"range_finders\":[]"), "a state without any")
+end the_state_and_the_report_have_what_they_find

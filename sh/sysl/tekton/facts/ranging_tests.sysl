@@ -1,0 +1,425 @@
+module sh.sysl.tekton.facts
+@tests
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.document.{Document, Primitive, Setting, Transform, finders_in, new_document, step_of}
+import sh.sysl.tekton.lens.place_named
+import sh.sysl.tekton.printer.CORE_ONE
+import sh.sysl.tekton.script.{add_script, played_item, run_script, script_document, script_item_document, set_parameter}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.parse
+import sysl.text.from_utf8
+
+
+// What range finders find. Every script here is asked twice, its parts as things by themselves, as the command line has them, and joined as
+// one item of a document, and both must say the same.
+
+
+private val GAUGE = from_utf8(embed("../script/height_gauge.sl")).unwrap()
+
+private val BOX = "show(box(20, 20, 20))\n"
+
+private apart(source: string) -> Buf[Ranged]
+    val run = run_script(source, "test.sl").unwrap()
+
+    ranges_of(script_document(run).unwrap(), run.finders.view(), loose = Some(Loose("test", run.joints.view())))
+end apart
+
+private item_document(source: string) -> &Document
+    val run = run_script(source, "test.sl").unwrap()
+
+    script_item_document(run, "test.sl", source, []).unwrap()
+
+private in_document(doc: &Document) -> Buf[Ranged] = ranges_of(doc, finders_in(doc).view())
+
+private told(x: Option[real]) -> string = x.map(d -> s"${(d * 1000.0).round() / 1000.0 + 0.0}").unwrap_or("-")
+
+private distance(r: Ranged) -> string = told(r.met.map(m -> m.distance))
+
+// What each finder of a script says, by its distance.
+private said(source: string) -> string
+    val joined = in_document(item_document(source))
+    var out = ""
+
+    for r in joined.view() do out = s"${out}${if out == "" then "" else " "}${distance(r)}"
+
+    var other = ""
+
+    for r in apart(source).view() do other = s"${other}${if other == "" then "" else " "}${distance(r)}"
+
+    assert_eq(other, out, s"its parts by themselves, and joined: ${source}")
+    out
+end said
+
+private near(a: Vec3, b: Vec3, why: string) = assert((a - b).length() < 1.0e-3, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+// The name, the part and the joint that the first finder of a script met, both ways.
+private whose(source: string) -> string
+    val word = (m: Met) -> s"${m.name} ${m.part.map(n -> s"${n}").unwrap_or("-")} ${if m.joint == "" then "-" else m.joint}"
+    val joined = word(in_document(item_document(source))[0].met.unwrap())
+
+    assert_eq(word(apart(source)[0].met.unwrap()), joined, source)
+    joined
+end whose
+
+@test
+private a_flat_face_is_as_far_as_it_is_straight_and_slanted()
+    assert_eq(said(BOX + "range_finder(\"a\", { at: [0, -50, 10], along: \"y\" })"), "40")
+    assert_eq(said(BOX + "range_finder(\"a\", { at: [3, 4, 100], along: [0, 0, -1] })"), "80")
+    assert_eq(said(BOX + "range_finder(\"a\", { at: [-20, -50, 10], along: [1, 2, 0] })"), "44.721", "40 mm in y at half as much in x")
+
+    val m = apart(BOX + "range_finder(\"a\", { at: [-20, -50, 10], along: [1, 2, 0] })")[0].met.unwrap()
+
+    near(m.at, Vec3(0.0, -10.0, 10.0), "the place")
+    assert((m.distance - 40.0 * 5.0.sqrt() / 2.0).abs() < 1.0e-6, "to a part of a micron")
+end a_flat_face_is_as_far_as_it_is_straight_and_slanted
+
+@test
+private a_sphere_is_met_on_its_own_facets()
+    assert_eq(said("show(sphere(40))\nrange_finder(\"a\", { at: [0, 0, 100], along: [0, 0, -1] })"), "60", "at a corner of it, its top")
+
+    // A little off every line of symmetry, where the facets are at most this far inside the ball.
+    val m = apart("show(sphere(40, { sides: 128 }))\nrange_finder(\"a\", { at: [3, -70, 24], along: \"y\" })")[0].met.unwrap()
+    val ball = 70.0 - (400.0 - 9.0 - 16.0).sqrt()
+
+    assert(m.distance >= ball && m.distance < ball + 0.05, s"${m.distance} for a ball at ${ball}")
+end a_sphere_is_met_on_its_own_facets
+
+@test
+private through_a_hole_it_is_as_far_as_what_is_behind()
+    val plate = "show((box(60, 60, 5) - cylinder(20, 30).at(0, 0, -10)).at(0, 0, 50))\nshow(box(30, 30, 10))\n"
+
+    assert_eq(said(plate + "range_finder(\"a\", { at: [0, 0, 100], along: [0, 0, -1] })\nrange_finder(\"b\", { at: [20, 0, 100], along: [0, 0, -1] })"), "90 45")
+    assert_eq(whose(plate + "range_finder(\"a\", { at: [0, 0, 100], along: [0, 0, -1] })"), "test 2 -")
+    assert_eq(whose(plate + "range_finder(\"a\", { at: [0, 0, 52], along: \"x\" })"), "test 1 -", "the side of the hole itself")
+
+@test
+private past_an_edge_it_goes_on()
+    val at = (x: string) -> s"range_finder(\"a\", { at: [${x}, -50, 10], along: \"y\" })"
+
+    assert_eq(said(BOX + at("9.999")), "40", "a micron within it")
+    assert_eq(said(BOX + at("10.001")), "-", "a micron past it")
+    assert_eq(said(BOX + at("10")), "40", "on it")
+
+@test
+private what_is_out_of_reach_is_not_there()
+    val reach = (mm: string) -> BOX + s"range_finder(\"a\", { at: [0, -50, 10], along: \"y\", reach: ${mm} })"
+
+    assert_eq(said(reach("39.99")), "-", "just short of it")
+    assert_eq(said(reach("40")), "40", "as far as it")
+    assert_eq(said(reach("40.01")), "40", "just past it")
+    assert_eq(said(BOX + "range_finder(\"a\", { at: [0, -50, 10], along: [0, -1, 0] })"), "-", "behind it")
+    assert(apart(reach("39.99"))[0].met.is_none(), "and nothing was met")
+end what_is_out_of_reach_is_not_there
+
+@test
+private on_a_joint_it_measures_from_where_that_is()
+    val arm = "val m = jointed(box(40, 40, 10)).hinge(\"arm\", box(10, 10, 60), { at: [0, 0, 10], axis: \"y\" }).range_finder(\"tip\", { at: [0, 0, 60], along: \"z\" })\n" +
+              "show(box(10, 100, 200).at(205, 0, 0))\n"
+
+    assert_eq(said(arm + "show(m.set({ arm: 90 }))"), "140", "level, from the end of the arm")
+    assert_eq(said(arm + "show(m.set({ arm: 60 }))"), "170.94", "raised: what is left of 200 across, along the slope")
+    assert_eq(said(arm + "show(m)"), "-", "straight up")
+end on_a_joint_it_measures_from_where_that_is
+
+@test
+private it_sees_what_carries_it()
+    val m = "jointed(box(40, 40, 10)).hinge(\"arm\", box(10, 10, 60), { at: [0, 0, 10], axis: \"y\" })"
+
+    assert_eq(whose(s"show(${m}.range_finder(\"tip\", { at: [50, 0, 30], along: [-1, 0, 0] }))"), "test 2 arm", "the very part it is on")
+    assert_eq(whose(s"show(${m}.range_finder(\"tip\", { at: [15, 0, 30], along: [0, 0, -1] }))"), "test 1 -", "and what that is on, which is on no joint")
+end it_sees_what_carries_it
+
+@test
+private from_a_face_it_measures_away_and_into_it_nothing()
+    val wall = BOX + "show(box(20, 20, 20).at(60, 0, 0))\n"
+
+    assert_eq(said(wall + "range_finder(\"a\", { at: [10, 0, 10], along: \"x\" })"), "40", "on the face, away from it")
+    assert_eq(said(wall + "range_finder(\"a\", { at: [10, 0, 10], along: [1, 0, 0.1] })"), "40.2", "not quite square")
+    assert_eq(said(wall + "range_finder(\"a\", { at: [10, 0, 10], along: [-1, 0, 0] })"), "0", "into the face")
+    assert_eq(said(wall + "range_finder(\"a\", { at: [9.9999995, 0, 10], along: \"x\" })"), "40", "a hair inside it")
+    assert_eq(said(wall + "range_finder(\"a\", { at: [10, 10, 20], along: [1, -0.1, -0.1] })"), "40.398", "on a corner of it")
+end from_a_face_it_measures_away_and_into_it_nothing
+
+@test
+private along_a_face_it_comes_to_what_stands_there()
+    val plate = "show(box(200, 200, 10))\nshow(box(20, 20, 20).at(50, 0, 10))\nshow(box(20, 20, 60).at(150, 0, 0))\n"
+
+    assert_eq(said(plate + "range_finder(\"a\", { at: [0, 0, 10], along: \"x\" })"), "40", "on the plate")
+    assert_eq(said(plate + "range_finder(\"a\", { at: [0, 0, 9.9999995], along: \"x\" })"), "40", "and a hair in it")
+    assert_eq(said(plate + "range_finder(\"a\", { at: [0, 30, 10], along: \"x\" })"), "-", "beside what stands there")
+end along_a_face_it_comes_to_what_stands_there
+
+@test
+private inside_a_solid_it_measures_out_of_it()
+    val wall = "show(box(20, 100, 100).at(60, 0, 0))\n"
+
+    assert_eq(said(BOX + wall + "range_finder(\"a\", { at: [0, 0, 10], along: \"x\" })"), "50", "past its own inside")
+    assert_eq(said(BOX + "range_finder(\"a\", { at: [0, 0, 10], along: \"x\" })"), "-", "and nothing beyond")
+
+    // What is buried in another, or stands against it, is no surface, one part after another.
+    val row = "show(box(20, 20, 20))\nshow(box(20, 20, 20).at(15, 0, 0))\nshow(box(10, 20, 20).at(30, 0, 0))\n" + wall
+
+    assert_eq(said(row + "range_finder(\"a\", { at: [0, 0, 10], along: \"x\" })"), "50")
+    assert_eq(said("show(box(40, 40, 40) - box(20, 20, 20).at(0, 0, 10))\nrange_finder(\"a\", { at: [3, 0, 20], along: \"x\" })"), "7", "in a hollow it is not inside")
+    assert_eq(said("show(box(40, 40, 40) - box(20, 20, 20).at(0, 0, 10))\nrange_finder(\"a\", { at: [-15, 0, 20], along: \"x\" })"), "25", "out of a wall into the hollow")
+end inside_a_solid_it_measures_out_of_it
+
+@test
+private a_loose_hole_is_not_in_the_way()
+    val doc = item_document(BOX + "range_finder(\"a\", { at: [0, -50, 10], along: \"y\" })")
+    val id = doc.add_shape(Primitive.Box)
+
+    doc.set_transform(id, Transform(Vec3(0.0, -30.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+    assert_eq(distance(in_document(doc)[0]), "10", "as a solid it is")
+    doc.select(Some(id))
+    doc.set_hole(true).unwrap()
+    assert_eq(distance(in_document(doc)[0]), "40", "as a hole it is not")
+end a_loose_hole_is_not_in_the_way
+
+// ## In a document
+
+private val SLANT = "val s = param(\"s\", 0, { min: -5, max: 5, play: 1 })\nshow(box(20, 20, 20))\nshow(box(20, 20, 20).at(60, 0, 0))\n" +
+                    "range_finder(\"eye\", { at: [10, s, 10], along: \"x\" })"
+
+@test
+private a_stretched_carrier_measures_what_is_there()
+    val doc = item_document(SLANT)
+    val id = doc.items()[0].id
+
+    doc.set_transform(id, Transform(Vec3(5.0, 6.0, 7.0), Quaternion.identity(), Vec3(3.0, 2.0, 0.5)))
+
+    val m = in_document(doc)[0].met.unwrap()
+
+    assert_eq(told(Some(m.distance)), "120", "40 mm stretched three times, in millimetres of the scene")
+    near(m.at, Vec3(155.0, 6.0, 12.0), "where")
+    assert_eq((m.item, m.name, m.part), (id, "test", Some(2)))
+
+    // A reach is not stretched: it is the finder's own.
+    val short = item_document("show(box(20, 20, 20))\nrange_finder(\"a\", { at: [30, 0, 10], along: [-1, 0, 0], reach: 30 })")
+
+    assert_eq(distance(in_document(short)[0]), "20")
+    short.set_transform(short.items()[0].id, Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(2.0, 1.0, 1.0)))
+    assert_eq(distance(in_document(short)[0]), "-")
+end a_stretched_carrier_measures_what_is_there
+
+@test
+private a_mirrored_and_turned_carrier_measures_the_other_way()
+    val doc = item_document("show(box(20, 20, 20))\nshow(box(20, 20, 20).at(60, 0, 0))\nshow(box(20, 20, 20).at(200, 0, 0))\nrange_finder(\"eye\", { at: [70, 0, 10], along: \"x\" })")
+    val id = doc.items()[0].id
+
+    assert_eq(in_document(doc)[0].met.unwrap().part, Some(3))
+    doc.select(Some(id))
+    doc.mirror_selected(0).unwrap()
+
+    // The box round it all goes from -10 to 210, so what was at 70 is at 130.
+    val r = in_document(doc)[0]
+    val m = r.met.unwrap()
+
+    near(r.of.finder.stand.at, Vec3(130.0, 0.0, 10.0), "where it stands")
+    assert_eq((told(Some(m.distance)), m.part), ("120", Some(3)))
+    near(m.at, Vec3(10.0, 0.0, 10.0), "where the far part is now")
+
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), Quaternion.from_axis_angle([0.6, 0.0, 0.8], 0.7), Vec3(1.0, 1.0, 1.0)))
+
+    val turned = in_document(doc)[0].met.unwrap()
+
+    assert_eq((told(Some(turned.distance)), turned.part), ("120", Some(3)), "and turned as well")
+end a_mirrored_and_turned_carrier_measures_the_other_way
+
+@test
+private what_is_moved_by_hand_is_found_where_it_is_now()
+    val doc = item_document(BOX + "range_finder(\"eye\", { at: [10, 0, 10], along: \"x\" })")
+    val id = doc.add_shape(Primitive.Box)
+    val put = (x: real) -> doc.set_transform(id, Transform(Vec3(x, 0.0, 0.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+
+    put(100.0)
+    assert_eq(distance(in_document(doc)[0]), "80")
+    put(50.0)
+
+    val m = in_document(doc)[0].met.unwrap()
+
+    assert_eq((told(Some(m.distance)), m.item, m.name, m.part, m.joint), ("30", id, "Box", None, ""))
+    doc.undo()
+    assert_eq(distance(in_document(doc)[0]), "80", "and back")
+end what_is_moved_by_hand_is_found_where_it_is_now
+
+@test
+private another_value_of_a_parameter_and_a_step_measure_anew()
+    val doc = new_document()
+    val id = add_script(doc, "test.sl", "val w = param(\"w\", 20, { min: 10, max: 60, play: 1 })\nshow(box(20, 20, 20))\nshow(box(w, 20, 20).at(80, 0, 0))\n" +
+                                       "range_finder(\"eye\", { at: [w / 2, 0, 10], along: \"x\" })").unwrap()
+
+    assert_eq(distance(in_document(doc)[0]), "60")
+
+    val item = doc.find(id).unwrap()
+    val step = step_of(doc, played_item(doc, id, "w", 60.0, item).unwrap())
+    val m = ranges_of(doc, finders_in(doc, Some((id, step))).view(), Some((id, step)))[0].met.unwrap()
+
+    assert_eq((told(Some(m.distance)), m.item, m.part), ("20", id, None), "as the step has it, from 30 to 50")
+    assert_eq(distance(in_document(doc)[0]), "60", "and the item itself as it was")
+    set_parameter(doc, id, "w", Setting.Number(40.0)).unwrap()
+    assert_eq(distance(in_document(doc)[0]), "40")
+end another_value_of_a_parameter_and_a_step_measure_anew
+
+@test
+private in_a_group_it_is_the_thing_in_it_that_is_met_or_the_group_where_a_hole_cut()
+    val doc = item_document("show(box(20, 20, 20))\nshow(jointed().hinge(\"door\", box(20, 20, 20).at(60, 0, 0)))\nrange_finder(\"eye\", { at: [10, 0, 10], along: \"x\" })")
+    val id = doc.items()[0].id
+    val cutter = doc.add_shape(Primitive.Box)
+
+    doc.set_transform(cutter, Transform(Vec3(50.0, 0.0, 15.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+    doc.select(Some(cutter))
+    doc.set_hole(true).unwrap()
+    doc.select(Some(id))
+    doc.toggle_selected(cutter)
+    doc.group_selected().unwrap()
+
+    val m = in_document(doc)[0].met.unwrap()
+
+    assert_eq((told(Some(m.distance)), m.item, m.part, m.joint), ("40", id, Some(2), "door"), "under the cut")
+
+    val group = doc.items()[0]
+
+    doc.set_transform(group.id, Transform(group.transform.translation + Vec3(0.0, 0.0, 30.0), group.transform.rotation, group.transform.scale))
+    assert_eq(in_document(doc)[0].met.unwrap().part, Some(2), "the group moved")
+    doc.undo()
+
+    val high = item_document("show(box(20, 20, 20))\nshow(box(20, 20, 20).at(60, 0, 0))\nrange_finder(\"eye\", { at: [10, 0, 18], along: \"x\" })")
+    val first = high.items()[0].id
+    val hole = high.add_shape(Primitive.Box)
+
+    high.set_transform(hole, Transform(Vec3(50.0, 0.0, 15.0), Quaternion.identity(), Vec3(1.0, 1.0, 1.0)))
+    high.select(Some(hole))
+    high.set_hole(true).unwrap()
+    high.select(Some(first))
+    high.toggle_selected(hole)
+    high.group_selected().unwrap()
+
+    val cut = in_document(high)[0].met.unwrap()
+
+    assert_eq((told(Some(cut.distance)), cut.item, cut.name, cut.part), ("50", high.items()[0].id, "Group", None), "on the face the hole left")
+end in_a_group_it_is_the_thing_in_it_that_is_met_or_the_group_where_a_hole_cut
+
+@test
+private two_things_with_a_finder_of_one_name_have_two()
+    val doc = item_document(BOX + "range_finder(\"eye\", { at: [10, 0, 10], along: \"x\" })")
+
+    add_script(doc, "other.sl", "show(box(20, 20, 20))\nrange_finder(\"eye\", { at: [0, 0, 50], along: [0, 0, -1] })").unwrap()
+
+    val all = in_document(doc)
+    val names: Buf[string] = buf()
+
+    for r in all.view() do names.push(r.of.name)
+
+    assert_eq(names.view(), ["eye", "eye 2"][..])
+    assert_eq(distance(all[1]), "30")
+    assert_eq(place_named(names.view(), "ear", "range finder", "range_finder"), Err("There is no range finder \"ear\": there are \"eye\", \"eye 2\""))
+    assert_eq(place_named([], "ear", "range finder", "range_finder"), Err("There is no range finder \"ear\", nor any other: a script makes one with `range_finder`"))
+end two_things_with_a_finder_of_one_name_have_two
+
+// ## Many rays
+
+@test
+private the_rows_of_a_scan_go_down_and_each_to_the_right()
+    // A wall ahead, and a post before it to the right and high up.
+    val scene = "show(box(400, 10, 400).at(0, 105, -200))\nshow(box(20, 20, 20).at(50, 50, 10))\n" +
+                "range_finder(\"a\", { along: \"y\", rays: [3, 3], spread: [90, 40] })"
+    val r = apart(scene)[0]
+    val joined = in_document(item_document(scene))[0]
+    var rows = ""
+
+    for i in 0..<r.distances.len()
+        rows = s"${rows}${if i > 0 && i % 3 == 0 then "/ " else ""}${told(r.distances[i])} "
+        assert_eq(told(joined.distances[i]), told(r.distances[i]), "joined")
+
+    // 100 to the wall, 45 degrees to either side and 20 up and down; the post's face is at y = 40, met at x = 40.
+    val (straight, aside, slope) = (told(Some(100.0)), told(Some(100.0 * 2.0.sqrt())), 20.0 * 3.141592653589793 / 180.0)
+    val (up, far) = (told(Some(100.0 / slope.cos())), told(Some(100.0 * 2.0.sqrt() / slope.cos())))
+    val post = told(Some(40.0 * 2.0.sqrt() / slope.cos()))
+
+    assert_eq(rows, s"${far} ${up} ${post} / ${aside} ${straight} ${aside} / ${far} ${up} ${far} ")
+    assert_eq(distance(r), post, "the nearest of them is what it measures")
+    assert_eq(r.met.unwrap().part, Some(2))
+end the_rows_of_a_scan_go_down_and_each_to_the_right
+
+@test
+private many_rays_find_what_one_at_a_time_do()
+    // Fifty turned balls and boxes, and the same rays sent by one finder and by as many finders as there are, which puts them through
+    // trees and not.
+    val things = "for i in 0..<50 do show(if i % 2 == 0 then sphere(14).at(30 + 7 * (i % 7), 20 * (i % 5) - 40, 3 * i) else box(9, 12, 15).turned(i * 7, i * 11, i * 13).at(40 + 9 * (i % 6), 21 * (i % 4) - 35, 3 * i))\n"
+    val scan = in_document(item_document(things + "range_finder(\"a\", { at: [-40, 0, 70], along: \"x\", rays: [13, 11], spread: [70, 90] })"))[0]
+    val f = scan.of.finder
+    var met = 0
+
+    for row in 0..<11
+        for column in 0..<13
+            val w = f.way(column, row)
+            val one = apart(things + s"range_finder(\"a\", { at: [-40, 0, 70], along: [${w.x}, ${w.y}, ${w.z}] })")[0]
+            val (a, b) = (scan.distances[usize(row * 13 + column)], one.distances[0])
+
+            if (a, b) is (Some(x), Some(y))
+                met += 1
+                assert((x - y).abs() < 1.0e-4, s"ray ${column}, ${row}: ${x} and ${y}")
+            else
+                assert(a.is_none() && b.is_none(), s"ray ${column}, ${row}")
+
+    assert(met > 30 && met < 143, s"${met} rays met something")
+end many_rays_find_what_one_at_a_time_do
+
+@test
+private a_scan_from_inside_its_mounting_sees_out_of_it()
+    val r = in_document(item_document("show(box(20, 20, 20))\nshow(box(10, 300, 300).at(105, 0, -100))\nrange_finder(\"a\", { at: [0, 0, 10], along: \"x\", rays: 31, spread: 60 })"))[0]
+
+    for i in 0..<r.distances.len()
+        val turn = (real(i) * 2.0 - 30.0) * 3.141592653589793 / 180.0
+
+        assert((r.distances[i].unwrap() - 100.0 / turn.cos()).abs() < 1.0e-3, s"ray ${i}")
+end a_scan_from_inside_its_mounting_sees_out_of_it
+
+@test
+private the_example_measures_the_blocks_under_it()
+    // The tip of the probe is at 94, and the floor at 8.
+    for (along, wanted) in [(-60.0, 66.0), (-15.0, 41.0), (30.0, 86.0), (18.0, 56.0), (-90.0, 86.0)]
+        val run = run_script(GAUGE, "height_gauge.sl", [("along", Setting.Number(along))]).unwrap()
+        val all = ranges_of(script_document(run).unwrap(), run.finders.view())
+        val m = all[0].met.unwrap()
+
+        assert_eq((all[0].of.name, all[1].of.name, all[1].distances.len()), ("height", "fan", 13usize))
+        assert((m.distance - wanted).abs() < 1.0e-3, s"${m.distance} at ${along}")
+        assert((all[1].distances[6].unwrap() - wanted).abs() < 1.0e-3, "the middle of the fan is the same ray")
+    end for
+end the_example_measures_the_blocks_under_it
+
+// ## As text
+
+@test
+private the_json_has_what_a_script_gives_and_what_was_found()
+    val one = ranges_json(apart(BOX + "range_finder(\"front \\\"a\\\"\", { at: [0, -50, 10], along: \"y\", reach: 200 })\nrange_finder(\"b\", { at: [0, -50, 10], along: [0, -1, 0] })").view())
+
+    assert_eq(one, "[{\"name\":\"front \\\"a\\\"\",\"item\":null,\"at\":[0,-50,10],\"along\":[0,1,0],\"up\":[0,0,1],\"reach\":200,\"distance\":40," +
+                   "\"met\":{\"at\":[0,-10,10],\"item\":null,\"name\":\"test\",\"part\":1,\"joint\":null}}," +
+                   "{\"name\":\"b\",\"item\":null,\"at\":[0,-50,10],\"along\":[0,-1,0],\"up\":[0,0,1],\"reach\":null,\"distance\":null,\"met\":null}]")
+    assert(parse(one).is_ok(), "JSON")
+    assert_eq(ranges_json([]), "[]")
+
+    val scan = range_json(apart(BOX + "range_finder(\"a\", { at: [0, -50, 10], along: \"y\", rays: [3, 2], spread: [90, 0.002] })")[0])
+
+    assert(parse(scan).is_ok(), scan)
+    assert(scan.contains("\"rays\":[3,2],\"spread\":[90,0.002],\"distance\":40,"), scan)
+    assert(scan.contains(",\"distances\":[[null,40,null],[null,40,null]]}"), scan)
+end the_json_has_what_a_script_gives_and_what_was_found
+
+@test
+private the_report_ends_with_them_where_there_are_any()
+    val doc = item_document(BOX + "range_finder(\"a\", { at: [0, -50, 10], along: \"y\" })")
+    val facts = facts_of(doc, CORE_ONE).unwrap()
+
+    assert_eq(report_json(facts, []), facts_json(facts), "nothing of them where there is none")
+
+    val text = report_json(facts, [], in_document(doc).view())
+
+    assert(parse(text).is_ok(), text)
+    assert(text.contains(",\"range_finders\":[{\"name\":\"a\",\"item\":1,"), text)
+end the_report_ends_with_them_where_there_are_any

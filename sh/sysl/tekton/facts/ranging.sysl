@@ -1,0 +1,487 @@
+module sh.sysl.tekton.facts
+
+import sh.sysl.tekton.document.{Document, FLOATS_PER_VERTEX, Node, Step, Transform, name_as_mesh}
+import sh.sysl.tekton.lens.{NamedFinder, stand_json}
+import sh.sysl.tekton.space.{Aabb, Ray, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+import sysl.math.{max, min, pi}
+import sysl.text.str_builder
+
+// What the range finders in a scene find: how far it is from each, the way it faces, to the first thing there.
+//
+// **Against the triangles that are shown**, those of every solid on the ground where it stands, a group with its holes cut and the
+// carrier of the finder among them. A loose hole is nothing in the way.
+//
+// **Only a face that is turned toward the ray stops it**, as only such a face is seen. So a finder on a face that measures away from it
+// is not stopped by what it is mounted on, and one inside a solid measures from where the ray comes out of that.
+//
+// **Solids that press into each other or touch are as one**, as they are to a printer: what is buried in another is no surface.
+// A script's parts are so the same to a finder whether they stand in a document by themselves or joined as one item.
+
+// How far apart two faces may be that touch, and a finder from the face it stands on, in millimetres.
+const TOUCHING: real = 0.001
+
+// How many times around a point a solid's surface must go for the point to be inside: once inside and not at all outside, but for
+// rounding. On a face it is half.
+private const WHOLLY_INSIDE: real = 0.999
+private const SOME_INSIDE: real = 0.25
+
+// From how many rays on the triangles are put in trees first. Making those takes as long as some tens of rays without.
+private const WORTH_A_TREE: int = 24
+
+// The most solids a ray that begins inside one is followed out through.
+private const MOST_BURIED: int = 1000
+
+// How near a part's own face must be to where a ray met a solid for that to be the part's, in millimetres.
+private const SAME_FACE: real = 0.01
+
+// What is in the way of a finder.
+struct Met
+    distance: real
+    at: Vec3
+
+    // The thing it belongs to, which in a group is the one in it, or 0 for the script of a document that is made of its parts, and what
+    // that is called.
+    item: int
+    name: string
+
+    // Which of a script's parts it is, from 1, where that is known, and the joint that one is on, or nothing.
+    part: Option[int]
+    joint: string
+end Met
+
+// What a finder finds.
+struct Ranged
+    of: NamedFinder
+
+    // How far each ray went, a row after another from the top and each from the left, or nothing where there was nothing in reach.
+    distances: Buf[Option[real]]
+
+    // What the shortest of them met.
+    met: Option[Met]
+end Ranged
+
+// The script whose parts a document's first things are, each a thing by itself: what it is called, and the joint each is on.
+struct Loose
+    name: string
+    joints: []const string
+
+// What each of these finders finds in a document. `shown` is an item that is as a step has it, in the place of what it is in the document;
+// which part of it is met is not known then.
+ranges_of(doc: &Document, finders: []const NamedFinder, shown: Option[(int, &sync Step)] = None, loose: Option[Loose] = None) -> Buf[Ranged]
+    val out: Buf[Ranged] = buf()
+
+    if finders.len == 0 then return out
+
+    var rays = 0
+
+    for f in finders do rays += f.finder.rays
+
+    val scene = Scene(doc, buf(), rays >= WORTH_A_TREE)
+
+    for item in doc.items()
+        if !item.hole then scene.bodies.push(body_of(doc, item, shown.filter(s -> s.0 == item.id).map(s -> s.1)))
+
+    for f in finders do out.push(scene.found(f, shown.map(s -> s.0), loose))
+
+    out
+end ranges_of
+
+// The JSON list of what these found.
+ranges_json(all: []const Ranged) -> string
+    var out = str_builder()
+
+    out.push("[")
+
+    for i in 0..<all.len
+        if i > 0 then out.push(",")
+
+        out.push(range_json(all[i]))
+
+    out.push("]")
+    out.finish()
+end ranges_json
+
+// One of them: the finder as a script gives it, the `distance` to the nearest thing any of its rays met, or `null`, and as `met` the
+// place and what is there. One of several rays has the `distances` of them all too, a list for each row from the top.
+range_json(r: Ranged) -> string
+    val f = r.of.finder
+    var out = str_builder()
+
+    out.push(s"{${stand_json(r.of.name, r.of.item, f.stand)},\"reach\":${if f.reach.is_finite() then number(f.reach) else "null"}")
+
+    if f.rays > 1 then out.push(s",\"rays\":[${f.columns},${f.rows}],\"spread\":[${number(f.across)},${number(f.down)}]")
+
+    r.met match
+        Some(m) ->
+            out.push(s",\"distance\":${number(m.distance)},\"met\":{\"at\":${vector(m.at)},\"item\":${if m.item == 0 then "null" else s"${m.item}"},")
+            out.push(s"\"name\":${quoted(m.name)},\"part\":${m.part.map(n -> s"${n}").unwrap_or("null")},\"joint\":${if m.joint == "" then "null" else quoted(m.joint)}}")
+        None -> out.push(",\"distance\":null,\"met\":null")
+
+    if f.rays > 1
+        out.push(",\"distances\":[")
+
+        for i in 0..<r.distances.len()
+            out.push(if i == 0 then "[" elif i % usize(f.columns) == 0 then "],[" else ",")
+            out.push(r.distances[i].map(d -> number(d)).unwrap_or("null"))
+
+        out.push("]]")
+    end if
+
+    out.push("}")
+    out.finish()
+end range_json
+
+// Triangles laid out as a mesh's are, in the space of what they are of, with the box round them, and the tree of them once one is made.
+private struct Skin
+    vertices: []const f32
+    indices: []const u32
+    box: Aabb
+    tree: Option[&Tree]
+end Skin
+
+// A solid thing where it stands.
+private struct Body
+    item: &Node
+    place: Transform
+    skins: Buf[&Skin]
+
+    private into(self, r: Ray) -> Ray = Ray(self.place.unapply(r.origin), self.place.unmapped(r.direction))
+
+    // The first face from `from` on along a ray by which it leaves the thing, or by which it enters: how far, and the way the face
+    // looks. Distances are the same in every space, since a direction is not brought back to length one in another.
+    first(self, r: Ray, leaving: bool, from: real, trees: bool) -> Option[(real, Vec3)]
+        val own = self.into(r)
+        var best: Option[(real, Vec3)] = None
+
+        for s in self.skins.view()
+            if entry(s.box, own) == real.infinity() then continue
+
+            val found = if trees then tree_in(s).first(own, leaving, from) else first_of(s, own, leaving, from)
+
+            if found is Some((at, _)) && best.map(b -> at < b.0).unwrap_or(true) then best = found
+
+        best.map(b -> (b.0, self.outward(b.1)))
+    end first
+
+    // Which way a face looks in the scene that looks this way in the thing's own space.
+    private outward(self, n: Vec3) -> Vec3
+        val s = self.place.scale
+
+        self.place.turned(Vec3(n.x / s.x, n.y / s.y, n.z / s.z)).unit()
+
+    // How many times the surface of the thing goes around a point: 1 inside, 0 outside, a half on a face.
+    around(self, p: Vec3) -> real
+        val q = self.place.unapply(p)
+        var sum = 0.0
+
+        for s in self.skins.view()
+            if !holds(s.box, q, Vec3(0.0, 0.0, 0.0)) then continue
+
+            var i = 0usize
+
+            while i < s.indices.len
+                sum += angle_of(corner(s.vertices, s.indices[i]) - q, corner(s.vertices, s.indices[i + 1]) - q, corner(s.vertices, s.indices[i + 2]) - q)
+                i += 3
+        end for
+
+        sum / (4.0 * pi)
+    end around
+
+    // The ways the faces look that a point is on, each once.
+    faces_at(self, p: Vec3, out: Buf[Vec3])
+        val q = self.place.unapply(p)
+        val s = self.place.scale
+        val near = Vec3(TOUCHING / s.x, TOUCHING / s.y, TOUCHING / s.z)
+        val far = near.x.max(near.y).max(near.z)
+
+        for skin in self.skins.view()
+            if !holds(skin.box, q, near) then continue
+
+            var i = 0usize
+
+            while i < skin.indices.len
+                val (a, b, c) = (corner(skin.vertices, skin.indices[i]), corner(skin.vertices, skin.indices[i + 1]), corner(skin.vertices, skin.indices[i + 2]))
+                val n = (b - a).cross(c - a)
+                val off = (q - a).dot(n)
+
+                i += 3
+
+                // The plane is looked at in the thing's own space, where that is quick, and what is near it in the scene.
+                if off * off > far * far * n.dot(n) then continue
+
+                if is_on(p, self.place.apply(a), self.place.apply(b), self.place.apply(c))
+                    val way = self.outward(n)
+
+                    if !out.view().any(w -> w.dot(way) > 0.999999) then out.push(way)
+            end while
+        end for
+    end faces_at
+end Body
+
+private body_of(doc: &Document, item: &Node, step: Option[&sync Step]) -> Body
+    val skins: Buf[&Skin] = buf()
+
+    step match
+        Some(s) -> for piece in s.pieces.view() do skins.push(Skin(piece.vertices.view(), piece.indices.view(), box_round(piece.vertices.view()), None))
+        None ->
+            val mesh = doc.mesh_of(item)
+
+            if mesh.indices.len() > 0 then skins.push(Skin(mesh.vertices.view(), mesh.indices.view(), box_round(mesh.vertices.view()), None))
+
+    Body(item, item.transform, skins)
+end body_of
+
+private box_round(vertices: []const f32) -> Aabb
+    var box = Aabb(corner(vertices, 0), corner(vertices, 0))
+
+    for i in 1..<vertices.len / FLOATS_PER_VERTEX
+        val p = corner(vertices, u32(i))
+
+        box = box.joined(Aabb(p, p))
+
+    box
+end box_round
+
+private tree_in(s: &Skin) -> &Tree
+    if s.tree is Some(made) then return made
+
+    val made = tree_over(s.vertices, s.indices)
+
+    s.tree = Some(made)
+    made
+end tree_in
+
+// What `Tree.first` answers, from every triangle one after another.
+private first_of(s: &Skin, r: Ray, leaving: bool, from: real) -> Option[(real, Vec3)]
+    var nearest = real.infinity()
+    var way = Vec3(0.0, 0.0, 0.0)
+    var i = 0usize
+
+    while i < s.indices.len
+        val a = corner(s.vertices, s.indices[i])
+        val ab = corner(s.vertices, s.indices[i + 1]) - a
+        val ac = corner(s.vertices, s.indices[i + 2]) - a
+        val n = ab.cross(ac)
+        val faces = n.dot(r.direction)
+
+        i += 3
+
+        if if leaving then faces > 0.0 else faces < 0.0
+            if Triangle(a, ab, ac, n).met(r) is Some(at)
+                if at >= from && at < nearest
+                    nearest = at
+                    way = n.unit()
+    end while
+
+    if nearest < real.infinity() then Some((nearest, way)) else None
+end first_of
+
+private holds(b: Aabb, p: Vec3, by: Vec3) -> bool =
+    p.x >= b.min.x - by.x && p.x <= b.max.x + by.x && p.y >= b.min.y - by.y && p.y <= b.max.y + by.y &&
+    p.z >= b.min.z - by.z && p.z <= b.max.z + by.z
+
+// How much of all there is to see from a point a triangle takes up, whose corners are told from there, as a solid angle: more than 0
+// where its back is seen.
+private angle_of(a: Vec3, b: Vec3, c: Vec3) -> real
+    val (x, y, z) = (a.length(), b.length(), c.length())
+    val down = x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y
+    val up = a.dot(b.cross(c))
+
+    // From a point in the triangle's own plane it takes up nothing, and on the triangle itself half of all, which has no sign.
+    if up == 0.0 && down <= 0.0 then 0.0 else 2.0 * up.atan2(down)
+end angle_of
+
+// Whether a point is on a triangle, or as near as two things are that touch.
+private is_on(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> bool
+    val n = (b - a).cross(c - a)
+    val size = n.length()
+
+    if size == 0.0 || (p - a).dot(n).abs() > TOUCHING * size then return false
+
+    val inside = (from: Vec3, to: Vec3) -> (to - from).cross(p - from).dot(n) >= -TOUCHING * size * (to - from).length()
+
+    inside(a, b) && inside(b, c) && inside(c, a)
+end is_on
+
+// Everything solid in a document, and whether its triangles are to be in trees.
+private struct Scene
+    doc: &Document
+    bodies: Buf[Body]
+    trees: bool
+
+    private found(self, of: NamedFinder, stepped: Option[int], loose: Option[Loose]) -> Ranged
+        val f = of.finder
+        val (from, off) = self.clear_of(f.stand.at)
+        val inside = self.inside(from)
+        val distances: Buf[Option[real]] = buf()
+        var nearest: Option[(real, usize, Ray, real)] = None
+
+        for row in 0..<f.rows
+            for column in 0..<f.columns
+                val ray = Ray(from, f.way(column, row))
+
+                self.reached(ray, inside) match
+                    Some((along, body, face)) ->
+                        val distance = along + shift(off, ray.direction, face)
+
+                        if distance > f.reach + TOUCHING
+                            distances.push(None)
+                        else
+                            val told = distance.max(0.0)
+
+                            distances.push(Some(told))
+
+                            if nearest.map(n -> told < n.0).unwrap_or(true) then nearest = Some((told, body, ray, along))
+                    None -> distances.push(None)
+
+        val met = nearest.map(n -> self.named(n.1, n.2, n.3, n.0, f.stand.at, stepped, loose))
+
+        Ranged(of, distances, met)
+    end found
+
+    // Where a finder that stands here measures from, which is a little before the faces it is on, and how far that is from where it stands.
+    private clear_of(self, p: Vec3) -> (Vec3, Vec3)
+        val faces: Buf[Vec3] = buf()
+
+        for b in self.bodies.view() do b.faces_at(p, faces)
+
+        var away = Vec3(0.0, 0.0, 0.0)
+
+        for w in faces.view() do away = away + w
+
+        val off = away * (2.0 * TOUCHING / away.length().max(1.0))
+
+        (p + off, off)
+    end clear_of
+
+    // Which things a point is inside of, where it is inside of what they are together.
+    private inside(self, p: Vec3) -> Buf[bool]
+        val out: Buf[bool] = buf()
+        val some: Buf[bool] = buf()
+        var sum = 0.0
+
+        for b in self.bodies.view()
+            val n = b.around(p)
+
+            sum += n
+            some.push(n > SOME_INSIDE)
+
+        for s in some.view() do out.push(s && sum > WHOLLY_INSIDE)
+
+        out
+    end inside
+
+    // The first thing a ray comes to from outside, if there is one: how far, which, and the way its face looks. `inside` has the things
+    // it begins inside of.
+    private reached(self, ray: Ray, inside: Buf[bool]) -> Option[(real, usize, Vec3)]
+        val from = if inside.view().contains(true) then self.out_of(ray, inside) else 0.0
+        var best: Option[(real, usize, Vec3)] = None
+
+        for i in 0..<self.bodies.len()
+            if self.bodies[i].first(ray, false, from, self.trees) is Some((at, face))
+                if best.map(b -> at < b.0).unwrap_or(true) then best = Some((at, i, face))
+
+        best
+    end reached
+
+    // How far along a ray it is outside of everything, having begun inside of these.
+    private out_of(self, ray: Ray, inside: Buf[bool]) -> real
+        var from = 0.0
+
+        for step in 0..<MOST_BURIED
+            var far: Option[real] = None
+
+            for i in 0..<self.bodies.len()
+                val b = self.bodies[i]
+
+                if step == 0 && !inside[i] then continue
+
+                // Further on, a ray is inside of what it leaves before it enters it.
+                if b.first(ray, true, from, self.trees) is Some((out, _))
+                    if step == 0 || b.first(ray, false, from, self.trees).map(into -> out < into.0).unwrap_or(true)
+                        if far.map(f -> out > f).unwrap_or(true) then far = Some(out)
+            end for
+
+            far match
+                Some(out) -> from = out + TOUCHING
+                None -> return from
+        end for
+
+        from
+    end out_of
+
+    // What a ray met at `along`, with its name.
+    private named(self, body: usize, ray: Ray, along: real, distance: real, stands: Vec3, stepped: Option[int], loose: Option[Loose]) -> Met
+        val item = self.bodies[body].item
+        val at = stands + ray.direction * distance
+
+        if loose is Some(script)
+            // The things of the document that come after the parts are no script's.
+            val i = place_of(self.doc, item)
+
+            if i < script.joints.len then return Met(distance, at, 0, script.name, Some(int(i) + 1), script.joints[i])
+        end if
+
+        if stepped == Some(item.id) then return Met(distance, at, item.id, name_as_mesh(item), None, "")
+
+        val (owner, part) = owner_of(self.doc, item, ray, along)
+        val joint = if (owner.script, part) is (Some(script), Some(n)) then script.joints.get(usize(n) - 1).unwrap_or("") else ""
+
+        Met(distance, at, owner.id, name_as_mesh(owner), part, joint)
+    end named
+end Scene
+
+// What is to be added to the distance along a ray that began `off` from where the finder stands, for the distance from there to the plane
+// of the same face. To a face that the ray all but runs along, nothing is.
+private shift(off: Vec3, way: Vec3, face: Vec3) -> real
+    val slope = way.dot(face)
+
+    if slope.abs() < 0.001 then 0.0 else off.dot(face) / slope
+end shift
+
+private place_of(doc: &Document, item: &Node) -> usize
+    val items = doc.items()
+
+    for i in 0..<items.len do if items[i].id == item.id then return i
+
+    items.len
+end place_of
+
+// The thing in a tree of groups that a ray met at `along`, and which of its script's parts that was: the first whose own face is there. Where
+// none has one there, as on what a hole cut or inside a wall, it is the group itself.
+private owner_of(doc: &Document, node: &Node, ray: Ray, along: real) -> (&Node, Option[int])
+    if !node.is_group || node.is_hollow then return (node, None)
+
+    val t = node.transform
+    val own = unreflected(doc, node, Ray(t.unapply(ray.origin), t.unmapped(ray.direction)))
+
+    for i in 0..<node.children.len()
+        val child = node.children[i]
+
+        if child.hole then continue
+
+        val there = body_of(doc, child, None).first(own, false, along - SAME_FACE, false)
+
+        if there.map(f -> f.0 <= along + SAME_FACE).unwrap_or(false)
+            return if node.script.is_some() then (node, Some(int(i) + 1)) else owner_of(doc, child, own, along)
+    end for
+
+    (node, None)
+end owner_of
+
+// A ray in a node's own space as it is where the node's parts stand, before it is reflected.
+private unreflected(doc: &Document, node: &Node, r: Ray) -> Ray
+    if !node.mirror.any then return r
+
+    val middle = doc.local_bounds(node).center()
+    var (at, way) = (r.origin, r.direction)
+
+    for axis in 0..<3
+        if node.mirror.on(axis)
+            at = at.with_axis(axis, 2.0 * middle.axis(axis) - at.axis(axis))
+            way = way.with_axis(axis, -way.axis(axis))
+
+    Ray(at, way)
+end unreflected

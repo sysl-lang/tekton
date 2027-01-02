@@ -1,19 +1,23 @@
 module sh.sysl.tekton.document
 
-import sh.sysl.tekton.lens.{Lens, NamedLens, distinct, with_lens}
-import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.lens.{Lens, NamedFinder, NamedLens, RangeFinder, Stand, distinct, distinct_finders, standing}
 import sysl.buf.{Buf, buf}
 
-// The cameras the scripts of a document made, where they are now.
+// The cameras and the range finders the scripts of a document made, where they are now.
 //
 // **They belong to the scripted item**, in the space its parts are in, and go wherever it goes: with its place, turn, size and
-// reflection, and those of any group it is in. A stretch takes a camera to where it takes the point it stands at, and has it look at
-// what it looked at. Nothing of a document's solid is made of them.
+// reflection, and those of any group it is in. A stretch takes one to where it takes the point it stands at, and has it face
+// what it faced. Nothing of a document's solid is made of them.
 
 // A camera as a step keeps it: `key` stands for its name.
 struct KeptLens derives Eq
     key: u64
     lens: Lens
+
+// The same of a range finder.
+struct KeptFinder derives Eq
+    key: u64
+    finder: RangeFinder
 
 private key_of(name: string) -> u64
     var key = 0xcbf29ce484222325u64
@@ -23,77 +27,115 @@ private key_of(name: string) -> u64
     key
 end key_of
 
+// A scripted item with the nodes it is in, each before the one around it, and itself first.
+private struct Carrier
+    script: &Script
+    nodes: Buf[&Node]
+
+    id -> int = self.nodes[0].id
+
+    // What stands in the item's own space, where it is in the scene. What a step keeps is reflected with the item already.
+    private taken(self, doc: &Document, s: Stand, reflected_already: bool) -> Stand
+        var out = s
+
+        for i in 0..<self.nodes.len()
+            if i > 0 || !reflected_already then out = reflected(doc, self.nodes[i], out)
+
+            val t = self.nodes[i].transform
+
+            if t != identity_transform() then out = standing(t.apply(out.at), t.turned(out.ahead.times(t.scale)), t.turned(out.up.times(t.scale)))
+        end for
+
+        out
+    end taken
+end Carrier
+
+// Every scripted item of the document, in the order of its items.
+private carriers(doc: &Document) -> Buf[Carrier]
+    val out: Buf[Carrier] = buf()
+
+    for item in doc.items() do gather_carriers(item, buf(), out)
+
+    out
+end carriers
+
+private gather_carriers(node: &Node, around: Buf[&Node], out: Buf[Carrier])
+    val nodes: Buf[&Node] = buf()
+
+    nodes.push(node)
+    nodes.extend(around.view())
+
+    if node.script is Some(script) then out.push(Carrier(script, nodes))
+    else for child in node.children.view() do gather_carriers(child, nodes, out)
+end gather_carriers
+
+// A thing as a node's reflection has it, which is through the middle of the node's own box.
+private reflected(doc: &Document, node: &Node, s: Stand) -> Stand
+    if !node.mirror.any then return s
+
+    val middle = doc.local_bounds(node).center()
+    var (at, ahead, up) = (s.at, s.ahead, s.up)
+
+    for axis in 0..<3
+        if node.mirror.on(axis)
+            at = at.with_axis(axis, 2.0 * middle.axis(axis) - at.axis(axis))
+            ahead = ahead.with_axis(axis, -ahead.axis(axis))
+            up = up.with_axis(axis, -up.axis(axis))
+
+    standing(at, ahead, up)
+end reflected
+
+// The step that is shown of a carrier, where one is.
+private step_shown(c: Carrier, shown: Option[(int, &sync Step)]) -> Option[&sync Step] = shown.filter(s -> s.0 == c.id).map(s -> s.1)
+
 // Every camera in the document, in the order of its items, no two by one name. `shown` is an item that is seen as a step has it.
 cameras_in(doc: &Document, shown: Option[(int, &sync Step)] = None) -> Buf[NamedLens]
     val all: Buf[NamedLens] = buf()
 
-    for item in doc.items() do all.extend(cameras_of(doc, item, shown).view())
+    for c in carriers(doc).view()
+        for one in c.script.cameras.view()
+            if step_shown(c, shown) is Some(step)
+                for kept in step.lenses.view()
+                    if kept.key == key_of(one.own) then all.push(NamedLens(one.own, kept.lens.placed(c.taken(doc, kept.lens.stand, true)), c.id, one.own))
+            else
+                all.push(NamedLens(one.own, one.lens.placed(c.taken(doc, one.lens.stand, false)), c.id, one.own))
+    end for
 
     distinct(all.view())
 end cameras_in
 
-// The cameras under a node, in the space the node stands in.
-private cameras_of(doc: &Document, node: &Node, shown: Option[(int, &sync Step)]) -> Buf[NamedLens]
-    val own = own_cameras(doc, node, shown)
-    val out: Buf[NamedLens] = buf()
-    val t = node.transform
+// Every range finder in the document, as `cameras_in` has the cameras.
+finders_in(doc: &Document, shown: Option[(int, &sync Step)] = None) -> Buf[NamedFinder]
+    val all: Buf[NamedFinder] = buf()
 
-    for c in own.view()
-        val l = c.lens
-
-        out.push(with_lens(c, if t == identity_transform() then l
-                              else l.standing(t.apply(l.at), t.turned(l.ahead.times(t.scale)), t.turned(l.up.times(t.scale)))))
-
-    out
-end cameras_of
-
-// The same in the node's own space.
-private own_cameras(doc: &Document, node: &Node, shown: Option[(int, &sync Step)]) -> Buf[NamedLens]
-    val out: Buf[NamedLens] = buf()
-
-    if node.script is Some(script)
-        for c in script.cameras.view() do out.push(NamedLens(c.own, c.lens, node.id, c.own))
-
-        if shown is Some((id, step)) && id == node.id
-            val stepped: Buf[NamedLens] = buf()
-
-            for c in out.view()
-                for kept in step.lenses.view() do if kept.key == key_of(c.own) then stepped.push(with_lens(c, kept.lens))
-
-            return stepped
-    else
-        for child in node.children.view() do out.extend(cameras_of(doc, child, shown).view())
-
-    reflected_cameras(doc, node, out)
-end own_cameras
-
-// These as the node's reflection has them, which is through the middle of its own box.
-private reflected_cameras(doc: &Document, node: &Node, all: Buf[NamedLens]) -> Buf[NamedLens]
-    if !node.mirror.any || all.len() == 0 then return all
-
-    val middle = doc.local_bounds(node).center()
-    val out: Buf[NamedLens] = buf()
-
-    for c in all.view()
-        var (at, ahead, up) = (c.lens.at, c.lens.ahead, c.lens.up)
-
-        for axis in 0..<3
-            if node.mirror.on(axis)
-                at = at.with_axis(axis, 2.0 * middle.axis(axis) - at.axis(axis))
-                ahead = ahead.with_axis(axis, -ahead.axis(axis))
-                up = up.with_axis(axis, -up.axis(axis))
-
-        out.push(with_lens(c, c.lens.standing(at, ahead, up)))
+    for c in carriers(doc).view()
+        for one in c.script.finders.view()
+            if step_shown(c, shown) is Some(step)
+                for kept in step.finders.view()
+                    if kept.key == key_of(one.own) then all.push(NamedFinder(one.own, kept.finder.placed(c.taken(doc, kept.finder.stand, true)), c.id, one.own))
+            else
+                all.push(NamedFinder(one.own, one.finder.placed(c.taken(doc, one.finder.stand, false)), c.id, one.own))
     end for
 
-    out
-end reflected_cameras
+    distinct_finders(all.view())
+end finders_in
 
 // What a step of this item keeps of its cameras, in the space its triangles are in.
 private[document] kept_lenses(doc: &Document, item: &Node) -> Buf[KeptLens]
     val out: Buf[KeptLens] = buf()
 
-    for c in own_cameras(doc, item, None).view() do out.push(KeptLens(key_of(c.own), c.lens))
+    if item.script is Some(script)
+        for c in script.cameras.view() do out.push(KeptLens(key_of(c.own), c.lens.placed(reflected(doc, item, c.lens.stand))))
 
     out
 end kept_lenses
+
+// The same of its range finders.
+private[document] kept_finders(doc: &Document, item: &Node) -> Buf[KeptFinder]
+    val out: Buf[KeptFinder] = buf()
+
+    if item.script is Some(script)
+        for f in script.finders.view() do out.push(KeptFinder(key_of(f.own), f.finder.placed(reflected(doc, item, f.finder.stand))))
+
+    out
+end kept_finders
