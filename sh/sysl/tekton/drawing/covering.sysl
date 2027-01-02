@@ -1,0 +1,138 @@
+module sh.sysl.tekton.drawing
+
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+
+// How much of each pixel a shape covers, which is what gives it smooth edges.
+//
+// **That is worked out and not sampled**: each side of the shape tells every pixel it goes through how much lies to the right of it there, and what lies further right
+// all of it, so a row is a running sum. What goes round twice the same way is filled once, and what goes round the other way is a hole, as the letters of a font have it.
+
+// A part of a picture, and how much of each of its pixels is covered, from 0 to 255. Pixels are counted from the left and from the top, and may be off the picture.
+struct Mask
+    left: int
+    top: int
+    width: int
+    height: int
+    cover: Buf[u8]
+end Mask
+
+// The pixels from `left` and `top` to before `right` and `bottom`.
+struct Field
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    width -> int = (self.right - self.left).max(0)
+    height -> int = (self.bottom - self.top).max(0)
+    pixels -> long = long(self.width) * long(self.height)
+
+    shared(self, o: Field) -> Field = Field(self.left.max(o.left), self.top.max(o.top), self.right.min(o.right), self.bottom.min(o.bottom))
+end Field
+
+// The pixels a shape between these places has anything in. Places are so near that a whole number holds them.
+field_round(low: Vec2, high: Vec2) -> Field = Field(int(low.x.floor()), int(low.y.floor()), int(high.x.ceil()), int(high.y.ceil()))
+
+field_of(rings: []const Buf[Vec2]) -> Field
+    var low = Vec2(1.0e9, 1.0e9)
+    var high = Vec2(-1.0e9, -1.0e9)
+
+    for ring in rings
+        for p in ring.view()
+            low = Vec2(low.x.min(p.x), low.y.min(p.y))
+            high = Vec2(high.x.max(p.x), high.y.max(p.y))
+
+    if low.x > high.x then Field(0, 0, 0, 0) else field_round(low, high)
+end field_of
+
+// What these closed rings cover of the pixels of a field.
+covered(rings: []const Buf[Vec2], field: Field) -> Mask
+    val (width, height) = (field.width, field.height)
+    val cover: Buf[u8] = buf()
+
+    if width == 0 || height == 0 then return Mask(field.left, field.top, 0, 0, cover)
+
+    val corner = Vec2(real(field.left), real(field.top))
+    val row = usize(width) + 1
+    val sums: []f32 = [0.0f32; row * usize(height)]
+
+    for ring in rings
+        for i in 0..<ring.len()
+            val (a, b) = (ring[i] - corner, ring[(i + 1) % ring.len()] - corner)
+
+            if a.y < b.y then side(sums, width, height, a, b, 1.0) elif b.y < a.y then side(sums, width, height, b, a, -1.0)
+    end for
+
+    cover.reserve(usize(width) * usize(height))
+
+    for y in 0..<usize(height)
+        val line = sums[y * row..<(y + 1) * row]
+        var sum = 0.0f32
+
+        for x in 0..<usize(width)
+            sum += line[x]
+            cover.push(u8(int(sum.abs().min(1.0f32) * 255.0f32 + 0.5f32)))
+
+    Mask(field.left, field.top, width, height, cover)
+end covered
+
+// Tell the rows what one side does, which goes down from `a` to `b`.
+private side(sums: []f32, width: int, height: int, a: Vec2, b: Vec2, way: real)
+    val lean = (b.x - a.x) / (b.y - a.y)
+    val first = a.y.max(0.0)
+    val last = b.y.min(real(height))
+
+    if first >= last then return
+
+    var y = int(first)
+
+    while y < height && real(y) < last
+        val (from, to) = (first.max(real(y)), last.min(real(y) + 1.0))
+        val (p, q) = (a.x + (from - a.y) * lean, a.x + (to - a.y) * lean)
+        val start = usize(y) * usize(width + 1)
+
+        part(sums[start..<start + usize(width) + 1], real(width), p.min(q), p.max(q), (to - from) * way)
+        y += 1
+end side
+
+// Tell one row what a stretch of a side does in it, from `low` to `high` along the row, which takes `much` of the row's height.
+private part(line: []f32, width: real, low: real, high: real, much: real)
+    if high <= 0.0
+        line[0] += f32(much)
+    elif low >= width
+        ()
+    elif low < 0.0
+        // What is left of the field covers all of the row.
+        val of = (0.0 - low) / (high - low)
+
+        line[0] += f32(much * of)
+        part(line, width, 0.0, high, much * (1.0 - of))
+    elif high > width
+        part(line, width, low, width, much * (width - low) / (high - low))
+    else
+        val (first, last) = (usize(low.floor()), usize(high.ceil()))
+
+        if last <= first + 1
+            // All in one pixel: to the right of it in that one is what lies past the middle.
+            val past = (low + high) / 2.0 - real(first)
+
+            line[first] += f32(much * (1.0 - past))
+            line[first + 1] += f32(much * past)
+        else
+            // How much is covered up to the end of each pixel, as the side goes on across them.
+            val steep = 1.0 / (high - low)
+            var before = 0.0
+
+            for i in first..<last
+                val (from, to) = (low.max(real(i)), high.min(real(i) + 1.0))
+                val (p, q) = ((from - low) * steep, (to - low) * steep)
+                val now = (p + q) / 2.0 * (to - from) + q * (real(i) + 1.0 - to)
+
+                line[i] += f32(much * (now - before))
+                before = now
+
+                // What the pixels after the last of them have is all.
+                if i + 1 == last then line[i + 1] += f32(much * (1.0 - now))
+    end if
+end part

@@ -1,0 +1,206 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Failure as Stop, Field, HostValue, Slate}
+import sh.sysl.tekton.drawing.{CLEAR, Drawing, Ink, MOST_PLACE, Manner, Paint, Stroke, Writing, bar, disc, new_drawing, new_ink, writing}
+import sh.sysl.tekton.lettering.{Face, MAX_TIMES, MIN_TIMES}
+import sh.sysl.tekton.picture.{MAX_PICTURE_PIXELS, MAX_PICTURE_SIDE}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+
+// The words that draw a picture, which `.pictured` puts on a solid: `picture`, those after its dot, and `text_size`.
+//
+// **Each answers another picture and leaves the one before its dot as it was**, as the words of a solid do. They only say what to draw (`drawing/`), which is done
+// once the picture is put on something, and at the line that does that.
+
+private const USUAL_LETTER: real = 10.0
+private const USUAL_LINE: real = 1.2
+
+// How high a capital may be, in pixels, and how many characters one call may draw.
+private const MIN_LETTER: real = 1.0
+private const MAX_LETTER: real = 1000.0
+private const MAX_WORDS: usize = 20000
+
+private const COLORS: string = "a colour such as \"#ff8800\", or \"#ff880080\" for one that is half clear"
+
+private[script] define_drawings(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "picture", args ->
+        val c = call(session, "`picture`", args, 0, 2, 3, "a width and a height in pixels, and the colour of the ground", [])?
+        val (width, height) = (c.whole(0, "width", 1, int(MAX_PICTURE_SIDE))?, c.whole(1, "height", 1, int(MAX_PICTURE_SIDE))?)
+
+        if usize(width) * usize(height) > MAX_PICTURE_PIXELS
+            return Err(s"a picture may have at most ${MAX_PICTURE_PIXELS / (1024 * 1024)} million pixels, and this is ${width} by ${height}")
+
+        session.kept_drawing(new_drawing(width, height, if c.count == 3 then paint_at(c, 2)? else CLEAR)))?
+
+    define(s, session, "picture_rectangle", args ->
+        val c = call(session, "`.rectangle` of a picture", args, 1, 5, 5, "x and y of its top left corner, a width, a height and a colour", ["outline"])?
+        val low = place_at(c, 0)?
+        val size = Vec2(c.length(2, "width")?, c.length(3, "height")?)
+
+        stroked(c, Stroke.Rectangle(low, low + held_in(size), outline_of(c)?, paint_at(c, 4)?)))?
+
+    define(s, session, "picture_circle", args ->
+        val c = call(session, "`.circle` of a picture", args, 1, 4, 4, "x and y of its middle, a diameter and a colour", ["outline"])?
+
+        stroked(c, Stroke.Shape(disc(place_at(c, 0)?, c.length(2, "diameter")?.min(MOST_PLACE), outline_of(c)?), paint_at(c, 3)?)))?
+
+    define(s, session, "picture_line", args ->
+        val c = call(session, "`.line` of a picture", args, 1, 5, 5, "x and y of one end, x and y of the other and a colour", ["width"])?
+        val width = c.option("width") match
+            Some(v) -> length_in(session, v, "`width` of `.line` of a picture")?.min(MOST_PLACE)
+            None -> 1.0
+
+        stroked(c, Stroke.Shape(bar(place_at(c, 0)?, place_at(c, 2)?, width), paint_at(c, 4)?)))?
+
+    define(s, session, "picture_pixel", args ->
+        val c = call(session, "`.pixel` of a picture", args, 1, 3, 3, "a column, a row and a colour", [])?
+
+        stroked(c, Stroke.Pixel(pixel_at(c, 0, "column")?, pixel_at(c, 1, "row")?, paint_at(c, 2)?)))?
+
+    define(s, session, "picture_picture", args ->
+        val c = call(session, "`.picture` of a picture", args, 1, 3, 3, "x and y of a top left corner, and another picture", [])?
+        val (x, y) = (pixel_at(c, 0, "x")?, pixel_at(c, 1, "y")?)
+
+        stroked(c, Stroke.Copied(picture_in(session, c.at(2), "picture", "`.picture` of a picture takes another, or the name of a PNG file in quotes, last")?, x, y)))?
+
+    define(s, session, "picture_text", args ->
+        val c = call(session, "`.text` of a picture", args, 1, 4, 4, "x and y of where the words begin, the words in quotes and a colour", WORDS[..])?
+        val at = place_at(c, 0)?
+        val paint = paint_at(c, 3)?
+
+        stroked(c, Stroke.Words(written(c, c.at(2), at)?, paint)))?
+
+    // How much room words take.
+    define(s, session, "text_size", args ->
+        val c = call(session, "`text_size`", args, 0, 1, 1, "words in quotes", WORDS[..])?
+        val w = written(c, c.at(0), Vec2(0.0, 0.0))?
+        val out: Buf[Field] = buf()
+        val end_: Buf[HostValue] = buf()
+
+        end_.extend([Real(w.end_.x), Real(w.end_.y)])
+        out.extend([Field("width", Real(w.width)), Field("line", Int(long(w.line))), Field("end", List(end_))])
+        Ok(Record(out)))?
+
+    define(s, session, "picture_computed", args ->
+        val c = call(session, "`.computed` of a picture", args, 1, 1, 1, "a function of a column and a row that answers a colour", [])?
+
+        stroked(c, Stroke.Each(computed(c)?)))?
+
+    define(s, session, "picture_described", args ->
+        session.drawing_of(args.at(0)) match
+            Some(d) -> Ok(Text(s"Picture ${d.width} x ${d.height} pixels"))
+            None -> Ok(Text("a picture")))?
+
+    Ok(())
+end define_drawings
+
+private val WORDS: []string = ["size", "font", "align", "spacing", "line"]
+
+// The picture before the dot.
+private canvas(c: Call) -> Result[&Drawing, string] =
+    c.session.drawing_of(c.args.at(0)).ok_or(s"${c.spoken} belongs after a picture and a dot")
+
+// The picture before the dot with this drawn over it.
+private stroked(c: Call, s: Stroke) -> Result[HostValue, string]
+    val d = canvas(c)?
+
+    c.session.charge(0, long(d.to_copy()))?
+    c.session.count_painted(d.cost_of(s))?
+    c.session.kept_drawing(d.with(s))
+end stroked
+
+// What is longer than any picture is as good as that.
+private held_in(size: Vec2) -> Vec2 = Vec2(size.x.min(2.0 * MOST_PLACE), size.y.min(2.0 * MOST_PLACE))
+
+// Two arguments that are a place, which may be off the picture.
+private place_at(c: Call, i: usize) -> Result[Vec2, string]
+    val p = Vec2(c.number(i, "x")?, c.number(i + 1, "y")?)
+
+    for n in [p.x, p.y]
+        if n.abs() > MOST_PLACE then return Err(s"a place in ${c.spoken} may be at most ${plain(MOST_PLACE)} pixels from the corner, and this is ${plain(n)}")
+
+    Ok(p)
+end place_at
+
+private pixel_at(c: Call, i: usize, what: string) -> Result[int, string] = c.whole(i, what, -int(MOST_PLACE), int(MOST_PLACE))
+
+private outline_of(c: Call) -> Result[Option[real], string] =
+    c.option("outline") match
+        Some(v) -> Ok(Some(length_in(c.session, v, s"`outline` of ${c.spoken}")?))
+        None -> Ok(None)
+
+private paint_at(c: Call, i: usize) -> Result[Paint, string] = paint_of(c.at(i)).ok_or(s"${c.spoken} takes ${COLORS}, and this is ${c.given(i)}")
+
+// The colour of `#rrggbb`, of `#rrggbbaa`, whose last two digits are how solid it is, or of a list of three or four numbers from 0 to 255 in the same order.
+private paint_of(v: HostValue) -> Option[Paint]
+    v match
+        Text(text) ->
+            val (color, last) = if text.len == 9 then (color_of(text[0..<7])?, color_of(s"#0000${text[7..]}")?) else (color_of(text)?, 255)
+
+            Some(Paint(u8(color >> 16), u8(color >> 8 & 255), u8(color & 255), u8(last)))
+        List(numbers) ->
+            if numbers.len() != 3 && numbers.len() != 4 then return None
+
+            var of: [4]u8 = [255; 4]
+
+            for i in 0..<numbers.len()
+                val n = numbers[i].as_real()?
+
+                // What is not a number is in no range.
+                if !(n >= 0.0 && n <= 255.0) then return None
+
+                of[i] = u8(int(n.round()))
+
+            Some(Paint(of[0], of[1], of[2], of[3]))
+        _ -> None
+end paint_of
+
+// Words laid out as the options of this call say.
+private written(c: Call, v: HostValue, at: Vec2) -> Result[Writing, string]
+    val words = v match
+        Text(given) -> given
+        _ -> return Err(s"${c.spoken} takes its words in quotes, and this is ${said(c.session, v)}")
+
+    if words.len > MAX_WORDS then return Err(s"${c.spoken} takes at most ${MAX_WORDS} bytes of words at a time, and this is ${words.len}")
+
+    val size = ranged(c, "size", USUAL_LETTER, MIN_LETTER, MAX_LETTER, " pixels")?
+    val manner = Manner(align_of(c)?, ranged(c, "spacing", 1.0, MIN_TIMES, MAX_TIMES, "")?, ranged(c, "line", USUAL_LINE, MIN_TIMES, MAX_TIMES, "")?)
+    val (name, face) = face_of(c)?
+
+    writing(ink_of(c.session, name, face, size)?, words, at, manner, MAX_PAINTED - c.session.painted)
+end written
+
+private ink_of(session: &Session, name: string, face: &Face, size: real) -> Result[&Ink, string]
+    val key = s"${size} ${name}"
+
+    if session.inks.get(key) is Some(known) then return Ok(known)
+
+    val made = new_ink(face, size)?
+
+    session.inks.put(key, made)
+    Ok(made)
+end ink_of
+
+// What a function says each pixel is, from the left and from the top. One that answers null leaves a pixel as it is.
+private computed(c: Call) -> Result[Buf[u8], string]
+    val d = canvas(c)?
+    val of = c.at(0).as_ref().filter(_ -> c.given(0) == "a function").ok_or(s"${c.spoken} takes a function of a column and a row, and this is ${c.given(0)}")?
+    val out: Buf[u8] = buf()
+
+    c.session.count_painted(long(d.width) * long(d.height))?
+
+    for y in 0..<d.height
+        for x in 0..<d.width
+            val answer = of.call([Int(long(x)), Int(long(y))]).map_err(stop -> in_function(c, x, y, stop))?
+            val p = if answer is Null then CLEAR else paint_of(answer).ok_or(s"the function of ${c.spoken} must answer ${COLORS}, or a list of 3 or 4 numbers from 0 to 255, and at column ${x} and row ${y} this is ${said(c.session, answer)}")?
+
+            out.extend([p.red, p.green, p.blue, p.solid])
+
+    Ok(out)
+end computed
+
+private in_function(c: Call, x: int, y: int, stop: Stop) -> string
+    val (sentence, line) = read_diagnostic(stop.message)
+
+    s"the function of ${c.spoken} could not say what is at column ${x} and row ${y}${line.map(n -> s", on line ${n}").unwrap_or("")}: ${if sentence == "" then stop.message else sentence}"
+end in_function
