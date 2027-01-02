@@ -1994,7 +1994,8 @@ Everything runs without a window, so a test or an agent can use the application 
     out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second. 404 for a
     name that is not there, with those that are, and 400 for a size that cannot be.
   - **`GET /tekton/range_finder?name=front`** answers what that range finder finds in the scene as it is shown, or without a name what each does,
-    as `{"range_finders":[...]}` (§ Range finders in the scene). No picture is made for it. 404 for a name that is not there, with those that are.
+    as `{"range_finders":[...]}` (§ Range finders in the scene). No picture is made for it: in
+    a scene of a hundred parts one ray takes some milliseconds and ten thousand from one finder some 30. 404 for a name that is not there, with those that are.
   - **`GET /tekton/mesh`** answers which parts of an object answer the question `find`, `faces` where there is none, and changes
     nothing: the object need not be an editable mesh. `id` is the object, or else the one being edited or the only one selected.
     `POST /tekton/mesh/edit` begins to edit it as Edit Mesh does; `/pick` picks what `find` asks for; `/move` (`by` one number, out, or
