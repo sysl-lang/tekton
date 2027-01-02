@@ -1,0 +1,152 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Field, HostValue, Slate, list}
+import sh.sysl.tekton.joints.GROUND
+import sh.sysl.tekton.skinning.{Bound, Bulge}
+import sysl.buf.{Buf, buf}
+
+// Soft volumes under a solid with joints in it: `.bulge`.
+//
+// Each is fastened at its two ends to two parts, and grows thicker as they come nearer to each other. What that does to the surface is in `skinning`.
+
+private[script] struct Bulged
+    name: string
+    bulge: Bulge
+
+// A solid with its joints that was given its bulges.
+private[script] struct Swollen
+    base: &Bound
+    bulges: Buf[Bulge]
+    made: &Bound
+
+// The most of them under one solid.
+private const MAX_BULGES: usize = 200
+
+// The seconds that one of them takes for each corner of the solid, once (`MAX_WORK`).
+private const FOR_A_CORNER: real = 2.0e-8
+
+// The largest size in millimetres that one may be said to have.
+private const LARGEST: real = 1.0e6
+
+private const MOST_SWELL: real = 12.0
+private const LEAST_PEAK: real = 0.1
+private const MOST_PEAK: real = 0.9
+
+// Ends nearer to each other than this, as a part of its thickness, are in one place.
+private const ONE_PLACE: real = 1.0e-3
+
+private[script] define_bulge(s: &Slate, session: &Session) -> Result[unit, string]
+    define(s, session, "jointed_bulge", args ->
+        val options = ["from", "at", "to", "end", "thick", "swell", "peak", "reach", "against"]
+        val c = call(session, "`.bulge`", args, 1, 1, 1, "a name and options", options)?
+        val j = jointed_subject(c)?
+        val m = j.machine
+        val skin = m.skin.ok_or("`.bulge` is for a solid with joints in it, made with `skinned`: the parts of this machine are stiff solids of their own")?
+        val name = c.at(0).as_text().ok_or(s"`.bulge` takes its name first, and this is ${c.given(0)}")?
+
+        if name == "" || name.len > MAX_LABEL then return Err(s"the name of a bulge must have from 1 to ${MAX_LABEL} bytes")
+        if skin.bulges.view().any(b -> b.name == name) then return Err(s"there is already a bulge called `${name}`")
+        if skin.bulges.len() == MAX_BULGES then return Err(s"a solid may have at most ${MAX_BULGES} bulges")
+
+        val all = skin.bulges.copy()
+
+        all.push(Bulged(name, bulge_of(c, m)?))
+        session.charge(1, long(all.len()))?
+        session.kept_jointed(Jointed(Machine(m.tree, m.pose, m.solids, m.base, Some(skin.bulging(all)), m.cameras, m.finders), j.place)))
+
+private bulge_of(c: Call, m: Machine) -> Result[Bulge, string]
+    val from = fastened(c, m, "from")?
+    val to = fastened(c, m, "to")?
+    val at = vector(c.session, c.option("at").ok_or("`.bulge` needs `at`, the place where it begins, as in `{ at: [0, 0, 10] }`")?, "`at` of `.bulge`")?
+    val end = vector(c.session, c.option("end").ok_or("`.bulge` needs `end`, the place where it ends, as in `{ end: [0, 0, 50] }`")?, "`end` of `.bulge`")?
+    val thick = size_option(c, "thick")?.ok_or("`.bulge` needs `thick`, how many millimetres thick it is in its middle")?
+    val swell = within(c, "swell", 1.0, 0.0, MOST_SWELL)?
+    val peak = within(c, "peak", 0.5, LEAST_PEAK, MOST_PEAK)?
+    val reach = size_option(c, "reach")?.unwrap_or(thick / 2.0)
+
+    if from == to
+        return Err(if from == GROUND then "both ends of this bulge are on what stands still, so it would never change: say with `from` or `to` which joint moves one of them"
+                   else s"both ends of this bulge are on `${m.tree.joints[usize(from)].name}`, so it would never change: fasten them to two parts")
+
+    if (end - at).length() <= thick * ONE_PLACE then return Err("both ends of this bulge are in one place: `at` and `end` must be apart")
+
+    val against: Buf[int] = buf()
+
+    c.option("against") match
+        Some(List(names)) -> for v in names.view() do against.push(given_way(c, m, v)?)
+        Some(v) -> against.push(given_way(c, m, v)?)
+        None -> ()
+
+    Ok(Bulge(from, at, to, end, thick, peak, swell, reach, against))
+end bulge_of
+
+// The part an end is fastened to, which is what stands still where none is said.
+private fastened(c: Call, m: Machine, option: string) -> Result[int, string] =
+    c.option(option) match
+        Some(Text(name)) -> part_named(m, name)
+        Some(Null) -> Ok(GROUND)
+        Some(v) -> Err(s"`${option}` of `.bulge` must be the name of a joint, and this is ${said(c.session, v)}")
+        None -> Ok(GROUND)
+
+private given_way(c: Call, m: Machine, v: HostValue) -> Result[int, string] =
+    v match
+        Text(name) -> part_named(m, name)
+        _ -> Err(s"`against` of `.bulge` must be the name of a joint or a list of names, and in it is ${said(c.session, v)}")
+
+private size_option(c: Call, name: string) -> Result[Option[real], string]
+    val x = number_option(c, name)?
+
+    if x is Some(v) && !(v > 0.0 && v <= LARGEST) then return Err(s"`${name}` of `.bulge` must be more than 0 and at most ${plain(LARGEST)} mm, and this is ${plain(v)}")
+
+    Ok(x)
+end size_option
+
+private within(c: Call, name: string, usual: real, least: real, most: real) -> Result[real, string]
+    val x = number_option(c, name)?.unwrap_or(usual)
+
+    if x >= least && x <= most then Ok(x) else Err(s"`${name}` of `.bulge` must be from ${plain(least)} to ${plain(most)}, and this is ${plain(x)}")
+
+// A solid with its joints and the bulges under it, worked out once in a run for the same of both.
+private[script] with_its_bulges(session: &Session, skin: &Covering, base: &Bound) -> Result[&Bound, string]
+    if skin.bulges.len() == 0 then return Ok(base)
+
+    val bulges: Buf[Bulge] = buf()
+
+    for b in skin.bulges.view() do bulges.push(b.bulge)
+    for w in session.swollen.view() do if w.base === base && w.bulges.len() == bulges.len() && (0..<bulges.len()).all(i -> w.bulges[i].is_same(bulges[i])) then return Ok(w.made)
+
+    session.work += real(bulges.len()) * real(base.surface.at.len()) * FOR_A_CORNER
+
+    if session.work > MAX_WORK then return Err("this script has too many bulges under solids of too many corners")
+
+    val made = base.with_bulges(bulges)
+
+    session.swollen.push(Swollen(base, bulges, made))
+    Ok(made)
+end with_its_bulges
+
+// A record for each bulge: its name, the joints it is fastened to, how long and how thick it is now, and how long it is at rest.
+private[script] facts_of_bulges(session: &Session, m: Machine) -> Result[Buf[HostValue], string]
+    val out: Buf[HostValue] = buf()
+    val bulges = m.skin.unwrap().bulges
+
+    if bulges.len() == 0 then return Ok(out)
+
+    val lengths = worked_out(session, m)?.bulge_lengths(m.places())
+    val called = (part: int) -> if part == GROUND then HostValue.Null else Text(m.tree.joints[usize(part)].name)
+
+    for i in 0..<bulges.len()
+        val b = bulges[i].bulge
+        val rest = (b.end - b.at).length()
+        val fields: Buf[Field] = buf()
+
+        fields.push(Field("name", Text(bulges[i].name)))
+        fields.push(Field("from", called(b.from)))
+        fields.push(Field("to", called(b.to)))
+        fields.push(Field("long", rounded_fact(lengths[i])))
+        fields.push(Field("rest", rounded_fact(rest)))
+        fields.push(Field("thick", rounded_fact(b.thickness(lengths[i], rest))))
+        out.push(Record(fields))
+
+    Ok(out)
+end facts_of_bulges

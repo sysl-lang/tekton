@@ -1049,7 +1049,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/soft_lever.sl` one that bulges as it bends, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1652,6 +1652,7 @@ for f in rod.facts() do print(f)
 | `.set`, `.reach`, `.aim`, `.where`, `.hold`, `.at`, `.turned`, `.parts()`, `blend` | as a machine's. `.parts()[0]` is the bent solid, to cut, colour or join |
 | `.carry(name, solid)` | another solid that lies on it and bends with it, a layer (What goes with the joints, below) |
 | `.carry(name, solid, { on: joint })` | a stiff thing, which goes whole with that joint |
+| `.bulge(name, { from, at, to, end, thick, ... })` | a soft volume under its surface, which swells as its ends come together (Soft volumes, below) |
 | `.facts()` | a list with a record for what stands still, whose `joint` is `null`, and one for each joint: how much of the surface `follows` it, from 0 to 1, the box that is in now as `min` and `max`, and how much of its bone is `inside` the solid. Then one for each thing carried: its `name`, its `joint` or `null`, its box now, and how far its `nearest` and its `farthest` corner are from the surface with the joints at rest, less than nothing for one inside the solid |
 
 **Where a part goes.** The last joint of a limb goes on the way the one before it went, out to the skin. One that stands alone, or is one of several
@@ -1723,6 +1724,34 @@ show(k.set({ low: 30, high: 40 }))
 - **A layer farther off than a quarter of the solid's size** is spoken of, as it is most likely in the wrong place. Only the solid itself is looked at for going through itself.
 
 `script/hose.sl` is the example: a hose with three joints, a ribbed sleeve, a bellows, a clamp and a nozzle.
+
+**Soft volumes.** A cushion between two boards grows thicker as they close. Nothing of that is in the joints, which only take
+the surface along. `.bulge` puts a soft volume under the surface, fastened at its two ends to two parts:
+
+```slate
+val k = lever.bulge("inside", { from: "foot", at: [9, 0, 45], to: "arm", end: [7, 0, 185], thick: 30, reach: 14, swell: 2 })
+
+show(k.set({ arm: 75 }))
+```
+
+| option | what it says |
+|---|---|
+| `from`, `to` | the joint that each end goes with. One that is not said is on what stands still |
+| `at`, `end` | where the two ends are, in the solid as it stands with its joints at rest |
+| `thick` | how thick it is at rest, where it is thickest |
+| `swell` | how much it thickens as it shortens, from 0 to 12: 1, which is usual, keeps its volume, 0 keeps its thickness, and more makes more of it |
+| `peak` | how far along it is thickest, from 0.1 to 0.9, and half way where it is not said |
+| `reach` | how many millimetres outside it the surface still goes with it, half of `thick` where it is not said |
+| `against` | the name of a joint, or several in a list, whose parts it gives way to: it is pressed flat there and does not go in |
+
+- **Its thickness comes from how long it is now**: `thick` times the root of (length at rest / length now), to the power of `swell`. It never gets more than four times as thick. Drawn out longer than at rest it thins as its volume has it, whatever `swell` says.
+- **With the joints at rest nothing moves**, and neither does it where no bulge has another length than at rest. The shape is that of the position and nothing else, so the frames of a film may be drawn in any order.
+- **`swell: 1` is often less than one expects.** One that becomes a third shorter is a fifth thicker, and no more. What looks right is found by eye.
+- **What one of them is against, all of them give way to**, and the parts named there do not bulge themselves.
+- A layer goes out with the surface it lies on. A stiff thing goes with its joint alone.
+- `.facts()` has a record for each after all else: its `name`, the joints it goes `from` and `to`, how `long` and how `thick` it is now, and how long it was at `rest`.
+
+`script/soft_lever.sl` is the example: a lever that bends, without a bulge and with one, with sliders for both the bend and the swell.
 
 **In a running Tekton** a script item's state (`GET /tekton/state`) has `printed`, so the facts and the warnings are read there too.
 
@@ -2012,8 +2041,25 @@ are those there are once the solid is divided at its joints; it is asked before 
 
 **Shares that were decided elsewhere are used as they are** (`bound_as_given`): each joint has one bone and no other, a corner's shares are divided by their sum, and no corner is added; what the blending does badly is mended after it. The surface may be open, as a `Skin` may.
 
+**A soft volume under the surface pushes it out** (`bulging.sysl`). It is a spindle between two places, each taken along by its part, and its thickness is worked out from how long it now is. For a position:
+
+1. The joints bend the surface and it is mended, as without any.
+2. Each corner goes out along the way the surface looks there, by as much as the spindle has grown at that place along it. It goes less the farther it was from the spindle at rest, and not at all where
+   it faced the spindle, as the next limb does. Where several push one corner, the third root of the sum of their cubes counts, so there is no edge between two of them.
+3. That is evened over the surface twice, over 0.7 of the reach, by the equations that mend given shares (`smoothing.sysl`). Evened once it would leave a point where the push is strongest.
+4. What is given way to is a wall: the triangles whose corners have 0.7 or more of their shares in its parts. Each corner stops on its way out where it would go in through the wall, a little before it. What was stopped is evened
+   and stopped again, twice. A corner with less of its shares in those parts is pushed the less the more it has, so the wall itself stands still and there is no step beside it.
+
+- **Nothing of this is done where no bulge has another length than at rest**, and then the surface is to the last bit what it is without them. So is that of a solid that has none.
+- **What moves the surface moves a layer on it**, by the same way as the mending does.
+- **Which corners a bulge has, and by how much, is worked out once**: TIMES_HERE
+
+**What bulges do badly.** No forces are worked out: nothing sags, shakes or slides under the surface, and what is pressed away in one place does not come out in another, so there volume is lost.
+A rod between two blocks that is pressed shorter by a tenth to a half, with a bulge as thick as itself and `swell: 1`, still loses LOST_HERE of what it loses without one, as a spindle is thin at its ends. A bulge is straight from end to end and does not lie round what is between, so one over the outside of a hinge goes through it. Only what is named in `against`
+stops it, and only corners are stopped, so a sharp edge of the wall may show between two. Swollen to several times its thickness it folds the surface in a narrow hollow. The surface that bulges has no more corners for it, so a coarse one bulges in facets.
+
 **What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
-limb's thickness, and not along the whole limb. Skin has no weight and no muscle, so a limb does not bulge: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in
+limb's thickness, and not along the whole limb. Skin has no weight, and a limb bulges only where it was given something that does: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in
 numbers.
 
 With given shares, what stands beside a raised limb comes out up to 11 mm wider than by blending alone, on a thing 1,700 mm high, as the turn no longer draws it in. A hinge bent by 140 degrees still loses 5 % of the volume of a rod ten times as long as it is thick, and what stands on

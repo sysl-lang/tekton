@@ -71,6 +71,25 @@ struct Bound
     private[skinning] mending: Option[&Mending]
     private[skinning] last: Option[(Buf[Place], Buf[Vec3])]
 
+    // The soft volumes under it.
+    private[skinning] bulging: Option[&Bulging]
+
+    // The same with these soft volumes under it, and none that it had.
+    with_bulges(&self, bulges: Buf[Bulge]) -> &Bound
+        val out: &Bound = Bound(self.rig, self.skin, self.start, self.bones, self.shares, self.surface, self.followers, self.bending, self.finer,
+                                self.leading, self.known, self.mending, None, None)
+
+        if bulges.len() > 0 then out.bulging = Some(bulging_of(self, bulges))
+
+        out
+    end with_bulges
+
+    // How long each of those is when the parts stand like this.
+    bulge_lengths(&self, now: Buf[Place]) -> []real =
+        self.bulging match
+            Some(b) -> if self.at_rest(now) then b.rest else b.lengths(self.rig, self.rig.moved(now).bones)
+            None -> []
+
     // Its faces, to find the nearest of, kept once they are made.
     private[skinning] faces(&self) -> &Faces
         self.known match
@@ -103,21 +122,50 @@ struct Bound
     // Whether every part stands where it did when the surface was made, so that nothing moves, not by a rounding either.
     private[skinning] at_rest(&self, now: Buf[Place]) -> bool = (0..<now.len()).all(i -> now[i] == self.rig.parts[i].rest)
 
-    // How far each corner is moved from where the bones would have it, when the parts stand like this; nothing where the bones alone say it.
+    // How far each corner is moved from where the bones would have it, by what mends it and by the soft volumes under it, when the parts stand like this;
+    // nothing where the bones alone say it.
     private[skinning] mended(&self, now: Buf[Place]) -> Option[Buf[Vec3]]
-        val mending = self.mending match
-            Some(m) -> m
-            None -> return None
+        if self.mending.is_none() && self.bulging.is_none() then return None
 
         self.last match
             Some((at, by)) -> if at.len() == now.len() && (0..<now.len()).all(i -> at[i] == now[i]) then return Some(by)
             None -> ()
 
-        val by = mending.moved(self, now, self.rig.moved(now).bones)
+        val motion = self.rig.moved(now)
+        val by = self.mending match
+            Some(m) -> Some(m.moved(self, now, motion.bones))
+            None -> None
+        val all = self.bulging match
+            Some(b) -> self.bulged(b, motion, by)
+            None -> by
 
-        self.last = Some((now.copy(), by))
-        Some(by)
+        if all is Some(moves) then self.last = Some((now.copy(), moves))
+
+        all
     end mended
+
+    // Those and what the soft volumes move them by, once they are there.
+    private bulged(&self, bulging: &Bulging, motion: Motion, by: Option[Buf[Vec3]]) -> Option[Buf[Vec3]]
+        val at: Buf[Vec3] = buf()
+
+        at.reserve(self.skin.at.len())
+
+        for i in 0..<self.skin.at.len()
+            val p = self.moved(motion, i, self.skin.at[i], true)
+
+            at.push(by match
+                Some(moves) -> p + moves[i]
+                None -> p)
+
+        bulging.moved(self.surface, self.rig, motion.bones, at) match
+            Some(more) ->
+                by match
+                    Some(moves) -> for i in 0..<more.len() do more[i] = moves[i] + more[i]
+                    None -> ()
+
+                Some(more)
+            None -> by
+    end bulged
 
     // A point that goes with corner `i`, or a direction there.
     private[skinning] moved(&self, motion: Motion, i: usize, p: Vec3, point: bool) -> Vec3 =
@@ -282,7 +330,7 @@ bound(made: &Surface, tree: &Tree, rest: Buf[Place], ends: Buf[Option[Vec3]], so
 
     for k in 0..n do followers.push(Follower(int(k) - 1, bones[k], if whole > 0.0 then follows[k] / whole else 0.0, inside(made, bones[k])))
 
-    Ok(Bound(rig, new_skin(s.at, buf(), buf(), s.triangles), start, of, shares, s, followers, bending, finer, leading, None, None, None))
+    Ok(Bound(rig, new_skin(s.at, buf(), buf(), s.triangles), start, of, shares, s, followers, bending, finer, leading, None, None, None, None))
 end bound
 
 private turns(j: Joint) -> bool = j.kind == Kind.Hinge || j.kind == Kind.Ball

@@ -88,7 +88,7 @@ sysl build . && ./tekton
   pulled up, spun or lofted, rows and rings, [soft shapes](DESIGN.md#soft-shapes) that melt into each other, and [machines with joints](DESIGN.md#machines) to set and to send to a point:
   `./tekton --picture arm.png sh/sysl/tekton/script/robot_arm.sl` draws a robot arm. Any solid, a model from a file among them,
   [bends by joints put inside it](DESIGN.md#one-solid-with-joints-in-it): `script/lizard.sl` walks and curls its tail. Other solids go with it, soft ones that bend as it does and stiff ones that do not:
-  `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle. A model that comes with how much each corner follows each joint, its skin weights, is bent by those: `script/lamp.sl` reads
+  `script/hose.sl` has a sleeve, a bellows, a clamp and a nozzle. Soft volumes under its surface swell as it bends: `script/soft_lever.sl`. A model that comes with how much each corner follows each joint, its skin weights, is bent by those: `script/lamp.sl` reads
   a lamp's from a JSON file beside it.
 - **A script's parameter can be played**, where the script says so: `param("angle", 30, { min: 0, max: 360, play: 3 })` goes from
   0 to 360 in three seconds, round and round. Press Play beside it, or Space, and turn the view with the mouse while it runs. Try

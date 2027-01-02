@@ -46,7 +46,14 @@ private[script] struct Covering
 
     // The other solids that go with its joints, in the order they were given.
     carried: Buf[Carried]
+
+    // The soft volumes under it, in the order they were given.
+    bulges: Buf[Bulged]
     made: Option[&Bound]
+
+    // The same with other things carried, or with other soft volumes, which are bound anew.
+    carrying(&self, carried: Buf[Carried]) -> &Covering = Covering(self.body, self.soft, self.ends, carried, self.bulges, self.made)
+    bulging(&self, bulges: Buf[Bulged]) -> &Covering = Covering(self.body, self.soft, self.ends, self.carried, bulges, None)
 end Covering
 
 // A covering that was worked out, and the joints it was worked out for.
@@ -77,7 +84,7 @@ private[script] define_skinned(s: &Slate, session: &Session) -> Result[unit, str
         if soft < LEAST_SOFT || soft > MOST_SOFT
             return Err(s"`soft` of `skinned` must be from ${plain(LEAST_SOFT)} to ${plain(MOST_SOFT)} times as soft as usual, and this is ${plain(soft)}")
 
-        val skin: &Covering = Covering(body, soft, buf(), buf(), None)
+        val skin: &Covering = Covering(body, soft, buf(), buf(), buf(), None)
 
         session.kept_jointed(Jointed(Machine(new_tree(), new_tree().start(), buf(), None, Some(skin), buf(), buf()), HERE)))?
 
@@ -160,16 +167,21 @@ private[script] worked_out(session: &Session, m: Machine) -> Result[&Bound, stri
         Some(b) -> return Ok(b)
         None -> ()
 
+    val made = with_its_bulges(session, skin, worked_out_bare(session, m, skin)?)?
+
+    skin.made = Some(made)
+    Ok(made)
+end worked_out
+
+// The same without the soft volumes under it.
+private worked_out_bare(session: &Session, m: Machine, skin: &Covering) -> Result[&Bound, string]
     for w in session.worked.view()
-        if w.covering.body.is_same(skin.body) && w.covering.soft == skin.soft && w.covering.ends == skin.ends && have_same_bones(w.tree, m.tree)
-            skin.made = Some(w.made)
-            return Ok(w.made)
+        if w.covering.body.is_same(skin.body) && w.covering.soft == skin.soft && w.covering.ends == skin.ends && have_same_bones(w.tree, m.tree) then return Ok(w.made)
 
     val made = skin.body match
         Whole(s) -> bound_by_work(session, s, skin, m)?
         Shared(d, others) -> bound_by_names(session, d, others, m.tree, skin.soft)?
 
-    skin.made = Some(made)
     session.worked.push(Worked(skin, m.tree, made))
 
     skin.body match
@@ -177,7 +189,7 @@ private[script] worked_out(session: &Session, m: Machine) -> Result[&Bound, stri
         Shared(_, _) -> ()
 
     Ok(made)
-end worked_out
+end worked_out_bare
 
 // A solid bound to its joints by shares that are worked out.
 private bound_by_work(session: &Session, solid: &Solid, skin: &Covering, m: Machine) -> Result[&Bound, string]
@@ -250,7 +262,7 @@ private crossing_said(tree: &Tree, c: Crossed, place: Place) -> string
 end crossing_said
 
 // A record for what stands still and one for each joint: how much of the surface follows it, from 0 to 1, the box that part is in as it now
-// stands, and how much of its bone is inside the solid. Then one for each thing carried.
+// stands, and how much of its bone is inside the solid. Then one for each thing carried, and one for each bulge.
 private facts_of_skin(session: &Session, m: Machine, place: Place) -> Result[HostValue, string]
     if m.tree.len() == 0 then return Err("there are no joints in this solid yet: put some in with `.hinge`, `.slider`, `.ball` or `.fixed`")
 
@@ -258,7 +270,7 @@ private facts_of_skin(session: &Session, m: Machine, place: Place) -> Result[Hos
     val corners = made.bent(m.places())
     val out: Buf[HostValue] = buf()
 
-    session.charge(4 * (m.tree.len() + 1 + int(m.skin.unwrap().carried.len())), 0)?
+    session.charge(4 * (m.tree.len() + 1 + int(m.skin.unwrap().carried.len() + m.skin.unwrap().bulges.len())), 0)?
 
     for i in 0..<corners.len() do corners[i] = place.apply(corners[i])
 
@@ -285,6 +297,7 @@ private facts_of_skin(session: &Session, m: Machine, place: Place) -> Result[Hos
     end for
 
     out.extend(facts_of_carried(session, m, place)?.view())
+    out.extend(facts_of_bulges(session, m)?.view())
     Ok(list(out.view()))
 end facts_of_skin
 
