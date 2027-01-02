@@ -1,0 +1,115 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.manifold.empty
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// A group that is the hull of its parts: its solid, its colour, and what is done to it on the ground.
+
+private part(id: int, at: Vec3, tint: int = 0, hole: bool = false) -> &Node = restored_shape(id, Primitive.Box, moved_to(at), tint, hole)
+
+private together(parts: []const &Node) -> Buf[&Node]
+    val all: Buf[&Node] = buf()
+
+    all.extend(parts)
+    all
+end together
+
+private hull_of(parts: []const &Node, t: Transform = identity_transform(), own_colors: bool = false) -> &Node =
+    restored_group(50, t, 7, false, together(parts), own_colors = own_colors, hull = true)
+
+private holding(node: &Node) -> &Document
+    val items: Buf[&Node] = buf()
+
+    items.push(node)
+    restored_document(items, 100, None, 1, rigid = false)
+end holding
+
+private volume(doc: &Document) -> real = doc.solid_of(doc.items()[0]).volume()
+
+private near(a: real, b: real) -> bool = (a - b).abs() < 1.0e-3 * b.abs().max(1.0)
+
+private val TWO: []const &Node = [part(1, Vec3(0.0, 0.0, 0.0), 1), part(2, Vec3(40.0, 0.0, 0.0), 2)]
+
+@test
+a_part_that_is_a_hole_counts_as_any_other()
+    val doc = holding(hull_of([part(1, Vec3(0.0, 0.0, 0.0)), part(2, Vec3(40.0, 0.0, 0.0), hole = true)]))
+
+    assert(doc.problem().is_none())
+    assert(near(volume(doc), 60.0 * 20.0 * 20.0), s"${volume(doc)}")
+
+    val holes = holding(hull_of([part(1, Vec3(0.0, 0.0, 0.0), hole = true)]))
+
+    assert(holes.problem().is_none() && near(volume(holes), 8000.0), "nor does it need a solid one")
+end a_part_that_is_a_hole_counts_as_any_other
+
+@test
+a_hull_of_nothing_is_refused()
+    val hollow = restored_shape(3, Primitive.Box, identity_transform(), 0, false)
+
+    hollow.derived.local = Some(empty())
+
+    assert_eq(holding(hull_of([hollow])).problem(), Some((50, "The parts of this hull lie in one plane, so it has no volume")))
+    assert_eq(holding(hull_of([])).problem(), Some((50, "A group needs a solid part")))
+end a_hull_of_nothing_is_refused
+
+@test
+a_hull_is_drawn_in_its_own_colour()
+    val node = hull_of(TWO, own_colors = true)
+
+    assert(!shows_parts(node) && !has_part_colors(node), "its faces are none of its parts'")
+    assert(tints_of(node).view() == [7])
+
+    val scripted = restored_script(60, new_script("a.sl", "", buf()), identity_transform(), 0, false, together(TWO))
+
+    assert(opens(scripted) && !opens(hull_of([scripted])), "and one round a scripted item is not shown by its parts")
+end a_hull_is_drawn_in_its_own_colour
+
+@test
+a_hull_is_turned_reflected_hollowed_and_copied_like_a_group()
+    val doc = holding(hull_of([part(1, Vec3(0.0, 0.0, 0.0)), part(2, Vec3(40.0, 0.0, 15.0))], Transform(Vec3(5.0, 5.0, 0.0), Quaternion.from_axis_angle([0.0, 0.0, 1.0], 0.5), Vec3(2.0, 1.0, 1.0))))
+    val whole = volume(doc)
+
+    doc.select(Some(50))
+    doc.mirror_selected(0).unwrap()
+    assert(doc.items()[0].hulls && near(volume(doc), whole), "reflected")
+    doc.duplicate_selected(5.0).unwrap()
+    assert(doc.items()[1].hulls && near(doc.solid_of(doc.items()[1]).volume(), whole), "copied")
+    doc.select(Some(50))
+    doc.hollow_selected(2.0, false).unwrap()
+    assert(doc.items()[0].hulls && volume(doc) < whole * 0.7, "a shell")
+end a_hull_is_turned_reflected_hollowed_and_copied_like_a_group
+
+@test
+a_hull_comes_apart_and_is_not_joined_in_its_place()
+    val doc = holding(hull_of(TWO))
+    val before = doc.describe()
+
+    assert_eq(doc.set_group_mode(50, false), Err("This is the hull of its parts:\nungroup it to combine them"))
+    assert_eq(doc.set_group_mode(50, true), Err("This is the hull of its parts:\nungroup it to combine them"))
+    assert_eq(doc.describe(), before, "as it was")
+    assert(before.contains("Hull"), before)
+
+    doc.select(Some(50))
+    doc.ungroup_selected().unwrap()
+    assert_eq(doc.items().len, 2)
+    assert(doc.items()[1].transform == TWO[1].transform, "each part where it stood")
+end a_hull_comes_apart_and_is_not_joined_in_its_place
+
+// Equal nodes share a solid by what they are made from, and a hull is not made as a group of the same parts is.
+@test
+a_hull_and_a_group_of_the_same_parts_share_no_solid()
+    val items: Buf[&Node] = buf()
+
+    items.push(hull_of(TWO))
+    items.push(restored_group(51, moved_to(Vec3(0.0, 50.0, 0.0)), 7, false, together(TWO)))
+    items.push(restored_group(52, moved_to(Vec3(0.0, 90.0, 0.0)), 7, false, together(TWO), hull = true))
+
+    val doc = restored_document(shared_items(items), 100, None, 1, rigid = false)
+    val volume_at = (i: usize) -> doc.solid_of(doc.items()[i]).volume()
+
+    assert(near(volume_at(0), 24000.0) && near(volume_at(1), 16000.0) && near(volume_at(2), 24000.0), s"${volume_at(0)}, ${volume_at(1)}, ${volume_at(2)}")
+    assert(doc.items()[0].derived === doc.items()[2].derived, "and two hulls of the same do")
+end a_hull_and_a_group_of_the_same_parts_share_no_solid

@@ -295,7 +295,7 @@ nothing else about it is different: selecting, moving, snapping, contact, measur
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -1021,7 +1021,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1062,6 +1062,7 @@ measure.
 | `{ about: [x, y, z] }` last | for `.turned` and `.stretched` with a question: the point that stays where it is |
 | `a + b`, `a - b`, `a * b` | joined, cut, and what both share |
 | `joined(list)`, `shared(list)` | the same for a list, so a loop can make the parts |
+| `hull(a, b, ...)`, `hull(list)` | the smallest solid without dents that holds them all, a tight skin round them; of outlines, an outline (A hull, below) |
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
 | `circle(d)` | a round outline about the origin |
 | `.at(x, y)` of an outline, `a - b` of two | moved by that much; an opening cut in it |
@@ -1153,6 +1154,28 @@ drawing board. It may be drawn either way round. Its sides may not cross or touc
 since from a script it is a mistake; and what is cut out of one must lie wholly inside it. A rounded corner is an arc, and
 one with no room for its radius is refused. An outline is flat, and what else a solid can do it does once it is one.
 `{ sides: n }` goes last here too.
+
+**A hull** is the smallest solid without dents that holds everything it is given, and of outlines the smallest such outline:
+
+```slate
+val grip = hull(sphere(12), sphere(18).at(0, 0, 40))
+val arm = hull(circle(22), circle(16).at(60, 0)).pulled_up(7)
+```
+
+- It is made of solids or of outlines, one or more, each where it stands. Dents, openings and hollows in them are covered. A mixture is
+  refused, and so is what is neither, each by its place.
+- **It has one colour, the first one's, unless it is given another**, as a combination has. What its parts are coloured is not seen, for no face
+  of it is theirs alone.
+- **It is an operation of the document**, a third kind of group beside union and intersection: the kernel makes it when the script has ended, what
+  is cut from it is cut from the skin and not from its parts, and after Ungroup it is a thing called Hull that can be ungrouped once more into
+  what it is round. A file says `mode = hull` of one, which needs format 13. In a script's item only the script is written.
+- While a parameter changes the hull is shown, and never what is in it (An item shown by its parts, below). A part of one that is a hole counts as any other.
+- A hull given straight to another gives its parts up to it, so one that grows in a loop is one of many parts.
+- **A hull of outlines is straight from corner to corner**: a curve in it is the sides it is drawn with, 64 to a whole turn, whatever `sides` it is
+  pulled up with, and a corner less than 10⁻⁸ mm off the line past it is left out.
+- What leaves no volume is refused: a part of which a cut left nothing, by its own reason, and parts in one plane.
+
+`script/crank_handle.sl` has both kinds.
 
 **A model file is a solid like any other** (`script/model.sysl`):
 
@@ -1394,6 +1417,7 @@ A changed parameter costs the running of the script and the parts that became ot
   plane is kept from run to run for as long as they stand so to one another, so a joint that turns costs only what is at that joint.
 - **What is inside of another part is behind its faces.** So an item that is a hole, and any while a mesh is edited, which are seen through, are joined at once.
   So is one that is hollowed, one with a part that has more than one colour, and a group somebody put together by hand.
+- **A hull is one part**, and what it is round is never drawn.
 - **The outline of a part is taken to be a little farther away than it is**, so that none is drawn where two parts are flush. Where a part stands close before
   another the joined one has a line that this has not.
 - **Once nothing has changed for a quarter of a second the item is joined on a thread of its own** (`playing/joining`), from its text as a step of playing is, and
@@ -2128,7 +2152,7 @@ Everything runs without a window, so a test or an agent can use the application 
   - `GET /tekton/state` answers one line of JSON: `items` (the document's tree: each node's `id`, `kind`, `hole`,
     `position`, `size` in millimetres along its own axes, `rotation` as `[w,x,y,z]`, for a round shape its `segments`,
     for one with a hole clearance its `clearance`, for a box or cylinder with finished edges its `edge_radius` and
-    (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection `mode`,
+    (chamfered) `edge_style`, for a polygon prism its `sides`, for a tube its `tube_wall`, for an intersection or a hull `mode`,
     for a sketched shape its `outline` with an extrusion's `height` and `top`, a revolved shape's `angle` or a loft's
     `height` and `top_outline`, for a hollow node `wall` and `open_top`, for a group its `children`, for a mesh its `name` and how many
     `triangles` it has, for an editable mesh its `name` and how many `faces`, `edges` and `corners`, and for a scripted

@@ -116,10 +116,13 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 // is says `own_colors = true`. A scripted item is unless it says otherwise, so one that somebody gave a colour says
 // `own_colors = false`, and one in a file from before shows the colours its script gives.
 
+// Format 13 added a third `mode` of a group, `mode = hull`: its solid is the smallest without dents that holds all of its parts.
+
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
 // older reader still opens it.
-const FORMAT_VERSION: long = 12
+const FORMAT_VERSION: long = 13
+const PART_COLORS_FORMAT: long = 12
 const DATA_FORMAT: long = 11
 const EDITABLE_FORMAT: long = 10
 const HELD_FORMAT: long = 9
@@ -189,6 +192,16 @@ private needs_format_12(node: &Node) -> bool
     false
 end needs_format_12
 
+// Whether this node or one under it is a hull, which only format 13 can say.
+private needs_format_13(node: &Node) -> bool
+    if node.hulls then return true
+
+    // What a script made is not written.
+    if node.script.is_none() then for child in node.children.view() do if needs_format_13(child) then return true
+
+    false
+end needs_format_13
+
 // The largest id written under a node, none of them of a part a script made.
 private largest_id(node: &Node) -> int
     var largest = node.id
@@ -244,7 +257,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
     val q = t.rotation
     val kind = node.operation match
         Shape(p, _, _, _) -> primitive_key(p)
-        Group(_) -> if node.script.is_some() then SCRIPT_KIND else "group"
+        Group(_) | Hull -> if node.script.is_some() then SCRIPT_KIND else "group"
         Sketch(_, _, making) -> making_key(making)
         Imported(_, _) -> MESH_KIND
         Skinned(_, _) -> EDITABLE_KIND
@@ -310,6 +323,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
         None -> ()
 
     if node.intersects then b.push(s"${inner}mode = intersect\n")
+    if node.hulls then b.push(s"${inner}mode = hull\n")
 
     if node.is_hollow
         b.push(s"${inner}wall = ${real_text(node.shell.wall)}\n")
@@ -366,7 +380,8 @@ document_text(doc: &Document) -> string
     val shapes = shapes_under(doc.root)
     val files = files_under(doc.root)
     val skins = skins_under(doc.root)
-    val format = if needs_format_12(doc.root) then FORMAT_VERSION
+    val format = if needs_format_13(doc.root) then FORMAT_VERSION
+                 elif needs_format_12(doc.root) then PART_COLORS_FORMAT
                  elif files.any_data() then DATA_FORMAT
                  elif skins.any() then EDITABLE_FORMAT
                  elif files.any() then HELD_FORMAT
@@ -541,21 +556,21 @@ private struct Reading
 
             self.none_of(v, "a group", ["clearance", "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle"])?
 
-            val intersect = v.get("mode") match
+            val mode = v.get("mode") match
                 Some(given) ->
-                    val mode = given.as_text().ok_or(self.refusal(given.span, "`mode` must be union or intersect"))?
+                    val why = self.refusal(given.span, "`mode` must be union, intersect or hull")
+                    val mode = given.as_text().ok_or(why)?
 
-                    if mode != "union" && mode != "intersect"
-                        return Err(self.refusal(given.span, "`mode` must be union or intersect"))
+                    if mode != "union" && mode != "intersect" && mode != "hull" then return Err(why)
 
-                    mode == "intersect"
-                None -> false
+                    mode
+                None -> "union"
             val shell = self.shell(v)?
             var children: Buf[&Node] = buf()
 
             for item in listed.items().view() do children.push(self.node(item)?)
 
-            return Ok(restored_group(id, t, tint, hole, children, mirror, intersect, shell, own_colors))
+            return Ok(restored_group(id, t, tint, hole, children, mirror, mode == "intersect", shell, own_colors, mode == "hull"))
 
         if kind == "extrude" || kind == "revolve" || kind == "loft" then return self.sketch(v, kind, id, t, tint, hole, mirror)
 

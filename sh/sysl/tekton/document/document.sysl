@@ -139,12 +139,14 @@ private[document] shell_text(s: Shell) -> string =
     if s.wall == 0.0 then "" else s" wall:${s.wall}${if s.open then " open" else ""}"
 
 // What a node computes. A group's solid is its solid children joined, or with `intersect` only what all of them
-// share, with its hole children cut out. A sketch's is its outline pulled up or turned, `segments` being the sides of a
+// share, with its hole children cut out. A hull is a group whose solid is the smallest one without dents that holds all
+// of its children, a hole among them as any other. A sketch's is its outline pulled up or turned, `segments` being the sides of a
 // whole turn (`sketch.sysl`). A mesh's is the shape a model file held, and the name it has there (`imported.sysl`).
 // An editable mesh's is the solid its faces enclose (`skinned.sysl`).
 enum Operation
     Shape(primitive: Primitive, segments: int, edges: Edges, wall: real)
     Group(intersect: bool)
+    Hull
     Sketch(profile: &Profile, segments: int, making: Making)
     Imported(shape: &ModelShape, name: string)
     Skinned(skin: &Skin, name: string)
@@ -489,8 +491,18 @@ struct Node
 
     is_group -> bool =
         self.operation match
-            Group(_) -> true
+            Group(_) | Hull -> true
             _ -> false
+
+    // Whether this node is a group whose solid is the hull of its parts.
+    hulls -> bool =
+        self.operation match
+            Hull -> true
+            _ -> false
+
+    // Whether this node is a group whose surface is made of its parts' own, so that each face is one of theirs. The inside of
+    // a shell is not, nor is the skin round a hull.
+    keeps_faces -> bool = self.is_group && !self.is_hollow && !self.hulls
 
     // Whether a clearance can grow this node: every shape but a torus, a tube, a sketch and a group. A torus and a tube
     // cannot, because stretching one widens its inner opening where a clearance must narrow it, and a group
@@ -649,6 +661,7 @@ struct Node
         val name = self.operation match
             Shape(p, n, e, w) -> s"${primitive_name(p)}/${n}${edges_text(e)}${if p == Primitive.Tube then s"/${w}" else ""}"
             Group(i) -> if i then "Intersection" else "Group"
+            Hull -> "Hull"
             Sketch(profile, n, making) -> sketch_text(profile, n, making)
             Imported(shape, name) -> mesh_text(shape, name)
             Skinned(skin, name) -> skin_text(skin, name)
@@ -823,7 +836,7 @@ struct Document
                     Some(found) -> return Some(found)
                     None -> ()
 
-                if !child.hole then solids += 1
+                if !child.hole || node.hulls then solids += 1
 
             // What a group comes to is not known while a script in it has made nothing. The document holds one all the
             // same, so that its file opens and is saved again, and only `final_solid` refuses it.
@@ -838,7 +851,9 @@ struct Document
 
             joined.status() match
                 NoError -> ()
-                _ -> return Some((node.id, "The kernel could not join this group"))
+                _ -> return Some((node.id, if node.hulls then "The kernel could not make this hull" else "The kernel could not join this group"))
+
+            if joined.is_empty() && node.hulls then return Some((node.id, "The parts of this hull lie in one plane, so it has no volume"))
 
             if joined.is_empty() && node.intersects && self.solids_combined(node, true).is_empty()
                 return Some((node.id, "The solids in this intersection share nothing"))
@@ -1928,6 +1943,7 @@ struct Document
 
         if !node.is_group || node === self.root then return Err("Only a group can intersect")
         if node.script.is_some() then return Err("The script says how its parts\nare combined: change it there")
+        if node.hulls then return Err("This is the hull of its parts:\nungroup it to combine them")
         if node.intersects == intersect then return Ok(())
 
         val changed = node.with_operation(Operation.Group(intersect))
@@ -2617,6 +2633,14 @@ struct Document
                 val combined = if holes.len() == 0 then solids else solids.difference(batch(holes.view(), Op.Add))
 
                 if node.is_hollow then hollowed(combined, node.shell, node.transform.scale) else combined
+            Hull ->
+                var held: Buf[&Manifold] = buf()
+
+                for child in node.children.view() do held.push(self.solid_of(child))
+
+                val whole = batch_hull(held.view())
+
+                if node.is_hollow then hollowed(whole, node.shell, node.transform.scale) else whole
             Sketch(profile, segments, making) ->
                 // The document refuses an outline that makes nothing, and draws nothing for one asked about all the same.
                 val solid = self.drawn_by(node, profile, segments, making).unwrap_or(empty())
@@ -2636,7 +2660,7 @@ struct Document
 
         // The kernel tells what came from two solids apart where each was named an original. Whatever is drawn in one colour is
         // one, and so are all its copies; a group is known by what its parts are, which it may be drawn in the colours of.
-        val own = if node.is_group && !node.is_hollow then placed else placed.as_original()
+        val own = if node.keeps_faces then placed else placed.as_original()
 
         node.derived.local = Some(own)
         own
@@ -2883,10 +2907,10 @@ restored_shape(id: int, p: Primitive, t: Transform, tint: int, hole: bool, segme
     Node(id, Operation.Shape(p, segments, edges, wall), t, mirror, tint, hole, clearance, shell, None, buf().freeze(),
          underived(), None, None)
 
-// A group as a file says it.
+// A group as a file says it, which is the `hull` of its parts where it says that.
 restored_group(id: int, t: Transform, tint: int, hole: bool, parts: Buf[&Node], mirror: Mirror = NO_MIRROR,
-               intersect: bool = false, shell: Shell = NO_SHELL, own_colors: bool = false) -> &Node =
-    Node(id, Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, None, parts.freeze(), underived(), None, None, own_colors)
+               intersect: bool = false, shell: Shell = NO_SHELL, own_colors: bool = false, hull: bool = false) -> &Node =
+    Node(id, if hull then Operation.Hull else Operation.Group(intersect), t, mirror, tint, hole, 0.0, shell, None, parts.freeze(), underived(), None, None, own_colors)
 
 // A scripted item as a file says it, with what a run of its script made, which is nothing where the run failed. It is
 // drawn in the colours the script gave its parts unless it is said not to be.
