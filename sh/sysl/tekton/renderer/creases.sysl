@@ -1,0 +1,457 @@
+module sh.sysl.tekton.renderer
+
+import sh.sysl.sdl3.c
+import sh.sysl.sdl3.{GPU_COMPAREOP_GREATER, GPU_COMPAREOP_GREATER_OR_EQUAL, GPU_COMPAREOP_LESS, GPU_COMPAREOP_LESS_OR_EQUAL, GPU_CULLMODE_BACK,
+                     GPU_LOADOP_DONT_CARE, GPU_LOADOP_CLEAR, GPU_LOADOP_LOAD, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, GPU_SHADERSTAGE_VERTEX, GPU_STOREOP_DONT_CARE,
+                     GPU_STOREOP_STORE, GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, GPU_TEXTUREFORMAT_R8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET,
+                     GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, GPU_TEXTUREUSAGE_SAMPLER, GPU_TRANSFERBUFFERUSAGE_UPLOAD, GPU_VERTEXELEMENTFORMAT_FLOAT3,
+                     GpuCommandBuffer, GpuCopyPass, GpuDevice, GpuPipeline, GpuRenderPass, GpuSampler, GpuShader, GpuTexture, color_target_clear,
+                     color_target_load, vertex_attribute, vertex_buffer}
+import sh.sysl.tekton.camera.Camera
+import sh.sysl.tekton.document.{Affine, Document, FLOATS_PER_VERTEX, KeptMesh, Mesh, identity_transform}
+import sh.sysl.tekton.lens.{Lens, NEAR_LIMIT}
+import sh.sysl.tekton.palette.LIGHT_PALETTE
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+
+// Light that reaches less into creases, recesses and where things come close to one another.
+//
+// For every pixel a great many rays go out from the surface that is seen there, over the half of all ways that it faces, and each is followed to
+// the first thing that stands in its way: the triangles themselves, in trees of boxes that the shader goes through. What is met near darkens
+// it more than what is met far, and what is farther than the reach not at all. Nothing of this is taken from the picture, so there is no
+// halo round a thing before something far off, and no edge has a fringe.
+//
+// **It is worked out before the picture is drawn**, into a texture of the picture's size that says how dark each pixel is, and by pieces
+// of the picture one after another, so that the device is never long at one of them.
+
+// How dark the creases are unless it is asked for otherwise, from 0 to 1, where 1 is as dark as light itself would have them.
+const USUAL_CREASES: real = 0.8
+
+// How dark the ground is under what stands on it.
+const CONTACT: real = 0.6
+
+// The reach that is found for a scene, as a part of the way from one corner of the box round it to the opposite one.
+const REACH_PART: real = 0.15
+
+// How many ways are looked from each pixel, half of which go into the surface. A picture's pixel is the mean of four of these with ways of their own.
+private const WAYS: int = 128
+
+// The sides of a piece that is worked out at a time, in pixels.
+private const PIECE: int = 512
+
+// The depth the ground is at, whatever its own is: farther than everything and nearer than where there is nothing.
+private const FARTHEST: f32 = 0.99999994
+
+private const TEXTURE_WIDTH: usize = 4096
+private const MOST_ROWS: usize = 16384
+
+// The most triangles in one place of a tree.
+private const LEAF: usize = 4
+
+// How a picture has its creases. One of these is for one picture, or for all of a film.
+struct Creases
+    // From 0, where there are none, to 1, or nothing for what the camera in the scene says that it is seen through, or `USUAL_CREASES`.
+    strength: Option[real]
+
+    // How far off a thing still darkens what is near it, in millimetres, or nothing for what suits the size of the scene. That is found for the
+    // first picture and stays for the ones after it, so that a film does not change its light as its things move apart.
+    reach: Option[real]
+
+    // Whether the ground is darker under what stands on it or near to it.
+    contact: bool
+
+    strength_of(&self, sight: Sight) -> real =
+        self.strength.or_else(() -> sight match
+            Through(lens, _) -> lens.creases
+            Around(_) -> None).unwrap_or(USUAL_CREASES)
+end Creases
+
+// The reach for what is inside this box.
+usual_reach(box: Aabb) -> real = box.size().length() * REACH_PART
+
+usual_creases() -> &Creases = Creases(None, None, false)
+
+// How dark every pixel of a picture is, for the draw that it was made for.
+struct Dark
+    near: &GpuTexture
+    strength: f32
+
+    // How dark the ground is, or 0 where it is as it is without this.
+    contact: f32
+end Dark
+
+// The triangles of a mesh where a tree can be made of them, and the tree once there is one.
+private[renderer] enum Corners
+    Own(mesh: &Mesh)
+    Kept(mesh: &sync KeptMesh)
+
+private[renderer] struct Body
+    corners: Corners
+    grown: Option[&Grown]
+end Body
+
+// A mesh's tree, and its triangles in the order that has them in, twelve floats each: a corner, and the edges from it to the other two.
+private[renderer] struct Grown
+    nodes: Buf[f32]
+    faces: Buf[f32]
+    low: [3]f32
+    high: [3]f32
+end Grown
+
+// The trees of these meshes on the device, and where each one's nodes and faces begin.
+private[renderer] struct Laid
+    bodies: Buf[&Body]
+    starts: Buf[(usize, usize)]
+    nodes: &GpuTexture
+    faces: &GpuTexture
+end Laid
+
+// Laid out as the shaders' `Creases`.
+private[renderer] struct CreaseUniforms
+    about: [4]f32
+    stands: [4]f32
+
+private[renderer] struct CreasePipelines
+    // Which formats these are for, and whether depth runs backwards.
+    color_format: i32
+    depth_format: i32
+    backwards: bool
+    shape: &GpuPipeline
+    crease: &GpuPipeline
+    ground: &GpuPipeline
+    surface: &GpuPipeline
+    contact: &GpuPipeline
+    sampler: &GpuSampler
+end CreasePipelines
+
+// What a picture is seen through: the window's own kind of view, or a lens with half the height of its view at a distance of one.
+enum Sight
+    Around(camera: &Camera)
+    Through(lens: Lens, half: real)
+
+impl Renderer
+    // Work out how dark each pixel of a picture with these sides is, which `draw` or `draw_through` then takes for the same picture of the
+    // same document. It is done when this answers. Nothing where there is nothing to darken. `ground` is whether the ground is there, and so
+    // darkens what is near it.
+    creases(&self, device: &GpuDevice, color_format: i32, depth_format: i32, doc: &Document, sight: Sight, width: int, height: int, how: &Creases,
+            ground: bool = false, shown: Option[Shown] = None) -> Result[Option[Dark], string]
+        val contact = how.contact && sight is Around(_)
+        val floor = (ground || how.contact) && sight is Around(_)
+        val strength = how.strength_of(sight)
+
+        if strength <= 0.0 && !contact then return Ok(None)
+
+        val cmd = device.command_buffer().ok_or("The graphics device took no commands")?
+
+        self.upload(device, cmd, doc, shown)
+
+        var u = sight_uniforms(sight, real(width), real(height))
+        val meshes: Buf[&GpuMesh] = buf()
+
+        for m in self.drawn(shown).view() do if doc.find(m.id).map(node -> !node.hole).unwrap_or(false) then meshes.push(m)
+
+        val stands = standing(&u, doc, meshes, sight)
+
+        if stands.len() == 0
+            cmd.submit()
+            return Ok(None)
+
+        val laid = self.lay(device, cmd, stands)?
+        val (things, first, box) = tree_of_stands(laid, stands)
+        val reach = how.reach.unwrap_or(usual_reach(box))
+
+        how.reach = Some(reach)
+
+        val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
+        val placed = texture_of(device, pass, things.view())?
+
+        pass.finish()
+
+        val p = self.crease_pipelines(device, color_format, depth_format, sight is Through(_, _))
+        val near = device.texture(GPU_TEXTUREFORMAT_R8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET | GPU_TEXTUREUSAGE_SAMPLER, u32(width), u32(height))
+            .ok().ok_or("No room for a picture's creases")?
+        val depth = device.texture(depth_format, GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, u32(width), u32(height)).ok().ok_or("No room for a picture's creases")?
+        var about = CreaseUniforms([f32(reach), if floor then 1.0 else 0.0, f32(WAYS), 0.0], [f32(first), 0.0, 0.0, 0.0])
+        val all = cmd.render_pass_depth([color_target_clear(near, 0.0, 0.0, 0.0, 0.0)], kept_depth(depth, Some(if p.backwards then 0.0 else 1.0)))
+            .ok_or("The graphics device took no commands")?
+
+        all.bind_pipeline(p.shape)
+        draw_solids(all, cmd, &u, doc, meshes, sight)
+        all.finish()
+
+        if !cmd.submit_with_fence(device).ok_or("The graphics device took no commands")?.wait() then return Err("The graphics device did not finish a picture")
+
+        for y in 0..<(height + PIECE - 1) / PIECE
+            for x in 0..<(width + PIECE - 1) / PIECE
+                val cmd = device.command_buffer().ok_or("The graphics device took no commands")?
+                val piece = cmd.render_pass_depth([color_target_load(near)], kept_depth(depth, None)).ok_or("The graphics device took no commands")?
+
+                piece.set_scissor(x * PIECE, y * PIECE, PIECE.min(width - x * PIECE), PIECE.min(height - y * PIECE))
+                push_creases(cmd, &about)
+
+                for (pipeline, wanted) in [(p.crease, strength > 0.0), (p.ground, contact)]
+                    if wanted
+                        piece.bind_pipeline(pipeline)
+                        piece.bind_fragment_sampler(0, laid.nodes, p.sampler)
+                        piece.bind_fragment_sampler(1, laid.faces, p.sampler)
+                        piece.bind_fragment_sampler(2, placed, p.sampler)
+
+                        if pipeline === p.ground
+                            piece.set_viewport(0.0, 0.0, f32(width), f32(height), FARTHEST, FARTHEST)
+                            push(cmd, &u)
+                            piece.draw(6)
+                        else
+                            draw_solids(piece, cmd, &u, doc, meshes, sight)
+
+                piece.finish()
+
+                if !cmd.submit_with_fence(device).ok_or("The graphics device took no commands")?.wait()
+                    return Err("The graphics device did not finish a picture")
+        end for
+
+        Ok(Some(Dark(near, f32(strength), if contact then f32(CONTACT) else 0.0)))
+    end creases
+
+    // The trees of the meshes that stand here on the device, made and sent where those that are there are others.
+    private lay(&self, device: &GpuDevice, cmd: GpuCommandBuffer, stands: Buf[Stood]) -> Result[Laid, string]
+        val bodies: Buf[&Body] = buf()
+
+        for s in stands.view() do if !bodies.view().any(b -> b === s.body) then bodies.push(s.body)
+
+        if self.laid is Some(have)
+            if have.bodies.len() == bodies.len() && (0..<bodies.len()).all(i -> have.bodies[i] === bodies[i]) then return Ok(have)
+
+        val nodes: Buf[f32] = buf()
+        val faces: Buf[f32] = buf()
+        val starts: Buf[(usize, usize)] = buf()
+
+        for b in bodies.view()
+            val g = grown(b)
+
+            starts.push((nodes.len() / NODE_FLOATS, faces.len() / FACE_FLOATS))
+            nodes.extend(g.nodes.view())
+            faces.extend(g.faces.view())
+
+        val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
+        val made = Laid(bodies, starts, texture_of(device, pass, nodes.view())?, texture_of(device, pass, faces.view())?)
+
+        pass.finish()
+        self.laid = Some(made)
+        Ok(made)
+    end lay
+
+    // The pipelines for these formats and this way of depth, made when they are first needed.
+    private[renderer] crease_pipelines(&self, device: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool) -> CreasePipelines
+        for p in self.crease.view()
+            if p.color_format == color_format && p.depth_format == depth_format && p.backwards == backwards then return p
+
+        val made = make_crease_pipelines(device, color_format, depth_format, backwards)
+
+        self.crease.push(made)
+        made
+    end crease_pipelines
+end Renderer
+
+// One mesh where it stands.
+private struct Stood
+    body: &Body
+    at: Affine
+end Stood
+
+private const FACE_FLOATS: usize = 12
+
+private standing(u: *Uniforms, doc: &Document, meshes: Buf[&GpuMesh], sight: Sight) -> Buf[Stood]
+    val out: Buf[Stood] = buf()
+
+    for m in meshes.view()
+        if m.index_count > 0
+            stand(u, doc, m, sight)
+
+            val a = u.model
+            val at = Affine(Vec3(real(a[0]), real(a[1]), real(a[2])), Vec3(real(a[4]), real(a[5]), real(a[6])),
+                            Vec3(real(a[8]), real(a[9]), real(a[10])), Vec3(real(a[12]), real(a[13]), real(a[14])))
+            val undone = at.undone()
+
+            if undone.x.is_finite() && undone.y.is_finite() && undone.z.is_finite() && undone.at.is_finite() then out.push(Stood(m.body, at))
+    end for
+
+    out
+end standing
+
+// The things of a scene as their texture has them, where in it they begin, and the box round all of them.
+private tree_of_stands(laid: Laid, stands: Buf[Stood]) -> (Buf[f32], usize, Aabb)
+    val low: Buf[f32] = buf()
+    val high: Buf[f32] = buf()
+    var least = Vec3(real.infinity(), real.infinity(), real.infinity())
+    var most = least * -1.0
+
+    for s in stands.view()
+        val g = grown(s.body)
+        var from = Vec3(real.infinity(), real.infinity(), real.infinity())
+        var to = from * -1.0
+
+        for x in [g.low[0], g.high[0]]
+            for y in [g.low[1], g.high[1]]
+                for z in [g.low[2], g.high[2]]
+                    val p = s.at.apply(Vec3(real(x), real(y), real(z)))
+
+                    from = Vec3(from.x.min(p.x), from.y.min(p.y), from.z.min(p.z))
+                    to = Vec3(to.x.max(p.x), to.y.max(p.y), to.z.max(p.z))
+
+        low.extend([f32(from.x), f32(from.y), f32(from.z)])
+        high.extend([f32(to.x), f32(to.y), f32(to.z)])
+        least = Vec3(least.x.min(from.x), least.y.min(from.y), least.z.min(from.z))
+        most = Vec3(most.x.max(to.x), most.y.max(to.y), most.z.max(to.z))
+    end for
+
+    val tree = tree_of(low.view(), high.view(), 1)
+    val out = tree.nodes
+    val first = out.len() / 4
+
+    for i in tree.order
+        val s = stands[usize(i)]
+        val back = s.at.undone()
+        var which = 0usize
+
+        while !(laid.bodies[which] === s.body) do which += 1
+
+        val (node, face) = laid.starts[which]
+
+        for v in [back.x, back.y, back.z, back.at] do out.extend([f32(v.x), f32(v.y), f32(v.z), 0.0])
+
+        out.extend([f32(node), f32(face), if s.at.reflects() then -1.0 else 1.0, 0.0])
+    end for
+
+    (out, first, Aabb(least, most))
+end tree_of_stands
+
+// A mesh's tree, made the first time it is asked for.
+private grown(b: &Body) -> &Grown
+    if b.grown is Some(have) then return have
+
+    val made = b.corners match
+        Own(mesh) -> grow(mesh.vertices.view(), mesh.indices.view())
+        Kept(mesh) -> grow(mesh.vertices.view(), mesh.indices.view())
+
+    b.grown = Some(made)
+    made
+end grown
+
+private grow(vertices: []const f32, indices: []const u32) -> &Grown
+    val n = indices.len / 3
+    val low: []f32 = [0.0; n * 3]
+    val high: []f32 = [0.0; n * 3]
+    var least = [f32.infinity(); 3]
+    var most = [-f32.infinity(); 3]
+    val corner = (i: usize, k: usize) -> vertices[usize(indices[i]) * usize(FLOATS_PER_VERTEX) + k]
+
+    for t in 0..<n
+        for k in 0..<3usize
+            val (a, b, d) = (corner(t * 3, k), corner(t * 3 + 1, k), corner(t * 3 + 2, k))
+
+            low[t * 3 + k] = a.min(b).min(d)
+            high[t * 3 + k] = a.max(b).max(d)
+            least[k] = least[k].min(low[t * 3 + k])
+            most[k] = most[k].max(high[t * 3 + k])
+
+    val tree = tree_of(low, high, LEAF)
+    val faces: Buf[f32] = buf()
+
+    faces.reserve(n * FACE_FLOATS)
+
+    for t in tree.order
+        val at = usize(t) * 3
+
+        for k in 0..<3usize do faces.push(corner(at, k))
+
+        faces.push(0.0)
+
+        for other in [at + 1, at + 2]
+            for k in 0..<3usize do faces.push(corner(other, k) - corner(at, k))
+
+            faces.push(0.0)
+    end for
+
+    Grown(tree.nodes, faces, least, most)
+end grow
+
+// Numbers as a texture, four to a texel and `TEXTURE_WIDTH` texels to a row.
+private texture_of(device: &GpuDevice, pass: GpuCopyPass, data: []const f32) -> Result[&GpuTexture, string]
+    val rows = (data.len / 4 + TEXTURE_WIDTH - 1) / TEXTURE_WIDTH
+
+    if rows > MOST_ROWS then return Err("There are too many triangles for a picture with creases: --creases 0 draws it without")
+
+    val texture = device.texture(GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, GPU_TEXTUREUSAGE_SAMPLER, u32(TEXTURE_WIDTH), u32(rows.max(1)))
+        .ok().ok_or("No room for a picture's creases")?
+    val staging = device.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_UPLOAD, u32(TEXTURE_WIDTH * rows.max(1) * 16)).ok().ok_or("No room for a picture's creases")?
+    val to: *f32 = ptr_cast(staging.map())
+
+    for i in 0..<data.len do to[i] = data[i]
+
+    staging.unmap()
+    pass.upload_texture(staging, texture)
+    Ok(texture)
+end texture_of
+
+// A depth target that is kept from one pass to the next, and cleared to this first if it is given.
+private kept_depth(texture: &GpuTexture, clear: Option[f32]) -> c.GPUDepthStencilTargetInfo =
+    c.GPUDepthStencilTargetInfo(texture.handle, clear.unwrap_or(0.0), if clear.is_some() then GPU_LOADOP_CLEAR else GPU_LOADOP_LOAD, GPU_STOREOP_STORE,
+                                GPU_LOADOP_DONT_CARE, GPU_STOREOP_DONT_CARE, false, 0, 0, 0)
+
+private draw_solids(pass: GpuRenderPass, cmd: GpuCommandBuffer, u: *Uniforms, doc: &Document, meshes: Buf[&GpuMesh], sight: Sight)
+    val near: Option[f32] = if sight is Through(_, _) then Some(f32(NEAR_LIMIT)) else None
+
+    for m in meshes.view()
+        stand(u, doc, m, sight)
+        u.size[3] = if m.smooth then 1.0 else 0.0
+        draw_colored(pass, cmd, u, doc, m, LIGHT_PALETTE, c -> [c[0], c[1], c[2], 1.0], near)
+end draw_solids
+
+// Put where a mesh is drawn through this in the uniforms.
+private stand(u: *Uniforms, doc: &Document, m: &GpuMesh, sight: Sight) =
+    sight match
+        Around(_) -> place(u, doc, m)
+        Through(lens, _) -> place_before(u, doc, m, lens)
+
+private sight_uniforms(sight: Sight, width: real, height: real) -> Uniforms =
+    sight match
+        Around(camera) -> camera_uniforms(camera, width, height)
+        Through(lens, half) -> lens_uniforms(lens, half, width, height)
+
+private[renderer] push_creases(cmd: GpuCommandBuffer, c: *CreaseUniforms) = cmd.push_fragment_uniforms(1, ptr_cast(c), u32(sizeof(CreaseUniforms)))
+
+// Have the surfaces that are drawn next in this pass, or the ground, take how dark they are from here. `how` is how much of it they take.
+private[renderer] bind_dark(pass: GpuRenderPass, cmd: GpuCommandBuffer, p: CreasePipelines, pipeline: &GpuPipeline, dark: Dark, how: f32)
+    var c = CreaseUniforms([0.0, 0.0, 0.0, how], [0.0; 4])
+
+    pass.bind_pipeline(pipeline)
+    pass.bind_fragment_sampler(0, dark.near, p.sampler)
+    push_creases(cmd, &c)
+end bind_dark
+
+private make_crease_pipelines(dev: &GpuDevice, color_format: i32, depth_format: i32, backwards: bool) -> CreasePipelines
+    val code = SHADERS + CREASE_SHADERS
+    val buffers = [vertex_buffer(0, u32(FLOATS_PER_VERTEX * sizeof(f32)))]
+    val attributes = [vertex_attribute(0, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
+                      vertex_attribute(1, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 12)]
+    val vertex = (entry: string) -> dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, entry, uniform_buffers = 1).expect(s"${entry}, a shader")
+    val fragment = (entry: string, textures: u32, uniforms: u32) ->
+        dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, entry, samplers = textures, uniform_buffers = uniforms).expect(s"${entry}, a shader")
+    val shape = vertex("surface_vertex")
+    val nearer = if backwards then GPU_COMPAREOP_GREATER else GPU_COMPAREOP_LESS
+    val as_near = if backwards then GPU_COMPAREOP_GREATER_OR_EQUAL else GPU_COMPAREOP_LESS_OR_EQUAL
+
+    CreasePipelines(color_format, depth_format, backwards,
+        shape = dev.pipeline(shape, fragment("nothing_fragment", 0, 0), buffers, attributes, GPU_TEXTUREFORMAT_R8_UNORM, depth_format = depth_format,
+                             cull = GPU_CULLMODE_BACK, depth_compare = nearer).expect("the shapes' pipeline"),
+        crease = dev.pipeline(shape, fragment("crease_fragment", 3, 2), buffers, attributes, GPU_TEXTUREFORMAT_R8_UNORM, depth_format = depth_format,
+                              cull = GPU_CULLMODE_BACK, depth_compare = as_near, depth_write = false).expect("the creases' pipeline"),
+        ground = dev.pipeline(vertex("ground_vertex"), fragment("ground_crease_fragment", 3, 2), [], [], GPU_TEXTUREFORMAT_R8_UNORM,
+                              depth_format = depth_format, depth_write = false).expect("the pipeline of what is near the ground"),
+        surface = dev.pipeline(shape, fragment("creased_fragment", 1, 2), buffers, attributes, color_format, depth_format = depth_format,
+                               cull = GPU_CULLMODE_BACK, depth_compare = nearer).expect("the pipeline of a surface with creases"),
+        contact = dev.pipeline(vertex("screen_vertex"), fragment("contact_fragment", 1, 2), [], [], color_format, depth_format = depth_format,
+                               depth_test = false, depth_write = false, blend = true).expect("the pipeline of the dark under things"),
+        sampler = dev.sampler().expect("a sampler"))
+end make_crease_pipelines

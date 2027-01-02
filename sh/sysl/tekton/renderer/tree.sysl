@@ -1,0 +1,208 @@
+module sh.sysl.tekton.renderer
+
+import sysl.buf.{Buf, buf}
+
+// Boxes put in a tree, so that a ray meets few of them: what the shaders go through to find the first thing in a ray's way.
+//
+// A node has two children and is sixteen floats, four texels of a texture: the least corner of the first child's box and a number, its
+// greatest corner and a count, and the same for the second. Where the count is 0 the number is the child's node, where it is more the child
+// is so many of the boxes from that place on in `order`, and where it is less there is no such child.
+
+const NODE_FLOATS: usize = 16
+
+// The most nodes from the root down to any box. The shaders keep as many as that at once.
+const MOST_DEPTH: int = 63
+
+// How deep boxes are divided where they are best divided. From there on they are halved by their number, which ends within 32 more.
+private const SORTED_DEPTH: int = 30
+private const BINS: usize = 16
+
+struct Tree
+    nodes: Buf[f32]
+    order: []u32
+
+// A tree of boxes, whose corners are three floats each, with at most `most` of them in one place.
+tree_of(low: []const f32, high: []const f32, most: usize) -> Tree
+    val n = low.len / 3
+    val order: []u32 = [0; n]
+    val nodes: Buf[f32] = buf()
+
+    for i in 0..<n do order[i] = u32(i)
+
+    new_node(nodes)
+
+    if n <= most
+        set_child(nodes, 0, low, high, order, 0, n)
+        nodes[NODE_FLOATS / 2 + 7] = -1.0
+        nodes[3] = 0.0
+        nodes[7] = if n == 0 then -1.0 else f32(n)
+        return Tree(nodes, order)
+    end if
+
+    val waiting: Buf[(usize, usize, usize, int)] = buf()
+
+    waiting.push((0, 0, n, 0))
+
+    while waiting.pop() is Some((node, first, count, depth))
+        val middle = divided(low, high, order, first, count, depth)
+
+        for (side, from, many) in [(0usize, first, middle - first), (1usize, middle, first + count - middle)]
+            val at = node * NODE_FLOATS + side * (NODE_FLOATS / 2)
+
+            set_child(nodes, at, low, high, order, from, many)
+
+            if many <= most
+                nodes[at + 3] = f32(from)
+                nodes[at + 7] = f32(many)
+            else
+                val child = new_node(nodes)
+
+                nodes[at + 3] = f32(child)
+                nodes[at + 7] = 0.0
+                waiting.push((child, from, many, depth + 1))
+    end while
+
+    Tree(nodes, order)
+end tree_of
+
+private new_node(nodes: Buf[f32]) -> usize
+    val at = nodes.len() / NODE_FLOATS
+
+    for _ in 0..<NODE_FLOATS do nodes.push(0.0)
+
+    at
+end new_node
+
+// The box round some of the boxes, a little larger than it is, so that a ray along a flat one does not miss it by rounding.
+private set_child(nodes: Buf[f32], at: usize, low: []const f32, high: []const f32, order: []u32, first: usize, count: usize)
+    for k in 0..<3usize
+        var least = f32.infinity()
+        var most = -f32.infinity()
+
+        for i in first..<first + count
+            val b = usize(order[i]) * 3 + k
+
+            if low[b] < least then least = low[b]
+            if high[b] > most then most = high[b]
+
+        if count == 0
+            least = 0.0
+            most = 0.0
+
+        nodes[at + k] = least - least.abs() * 0.0000005
+        nodes[at + 4 + k] = most + most.abs() * 0.0000005
+end set_child
+
+// Put some of the boxes in two heaps, each in one run of `order`, and answer where the second begins. Neither is empty.
+//
+// **They are divided where a ray is likely to have the least to do**: the sides of each heap's box times how many are in it.
+private divided(low: []const f32, high: []const f32, order: []u32, first: usize, count: usize, depth: int) -> usize
+    val half = first + count / 2
+
+    if depth >= SORTED_DEPTH then return half
+
+    var axis = 0usize
+    var from: f32 = 0.0
+    var width: f32 = 0.0
+
+    for k in 0..<3usize
+        var least = f32.infinity()
+        var most = -f32.infinity()
+
+        for i in first..<first + count
+            val b = usize(order[i]) * 3 + k
+            val c = low[b] + high[b]
+
+            if c < least then least = c
+            if c > most then most = c
+
+        if most - least > width
+            axis = k
+            from = least
+            width = most - least
+
+    if !(width > 0.0) || !width.is_finite() then return half
+
+    val scale = f32(BINS) * 0.9999 / width
+    val bin = (i: u32) -> usize((low[usize(i) * 3 + axis] + high[usize(i) * 3 + axis] - from) * scale)
+    var many: [BINS]usize = [0; BINS]
+    var lows: [BINS * 3]f32 = [f32.infinity(); BINS * 3]
+    var highs: [BINS * 3]f32 = [-f32.infinity(); BINS * 3]
+
+    for i in first..<first + count
+        val b = bin(order[i])
+        val at = usize(order[i]) * 3
+
+        many[b] += 1
+
+        for k in 0..<3usize
+            if low[at + k] < lows[b * 3 + k] then lows[b * 3 + k] = low[at + k]
+            if high[at + k] > highs[b * 3 + k] then highs[b * 3 + k] = high[at + k]
+
+    // What is to the right of each bin, and then what is to its left as it goes on.
+    var right: [BINS]f32 = [0.0; BINS]
+    var box = NOTHING_YET
+    var held = 0usize
+
+    for step in 0..<BINS - 1
+        val b = BINS - 1 - step
+
+        box = box.with(lows, highs, b)
+        held += many[b]
+        right[b - 1] = if held == 0 then 0.0 else box.sides() * f32(held)
+
+    var best = f32.infinity()
+    var cut = BINS
+
+    box = NOTHING_YET
+    held = 0
+
+    for b in 0..<BINS - 1
+        box = box.with(lows, highs, b)
+        held += many[b]
+
+        if held > 0 && held < count
+            val cost = box.sides() * f32(held) + right[b]
+
+            if cost < best
+                best = cost
+                cut = b
+
+    if cut == BINS then return half
+
+    var place = first
+
+    for i in first..<first + count
+        if bin(order[i]) <= cut
+            val moved = order[i]
+
+            order[i] = order[place]
+            order[place] = moved
+            place += 1
+
+    if place == first || place == first + count then half else place
+end divided
+
+private struct Extent
+    low: [3]f32
+    high: [3]f32
+
+    with(self, lows: [BINS * 3]f32, highs: [BINS * 3]f32, bin: usize) -> Extent
+        var out = self
+
+        for k in 0..<3usize
+            if lows[bin * 3 + k] < out.low[k] then out.low[k] = lows[bin * 3 + k]
+            if highs[bin * 3 + k] > out.high[k] then out.high[k] = highs[bin * 3 + k]
+
+        out
+    end with
+
+    // Half the area of its sides.
+    sides(self) -> f32
+        val (x, y, z) = (self.high[0] - self.low[0], self.high[1] - self.low[1], self.high[2] - self.low[2])
+
+        x * y + y * z + z * x
+    end sides
+end Extent
+
+private val NOTHING_YET: Extent = Extent([f32.infinity(); 3], [-f32.infinity(); 3])

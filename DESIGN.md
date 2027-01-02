@@ -655,6 +655,31 @@ uses the same. A script another program put a mistake in is a change like any ot
 lies on any page. The model is drawn over white and over black, and how far the two differ at a pixel is how clear it
 is, so soft edges and the shadow are exact. Loose holes are left out. `--picture`, with `--shadow`, does it with no window.
 
+### Creases
+
+Pictures, films, what a camera in the scene sees and the sheet of views are darker in creases, recesses and where things come close to one another
+(`creases.sysl`, `crease_shaders.sysl` and `tree.sysl` in `renderer`). The window is not.
+
+- **It is worked out from the triangles themselves.** From each of the four pixels that make one of a finished picture 128 ways are looked, half of them into the
+  surface, and each that is free is followed to the first face in its way. Counted by the cosine to the surface, what is met at a distance t darkens
+  by (1 - t / reach)², so what is farther than the reach does nothing, and the change is soft. The renderer asks the shader to do it: the
+  triangles are in trees of boxes in textures, one tree a mesh, which stays for as long as the mesh does, and one of the things that stand in the scene.
+- **Nothing is taken from the picture**, so there is no halo round a thing before something far off, and the clear edge is as it was. The 512 ways are the same for every
+  place of the scene: there is no grain, and nothing stirs when the view turns. A flat or round thing alone is the same to the last bit.
+- **The back of a face is passed through**, as it is not drawn, and a face that turns by less than some 15 degrees from the one it is seen from is taken for the same surface
+  going on, by 30 for another. So the facets of a round hollow make no marks. Detail finer than a pixel is left out.
+- **Light comes back from what is near** in the colour of the surface: what is left of it is (1 - d) / (1 - 0.6 c d) for a darkness d and a colour c, so white goes
+  a little grey and red a deeper red. That is at a strength of 1; 0.8 is usual, and 0 is the picture as it was without, byte for byte.
+- **The reach** is 0.15 of the diagonal of the box round all that is drawn, in the window's millimetres, 15 for a part 100 across. A film keeps one reach
+  for all its pictures, that of everything in any of them.
+- **The ground counts where it is drawn**: under the sheet's panels, and in a picture with `--shadow` or `--contact`. Seen from below it is not there.
+- `--creases 0.5` sets the strength, from 0 to 1, and `--creases 0.5,20` the reach too. A script's camera takes `creases: 0.5`, which the command line goes before.
+- **`--contact`** has the ground at z = 0 darker under what stands on it or near it, by the same rule at a strength of 0.6: black that shows what is under it. `--shadow` is what the
+  light casts, as it always was, and either goes with or without the other and with `--creases 0`. A thing that hangs higher than the
+  reach has none. The ground is always at z = 0, as it is for `--shadow`: a thing that goes below that is cut by it, and the dark is round the cut.
+- **It takes time**: about 0.2 s for the trees of 300,000 triangles and some 100 million looks a second, which is 2.5 s for a figure that fills a picture of 2800 x 1900 and 0.5 s for a small part. It is done in
+  pieces of 512 x 512 pixels, so that the device answers others in between. The window would need it in some 10 ms, so there it is left out.
+
 An item's colour is a `tint`, a turn round the renderer's own six, or an exact `color = "9298a0"` in its place, which
 makes the file format 4. The panel sets one of the six; an exact colour comes from a script, a model file or a hand-written
 file. A group drawn in its parts' colours says `own_colors = true`, and a scripted item that is not says `own_colors = false`.
@@ -1541,7 +1566,7 @@ show(half.hold("hook", box(20, 20, 20).at(0, 0, 10)))
 | `.where(name, { point })` | `{ x, y, z, turn }` of a part, or of a point of it |
 | `.hold(name, solid)` | the solid put where that part is. It is made about the origin of the part |
 | `.at`, `.turned`, `.parts()` | moved and turned as a solid is; its solids, to cut or join |
-| `.camera(name, { on, at, to or along, up, fov, size, background })` | a camera on the part `on` (§ Cameras in the scene) |
+| `.camera(name, { on, at, to or along, up, fov, size, background, creases })` | a camera on the part `on` (§ Cameras in the scene) |
 | `.range_finder(name, { on, at, to or along, up, reach, rays, spread })` | a range finder on the part `on` (§ Range finders in the scene) |
 
 `script/robot_arm.sl` is an example, with its target on three sliders.
@@ -1668,13 +1693,13 @@ show(crane.camera("hook", { on: "trolley", at: [16, 0, -2], along: [0, 0, -1], u
 
 | word | what it does |
 |---|---|
-| `camera(name, { at, to or along, up, fov, size, background })` | a camera that stands still in the scene. It needs no `show` |
+| `camera(name, { at, to or along, up, fov, size, background, creases })` | a camera that stands still in the scene. It needs no `show` |
 | `.camera(name, { on, at, to or along, up, fov, size, background })` | one on a part of a machine or a joint of `skinned`, in the scene where that is shown. `on` and `at` are as for `.hinge`: the part added last if none is named |
 
 `at` and `to` are points, lists or what `.where` answers. `along`, in the place of `to`, is the way it looks, and `up` the way that is
 up in its picture: `"x"`, `"y"`, `"z"` or a list. Without `up` that is z, and for a camera that looks straight up or down, the way that has x
 to the right. `fov` is from the bottom of the picture to its top, 1 to 170 degrees, 50 if not said; `size` is in pixels, 16 to 4096 a
-side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. A name has up to 60 bytes
+side, 640 by 480 if not said; `background` is a colour, and without one the picture is clear where there is nothing. `creases` is how dark its creases are, 0 to 1 (§ Creases). A name has up to 60 bytes
 and is for one camera; a script has up to 64.
 
 - **A camera is no solid.** It is no part, and the export, the sizes in the report and every other picture are as they were without it.
@@ -2172,7 +2197,8 @@ Everything runs without a window, so a test or an agent can use the application 
   - `GET /tekton/report` and `GET /tekton/views` answer the facts and the sheet of § Modelling with an AI, or a 409 with
     the reason when nothing is solid.
   - **`GET /tekton/camera?name=hook`** answers the PNG through that camera in the scene, as large as it says or as `&size=WxH` does. The name may be left
-    out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second. 404 for a
+    out where there is one camera. The window's view stays as it is, and what is played is seen as it is shown. It takes some hundredths of a second, and has no creases
+    (§ Creases) unless `&creases=0.8` asks for them, which is slower. 404 for a
     name that is not there, with those that are, and 400 for a size that cannot be.
   - **`GET /tekton/range_finder?name=front`** answers what that range finder finds in the scene as it is shown, or without a name what each does,
     as `{"range_finders":[...]}` (§ Range finders in the scene). No picture is made for it: in

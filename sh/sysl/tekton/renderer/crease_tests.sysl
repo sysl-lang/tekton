@@ -1,0 +1,401 @@
+module sh.sysl.tekton.renderer
+@tests
+
+import sh.sysl.sdl3.{GPU_SHADERFORMAT_MSL, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                     GpuDevice, INIT_VIDEO, gpu_device, init}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.camera.{Camera, new_camera}
+import sh.sysl.tekton.document.{Document, Transform, join_items, new_document}
+import sh.sysl.tekton.lens.{CLEAR, Lens, Stand, usual_up}
+import sh.sysl.tekton.script.{add_script, run_script, script_document}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// How dark a place is, measured where it is known: in closed form, or as one integral of a closed form.
+
+private const SIDE: int = 256
+
+// A reach so long that what is met counts as if it were at no distance.
+private const FAR_REACH: real = 1.0e6
+
+private device() -> &GpuDevice
+    assert(init(INIT_VIDEO), "SDL started")
+    gpu_device(GPU_SHADERFORMAT_MSL).unwrap()
+
+private made(source: string) -> &Document = script_document(run_script(source, "a.sl", []).unwrap()).unwrap()
+
+// How dark each pixel of a picture is, and where in the scene a place is in it.
+private struct Seen
+    dark: Buf[u8]
+    camera: &Camera
+
+    at(self, p: Vec3) -> real
+        val (x, y) = self.camera.project(p, real(SIDE), real(SIDE)).expect("a place in the picture")
+
+        // A pixel of a finished picture is the mean of four of these. The place lies between the middles of four such.
+        val (px, py) = (x / 2.0 - 0.5, y / 2.0 - 0.5)
+        val (i, j) = (px.floor(), py.floor())
+        val (u, v) = (px - i, py - j)
+
+        (self.pixel(i, j) * (1.0 - u) + self.pixel(i + 1.0, j) * u) * (1.0 - v) + (self.pixel(i, j + 1.0) * (1.0 - u) + self.pixel(i + 1.0, j + 1.0) * u) * v
+    end at
+
+    private pixel(self, x: real, y: real) -> real
+        val (i, j) = (usize(x) * 2, usize(y) * 2)
+        var sum = 0
+
+        for (a, b) in [(0usize, 0usize), (1usize, 0usize), (0usize, 1usize), (1usize, 1usize)] do sum += int(self.dark[(j + b) * usize(SIDE) + i + a])
+
+        real(sum) / 4.0 / 255.0
+    end pixel
+
+    most(self) -> int
+        var most = 0
+
+        for d in self.dark.view() do most = most.max(int(d))
+
+        most
+    end most
+end Seen
+
+private bytes_of(dev: &GpuDevice, dark: Dark) -> Buf[u8]
+    val readback = dev.transfer_buffer(GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, u32(SIDE * SIDE)).unwrap()
+    val cmd = dev.command_buffer().unwrap()
+    val pass = cmd.copy_pass().unwrap()
+
+    pass.download_texture(dark.near, readback)
+    pass.finish()
+    assert(cmd.submit_with_fence(dev).unwrap().wait(), "the GPU finished")
+
+    val out: Buf[u8] = buf()
+    val bytes: *u8 = readback.map()
+
+    out.extend(bytes[0..<usize(SIDE * SIDE)])
+    readback.unmap()
+    out
+end bytes_of
+
+private seen(doc: &Document, camera: &Camera, reach: real, contact: bool = false, ground: bool = false) -> Seen
+    val dev = device()
+
+    doc.select(None)
+    join_items(doc)
+
+    val dark = new_renderer().creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Around(camera), SIDE, SIDE,
+                                      Creases(Some(1.0), Some(reach), contact), ground).unwrap().unwrap()
+
+    Seen(bytes_of(dev, dark), camera)
+end seen
+
+// Straight or at a slant at a place, with this much of the scene from the bottom of the picture to its top.
+private looking(at: Vec3, turn: real, tilt: real, across: real, straight: bool = true) -> &Camera
+    val c = new_camera()
+
+    c.target = at
+    c.turn = turn
+    c.tilt = tilt
+    c.orthographic = straight
+    c.distance = across / 2.0 / (c.fov * 0.5).tan()
+    c
+end looking
+
+private near(got: real, want: real, within: real, what: string) = assert((got - want).abs() <= within, s"${what}: ${got}, and it is ${want}")
+
+// How dark a floor is this far from a wall with no end, both taken with the reach. Over all ways round, what each has in it is
+// worked out by hand, and those are added up.
+private beside_a_wall(far: real, reach: real) -> real
+    val steps = 4000
+    var sum = 0.0
+
+    for i in 0..<steps
+        val round = (real(i) + 0.5) / real(steps) * pi / 2.0
+        val b = far / reach / round.cos()
+
+        if b < 1.0 then sum += (1.0 - b * b) / 2.0 - 2.0 * b * (1.0 - b) - b * b * b.ln()
+
+    sum / real(steps)
+end beside_a_wall
+
+@test
+private a_plate_alone_is_as_it_was_to_the_last_bit()
+    if !can_use_gpu("a_plate_alone_is_as_it_was") then return
+
+    for source in ["show(box(60, 60, 4))", "show(sphere(40))", "show(cylinder(30, 50).turned(70, 20, 0))"]
+        for tilt in [0.2, 0.9, 1.5]
+            assert_eq(seen(made(source), looking(Vec3(0.0, 0.0, 10.0), 0.4, tilt, 100.0), 30.0).most(), 0, s"${source} at ${tilt}")
+end a_plate_alone_is_as_it_was_to_the_last_bit
+
+@test
+private an_inner_corner_is_as_dark_as_it_is_worked_out()
+    if !can_use_gpu("an_inner_corner") then return
+
+    // A floor whose top is at 0 and a wall that stands on it with its face at x = 0, in one solid and in two.
+    for source in ["show(box(400, 400, 10).at(0, 0, -10) + box(100, 400, 200).at(-50, 0, 0))",
+                   "show(box(400, 400, 10).at(0, 0, -10))\nshow(box(100, 400, 200).at(-50, 0, 0))"]
+        val s = seen(made(source), looking(Vec3(25.0, 0.0, 0.0), 0.0, pi / 2.0, 60.0), 40.0)
+
+        for x in [2.0, 5.0, 10.0, 20.0, 30.0] do near(s.at(Vec3(x, 3.0, 0.0)), beside_a_wall(x, 40.0), 0.015, s"${x} mm from the wall")
+
+        assert_eq(s.at(Vec3(42.0, 3.0, 0.0)), 0.0, "nothing past the reach")
+end an_inner_corner_is_as_dark_as_it_is_worked_out
+
+@test
+private the_bottom_of_a_slot_sees_what_is_open_above_it()
+    if !can_use_gpu("the_bottom_of_a_slot") then return
+
+    for (wide, deep) in [(20.0, 10.0), (20.0, 20.0), (20.0, 60.0)]
+        val doc = made(s"show(box(200, 4000, ${deep} + 10) - box(${wide}, 4000, ${deep}).at(0, 0, 10))")
+        val s = seen(doc, looking(Vec3(0.0, 0.0, 10.0), 0.0, pi / 2.0, 20.0), FAR_REACH)
+
+        // Across a slot with no end, what is open is half the sum of the sines of how far up it goes to either side.
+        for x in [0.0, 4.0, -8.0]
+            val (a, b) = (wide / 2.0 - x, wide / 2.0 + x)
+
+            near(s.at(Vec3(x, 0.0, 10.0)), 1.0 - (a / a.hypot(deep) + b / b.hypot(deep)) / 2.0, 0.02, s"${wide} by ${deep}, ${x} from its middle")
+end the_bottom_of_a_slot_sees_what_is_open_above_it
+
+@test
+private a_ball_on_the_ground_darkens_it_as_a_ball_does_and_the_ground_the_ball()
+    if !can_use_gpu("a_ball_on_the_ground") then return
+
+    val doc = made("show(sphere(40, { sides: 96 }))")
+    val b = doc.bounds_of(doc.items()[0])
+
+    near(b.min.z, 0.0, 0.01, "it stands on the ground")
+
+    val from_above = seen(doc, looking(Vec3(0.0, 0.0, 0.0), 0.0, pi / 2.0, 140.0), FAR_REACH, contact = true)
+
+    for d in [25.0, 40.0, 60.0]
+        near(from_above.at(Vec3(0.0, d, 0.0)), (20.0 / (d * d + 400.0).sqrt()).pow(3.0), 0.025, s"the ground ${d} mm from where it stands")
+
+    // A face that looks away from a ground with no end by this much sees so much of it. Where it lies almost as the ground does, above 0.85,
+    // the two are one surface and it is not so.
+    val from_the_side = seen(doc, looking(Vec3(0.0, 0.0, 20.0), 0.0, 0.0, 60.0), FAR_REACH, ground = true)
+
+    for up in [-0.7, -0.3, 0.0, 0.5, 0.8]
+        near(from_the_side.at(Vec3(0.0, -20.0 * (1.0 - up * up).sqrt(), 20.0 + 20.0 * up)), (1.0 - up) / 2.0, 0.025, s"the ball ${up} up")
+
+    assert_eq(seen(doc, looking(Vec3(0.0, 0.0, 20.0), 0.0, 0.0, 60.0), FAR_REACH).most(), 0, "and with no ground nothing is near it")
+end a_ball_on_the_ground_darkens_it_as_a_ball_does_and_the_ground_the_ball
+
+@test
+private the_ground_is_darker_where_a_thing_is_nearer_and_not_at_all_past_the_reach()
+    if !can_use_gpu("the_ground_is_darker") then return
+
+    var before = 1.0
+
+    for up in [0.0, 5.0, 12.0, 18.0]
+        val s = seen(made(s"show(box(20, 20, 20).at(0, 0, ${up}))"), looking(Vec3(0.0, 0.0, 0.0), 0.0, pi / 2.0, 120.0), 30.0, contact = true)
+        val now = s.at(Vec3(11.0, 0.0, 0.0))
+
+        assert(now < before && now > 0.0, s"${now} at ${up} mm up, and ${before} before that")
+        before = now
+        assert_eq(s.at(Vec3(45.0, 0.0, 0.0)), 0.0)
+
+    // All round it, where the ground goes on behind the eye too.
+    val round = seen(made("show(cylinder(20, 20))"), looking(Vec3(0.0, 0.0, 0.0), 0.0, 1.0, 60.0, straight = false), 30.0, contact = true)
+
+    for (x, y) in [(13.0, 0.0), (-13.0, 0.0), (0.0, -13.0), (9.2, -9.2)] do near(round.at(Vec3(x, y, 0.0)), round.at(Vec3(13.0, 0.0, 0.0)), 0.02, s"at ${x}, ${y}")
+
+    assert_eq(seen(made("show(box(20, 20, 20).at(0, 0, 31))"), looking(Vec3(0.0, 0.0, 0.0), 0.0, pi / 2.0, 120.0), 30.0, contact = true).most(), 0)
+end the_ground_is_darker_where_a_thing_is_nearer_and_not_at_all_past_the_reach
+
+@test
+private a_thing_before_something_far_off_has_no_halo()
+    if !can_use_gpu("a_thing_before_something_far_off") then return
+
+    val doc = made("show(box(20, 20, 20).at(0, 0, 0))\nshow(box(900, 10, 900).at(0, 300, -400))")
+
+    assert_eq(seen(doc, looking(Vec3(0.0, 0.0, 10.0), 0.3, 0.1, 90.0, straight = false), 60.0).most(), 0)
+
+    // Through a lens too, where depth runs the other way, and a corner of the same size is as dark there.
+    val dev = device()
+    val corner = made("show(box(400, 400, 10).at(0, 0, -10))\nshow(box(100, 400, 200).at(-50, 0, 0))")
+    val look = Vec3(0.0, 0.0, -1.0)
+    val lens = Lens(Stand(Vec3(10.0, 0.0, 300.0), look, usual_up(look)), 10.0, SIDE, SIDE, CLEAR)
+    val darkness = (d: &Document) -> new_renderer().creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, d, Sight.Through(lens, lens.half_height()),
+                                                            SIDE, SIDE, Creases(Some(1.0), Some(40.0), false)).unwrap().unwrap()
+    val dark = bytes_of(dev, darkness(corner))
+    val (x, y) = lens.project(Vec3(10.0, 0.0, 0.0)).unwrap()
+    val (i, j) = (usize(x / 2.0) * 2, usize(y / 2.0) * 2)
+    var sum = 0
+
+    for (a, b) in [(0usize, 0usize), (1usize, 0usize), (0usize, 1usize), (1usize, 1usize)] do sum += int(dark[(j + b) * usize(SIDE) + i + a])
+
+    near(real(sum) / 4.0 / 255.0, beside_a_wall(10.0, 40.0), 0.015, "through a lens")
+end a_thing_before_something_far_off_has_no_halo
+
+@test
+private nothing_stirs_when_the_view_turns()
+    if !can_use_gpu("nothing_stirs") then return
+
+    val doc = made("show(box(200, 200, 10).at(0, 0, -10))\nshow(box(40, 200, 60).at(-20, 0, 0))\nshow(cylinder(24, 30).at(30, 0, 0))")
+    val places = [Vec3(8.0, -30.0, 0.0), Vec3(3.0, -60.0, 0.0), Vec3(14.0, -14.0, 0.0), Vec3(45.0, 0.0, 0.0), Vec3(60.0, -10.0, 0.0), Vec3(0.0, -60.0, 12.0)]
+    val first: Buf[real] = buf()
+
+    for p in places do first.push(seen(doc, looking(Vec3(20.0, 0.0, 0.0), 0.5, 0.9, 160.0, straight = false), 40.0).at(p))
+
+    assert(first[0] > 0.1, s"there is something to look at, ${first[0]}")
+
+    for (turn, tilt) in [(0.503, 0.9), (0.51, 0.905), (0.55, 0.92), (0.7, 0.7)]
+        val s = seen(doc, looking(Vec3(20.0, 0.0, 0.0), turn, tilt, 160.0, straight = false), 40.0)
+
+        for i in 0..<places.len do near(s.at(places[i]), first[i], 0.02, s"place ${i} from ${turn}, ${tilt}")
+end nothing_stirs_when_the_view_turns
+
+@test
+private what_is_stretched_or_mirrored_is_as_dark_as_what_was_made_so()
+    if !can_use_gpu("what_is_stretched_or_mirrored") then return
+
+    val bracket = "box(60, 30, 5) + box(5, 30, 40).at(-27.5, 0, 0) + box(10, 10, 15).at(15, 4, 5)"
+    val mirrored = "box(120, 30, 10) + box(10, 30, 80).at(55, 0, 0) + box(20, 10, 30).at(-30, 4, 10)"
+    val doc = new_document()
+    val id = add_script(doc, "a.sl", s"show(${bracket})").unwrap()
+    val t = doc.find(id).unwrap().transform
+
+    doc.set_transform(id, Transform(Vec3(0.0, 0.0, 0.0), Quaternion.identity(), Vec3(2.0, 1.0, 2.0)))
+    doc.select(Some(id))
+    doc.mirror_selected(0).unwrap()
+
+    val (a, b) = (looking(Vec3(0.0, 0.0, 10.0), 0.0, 1.0, 150.0), looking(Vec3(0.0, 0.0, 10.0), 0.0, 1.0, 150.0))
+    val (stretched, whole) = (seen(doc, a, 30.0), seen(made(s"show(${mirrored})"), b, 30.0))
+    var other = 0
+
+    for i in 0..<stretched.dark.len() do if (int(stretched.dark[i]) - int(whole.dark[i])).abs() > 6 then other += 1
+
+    assert(whole.most() > 80, "there is something to look at")
+    assert(other < 40, s"${other} pixels are not as dark")
+end what_is_stretched_or_mirrored_is_as_dark_as_what_was_made_so
+
+@test
+private things_a_hair_apart_are_as_if_they_touched()
+    if !can_use_gpu("things_a_hair_apart") then return
+
+    for gap in [0.0, 0.0001, 0.01]
+        // Side by side, with their tops in one plane.
+        val flush = seen(made(s"show(box(20, 40, 10).at(-10, 0, 0))\nshow(box(20, 40, 10).at(${10.0 + gap}, 0, 0))"),
+                         looking(Vec3(0.0, 0.0, 10.0), 0.0, pi / 2.0, 30.0), 20.0)
+
+        for x in [-5.0, -0.2, 0.3, 6.0] do assert_eq(flush.at(Vec3(x, 0.0, 10.0)), 0.0, s"${gap} apart, at ${x}")
+
+        // One on the other, over a floor that goes on.
+        val on = seen(made(s"show(box(400, 400, 10).at(0, 0, -10))\nshow(box(100, 400, 200).at(-50, 0, ${gap}))"),
+                      looking(Vec3(25.0, 0.0, 0.0), 0.0, pi / 2.0, 60.0), 40.0)
+
+        for x in [3.0, 10.0] do near(on.at(Vec3(x, 3.0, 0.0)), beside_a_wall(x, 40.0), 0.015, s"${gap} apart, ${x} mm from the wall")
+end things_a_hair_apart_are_as_if_they_touched
+
+@test
+private a_hole_that_is_loose_darkens_nothing()
+    if !can_use_gpu("a_hole_that_is_loose") then return
+
+    val doc = made("show(box(100, 100, 10).at(0, 0, -10))\nshow(box(20, 20, 20).at(-20, 0, 0))")
+
+    doc.items()[1].hole = true
+    assert_eq(seen(doc, looking(Vec3(0.0, 0.0, 0.0), 0.2, 1.2, 110.0), 30.0).most(), 0)
+end a_hole_that_is_loose_darkens_nothing
+
+// Inside a round hollow drawn smooth there is no mark of the triangles it is made of.
+@test
+private the_triangles_of_a_smooth_hollow_do_not_show()
+    if !can_use_gpu("the_triangles_of_a_smooth_hollow") then return
+
+    val doc = made("show(box(80, 80, 30) - sphere(70, { sides: 64 }).at(0, 0, 10))")
+
+    for n in doc.items() do doc.mesh_of(n).smooth = true
+
+    val s = seen(doc, looking(Vec3(0.0, 0.0, 30.0), 0.0, pi / 2.0, 90.0), 30.0)
+    var before = s.at(Vec3(0.0, 0.0, 10.0))
+
+    // Along a line from its middle toward its edge it changes little by little.
+    for i in 1..<48
+        val now = s.at(Vec3(real(i) * 0.5, 1.0, 10.0))
+
+        assert((now - before).abs() < 0.02, s"${before} and then ${now}, ${real(i) * 0.5} mm out")
+        before = now
+end the_triangles_of_a_smooth_hollow_do_not_show
+
+@test
+private the_reach_suits_the_size_of_the_scene_and_stays_for_a_film()
+    if !can_use_gpu("the_reach_suits") then return
+
+    val dev = device()
+
+    for k in [1.0, 200.0]
+        val how = usual_creases()
+        val doc = made(s"show(box(${3.0 * k}, ${4.0 * k}, ${12.0 * k}))")
+        val darken = (d: &Document) ->
+            new_renderer().creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, d, Sight.Around(new_camera()), SIDE, SIDE, how).unwrap()
+
+        darken(doc)
+        near(how.reach.unwrap(), 13.0 * k * REACH_PART, 0.001 * k, "a part of its diagonal")
+        darken(made("show(box(1, 1, 1))"))
+        near(how.reach.unwrap(), 13.0 * k * REACH_PART, 0.001 * k, "the same for the next picture")
+
+    // Nothing to draw, and nothing asked for, is nothing to work out.
+    val none = new_document()
+    val worked = (d: &Document, how: &Creases) ->
+        new_renderer().creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, d, Sight.Around(new_camera()), SIDE, SIDE, how).unwrap().is_some()
+
+    assert(!worked(none, usual_creases()))
+    assert(!worked(made("show(box(1, 1, 1))"), Creases(Some(0.0), None, false)))
+    assert(worked(made("show(box(1, 1, 1))"), Creases(Some(0.0), None, true)), "the ground alone")
+end the_reach_suits_the_size_of_the_scene_and_stays_for_a_film
+
+// Every box is under the root once, inside the boxes of all nodes above it, and none is too deep.
+private check_tree(low: Buf[f32], high: Buf[f32], most: usize)
+    val n = low.len() / 3
+    val t = tree_of(low.view(), high.view(), most)
+    val met: []int = [0; n]
+    val waiting: Buf[(usize, int)] = buf()
+
+    waiting.push((0, 1))
+
+    while waiting.pop() is Some((node, depth))
+        assert(depth <= MOST_DEPTH, s"${depth} deep")
+
+        for side in 0..<2usize
+            val at = node * NODE_FLOATS + side * 8
+            val count = t.nodes[at + 7]
+
+            if count == 0.0
+                waiting.push((usize(t.nodes[at + 3]), depth + 1))
+            elif count > 0.0
+                assert(usize(count) <= most, s"${count} in one place")
+
+                for i in usize(t.nodes[at + 3])..<usize(t.nodes[at + 3]) + usize(count)
+                    val b = usize(t.order[i])
+
+                    met[b] += 1
+
+                    for k in 0..<3usize do assert(t.nodes[at + k] <= low[b * 3 + k] && t.nodes[at + 4 + k] >= high[b * 3 + k], "inside its box")
+
+    for i in 0..<n do assert_eq(met[i], 1, s"box ${i} of ${n}")
+end check_tree
+
+@test
+private a_tree_holds_every_box_once_however_they_lie()
+    for n in [0, 1, 4, 5, 33, 2000]
+        for kind in 0..<4
+            val low: Buf[f32] = buf()
+            val high: Buf[f32] = buf()
+            var seed: u32 = 7
+
+            for i in 0..<n
+                for k in 0..<3
+                    seed = seed *% 1664525 +% 1013904223
+
+                    val x = f32(seed >> 16) / 65536.0
+                    val from: f32 = kind match
+                        0 -> x
+                        1 -> 5.0
+                        2 -> f32(1.5).pow(f32(i % 90)) * (if k == 0 then 1.0 else 0.0)
+                        _ -> x * (if i == 3 then 1.0e9 else 0.001)
+
+                    low.push(from)
+                    high.push(from + (if kind == 1 then 0.0 else 0.01))
+
+            check_tree(low, high, 4)
+            check_tree(low, high, 1)
+end a_tree_holds_every_box_once_however_they_lie

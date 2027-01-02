@@ -18,7 +18,7 @@ import sh.sysl.tekton.document.{Document, Node, join_items, restored_document, s
 import sh.sysl.tekton.handles.Stroke
 import sh.sysl.tekton.kernel.surfaces_of
 import sh.sysl.tekton.palette.{LIGHT_PALETTE, Palette}
-import sh.sysl.tekton.renderer.{Renderer, Shown, new_renderer}
+import sh.sysl.tekton.renderer.{Creases, Dark, Renderer, Shown, Sight, new_renderer, usual_creases}
 import sysl.buf.{Buf, buf}
 import sysl.fs.write_bytes_atomic
 import sysl.process
@@ -130,7 +130,7 @@ private[sheet] tenths(x: real) -> string
     if n < 0 then s"-${whole}" else whole
 
 // A sheet's pixels, four bytes each from the top left, or why it could not be drawn.
-sheet_pixels(doc: &Document, width: int, height: int) -> Result[Buf[u8], string]
+sheet_pixels(doc: &Document, width: int, height: int, creases: &Creases = usual_creases()) -> Result[Buf[u8], string]
     if width < LEAST_SIDE || height < LEAST_SIDE || width > MOST_SIDE || height > MOST_SIDE
         return Err(s"A sheet of views is from ${LEAST_SIDE} to ${MOST_SIDE} pixels a side")
 
@@ -139,18 +139,21 @@ sheet_pixels(doc: &Document, width: int, height: int) -> Result[Buf[u8], string]
     // Nothing is outlined: a selection is the window's business.
     doc.select(None)
 
-    val drawn = draw_panels(doc, width, height)
+    val drawn = draw_panels(doc, width, height, creases)
 
     doc.selection = chosen
     drawn
 end sheet_pixels
 
-private draw_panels(doc: &Document, width: int, height: int) -> Result[Buf[u8], string]
+private draw_panels(doc: &Document, width: int, height: int, creases: &Creases) -> Result[Buf[u8], string]
     val shown = panels(doc)?
 
     val dev = drawing_device()?
     val w = width / COLUMNS
     val h = height / ROWS
+
+    // The bed is under every panel, and what stands on it darkens that too. All of them have the reach of the first.
+    val under: &Creases = Creases(creases.strength, creases.reach, creases.strength != Some(0.0))
     var out: Buf[u8] = buf()
 
     out.reserve(usize(width * height * 4))
@@ -163,8 +166,13 @@ private draw_panels(doc: &Document, width: int, height: int) -> Result[Buf[u8], 
     for i in 0..<int(shown.len())
         val p = shown[usize(i)]
 
+        val camera = camera_for(p.view, doc)
+        val renderer = new_renderer()
+        val dark = dark_of(dev, p.doc, camera, w - 1, h - 1, under, true, None, renderer)?
+
         // A line's width is left between panels, showing what the sheet was filled with.
-        paste(out, width, i % COLUMNS * w, i / COLUMNS * h, w - 1, h - 1, draw_view(dev, p.doc, camera_for(p.view, doc), p.title, LIGHT_PALETTE, w - 1, h - 1)?)
+        paste(out, width, i % COLUMNS * w, i / COLUMNS * h, w - 1, h - 1,
+              draw_view(dev, p.doc, camera, p.title, LIGHT_PALETTE, w - 1, h - 1, None, renderer, dark)?)
 
     Ok(out)
 end draw_panels
@@ -193,10 +201,18 @@ private[sheet] camera_for(view: NamedView, doc: &Document) -> &Camera
     c
 end camera_for
 
+// How dark each pixel of `draw_view` is for the same view of the same size.
+private dark_of(dev: &GpuDevice, doc: &Document, camera: &Camera, width: int, height: int, creases: &Creases, ground: bool, shown: Option[Shown],
+                renderer: &Renderer) -> Result[Option[Dark], string]
+    join_items(doc)
+    renderer.creases(dev, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREFORMAT_D32_FLOAT, doc, Sight.Around(camera), width * OVERSAMPLE, height * OVERSAMPLE,
+                     creases, ground, shown)
+end dark_of
+
 // One view's pixels at `OVERSAMPLE` times its size, with a title written in its corner. `shown` is drawn with it or in the
 // place of one of its things, and `renderer` is one that may have drawn others before.
 private draw_view(dev: &GpuDevice, doc: &Document, camera: &Camera, name: string, palette: Palette, width: int,
-                  height: int, shown: Option[Shown] = None, renderer: &Renderer = new_renderer()) -> Result[Buf[u8], string]
+                  height: int, shown: Option[Shown], renderer: &Renderer, dark: Option[Dark]) -> Result[Buf[u8], string]
     val w = u32(width * OVERSAMPLE)
     val h = u32(height * OVERSAMPLE)
     val color = dev.texture(GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, GPU_TEXTUREUSAGE_COLOR_TARGET, w, h).ok().ok_or("No room for a view")?
@@ -208,7 +224,7 @@ private draw_view(dev: &GpuDevice, doc: &Document, camera: &Camera, name: string
     letter(title, name, TITLE_MARGIN, TITLE_MARGIN, TITLE_HEIGHT, TITLE_INK)
     join_items(doc)
     renderer.draw(dev, cmd, color, depth, GPU_TEXTUREFORMAT_D32_FLOAT, GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, doc,
-                        camera, real(w), real(h), real(OVERSAMPLE), title.view(), volume = false, palette = palette, shown = shown)
+                        camera, real(w), real(h), real(OVERSAMPLE), title.view(), volume = false, palette = palette, shown = shown, dark = dark)
 
     val pass = cmd.copy_pass().ok_or("The graphics device took no commands")?
 
@@ -286,7 +302,7 @@ end Picture
 // The document's solid parts alone, seen from the way this camera looks, and trimmed to what was drawn. The shapes are
 // opaque and the rest is clear, so it prints or lies on any page; with `shadow`, theirs on the ground is a black that
 // shows what is under it. A loose hole cuts nothing and is left out. It is drawn at this size and is at most that.
-picture_of(doc: &Document, looking: &Camera, width: int, height: int, shadow: bool) -> Result[Picture, string]
+picture_of(doc: &Document, looking: &Camera, width: int, height: int, shadow: bool, creases: &Creases = usual_creases()) -> Result[Picture, string]
     if width < LEAST_SIDE || height < LEAST_SIDE || width > MOST_SIDE || height > MOST_SIDE
         return Err(s"A picture is from ${LEAST_SIDE} to ${MOST_SIDE} pixels a side")
 
@@ -299,14 +315,15 @@ picture_of(doc: &Document, looking: &Camera, width: int, height: int, shadow: bo
     camera.frame(shown)
 
     val dev = drawing_device()?
-    var p = clear_picture(dev, shown, camera, width, height, shadow)?
+    val renderer = new_renderer()
+    var p = clear_picture(dev, shown, camera, width, height, shadow, creases, renderer)?
 
     // The camera frames the shapes, and a shadow can reach past them: step back until nothing is cut off.
     for _ in 0..<STEPS_BACK
         if !touches_edge(p) then break
 
         camera.distance *= 1.25
-        p = clear_picture(dev, shown, camera, width, height, shadow)?
+        p = clear_picture(dev, shown, camera, width, height, shadow, creases, renderer)?
 
     Ok(trimmed(p))
 end picture_of
@@ -329,9 +346,10 @@ end solid_things
 
 // The document through this camera on a clear ground, at this size.
 private[sheet] clear_picture(dev: &GpuDevice, doc: &Document, camera: &Camera, width: int, height: int, shadow: bool,
-                      shown: Option[Shown] = None, renderer: &Renderer = new_renderer()) -> Result[Picture, string]
-    val on_white = draw_view(dev, doc, camera, "", picture_palette([1.0, 1.0, 1.0], shadow), width, height, shown, renderer)?
-    val on_black = draw_view(dev, doc, camera, "", picture_palette([0.0, 0.0, 0.0], shadow), width, height, shown, renderer)?
+                      creases: &Creases, renderer: &Renderer, shown: Option[Shown] = None) -> Result[Picture, string]
+    val near = dark_of(dev, doc, camera, width, height, creases, shadow, shown, renderer)?
+    val on_white = draw_view(dev, doc, camera, "", picture_palette([1.0, 1.0, 1.0], shadow), width, height, shown, renderer, near)?
+    val on_black = draw_view(dev, doc, camera, "", picture_palette([0.0, 0.0, 0.0], shadow), width, height, shown, renderer, near)?
     var light: Buf[u8] = buf()
     var dark: Buf[u8] = buf()
 
@@ -397,8 +415,8 @@ write_picture(doc: &Document, file: string, looking: &Camera, shadow: bool, widt
 end write_picture
 
 // The sheet as a PNG.
-sheet_png(doc: &Document, width: int = SHEET_WIDTH, height: int = SHEET_HEIGHT) -> Result[Buf[u8], string] =
-    sheet_pixels(doc, width, height).and_then(p -> rgba_png(width, height, p.view()))
+sheet_png(doc: &Document, width: int = SHEET_WIDTH, height: int = SHEET_HEIGHT, creases: &Creases = usual_creases()) -> Result[Buf[u8], string] =
+    sheet_pixels(doc, width, height, creases).and_then(p -> rgba_png(width, height, p.view()))
 
 // Write the sheet to a PNG. A failure leaves whatever was there as it was.
 write_sheet(doc: &Document, file: string, width: int, height: int) -> Result[unit, string]
