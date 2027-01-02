@@ -1,0 +1,462 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.joints.{Kind, Place, Tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// What is done to a surface with given shares after its joints have bent it, so that it keeps its shape where a limb is turned far.
+//
+// Joints take a corner where each of them would, averaged by its shares. Two things go wrong by that, and each is mended by itself.
+//
+// **A part that turns about its own line sweeps along what only has a share in it.** A corner beside the limb, well off that line, is taken far round by
+// the turn, and a band of such corners stands up as a ridge. So a corner that a part shares with what carries the part takes of the turn by how
+// far along the part it lies: none at its joint, all at the next. A corner that goes wholly with a part, or with what is on it, goes as it did.
+//
+// **What is left is made a little more even.** The bent surface is smoothed, by more where a corner is shared by halves and lies far from the joint, and what the
+// same smoothing took off the surface as it was made is put back on it, turned as the surface there is turned (delta mush, by Mancewicz and others,
+// 2014). A corner goes a quarter of the way to there: all of it takes away the swell of a joint too. What was taken back of a turn is smoothed by itself.
+//
+// The corners of one part alone are held where that part takes them in all of this, so what is stiff stays so to the last figure. So are the corners
+// of an open edge, which may lie on those of another.
+
+// How much of the way a corner goes to where the smoothed surface has it.
+private const EVENED: real = 0.25
+
+// How far the smoothing reaches: the square of its length, as a part of the square of a corner's distance from the joint, where it is shared by halves.
+private const REACH: real = 0.03
+
+// How much of that reach what is taken back of a turn is smoothed by. By all of it, a band that stood up would begin to stand up again.
+private const TURN_REACH: real = 1.0 / 3.0
+
+// The least reach there is, as a part of the surface round the corner. Less than this moves nothing that could be seen, and a coarse surface, whose corners
+// are as far apart as it bends, has nothing to smooth.
+private const LEAST_REACH: real = 0.1
+
+// Between these a turn about a part's own line is let go again, in degrees: at half a turn there is no saying which way round it went.
+private const TURN_KEPT: real = 150.0
+private const TURN_LOST: real = 180.0
+
+// And between these, the cosine of half of what the part swings by: folded right back, it has no turn about its own line that could be told.
+private const SWING_LOST: real = 0.1
+private const SWING_KEPT: real = 0.35
+
+// How flat the smoothed surface may be pressed, as a part of its size before, for the way it is turned to be trusted whole.
+private const FLAT: real = 0.05
+
+// How near the smoothing comes to its end, as a part of the size of the surface, and the steps after which it is taken as it is.
+private const NEAR: real = 1.0e-7
+private const VERY_NEAR: real = 1.0e-11
+private const MOST_ROUNDS: int = 2000
+
+// What is known of a surface and its shares before it is bent.
+private[skinning] struct Mending
+    tree: &Tree
+
+    // For each part the way from its joint to what it carries, of length one, and nothing for one that carries nothing.
+    lines: []Vec3
+
+    // For each share how much of its part's turn about that line it does not take.
+    back: []real
+
+    // The corners that are smoothed, and for each corner its number among them or `HELD`.
+    loose: Buf[u32]
+    number: []u32
+
+    // For each of those the corners beside it, `start[i]..<start[i + 1]` of `beside`, by what weight it is drawn to each, and by what to itself.
+    start: []u32
+    beside: Buf[u32]
+    weight: Buf[real]
+    area: []real
+
+    // The smoothed surface as it was made, which way it looks at each corner, and by how much that counts against the sides there.
+    even: Buf[Vec3]
+    looks: []Vec3
+    weighs: []real
+
+    // How large the sides round each smoothed corner are together, before they are bent.
+    large: []real
+
+    // How far each corner is to be moved from where the parts standing at `now` would have it, where `bones` are the bones then.
+    moved(&self, b: &Bound, now: Buf[Place], bones: Buf[Bone]) -> Buf[Vec3]
+        val near = b.surface.size() * NEAR
+        val plain: Buf[Bone] = buf()
+
+        plain.reserve(b.skin.at.len())
+
+        for v in 0..<b.skin.at.len()
+            var sum = NO_BONE
+
+            for k in usize(b.start[v])..<usize(b.start[v + 1]) do sum = sum.with(bones[usize(b.bones[k])], b.shares[k])
+
+            plain.push(sum)
+
+        val out = self.turned_back(b, now, bones) match
+            // Evened itself, or a crease would stand where the turn is taken back by much on one side and by little on the other.
+            Some(back) ->
+                val even = back.copy()
+
+                self.settle(back, even, TURN_REACH, near)
+                even
+            None ->
+                val none: Buf[Vec3] = buf()
+
+                for _ in 0..<plain.len() do none.push(NOWHERE)
+                none
+
+        if self.loose.len() > 0 then self.make_even(b, plain, out, near)
+
+        out
+    end moved
+
+    // How far each corner is to be moved not to have what it should not of the turns of parts about their own lines, or nothing where no part is turned so.
+    private turned_back(&self, b: &Bound, now: Buf[Place], bones: Buf[Bone]) -> Option[Buf[Vec3]]
+        val n = self.lines.len
+        val turns: []real = [0.0; n]
+        val parts = b.rig.parts
+        var any = false
+
+        for i in 0..<n
+            if self.lines[i].length() == 0.0 then continue
+
+            val parent = self.tree.joints[i].parent
+            val own = now[i].turn * parts[i].rest.turn.conjugate()
+            val whole = if parent < 0 then own else (now[usize(parent)].turn * parts[usize(parent)].rest.turn.conjugate()).conjugate() * own
+
+            turns[i] = turn_about(whole, self.lines[i])
+
+            if turns[i] != 0.0 then any = true
+        end for
+
+        if !any then return None
+
+        val out: Buf[Vec3] = buf()
+
+        out.reserve(b.skin.at.len())
+
+        for v in 0..<b.skin.at.len()
+            var sum = NOWHERE
+
+            for k in usize(b.start[v])..<usize(b.start[v + 1])
+                val part = usize(b.bones[k])
+
+                if part == 0 || self.back[k] == 0.0 || turns[part - 1] == 0.0 then continue
+
+                val off = b.skin.at[v] - parts[part - 1].rest.at
+                val line = self.lines[part - 1]
+                val a = -self.back[k] * turns[part - 1]
+                val less = line.cross(off) * a.sin() + (line * line.dot(off) - off) * (1.0 - a.cos())
+
+                sum = sum + bones[part].direction(less) * b.shares[k]
+            end for
+
+            out.push(sum)
+        end for
+
+        Some(out)
+    end turned_back
+
+    // Move each smoothed corner a part of the way to where the smoothed surface has it, which is that of `plain`.
+    private make_even(&self, b: &Bound, plain: Buf[Bone], out: Buf[Vec3], near: real)
+        val at = b.skin.at
+        val from: Buf[Vec3] = buf()
+        val to: Buf[Vec3] = buf()
+
+        from.reserve(at.len())
+        to.reserve(at.len())
+
+        // Begun at the smoothed surface as its joints would take it, which is right already wherever one part has all that is near.
+        for v in 0..<at.len()
+            from.push(plain[v].apply(at[v]))
+            to.push(if self.number[v] == HELD then from[v] else plain[v].apply(self.even[v]))
+
+        self.settle(from, to, 1.0, near)
+
+        val looks = looks_of(to, b.skin.triangles)
+
+        for i in 0..<self.loose.len()
+            val v = usize(self.loose[i])
+            val sides = self.sides(i, to, looks)
+            val trusted = if self.large[i] > 0.0 then eased(sides.size() / self.large[i] / FLAT) else 0.0
+
+            if trusted > 0.0 then out[v] = out[v] + (to[v] + sides.turn().direction(at[v] - self.even[v]) - from[v]) * (EVENED * trusted)
+    end make_even
+
+    // How the sides round smoothed corner `i` and the way the surface looks there have come to lie with the corners at `to`, against the smoothed
+    // surface as it was made. The turn that is nearest to this is the surface's own there.
+    private sides(&self, i: usize, to: Buf[Vec3], looks: []Vec3) -> Bone
+        val v = usize(self.loose[i])
+        val first = looks[v] * self.weighs[i]
+        val up = self.looks[v]
+        var (x, y, z) = (first * up.x, first * up.y, first * up.z)
+
+        for k in usize(self.start[i])..<usize(self.start[i + 1])
+            val w = usize(self.beside[k])
+            val was = self.even[w] - self.even[v]
+            val side = (to[w] - to[v]) * self.weight[k]
+
+            x = x + side * was.x
+            y = y + side * was.y
+            z = z + side * was.z
+
+        Bone(x, y, z, NOWHERE)
+    end sides
+
+    // Smooth a surface whose corners are at `from`: find `to`, which begins near it, with area (to - from) = the sum of weight (beside - to) for each smoothed
+    // corner, where each weight is `reach` of what it is. The others stay where `to` has them.
+    //
+    // **By conjugate gradients, the three numbers of a place together.** `near` is how little a corner may still move for it to be done.
+    private settle(&self, from: Buf[Vec3], to: Buf[Vec3], reach: real, near: real)
+        val n = self.loose.len()
+        val r: []Vec3 = [NOWHERE; n]
+        val p: []Vec3 = [NOWHERE; from.len()]
+        val q: []Vec3 = [NOWHERE; n]
+        val scale: []real = [0.0; n]
+        var rz = 0.0
+        var worst = 0.0
+
+        for i in 0..<n
+            val v = usize(self.loose[i])
+            var sum = (from[v] - to[v]) * self.area[i]
+            var own = self.area[i]
+
+            for k in usize(self.start[i])..<usize(self.start[i + 1])
+                val weight = self.weight[k] * reach
+
+                sum = sum + (to[usize(self.beside[k])] - to[v]) * weight
+                own += weight
+
+            r[i] = sum
+            scale[i] = 1.0 / own
+            p[v] = sum * scale[i]
+            rz += sum.dot(p[v])
+            worst = worst.max(p[v].dot(p[v]))
+        end for
+
+        for _ in 0..<MOST_ROUNDS
+            if !(worst > near * near) || !(rz > 0.0) then return
+
+            var pq = 0.0
+
+            for i in 0..<n
+                val v = usize(self.loose[i])
+                var sum = p[v] * (1.0 / scale[i])
+
+                for k in usize(self.start[i])..<usize(self.start[i + 1]) do sum = sum - p[usize(self.beside[k])] * (self.weight[k] * reach)
+
+                q[i] = sum
+                pq += sum.dot(p[v])
+
+            if !(pq > 0.0) then return
+
+            val a = rz / pq
+            var next = 0.0
+
+            worst = 0.0
+
+            for i in 0..<n
+                val v = usize(self.loose[i])
+
+                to[v] = to[v] + p[v] * a
+                r[i] = r[i] - q[i] * a
+
+                val left = r[i].dot(r[i]) * scale[i]
+
+                next += left
+                worst = worst.max(left * scale[i])
+
+            val more = next / rz
+
+            for i in 0..<n
+                val v = usize(self.loose[i])
+
+                p[v] = r[i] * scale[i] + p[v] * more
+
+            rz = next
+        end for
+    end settle
+end Mending
+
+// What is to be known of a surface to mend it, or nothing where no corner is shared by two parts that can move against each other.
+private[skinning] mending_of(skin: &Skin, s: &Surface, tree: &Tree, rest: Buf[Place], start: Buf[u32], bones: Buf[u16], shares: Buf[real]) -> Option[&Mending]
+    val n = rest.len()
+    val corners = s.at.len()
+    val (lines, long) = lines_of(s, tree, rest)
+    val back: []real = [0.0; shares.len()]
+    val reach: []real = [0.0; corners]
+    val own: []real = [0.0; n + 1]
+    val some: Buf[usize] = buf()
+    var any = false
+
+    for v in 0..<corners
+        for k in usize(start[v])..<usize(start[v + 1])
+            some.push(usize(bones[k]))
+            own[usize(bones[k])] = shares[k]
+
+        // From the last part back, what goes with a part is added to the one that carries it, until one has all. A part comes after what carries it.
+        while some.len() > 1
+            var last = 0usize
+
+            for i in 1..<some.len() do if some[i] > some[last] then last = i
+
+            val part = some[last]
+            val joint = tree.joints[part - 1]
+            val parent = usize(joint.parent + 1)
+            val share = own[part].min(1.0)
+
+            own[part] = 0.0
+            some.swap_remove(last)
+
+            if !some.view().any(i -> i == parent)
+                some.push(parent)
+                own[parent] = 0.0
+
+            own[parent] += share
+
+            if joint.kind == Kind.Fixed then continue
+
+            val off = s.at[v] - rest[part - 1].at
+
+            reach[v] = reach[v].max(REACH * 4.0 * share * (1.0 - share) * off.dot(off))
+
+            if long[part - 1] == 0.0 then continue
+
+            val less = (1.0 - eased(off.dot(lines[part - 1]) / long[part - 1])) * (1.0 - eased(share))
+
+            for k in usize(start[v])..<usize(start[v + 1]) do if usize(bones[k]) == part then back[k] = less
+            if less > 0.0 then any = true
+        end while
+
+        for part in some.view() do own[part] = 0.0
+        some.clear()
+    end for
+
+    for rim in skin.rims.view() do for v in rim.view() do reach[usize(v)] = 0.0
+
+    val sides = laplacian(s)
+    val loose: Buf[u32] = buf()
+    val number: []u32 = [HELD; corners]
+
+    for v in 0..<corners
+        if sides.area[v] > 0.0 && reach[v] > sides.area[v] * LEAST_REACH && reach[v].is_finite()
+            number[v] = u32(loose.len())
+            loose.push(u32(v))
+
+    if !any && loose.len() == 0 then return None
+
+    val first: []u32 = [u32(0); loose.len() + 1]
+    val beside: Buf[u32] = buf()
+    val weight: Buf[real] = buf()
+    val area: []real = [0.0; loose.len()]
+
+    for i in 0..<loose.len()
+        val v = usize(loose[i])
+
+        area[i] = sides.area[v]
+
+        for k in sides.start[v]..<sides.start[v + 1]
+            val w = usize(sides.beside[k])
+
+            beside.push(u32(w))
+            weight.push(sides.weight[k] * (reach[v] + (if number[w] == HELD then 0.0 else reach[w])) / 2.0)
+
+        first[i + 1] = u32(beside.len())
+    end for
+
+    val even = s.at.copy()
+    val looks: []Vec3 = [NOWHERE; corners]
+    val out: &Mending = Mending(tree, lines, back, loose, number, first, beside, weight, area, even, looks, [0.0; loose.len()], [0.0; loose.len()])
+
+    out.settle(s.at, even, 1.0, s.size() * VERY_NEAR)
+    out.looks = looks_of(even, s.triangles)
+
+    for i in 0..<loose.len()
+        val v = usize(loose[i])
+
+        for k in usize(first[i])..<usize(first[i + 1])
+            val side = even[usize(beside[k])] - even[v]
+
+            out.weighs[i] += side.dot(side) * weight[k] / 2.0
+
+        out.large[i] = out.sides(i, even, out.looks).size()
+
+    Some(out)
+end mending_of
+
+// For each part the way from its joint to the middle of those it carries, of length one, and how far that is. Nothing for a part that carries none, or
+// whose joint is in the middle of them.
+private lines_of(s: &Surface, tree: &Tree, rest: Buf[Place]) -> ([]Vec3, []real)
+    val n = rest.len()
+    val lines: []Vec3 = [NOWHERE; n]
+    val long: []real = [0.0; n]
+    val many: []int = [0; n]
+
+    for i in 0..<n
+        val parent = tree.joints[i].parent
+
+        if parent < 0 then continue
+
+        lines[usize(parent)] = lines[usize(parent)] + (rest[i].at - rest[usize(parent)].at)
+        many[usize(parent)] += 1
+
+    for i in 0..<n
+        if many[i] == 0 then continue
+
+        val way = lines[i] * (1.0 / real(many[i]))
+        val far = way.length()
+
+        if far > s.size() * 1.0e-6
+            lines[i] = way * (1.0 / far)
+            long[i] = far
+        else lines[i] = NOWHERE
+
+    (lines, long)
+end lines_of
+
+// How far a turn goes about a line, in radians, when it is told apart from how it swings that line. It is let go little by little where that cannot
+// be told, so that it has no step anywhere.
+private turn_about(q: Quaternion[real], line: Vec3) -> real
+    val along = Vec3(q.x, q.y, q.z).dot(line)
+    val whole = (along * along + q.w * q.w).sqrt()
+
+    if whole <= SWING_LOST || along == 0.0 then return 0.0
+
+    val a = if q.w < 0.0 then 2.0 * (-along).atan2(-q.w) else 2.0 * along.atan2(q.w)
+    val degrees = a.abs() * 180.0 / pi
+
+    a * eased((whole - SWING_LOST) / (SWING_KEPT - SWING_LOST)) * (1.0 - eased((degrees - TURN_KEPT) / (TURN_LOST - TURN_KEPT)))
+end turn_about
+
+// From 0 to 1 as `t` goes from 0 to 1, with no corner at either end.
+private[skinning] eased(t: real) -> real
+    val u = t.max(0.0).min(1.0)
+
+    u * u * (3.0 - 2.0 * u)
+end eased
+
+// What a corner that is not smoothed has for its number among those that are.
+private const HELD: u32 = 0xffffffff
+
+private val NOWHERE: Vec3 = Vec3(0.0, 0.0, 0.0)
+private val NO_BONE: Bone = Bone(NOWHERE, NOWHERE, NOWHERE, NOWHERE)
+
+// Which way a surface looks at each of its corners, of length one.
+private looks_of(at: Buf[Vec3], triangles: Buf[u32]) -> []Vec3
+    val out: []Vec3 = [NOWHERE; at.len()]
+
+    for t in 0..<triangles.len() / 3
+        val (a, b, c) = (usize(triangles[3 * t]), usize(triangles[3 * t + 1]), usize(triangles[3 * t + 2]))
+        val way = (at[b] - at[a]).cross(at[c] - at[a])
+
+        out[a] = out[a] + way
+        out[b] = out[b] + way
+        out[c] = out[c] + way
+
+    for v in 0..<out.len
+        val long = out[v].length()
+
+        if long > 0.0 then out[v] = out[v] * (1.0 / long)
+
+    out
+end looks_of
