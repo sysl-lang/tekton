@@ -1985,8 +1985,15 @@ the outside of it is drawn together by a quarter. On top of a joint that is fold
 - **It is worked out once in a run** for a solid and a skin, and counts against the same limits. 48,672 triangles over 100,352 take 0.15 s, and then 1 ms for a position and 9 ms to make a solid of it;
   12 ms in all in a script.
 - **What mends the surface under it moves it too**, by as much, so it stays over the same place. In a rod wrung by 90 degrees a layer that lay 1 mm off lies from 0.66 to 1 mm off, and by 140 from 0.25.
-- **In the narrow gap under a limb that hangs close**, two corners of a layer side by side may lie over places far apart, one on the limb and one beside it: 3 mm and 35 mm in one case. Raised, the side between them is drawn out fifty times as long, and a few faces there
-  fold over. It is no hole, but shows as a dark line where creases are shaded.
+- **Where a layer goes across a hollow**, as under a limb that hangs close, two of its corners side by side lie over places far apart, one on the limb and one beside it: 3 mm and 35 mm in one case. Raised, the
+  side between them would be drawn out as far as the two go apart, and the faces there fold over. So where the places of a side are more than three times as far apart as its ends, and their shares differ by more than a
+  fiftieth, the corners round it are laid along the surface between the two (`evening.sysl`): down into the hollow and up again, as far off on either side as that way is long. They are then
+  laid evenly among each other, 30 times over. So they still go with places of the surface. Every other corner keeps its place to the last bit, and at rest nothing moves.
+  - In a shell 7 mm off a block with a limb beside it, lifted by 160 degrees, the longest side in the hollow was drawn out 105 times, and is 6.6; 123 sides were folded, and 12 are. Up to 100 degrees none is.
+  - To smooth the shares over the layer itself is simpler and no cure: halfway between two parts far turned, a corner goes straight across and not round, so the layer went up to 9 mm under the surface and its edge was drawn in.
+  - It costs about a microsecond for each corner that is moved and each time: 0.18 s for 7,000 of them, once. A position takes no longer.
+  - **Not where the way over the surface is more than five times as long as straight across**, as from one of two long limbs side by side to the other, or where there is none. A band round both is still drawn out between them.
+  - An open edge that goes across a hollow sinks a little into it, and a thin layer that is drawn out far may still have its two sides come through each other there, which shows as a dark speck at most.
 - **Nothing pushes a layer out.** A sleeve 1 mm off a rod 20 mm thick is from 0.85 to 1.11 mm off it in a bend by 45 degrees, and in one by 90 from 0.99 to 1.19 on the outside, while inside the bend, where the
   rod goes through itself, it is up to 0.54 mm in the rod. So a thin layer shows through at a sharp bend, and waves as high as a bellows' go through each other inside one. A larger `soft` helps: with 2.5, the sleeve and the
   bellows of `script/hose.sl`, 0.4 mm off, do not touch the hose bent by 72 degrees.

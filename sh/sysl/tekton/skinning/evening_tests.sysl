@@ -1,0 +1,262 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.manifold.{Manifold, Vec3 as Point, batch, box, Op, cube, cylinder, level_set}
+import sh.sysl.tekton.joints.{GROUND, HERE, Place, Tree, fixed, hinge, new_tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.time.monotonic
+
+// A layer that goes across the hollow between two parts of a surface, and how it is drawn out when they move apart.
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+private val Y: Vec3 = Vec3(0.0, 1.0, 0.0)
+private val LEAN: Vec3 = Vec3(0.5.sqrt(), 0.0, -0.5.sqrt())
+
+private set(t: &Tree, values: []const real) -> Buf[Place]
+    var pose = t.start()
+
+    for i in 0..<values.len do pose = pose.with(int(i), [values[i], 0.0, 0.0])
+
+    t.places(pose)
+end set
+
+// How far a point is from a block with a limb beside it that hangs out from its top by 45 degrees, less than nothing inside. The hollow between the two
+// is filled as far up as `soft` is large.
+private off(p: Vec3, soft: real) -> real
+    val from = Vec3(40.0, 0.0, 180.0)
+    val limb = (p - from - LEAN * (p - from).dot(LEAN).max(0.0).min(140.0)).length() - 17.0
+    val q = Vec3(p.x.abs() - 30.0, p.y.abs() - 20.0, (p.z - 100.0).abs() - 90.0)
+    val block = Vec3(q.x.max(0.0), q.y.max(0.0), q.z.max(0.0)).length() + q.x.max(q.y).max(q.z).min(0.0) - 10.0
+    val near = (soft - (limb - block).abs()).max(0.0) / soft
+
+    limb.min(block) - near * near * soft / 4.0
+end off
+
+private solid_round(soft: real, gap: real) -> &Manifold =
+    level_set(p -> gap - off(Vec3(p.x, p.y, p.z), soft), box(Point(-70.0, -60.0, -30.0), Point(220.0, 60.0, 240.0)), 5.0)
+
+private block_and_limb() -> (&Bound, &Tree)
+    val t = new_tree()
+
+    t.add(fixed("block", GROUND, at(0.0, 0.0, 0.0)))
+    t.add(hinge("limb", 0, at(40.0, 0.0, 180.0), Y, -170.0, 170.0))
+
+    (bind(solid_round(12.0, 0.0), t, [Some(Vec3(0.0, 0.0, 190.0)), Some(Vec3(40.0, 0.0, 180.0) + LEAN * 140.0)]), t)
+end block_and_limb
+
+// A shell from 7 to 9 mm off both, which goes across the hollow, over the top and down to where that is wide.
+private shell_over() -> &Manifold =
+    batch([batch([solid_round(60.0, 9.0), solid_round(60.0, 7.0)], Op.Subtract), cube(400.0, 200.0, 200.0).translate(-200.0, -100.0, 90.0)], Op.Intersect)
+
+private bind(solid: &Manifold, t: &Tree, ends: []const Option[Vec3]) -> &Bound
+    val all: Buf[Option[Vec3]] = buf()
+
+    all.extend(ends)
+    bound(surface_of_solid(solid), t, t.places(t.start()), all).ok().unwrap()
+end bind
+
+private lay(b: &Bound, solid: &Manifold) -> &Lying = lying_on(b, surface_of_solid(solid)).ok().unwrap()
+
+// The same layer with each of its corners left with the place it lies over.
+private as_it_lies(b: &Bound, l: &Lying) -> &Lying
+    val spots = places_under(b.faces(), surface_of(l.skin.at, l.skin.triangles))
+    val (start, bones, shares) = taken_from(b, spots)
+
+    Lying(l.skin, start, bones, shares, l.nearest, l.farthest, spots)
+end as_it_lies
+
+// How a layer fares in a position, of its corners for which `here` holds as they were made: the sides that are folded past a right angle and were not, the faces that are turned over, which have two such, the most
+// that any side is drawn out, and how deep in the surface under it its deepest corner is that lay outside.
+private struct Strain
+    folded: int
+    turned: int
+    stretch: real
+    deepest: real
+end Strain
+
+private strain(b: &Bound, l: &Lying, now: Buf[Place], here: (Vec3) -> bool) -> Strain
+    val (was, to, t) = (l.skin.at, l.bent(b, now), l.skin.triangles)
+    val faces: Map[u64, usize] = map()
+    val way = (p: Buf[Vec3], i: usize) -> (p[usize(t[3 * i + 1])] - p[usize(t[3 * i])]).cross(p[usize(t[3 * i + 2])] - p[usize(t[3 * i])]).unit()
+    var out = Strain(0, 0, 0.0, 0.0)
+
+    for i in 0..<t.len() do faces.put((u64(t[i]) << 32) | u64(t[after(i)]), i / 3)
+
+    for f in 0..<t.len() / 3
+        if !here(was[usize(t[3 * f])]) then continue
+
+        var folds = 0
+
+        for k in 0usize..<3
+            val (a, c) = (t[3 * f + k], t[after(3 * f + k)])
+            val g = faces.get((u64(c) << 32) | u64(a)).unwrap()
+
+            out.stretch = out.stretch.max((to[usize(a)] - to[usize(c)]).length() / (was[usize(a)] - was[usize(c)]).length())
+
+            if way(was, f).dot(way(was, g)) > 0.5 && way(to, f).dot(way(to, g)) < 0.0
+                folds += 1
+                if f < g then out.folded += 1
+        end for
+
+        if folds > 1 then out.turned += 1
+    end for
+
+    val skin = faces_of(surface_of(b.bent(now), b.skin.triangles))
+
+    for i in 0..<to.len()
+        if !here(was[i]) then continue
+
+        val spot = skin.nearest(to[i], NO_WAY, -1.0, None).unwrap()
+
+        if (to[i] - spot.at).dot(skin.up(spot)) < 0.0 then out.deepest = out.deepest.max(spot.far)
+
+    out
+end strain
+
+// How many of a layer's corners go with another place than the one they lie over.
+private moved(l: &Lying, old: &Lying) -> int
+    var out = 0
+
+    for i in 0..<l.over.len()
+        if l.over[i].at != old.over[i].at
+            out += 1
+            continue
+
+        // What kept its place has every one of its shares to the last bit.
+        val (a, b) = (usize(l.start[i]), usize(old.start[i]))
+
+        assert_eq(l.start[i + 1] - l.start[i], old.start[i + 1] - old.start[i])
+        for k in 0usize..<usize(l.start[i + 1]) - a do assert(l.bones[a + k] == old.bones[b + k] && l.shares[a + k] == old.shares[b + k])
+    end for
+
+    out
+end moved
+
+private told(name: string, before: Strain, after: Strain)
+    print(s"${name}: folded ${before.folded} and now ${after.folded}, turned over ${before.turned} and ${after.turned}, drawn out ${before.stretch} and ${after.stretch}, " +
+          s"deepest ${before.deepest} and ${after.deepest}\n")
+
+@test("a layer across the hollow between a block and a limb is not torn open there when the limb is lifted")
+a_lifted_limb()
+    val (b, t) = block_and_limb()
+    val s = surface_of_solid(shell_over())
+
+    b.faces()
+
+    val began = monotonic()
+    val l = lying_on(b, s).ok().unwrap()
+    val middle = monotonic()
+    val old = as_it_lies(b, l)
+    val ended = monotonic()
+    val many = moved(l, old)
+
+    print(s"${s.count()} triangles on ${b.surface.count()}: ${ended - middle} without and ${middle - began} with the evening, ${many} of ${l.over.len()} corners moved\n")
+    assert(many > 0 && many < int(l.over.len()), s"${many} of ${l.over.len()}")
+
+    // At rest it is as it was made, to the last bit.
+    val still = l.bent(b, t.places(t.start()))
+
+    for i in 0..<still.len() do assert(still[i] == l.skin.at[i])
+
+    // The hollow is under the limb, and the far side of the joint is folded by the lifting itself.
+    val hollow = (p: Vec3) -> p.z < 165.0
+
+    // The most that it is drawn out, and the most sides folded.
+    for (angle, most, folds) in LIFTED
+        val now = set(t, [0.0, -angle])
+        val (before, after) = (strain(b, old, now, hollow), strain(b, l, now, hollow))
+
+        told(s"lifted ${angle}", before, after)
+        assert(after.stretch < most, s"lifted ${angle} it is drawn out ${after.stretch}")
+        assert(after.folded <= folds && after.turned <= folds, s"lifted ${angle} ${after.folded} sides are folded and ${after.turned} faces turned over")
+        assert(after.deepest == 0.0, s"lifted ${angle} it is ${after.deepest} deep in what it lies on")
+
+        // Were each corner with what it lies over, it would be this much worse.
+        assert(angle < 20.0 || before.stretch > 10.0 * after.stretch, s"lifted ${angle}, ${before.stretch}")
+        assert(angle < 60.0 || before.folded > 15, s"lifted ${angle}, ${before.folded}")
+    end for
+end a_lifted_limb
+
+private val LIFTED: [9](real, real, int) = [(0.0, 1.001, 0), (20.0, 2.0, 0), (40.0, 3.0, 0), (60.0, 3.5, 0), (80.0, 4.5, 0), (100.0, 5.0, 0), (120.0, 6.0, 3), (140.0, 6.5, 9), (160.0, 7.5, 16)]
+
+// Two rods 20 across and 3 apart on a plate, each with a hinge 30 up.
+private two_rods() -> (&Bound, &Tree)
+    val one = cylinder(150.0, 10.0, 10.0, 48)
+    val t = new_tree()
+
+    t.add(hinge("left", GROUND, at(0.0, 0.0, 30.0), Y, -90.0, 90.0))
+    t.add(hinge("right", GROUND, at(23.0, 0.0, 30.0), Y, -90.0, 90.0))
+
+    (bind(batch([cube(60.0, 40.0, 20.0).translate(-18.5, -20.0, -19.0), one, one.translate(23.0, 0.0, 0.0)], Op.Add).refine_to_length(5.0), t,
+          [Some(Vec3(0.0, 0.0, 150.0)), Some(Vec3(23.0, 0.0, 150.0))]), t)
+end two_rods
+
+// A band 20 high and 2 thick round both rods, from `low` up.
+private band(low: real) -> &Manifold
+    val round = (r: real, high: real) -> batch([cylinder(high, r, r, 48), cylinder(high, r, r, 48).translate(23.0, 0.0, 0.0), cube(23.0, 2.0 * r, high).translate(0.0, -r, 0.0)], Op.Add)
+
+    batch([round(13.0, 20.0).translate(0.0, 0.0, low), round(11.0, 22.0).translate(0.0, 0.0, low - 1.0)], Op.Subtract).refine_to_length(5.0)
+end band
+
+@test("a sleeve over one of two limbs that stand close is drawn out no more than it was, and nothing of it is folded")
+a_sleeve_beside_another_limb()
+    val (b, t) = two_rods()
+    val sleeve = batch([cylinder(100.0, 12.5, 12.5, 48), cylinder(102.0, 10.5, 10.5, 48).translate(0.0, 0.0, -1.0)], Op.Subtract).translate(0.0, 0.0, 3.0).refine_to_length(5.0)
+    val l = lay(b, sleeve)
+    val old = as_it_lies(b, l)
+
+    for angle in [0.0, 30.0, 60.0]
+        val now = set(t, [-angle, angle])
+        val (before, after) = (strain(b, old, now, p -> true), strain(b, l, now, p -> true))
+
+        told(s"a sleeve, ${angle} apart", before, after)
+        assert(after.folded == 0 && after.turned == 0)
+        assert(after.stretch <= before.stretch + 1.0e-9 && after.deepest <= before.deepest + 1.0e-9)
+end a_sleeve_beside_another_limb
+
+@test("where the way over the surface is too long, or there is none, every corner of a layer keeps its place")
+no_way_between()
+    // High up on the rods the plate between them is far away.
+    val (b, _) = two_rods()
+    val high = lay(b, band(100.0))
+
+    assert_eq(moved(high, as_it_lies(b, high)), 0)
+
+    // Without the plate there is no way from one to the other.
+    val one = cylinder(150.0, 10.0, 10.0, 48)
+    val t = new_tree()
+
+    t.add(hinge("left", GROUND, at(0.0, 0.0, 30.0), Y, -90.0, 90.0))
+    t.add(hinge("right", GROUND, at(23.0, 0.0, 30.0), Y, -90.0, 90.0))
+
+    val apart = bind(batch([one, one.translate(23.0, 0.0, 0.0)], Op.Add).refine_to_length(5.0), t, [Some(Vec3(0.0, 0.0, 150.0)), Some(Vec3(23.0, 0.0, 150.0))])
+    val over = lay(apart, band(60.0))
+
+    assert_eq(moved(over, as_it_lies(apart, over)), 0)
+    solid_of(over.skin, over.bent(apart, set(t, [-60.0, 60.0]))).unwrap()
+end no_way_between
+
+@test("a layer that goes across no hollow has every corner where it lies, and so has one over parts that move alike")
+nothing_to_even()
+    val t = new_tree()
+
+    t.add(hinge("low", GROUND, at(0.0, 0.0, 100.0), Y, -170.0, 170.0))
+
+    val rod = bind(cylinder(200.0, 10.0, 10.0, 48).refine_to_length(5.0), t, [Some(Vec3(0.0, 0.0, 200.0))])
+    val pipe = batch([cylinder(120.0, 12.0, 12.0, 48), cylinder(122.0, 11.0, 11.0, 48).translate(0.0, 0.0, -1.0)], Op.Subtract).translate(0.0, 0.0, 40.0)
+    val l = lay(rod, pipe)
+
+    assert_eq(moved(l, as_it_lies(rod, l)), 0)
+
+    // The same hollow as before, where both sides of it go with the one part.
+    val whole = new_tree()
+
+    whole.add(fixed("block", GROUND, at(0.0, 0.0, 0.0)))
+
+    val stiff = bind(solid_round(12.0, 0.0), whole, [Some(Vec3(0.0, 0.0, 190.0))])
+    val shell = lay(stiff, shell_over())
+
+    assert_eq(moved(shell, as_it_lies(stiff, shell)), 0)
+end nothing_to_even
