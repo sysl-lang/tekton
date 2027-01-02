@@ -27,7 +27,7 @@ private val PICTURE_SHADERS: string = raw"""
         float4 up;          // the same up, or to where longitude is 90 degrees east
         float4 along;       // the same along the axis
         float4 laid;        // how often the picture is there, across and down, and then how far it is moved
-        float4 how;         // 0 for a ball, 1 for round and 2 for flat; how much of white is mixed in
+        float4 how;         // 0 for a ball, 1 for round and 2 for flat; how much of white is mixed in; 1 where another picture says what glows
     };
 
     struct PictureSurface {
@@ -51,8 +51,15 @@ private val PICTURE_SHADERS: string = raw"""
         return out;
     }
 
-    // The colour here: that of the part, and over it that of the picture as far as that is solid.
-    static float3 pictured(PictureSurface in, constant Uniforms& u, constant Pictures& p, texture2d<float> picture, sampler s) {
+    // Where in the picture a pixel is, and how far that goes from it to the next, or none where the surface has nothing of the picture.
+    struct Spot {
+        bool there;
+        float2 at;
+        float2 ax;
+        float2 ay;
+    };
+
+    static Spot spot_of(PictureSurface in, constant Uniforms& u, constant Pictures& p) {
         const float turn = 0.15915494;
         float3 dx = dfdx(in.place);
         float3 dy = dfdy(in.place);
@@ -60,12 +67,13 @@ private val PICTURE_SHADERS: string = raw"""
         float faces = dot(n, normalize(in.axis));
         float3 q = in.place;
         float2 at, ax, ay;
+        Spot none = { false, float2(0.0), float2(0.0), float2(0.0) };
 
         if (dot(n, u.eye.xyz - in.world) < 0.0) faces = -faces;
 
         if (p.how.x > 1.5) {
             // What looks away from where the picture is laid on from, or along it, has none of it.
-            if (faces < 0.02) return u.color.rgb;
+            if (faces < 0.02) return none;
 
             at = float2(0.5 + 0.5 * q.x, 0.5 - 0.5 * q.y);
             ax = float2(0.5, -0.5) * dx.xy;
@@ -80,7 +88,7 @@ private val PICTURE_SHADERS: string = raw"""
 
             if (p.how.x > 0.5) {
                 // The ends, which look straight along the axis, have none of it.
-                if (abs(faces) > 0.999) return u.color.rgb;
+                if (abs(faces) > 0.999) return none;
 
                 at.y = 0.5 - 0.5 * q.z;
                 ax.y = -0.5 * dx.z;
@@ -98,9 +106,32 @@ private val PICTURE_SHADERS: string = raw"""
             ay.x = clamp(ay.x, -0.5, 0.5);
         }
 
-        float4 c = picture.sample(s, at * p.laid.xy + p.laid.zw, gradient2d(ax * p.laid.xy, ay * p.laid.xy));
+        Spot out = { true, at * p.laid.xy + p.laid.zw, ax * p.laid.xy, ay * p.laid.xy };
+
+        return out;
+    }
+
+    // The colour here: that of the part, and over it that of the picture as far as that is solid.
+    static float3 pictured(Spot at, constant Uniforms& u, constant Pictures& p, texture2d<float> picture, sampler s) {
+        if (!at.there) return u.color.rgb;
+
+        float4 c = picture.sample(s, at.at, gradient2d(at.ax, at.ay));
 
         return c.rgb + (c.a - c.rgb) * p.how.y + u.color.rgb * (1.0 - c.a);
+    }
+
+    // The same with the light the part has of its own. Where another picture says what glows, that is as strong as the brightest of its three colours there, and
+    // in their hue.
+    static float4 glowing(float4 lit, float3 own, Spot at, constant Uniforms& u, constant Pictures& p, texture2d<float> lights, sampler s) {
+        if (p.how.z < 0.5 || u.glow.a <= 0.0) return float4(shining(lit.rgb, own, u, u.glow.a), lit.a);
+        if (!at.there) return lit;
+
+        float3 c = lights.sample(s, at.at, gradient2d(at.ax, at.ay)).rgb;
+        float most = max(max(c.r, c.g), c.b);
+
+        if (most <= 0.0) return lit;
+
+        return float4(shining(lit.rgb, c / most + (1.0 - c / most) * p.how.y, u, u.glow.a * most), lit.a);
     }
 
     static Surface plain_of(PictureSurface in) {
@@ -113,14 +144,20 @@ private val PICTURE_SHADERS: string = raw"""
     }
 
     fragment float4 picture_fragment(PictureSurface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Pictures& p [[buffer(1)]],
-                                     texture2d<float> picture [[texture(0)]], sampler s [[sampler(0)]]) {
-        return lit_in(plain_of(in), u, pictured(in, u, p, picture, s));
+                                     texture2d<float> picture [[texture(0)]], texture2d<float> lights [[texture(1)]], sampler s [[sampler(0)]]) {
+        Spot at = spot_of(in, u, p);
+        float3 own = pictured(at, u, p, picture, s);
+
+        return glowing(lit_in(plain_of(in), u, own), own, at, u, p, lights, s);
     }
 
     fragment float4 creased_picture_fragment(PictureSurface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
                                              constant Pictures& p [[buffer(2)]], texture2d<float> dark [[texture(0)]], texture2d<float> picture [[texture(1)]],
-                                             sampler s [[sampler(1)]]) {
-        return creased(plain_of(in), u, c, dark, pictured(in, u, p, picture, s));
+                                             texture2d<float> lights [[texture(2)]], sampler s [[sampler(1)]]) {
+        Spot at = spot_of(in, u, p);
+        float3 own = pictured(at, u, p, picture, s);
+
+        return glowing(creased(plain_of(in), u, c, dark, own), own, at, u, p, lights, s);
     }
     """
 
@@ -173,14 +210,18 @@ impl Renderer
         for runs in [colors.runs, colors.covers]
             for run in runs.view()
                 if run.laid is Some(l)
-                    val picture = l.picture.picture
+                    self.send_one(device, copying, l.picture.picture, seen)
 
-                    if !seen.view().contains(picture.mark) then seen.push(picture.mark)
-
-                    if self.gallery.pictures.get(picture.mark).is_none()
-                        self.gallery.pictures.put(picture.mark, send_picture(device, copying(), picture))
-                        self.gallery.sent += 1
+                    if l.picture.glow is Some(lights) then self.send_one(device, copying, lights, seen)
     end send_pictures
+
+    private send_one(&self, device: &GpuDevice, copying: &Fn() -> GpuCopyPass, picture: &sync Picture, seen: Buf[(u64, u64)])
+        if !seen.view().contains(picture.mark) then seen.push(picture.mark)
+
+        if self.gallery.pictures.get(picture.mark).is_none()
+            self.gallery.pictures.put(picture.mark, send_picture(device, copying(), picture))
+            self.gallery.sent += 1
+    end send_one
 
     // Let go of the pictures that are on nothing any more.
     private[renderer] keep_pictures(&self, seen: Buf[(u64, u64)])
@@ -219,14 +260,20 @@ impl Renderer
             Ball -> 0.0
             Round -> 1.0
             Flat -> 2.0
-        var u = PictureUniforms(row(0), row(1), row(2), [f32(laid[0]), f32(laid[1]), f32(laid[2]), f32(laid[3])], [kind, lift, 0.0, 0.0])
+        var u = PictureUniforms(row(0), row(1), row(2), [f32(laid[0]), f32(laid[1]), f32(laid[2]), f32(laid[3])], [kind, lift, if p.glow.is_some() then 1.0 else 0.0, 0.0])
         val (slot, texture) = if b.dark.is_some() then (2u32, 1u32) else (1u32, 0u32)
 
         pass.bind_pipeline(b.pictured)
 
         if b.dark is Some((dark, with)) then pass.bind_fragment_sampler(0, dark.near, with.sampler)
 
-        pass.bind_fragment_sampler(texture, self.gallery.pictures.get(p.picture.mark).expect("a picture that has gone up"), self.sampler_for(device, across, down))
+        val sampler = self.sampler_for(device, across, down)
+        val on_device = (picture: &sync Picture) -> self.gallery.pictures.get(picture.mark).expect("a picture that has gone up")
+
+        pass.bind_fragment_sampler(texture, on_device(p.picture), sampler)
+
+        // The shader has a place for both, and looks at the second only where it is told of one.
+        pass.bind_fragment_sampler(texture + 1, on_device(p.glow.unwrap_or(p.picture)), sampler)
         cmd.push_vertex_uniforms(1, ptr_cast(&u), u32(sizeof(PictureUniforms)))
         cmd.push_fragment_uniforms(slot, ptr_cast(&u), u32(sizeof(PictureUniforms)))
     end take_picture
@@ -282,7 +329,7 @@ private picture_pipeline(dev: &GpuDevice, color_format: i32, depth_format: i32, 
     val attributes = [vertex_attribute(0, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 0),
                       vertex_attribute(1, 0, GPU_VERTEXELEMENTFORMAT_FLOAT3, 12)]
     val shape = dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_VERTEX, "picture_vertex", uniform_buffers = 2).expect("the vertex shader of a surface with a picture")
-    val (entry, textures, uniforms) = if creased then ("creased_picture_fragment", 2u32, 3u32) else ("picture_fragment", 1u32, 2u32)
+    val (entry, textures, uniforms) = if creased then ("creased_picture_fragment", 3u32, 3u32) else ("picture_fragment", 2u32, 2u32)
     val shaded = dev.shader(code, GPU_SHADERFORMAT_MSL, GPU_SHADERSTAGE_FRAGMENT, entry, samplers = textures, uniform_buffers = uniforms).expect("the shader of a picture")
 
     dev.pipeline(shape, shaded, buffers, attributes, color_format, depth_format = depth_format, cull = GPU_CULLMODE_BACK,

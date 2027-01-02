@@ -1,0 +1,169 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.tekton.document.{Document, Tone, Worn, new_document, shows_glow}
+import sh.sysl.tekton.script.add_script
+
+// The colour and the glow of things while the scene runs.
+
+private const PART: string =
+    raw"""
+    val m = jointed(box(30, 30, 10)).hinge("low", box(8, 8, 60).colored("#ff0000"), { axis: "y", from: -90, to: 90 })
+    show(m)
+    show(sphere(9).colored("#0000ff").glowing(0).at(60, 0, 0) + box(3, 3, 30).at(60, 0, 0), { name: "lamp" })
+    """
+
+private runs() -> &Running
+    val doc = new_document()
+
+    add_script(doc, "a.sl", PART).unwrap()
+    start_running(doc).unwrap()
+end runs
+
+private told(r: &Running, text: string) -> long
+    val at = text.index_of("?").unwrap_or(text.len)
+
+    command(r, text[0..<at], if at < text.len then text[at + 1..] else "").map_err(why -> s"${text}: ${why.why}").unwrap().steps
+end told
+
+private refused(r: &Running, text: string) -> string
+    val at = text.index_of("?").unwrap_or(text.len)
+
+    command(r, text[0..<at], if at < text.len then text[at + 1..] else "").map(_ -> text).unwrap_err().why
+end refused
+
+// What the part of this number on the stage wears: 0 and 1 are the machine's, and 2 is the lamp.
+private worn(r: &Running, part: usize) -> Option[Worn]
+    val scene = r.scene()
+
+    scene.worn_by(scene.items()[part].id)
+end worn
+
+private amount(r: &Running) -> (real, real)
+    val t = worn(r, 2).unwrap().glow.unwrap()
+
+    (t.to[0], t.way)
+end amount
+
+private close(a: real, b: real, what: string) = assert((a - b).abs() < 1.0e-9, s"${what}: ${a} and not ${b}")
+
+@test
+a_lamp_is_switched_on_and_off_and_costs_no_solid()
+    val r = runs()
+    val scene = r.scene()
+    val (root, revision, builds) = (scene.root, scene.mesh_of(scene.items()[2]).revision, r.doc.builds)
+
+    assert_eq((worn(r, 0).is_none(), worn(r, 2).is_none()), (true, true), "as the document has it")
+
+    for i in 0..<6
+        assert_eq(told(r, s"glow?name=lamp&to=${1 - i % 2}"), 0, "at once")
+        assert_eq(amount(r), (real(1 - i % 2), 1.0))
+        assert(r.has_arrived())
+        r.run(30)
+
+    assert(r.scene().root === root && scene.mesh_of(scene.items()[2]).revision == revision && r.doc.builds == builds, "nothing is made")
+    assert_eq((worn(r, 0).is_none(), worn(r, 1).is_none()), (true, true), "and nothing else has changed")
+    assert(shows_glow(scene.items()[2]) && !shows_glow(scene.items()[1]))
+end a_lamp_is_switched_on_and_off_and_costs_no_solid
+
+@test
+it_fades_and_what_is_told_meanwhile_goes_on_from_there()
+    val r = runs()
+
+    assert_eq(told(r, "glow?name=lamp&to=1&in=1&ease=no"), 120)
+    assert(!r.has_arrived())
+    assert_eq(amount(r), (1.0, 0.0), "none of the way yet")
+    r.run(30)
+    close(amount(r).1, 0.25, "a quarter on")
+
+    // From a quarter of the way to 1 on to 3: a mixture of both and of what there was.
+    told(r, "glow?name=lamp&to=3&in=1&ease=no")
+    close(amount(r).1, 0.25, "no jump")
+    r.run(60)
+
+    val (to, way) = amount(r)
+
+    close(way, 1.0 - 0.75 * 0.5, "the way from what the script has")
+    close(to * way, 0.25 * 0.5 * 1.0 + 0.5 * 3.0, "and where to")
+    r.run(60)
+    assert_eq(amount(r), (3.0, 1.0))
+    assert(r.has_arrived())
+
+    // Eased it is slow at both ends.
+    told(r, "glow?name=lamp&to=0&in=1")
+    r.run(30)
+    close(amount(r).0 * amount(r).1, 3.0 * (1.0 - 0.15625), "a quarter of the time")
+
+    // What is halted stays as it is.
+    told(r, "halt?name=lamp")
+    assert(r.has_arrived())
+    r.run(500)
+    close(amount(r).0 * amount(r).1, 3.0 * (1.0 - 0.15625), "halted")
+end it_fades_and_what_is_told_meanwhile_goes_on_from_there
+
+@test
+a_colour_goes_to_a_thing_or_to_what_is_on_one_joint()
+    val r = runs()
+
+    told(r, "color?joint=low&to=00ff00")
+    assert_eq(worn(r, 1).unwrap().color.unwrap().to[1], 1.0)
+    assert(worn(r, 0).is_none() && worn(r, 2).is_none())
+    told(r, "color?id=1&to=%230000ff&in=0.5")
+    r.run(60)
+    assert_eq((worn(r, 0).unwrap().color.unwrap().to[2], worn(r, 1).unwrap().color.unwrap().to[2]), (1.0, 1.0), "a thing with all its joints")
+    assert(worn(r, 2).is_none(), "but not one with a name of its own")
+
+    told(r, "glow?name=lamp&color=ff8000")
+
+    val w = worn(r, 2).unwrap()
+
+    assert_eq((w.glow.is_none(), w.color.is_none(), w.shine.unwrap().to[0]), (true, true, 1.0), "what it glows in by itself")
+end a_colour_goes_to_a_thing_or_to_what_is_on_one_joint
+
+@test
+it_can_be_waited_for()
+    val r = runs()
+    val (told_, waiting) = command_awaited(r, "glow", "name=lamp&to=1&in=1&wait=yes").map_err(why -> why.why).unwrap()
+    val wait = waiting.unwrap().wait
+
+    assert_eq(told_.steps, 120)
+    r.run(119)
+    assert(wait.how_it_ended().is_none())
+    r.run(1)
+    assert(wait.how_it_ended() is Some(Arrived))
+
+    val (_, second) = command_awaited(r, "glow", "name=lamp&to=0&in=1&wait=yes").map_err(why -> why.why).unwrap()
+
+    r.run(10)
+    told(r, "glow?name=lamp&to=1")
+    assert(second.unwrap().wait.how_it_ended() is Some(TakenOver), "another command has it otherwise")
+    told(r, "color?name=lamp&to=ffffff&in=2")
+
+    val rests = wait_for(r, "name=lamp").map_err(why -> why.why).unwrap()
+
+    r.run(239)
+    assert(rests.wait.how_it_ended().is_none())
+    r.run(1)
+    assert(rests.wait.how_it_ended() is Some(Arrived))
+end it_can_be_waited_for
+
+@test
+what_cannot_be_is_refused_and_changes_nothing()
+    val r = runs()
+    val why = (text: string, wanted: string) -> assert_eq(refused(r, text), wanted, text)
+
+    why("glow?name=lamp", "`glow` needs `to`, how much, where 1 is all its own light and 0 none, or `color`, what it glows in")
+    why("glow?name=lamp&to=-1", "`to` of `glow` is from 0, for none, to 10, where 1 is all its own light, and this is -1")
+    why("glow?name=lamp&to=11", "`to` of `glow` is from 0, for none, to 10, where 1 is all its own light, and this is 11")
+    why("glow?name=lamp&to=on", "`to` must be a number, and this is \"on\"")
+    why("glow?name=lamp&to=1&color=red", "`color` is a colour such as ff8800, and this is \"red\"")
+    why("glow?name=lamp&to=1&in=-1", "`in` is from 0 to 3600 seconds, and this is -1")
+    why("glow?name=lamp&to=1&ease=so", "`ease` is yes or no, and this is \"so\"")
+    why("glow?name=lamp&to=1&speed=3", "`glow` has no parameter \"speed\": it has `id`, `name`, `joint`, `to`, `color`, `in`, `ease`")
+    why("color?name=lamp", "`color` needs `to`, a colour such as ff8800")
+    why("color?name=lamp&to=12345", "`to` is a colour such as ff8800, and this is \"12345\"")
+    assert(refused(r, "color?name=lump&to=123456").starts_with("Nothing is called \"lump\""))
+    assert(refused(r, "color?joint=high&to=123456").starts_with("There is no joint `high`"))
+
+    for i in 0..<3 do assert(worn(r, i).is_none())
+end what_cannot_be_is_refused_and_changes_nothing

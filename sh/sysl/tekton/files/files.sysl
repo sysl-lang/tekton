@@ -4,7 +4,7 @@ import sh.sysl.hocon.{Value, parse}
 import sh.sysl.parsing.{Source, Span, source_of}
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.sdl3.DialogResult
-import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, EDITABLE_KIND, Edges, FULL_TURN, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptFile, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, file_called, held_shapes, is_round, making_key, new_script, pictured, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, restored_skin, shared_items, takes_edges}
+import sh.sysl.tekton.document.{DEFAULT_SIDES, Document, EDITABLE_KIND, Edges, FULL_TURN, Glow, MAX_CLEARANCE, MAX_HEIGHT, MAX_SEGMENTS, MAX_SIDES, MAX_SIZE, MAX_TOP, MAX_TUBE_WALL, MAX_WALL, MESH_KIND, MIN_ANGLE, MIN_HEIGHT, MIN_SEGMENTS, MIN_SIDES, MIN_TUBE_WALL, MIN_WALL, MOST_GLOW, TUBE_WALL, Making, Mirror, NO_MIRROR, Node, Operation, PRIMITIVES, Primitive, ROUND_SEGMENTS, SHARP_EDGES, Script, ScriptFile, Setting, Shell, Transform, color_from, default_segments, exact_color, exact_tint, file_called, glowing, held_shapes, is_round, making_key, new_script, pictured, primitive_key, restored_document, restored_group, restored_mesh, restored_script, restored_shape, restored_sketch, restored_skin, shared_items, takes_edges}
 import sh.sysl.tekton.profile.{Profile, read_profile}
 import sh.sysl.tekton.script.run_items
 import sh.sysl.tekton.space.Vec3
@@ -120,7 +120,8 @@ import sysl.text.{StrBuilder, from_utf8, str_builder, to_lower}
 
 // Format 14 added the files of any bytes of a script, as a font is. Where there is one, the list is called `files` as in
 // format 11, and it stands there with its `bytes` in base64 (`held.sysl`). It added the `picture` of a node, too, which says by its id which of the
-// document's `pictures` is on it and how (`pictures.sysl`).
+// document's `pictures` is on it and how (`pictures.sysl`), and the `glow` of a node, which is the light it has of its own: how much, and the colour where that is
+// not the node's, as in `glow = { amount = 1.0, color = "ffd080" }`.
 
 // The newest format this reads. A key an older reader would refuse is a new format, so that reader says "too new"
 // rather than "unknown key"; and a document is written in the oldest format from 2 that can say it, so that an
@@ -207,6 +208,9 @@ private needs_format_13(node: &Node) -> bool
     false
 end needs_format_13
 
+// Whether this node or one under it says how it glows, which only format 14 can say.
+private says_glow(node: &Node) -> bool = node.glow.is_some() || node.script.is_none() && node.children.view().any(child -> says_glow(child))
+
 // The largest id written under a node, none of them of a part a script made.
 private largest_id(node: &Node) -> int
     var largest = node.id
@@ -275,6 +279,7 @@ private write_node(b: &StrBuilder, node: &Node, indent: string, shapes: &Shapes,
 
     if says_own_colors(node) then b.push(s"${inner}own_colors = ${node.own_colors}\n")
     if node.picture is Some(p) then b.push(s"${inner}picture = ${pictures.text_of(p)}\n")
+    if node.glow is Some(g) then b.push(s"${inner}glow = { amount = ${real_text(g.amount)}${g.color.map(c -> s", color = \"${color_text(c)}\"").unwrap_or("")} }\n")
 
     b.push(s"${inner}hole = ${node.hole}\n")
     b.push(s"${inner}at = ${numbers_text([t.translation.x, t.translation.y, t.translation.z])}\n")
@@ -387,7 +392,7 @@ document_text(doc: &Document) -> string
     val files = files_under(doc.root)
     val skins = skins_under(doc.root)
     val pictures = pictures_under(doc.root)
-    val format = if files.any_bytes() || pictures.any() then FORMAT_VERSION
+    val format = if files.any_bytes() || pictures.any() || doc.items().any(item -> says_glow(item)) then FORMAT_VERSION
                  elif needs_format_13(doc.root) then HULL_FORMAT
                  elif needs_format_12(doc.root) then PART_COLORS_FORMAT
                  elif files.any_data() then DATA_FORMAT
@@ -519,14 +524,18 @@ private struct Reading
 
         if v.get("tint").is_some() then return Err(self.refusal(given.span, "a node has a `tint` or a `color`, not both"))
 
-        val why = self.refusal(given.span, "`color` must be six hexadecimal digits, as \"9298a0\"")
-
-        Ok(exact_tint(color_from(given.as_text().ok_or(why)?).ok_or(why)?))
+        Ok(exact_tint(self.exact(given)?))
     end tint
 
     // One node and everything under it.
     node(&self, v: Value) -> Result[&Node, string]
-        val made = self.without_picture(v)?
+        val plain_one = self.without_picture(v)?
+        val made = v.get("glow") match
+            Some(given) ->
+                if plain_one.script.is_some() then return Err(self.refusal(given.span, "a script has no `glow`: its parts have the one it gives them"))
+
+                glowing(plain_one, Some(self.glow(given)?))
+            None -> plain_one
 
         v.get("picture") match
             None -> Ok(made)
@@ -535,6 +544,28 @@ private struct Reading
 
                 Ok(pictured(made, Some(self.pictures.on_node(given, self.src)?)))
     end node
+
+    private glow(&self, v: Value) -> Result[Glow, string]
+        if !v.is_obj() then return Err(self.refusal(v.span, "`glow` must be an object"))
+
+        for f in v.fields().view()
+            if f.key != "amount" && f.key != "color" then return Err(self.refusal(f.key_span, s"unknown key `${f.key}`"))
+
+        val given = v.get("amount").ok_or(self.refusal(v.span, "`glow` has no `amount`"))?
+        val amount = given.as_real().filter(x -> x >= 0.0 && x <= MOST_GLOW).ok_or(self.refusal(given.span, s"`amount` of `glow` must be a number from 0 to ${int(MOST_GLOW)}"))?
+        val color = v.get("color") match
+            Some(c) -> Some(self.exact(c)?)
+            None -> None
+
+        Ok(Glow(amount, color))
+    end glow
+
+    // A colour as six digits say it.
+    private exact(&self, given: Value) -> Result[int, string]
+        val why = self.refusal(given.span, "`color` must be six hexadecimal digits, as \"9298a0\"")
+
+        Ok(color_from(given.as_text().ok_or(why)?).ok_or(why)?)
+    end exact
 
     private without_picture(&self, v: Value) -> Result[&Node, string]
         if !v.is_obj() then return Err(self.refusal(v.span, "a node must be an object"))
@@ -893,7 +924,7 @@ private kind_phrase(kind: string) -> string = if kind == "extrude" || kind == ED
 
 private is_node_key(key: string) -> bool
     for k in ["id", "kind", "tint", "color", "own_colors", "hole", "at", "turn", "scale", "mirror", "segments", "sides", "tube_wall", "clearance",
-              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models", "files", "skin", "picture"]
+              "edge_radius", "edge_style", "outline", "top_outline", "height", "top", "angle", "mode", "wall", "open_top", "parts", "name", "values", "source", "mesh", "models", "files", "skin", "picture", "glow"]
         if k == key then return true
 
     false

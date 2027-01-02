@@ -35,15 +35,16 @@ struct LaidPicture
     same_as(&sync self, other: &sync LaidPicture) -> bool = self === other || self.into == other.into && self.picture.same_as(other.picture)
 end LaidPicture
 
-// Some triangles of a mesh, as a stretch of its corners, the tint they are drawn in and the picture that is on them.
+// Some triangles of a mesh, as a stretch of its corners, the tint they are drawn in, the picture that is on them and the light they have of their own.
 struct ColorRun
     first: u32
     count: u32
     tint: int
     laid: Option[&sync LaidPicture] = None
+    glow: Option[Glow] = None
 
     // Whether two runs look the same wherever they are.
-    looks_as(self, other: ColorRun) -> bool = self.tint == other.tint && same_laid(self.laid, other.laid)
+    looks_as(self, other: ColorRun) -> bool = self.tint == other.tint && self.glow == other.glow && same_laid(self.laid, other.laid)
 end ColorRun
 
 impl Eq for ColorRun
@@ -98,7 +99,7 @@ end part_colors
 has_part_colors(node: &Node) -> bool = part_colors(node).len() > 1
 
 // The tints a node is drawn in, one for each of the parts that are told apart, with how the groups among them hold them, and a
-// number or two for every picture. Two equal answers about one mesh are the same picture.
+// few numbers for every picture and every glow. Two equal answers about one mesh are the same picture.
 tints_of(node: &Node) -> Buf[int]
     var out: Buf[int] = buf()
 
@@ -107,7 +108,8 @@ tints_of(node: &Node) -> Buf[int]
 end tints_of
 
 private gather_tints(node: &Node, over: Option[int], out: *Buf[int])
-    if node.picture is Some(p) then push_marks(p, out)
+    if node.picture is Some(p) then push_marks(p.key(), out)
+    if node.glow is Some(g) then push_marks(g.key, out)
 
     if node.picture.is_some() || !is_looked_into(node)
         out.push(over.unwrap_or(node.tint))
@@ -121,11 +123,11 @@ private gather_tints(node: &Node, over: Option[int], out: *Buf[int])
     for child in node.children.view() do gather_tints(child, inside, out)
 end gather_tints
 
-// The one tint among these, if there is one and no picture.
+// The one tint among these, if there is one and no picture and no glow.
 private[document] only_tint(tints: Buf[int]) -> Option[int] =
     if tints.view().any(t -> is_mark(t)) then None else one_tint(tints)
 
-// The one tint among these, if there is one, whatever pictures there are.
+// The one tint among these, if there is one, whatever pictures and glows there are.
 private[document] one_tint(tints: Buf[int]) -> Option[int]
     var one: Option[int] = None
 
@@ -318,20 +320,24 @@ end Colors
 color_runs(doc: &Document, node: &Node) -> Buf[ColorRun] = colors_of(doc, node).runs
 
 // What a node's mesh is drawn in: one colour where the whole is, or where the kernel does not say what some of it came from. With `over` all of it
-// is in that colour, but for its pictures.
+// is in that colour, but for its pictures. `around` is how what it stands in glows.
 //
-// **What a hole cuts is in the hole's colour**, since the faces there are the hole's own. They have no picture either.
-colors_of(doc: &Document, node: &Node, over: Option[int] = None) -> &Colors
+// **What a hole cuts is in the hole's colour**, since the faces there are the hole's own, and glows as the hole does. They have no picture either, and no light
+// of one.
+colors_of(doc: &Document, node: &Node, over: Option[int] = None, around: Option[Glow] = None) -> &Colors
     val runs: Buf[ColorRun] = buf()
     val mesh = doc.mesh_of(node)
     val corners = u32(mesh.indices.len())
 
-    if only_tint(tints_of(node)) is Some(tint) then return whole(corners, over.unwrap_or(tint))
+    val glow = glow_in(node, around)
+
+    if node.picture.is_none() && !is_looked_into(node) then return whole(corners, over.unwrap_or(node.tint), glow)
+    if glow.is_none() && only_tint(tints_of(node)) is Some(tint) then return whole(corners, over.unwrap_or(tint))
 
     var known: Map[u32, &Pieces] = map()
     var parts: Buf[Shown] = buf()
 
-    gather_pieces(doc, node, UNMOVED, false, over, &known, &parts)
+    gather_pieces(doc, node, UNMOVED, false, over, around, &known, &parts)
 
     for (_, p) in known do sort_by(p.all.view_mut(), (a, b) -> a.measure < b.measure)
 
@@ -347,14 +353,15 @@ colors_of(doc: &Document, node: &Node, over: Option[int] = None) -> &Colors
 
         val from = known.get(of.ids[r]) match
             Some(p) -> p
-            None -> return whole(corners, node.tint)
+            None -> return whole(corners, node.tint, glow)
         val near = if from.all.len() == 1 then from.all else standing_at(from.all.view(), of.places[r], of.cut[r])
 
-        if near.len() == 0 then return whole(corners, node.tint)
+        if near.len() == 0 then return whole(corners, node.tint, glow)
 
         val piece = lying_on(doc, near.view(), &parts, mesh, usize(first), usize(end))
         val part = parts[usize(piece.part_of)]
-        val run = ColorRun(first, end - first, piece.tint, if piece.cut || part.cut then None else part.laid)
+        val own = !piece.cut && !part.cut
+        val run = ColorRun(first, end - first, piece.tint, if own then part.laid else None, if own then part.glow else part.glow_within)
 
         owners.push(piece.part_of)
 
@@ -369,10 +376,10 @@ colors_of(doc: &Document, node: &Node, over: Option[int] = None) -> &Colors
     Colors(runs, covering, covers)
 end colors_of
 
-private[document] whole(corners: u32, tint: int) -> &Colors
+private[document] whole(corners: u32, tint: int, glow: Option[Glow] = None) -> &Colors
     val out: Buf[ColorRun] = buf()
 
-    out.push(ColorRun(0, corners, tint))
+    out.push(ColorRun(0, corners, tint, glow = glow))
     Colors(out, buf(), buf())
 end whole
 
@@ -398,7 +405,11 @@ private[document] struct Shown
     // The picture on it, where there is one and the part is not cut out.
     laid: Option[&sync LaidPicture] = None
 
-    // Which of its triangles are in which colour and have a picture, for a part that is drawn by its own mesh and has one.
+    // The light it has of its own, and what the faces that are cut into it have of that.
+    glow: Option[Glow] = None
+    glow_within: Option[Glow] = None
+
+    // Which of its triangles are in which colour and have a picture or glow, for a part that is drawn by its own mesh and has any of that.
     colors: Option[&Colors] = None
 
     // A number that two parts have alike that may be drawn for one another.
@@ -406,14 +417,16 @@ private[document] struct Shown
 end Shown
 
 // Take note of every solid under a node by what the kernel calls it, and of the parts they are in. `place` is where the node's
-// own space stands, and `cut` whether the node is cut out there.
-private gather_pieces(doc: &Document, node: &Node, place: Affine, cut: bool, over: Option[int], known: *Map[u32, &Pieces], parts: *Buf[Shown])
+// own space stands, `cut` whether the node is cut out there, and `around` how what it is in glows.
+private gather_pieces(doc: &Document, node: &Node, place: Affine, cut: bool, over: Option[int], around: Option[Glow], known: *Map[u32, &Pieces], parts: *Buf[Shown])
+    val told = glow_in(node, around)
+
     if node.picture.is_none() && is_looked_into(node)
         val tint = color_over(node, over)
         val inside = if node.mirror.any then place.after(reflection(node.mirror, doc.solid_box(node).map(b -> b.center()).unwrap_or(UNMOVED.at))) else place
 
         for child in node.children.view()
-            gather_pieces(doc, child, inside.after(affine_of(doc.cut_transform(child))), cut != child.hole, tint, known, parts)
+            gather_pieces(doc, child, inside.after(affine_of(doc.cut_transform(child))), cut != child.hole, tint, told, known, parts)
 
         return
 
@@ -423,7 +436,12 @@ private gather_pieces(doc: &Document, node: &Node, place: Affine, cut: bool, ove
     val tint = over.unwrap_or(node.tint)
     val laid = if cut then None else laid_on(doc, node, place)
 
-    parts.push(Shown(node, place, cut, tint, laid = laid, look = if laid.is_some() then -1 - part_of else tint))
+    val glow = glow_on(told, laid.map(l -> l.picture))
+
+    // Where a picture says what glows, nothing else of the part does.
+    val within = if laid.map(l -> l.picture.glow.is_some()).unwrap_or(false) then None else told
+
+    parts.push(Shown(node, place, cut, tint, laid = laid, glow = glow, glow_within = within, look = if laid.is_some() || glow.is_some() then -1 - part_of else tint))
 
     for r in 0..<of.ids.len()
         val stands = place.after(of.places[r])
