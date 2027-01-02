@@ -103,7 +103,7 @@ sysl build . && ./tekton
 - **It can put [range finders](DESIGN.md#range-finders-in-the-scene) there too**, which say how far it is to the first thing in their way:
   `./tekton --report sh/sysl/tekton/script/height_gauge.sl` ends with what two on a probe find, and a program asks for
   `GET /tekton/range_finder?name=height`.
-- **A scene can [run](DESIGN.md#a-scene-that-runs)**: things are sent to places and joints set while its cameras and range finders go on answering, and the document
+- **A scene can [run](DESIGN.md#a-scene-that-runs)**: things are sent to places and joints set, or moved with the mouse, while its cameras and range finders go on answering, and the document
   stays as it was. Press Run beside the script and send `POST /tekton/run/move?name=cart&to=100,0,0&in=2` over the control socket, or write the commands in a file:
   `./tekton --run sh/sysl/tekton/script/yard.txt --frames film sh/sysl/tekton/script/yard.sl`. An arm told `reach?joint=hand&thing=cart` or `aim?camera=eye&thing=cart` works out
   its own joints: `script/pointer.sl` and `script/pointer.txt`.

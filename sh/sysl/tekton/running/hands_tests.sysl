@@ -1,0 +1,204 @@
+module sh.sysl.tekton.running
+@tests
+
+import sh.sysl.tekton.document.{Document, Transform, identity_transform, new_document}
+import sh.sysl.tekton.joints.{Place, about}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.{Ray, Vec3}
+import sysl.encoding.json.{Json, parse}
+
+// A hand in a scene that runs: what it takes, what goes on meanwhile, and what is told of it.
+
+private const SHOP: string =
+    "show(jointed(box(40, 40, 10)).hinge(\"low\", box(8, 8, 60), { axis: \"y\", from: -90, to: 90 }).camera(\"eye\", { on: \"low\", at: [0, 0, 60], along: \"x\" })" +
+    ".range_finder(\"down\", { on: \"low\", at: [30, 0, 50], along: [0, 0, -1] }), { name: \"arm\" })\n" +
+    "show(box(10, 10, 10).at(100, 0, 0), { name: \"crate\" })\nshow(box(10, 10, 10).at(111, 0, 0), { name: \"tin\" })\nshow(box(300, 300, 5).at(0, 0, -5))"
+
+private scene(source: string = SHOP) -> &Document
+    val doc = new_document()
+
+    val id = add_script(doc, "a.sl", source).unwrap()
+
+    // Where the script has it, and not raised until all of it is over the ground.
+    doc.set_transform(id, identity_transform())
+    doc
+end scene
+
+private body(r: &Running, name: string) -> int
+    for i in 0..<r.bodies.len() do if r.bodies[i].name == name then return int(i)
+
+    panic(s"no ${name}")
+end body
+
+private told(r: &Running, word: string, parameters: string) -> long = command(r, word, parameters).map_err(why -> why.why).unwrap().steps
+
+private close(a: Vec3, b: Vec3, why: string) =
+    assert((a - b).length() < 1.0e-4, s"${why}: (${a.x}, ${a.y}, ${a.z}) and not (${b.x}, ${b.y}, ${b.z})")
+
+private at(r: &Running, name: string) -> Vec3 = r.place_of(body(r, name)).at
+
+private put(r: &Running, v: Vec3) = hold_at(r, Place(v, r.hand.held.unwrap().place.turn))
+
+private hand_of(r: &Running) -> Json = parse(running_json(r)).unwrap().get("hand").unwrap()
+
+private down(x: real, y: real = 0.0) -> Ray = Ray(Vec3(x, y, 500.0), Vec3(0.0, 0.0, -1.0))
+
+@test
+what_a_hand_takes_is_what_has_a_name_or_the_whole()
+    val r = start_running(scene()).unwrap()
+    val name = (x: real, y: real, whole: bool) -> body_under(r, down(x, y), whole).map(met -> r.bodies[usize(met.0)].name).unwrap_or("none")
+
+    assert_eq((name(0.0, 0.0, false), name(15.0, 15.0, false)), ("arm", "arm"), "a part on a joint is of the jointed thing")
+    assert_eq((name(100.0, 0.0, false), name(104.9, 0.0, false), name(106.1, 0.0, false)), ("crate", "crate", "tin"), "two close together")
+    assert_eq((name(140.0, 140.0, false), name(100.0, 0.0, true)), ("a", "a"), "what has no name, and all of it")
+    assert_eq(name(900.0, 0.0, false), "none")
+end what_a_hand_takes_is_what_has_a_name_or_the_whole
+
+@test
+a_command_s_movement_ends_and_the_rest_goes_on()
+    val r = start_running(scene()).unwrap()
+    val crate = body(r, "crate")
+
+    told(r, "move", "name=crate&by=0,0,100&in=2&ease=no")
+    told(r, "turn", "name=crate&by=90&in=2")
+    told(r, "move", "name=tin&by=0,0,100&in=2&ease=no")
+    told(r, "joints", "to={\"low\":90}&in=2")
+    r.run(120)
+    take_in_hand(r, crate)
+    assert(r.bodies[usize(crate)].has_arrived() && !r.has_arrived())
+    r.run(60)
+    close(at(r, "crate"), Vec3(100.0, 0.0, 50.0), "it stands where it was taken")
+    close(at(r, "tin"), Vec3(111.0, 0.0, 75.0), "the other goes on")
+    assert(r.figures[0].of(0)[0] > 45.0, "and the joint")
+
+    val holds = hand_of(r).get("holds").unwrap()
+
+    assert_eq((holds.get("name").and_then(n -> n.as_str()), holds.get("since").and_then(n -> n.as_real()), holds.get("took_over").and_then(n -> n.as_bool())),
+              (Some("crate"), Some(1.0), Some(true)))
+    let_go_of_hand(r)
+    r.run(600)
+    close(at(r, "crate"), Vec3(100.0, 0.0, 50.0), "and it does not go on when it is let go")
+    assert(hand_of(r).get("let_go").unwrap().get("took_over").and_then(n -> n.as_bool()) == Some(true), "which is told of, though it was not moved")
+end a_command_s_movement_ends_and_the_rest_goes_on
+
+@test
+what_is_held_is_not_to_be_sent_anywhere()
+    val r = start_running(scene()).unwrap()
+
+    take_in_hand(r, body(r, "arm"))
+
+    val before = running_json(r)
+
+    for (word, parameters) in [("move", "name=arm&by=1,0,0"), ("turn", "name=arm&by=9"), ("move", "name=arm&by=1,0,0&in=0")]
+        val why = command(r, word, parameters).unwrap_err()
+
+        assert_eq((why.status, why.why), (409, "Somebody is holding \"arm\": send it again once `holds` of the scene's `hand` is null"))
+
+    assert_eq(running_json(r), before)
+    told(r, "joints", "to={\"low\":50}&in=0")
+    assert_eq(r.figures[0].of(0)[0], 50.0, "its joints are set all the same")
+    told(r, "move", "name=tin&by=1,0,0&in=0")
+    told(r, "halt", "")
+    assert(r.hand.held.is_some(), "and it is not let go of by a command")
+    let_go_of_hand(r)
+    told(r, "move", "name=arm&by=1,0,0&in=0")
+    close(at(r, "arm"), Vec3(1.0, 0.0, 0.0), "then it is")
+end what_is_held_is_not_to_be_sent_anywhere
+
+@test
+what_is_on_it_goes_with_it_and_the_cameras_and_finders_know()
+    val r = start_running(scene()).unwrap()
+    val (eye, found) = (r.cameras_now()[0].lens.stand.at, r.ranges_now()[0].met.unwrap().distance)
+
+    r.paused = true
+    take_in_hand(r, body(r, "arm"))
+    put(r, Vec3(0.0, 30.0, 7.0))
+    close(r.cameras_now()[0].lens.stand.at, eye + Vec3(0.0, 30.0, 7.0), "the camera, though it is paused")
+    assert((r.ranges_now()[0].met.unwrap().distance - found - 7.0).abs() < 1.0e-4, "and the range finder")
+    assert_eq(body_under(r, down(0.0, 30.0)).unwrap().0, body(r, "arm"), "it is where it is seen")
+    let_go_of_hand(r)
+
+    // The whole thing carries what has a name of its own.
+    val was = at(r, "crate")
+
+    take_in_hand(r, 0)
+    hold_at(r, Place(Vec3(0.0, 0.0, 20.0), about(Vec3(0.0, 0.0, 1.0), 90.0)))
+    close(at(r, "crate"), Vec3(0.0, 100.0, 20.0), "turned about the whole's own origin")
+    assert(was != at(r, "crate"))
+end what_is_on_it_goes_with_it_and_the_cameras_and_finders_know
+
+// What is held stays in the hand though what carries it moves, and goes with that again from there.
+@test
+it_stays_in_the_hand_while_its_carrier_moves()
+    val r = start_running(scene()).unwrap()
+
+    told(r, "move", "id=1&by=0,0,100&in=1&ease=no")
+    r.run(60)
+    take_in_hand(r, body(r, "crate"))
+    put(r, Vec3(200.0, 5.0, 60.0))
+    r.run(30)
+    close(at(r, "crate"), Vec3(200.0, 5.0, 60.0), "in the scene")
+    close(r.scene().bounds_of(r.scene().items()[2]).min, Vec3(195.0, 0.0, 60.0), "and so it is drawn")
+    assert_eq(r.motion_of(body(r, "crate")).speed, Vec3(0.0, 0.0, 0.0))
+    close(at(r, "tin"), Vec3(111.0, 0.0, 75.0), "what is not held goes along")
+    let_go_of_hand(r)
+    r.run(30)
+    close(at(r, "crate"), Vec3(200.0, 5.0, 85.0), "carried again")
+end it_stays_in_the_hand_while_its_carrier_moves
+
+// An item that is stretched, turned and reflected is moved as it is.
+@test
+a_stretched_and_turned_thing_keeps_its_shape()
+    val doc = scene()
+    val turn = about(Vec3(1.0, 2.0, 3.0).unit(), 50.0)
+
+    doc.rigid = false
+    doc.set_transform(doc.items()[0].id, Transform(Vec3(20.0, 10.0, 5.0), turn, Vec3(1.5, 0.7, 2.0)))
+    doc.mirror_selected(0).unwrap()
+
+    val r = start_running(doc).unwrap()
+
+    for name in ["a", "crate", "arm"]
+        val i = body(r, name)
+        val all = stage_parts(r, i)
+        val was = all.view().map(id -> r.scene().bounds_of(r.scene().find(id).unwrap()))
+        val box = box_of(r, i).unwrap()
+        val place = r.place_of(i)
+
+        assert(all.len() > 0, name)
+        take_in_hand(r, i)
+        close(r.scene().bounds_of(r.scene().find(all[0]).unwrap()).min, was[0].min, s"${name} does not jump")
+        hold_at(r, Place(place.at + Vec3(7.0, -3.0, 2.0), place.turn))
+
+        for k in 0..<all.len()
+            val now = r.scene().bounds_of(r.scene().find(all[k]).unwrap())
+
+            close(now.min - was[k].min, Vec3(7.0, -3.0, 2.0), name)
+            close(now.max - was[k].max, Vec3(7.0, -3.0, 2.0), name)
+
+        close(box_of(r, i).unwrap().min, box.min, "its own box is the same")
+        let_go_of_hand(r)
+    end for
+end a_stretched_and_turned_thing_keeps_its_shape
+
+// A person who moved something is told of once, and one who only touched it is not.
+@test
+what_was_let_go_is_told()
+    val r = start_running(scene()).unwrap()
+
+    assert(running_json(r).contains("\"hand\":{\"holds\":null,\"let_go\":null,\"times\":0}"), running_json(r))
+    take_in_hand(r, body(r, "tin"))
+    let_go_of_hand(r)
+    let_go_of_hand(r)
+    hold_at(r, Place(Vec3(9.0, 9.0, 9.0), about(Vec3(0.0, 0.0, 1.0), 5.0)))
+    assert(running_json(r).contains("\"hand\":{\"holds\":null,\"let_go\":null,\"times\":0}"), "nothing was changed")
+    r.run(60)
+    take_in_hand(r, body(r, "tin"))
+    put(r, Vec3(120.0, 3.0, 0.0))
+    take_in_hand(r, body(r, "crate"))
+    assert(running_json(r).contains("\"let_go\":{\"id\":1,\"name\":\"tin\",\"at\":0.5,\"took_over\":false,\"from\":[111,0,0],\"position\":[120,3,0],\"rotation\":[1,0,0,0]},\"times\":1}"),
+           running_json(r))
+    put(r, Vec3(120.0, 30.0, 0.0))
+    let_go_of_hand(r)
+    assert_eq(hand_of(r).get("times").and_then(n -> n.as_real()), Some(2.0))
+end what_was_let_go_is_told

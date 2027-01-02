@@ -228,6 +228,7 @@ enum Gesture
     Orbit
     Edit(drag: Drag)
     Pulling(pull: Pull)
+    Holding(hold: Holding)
     Box(x: real, y: real)
 
 // Which of the selection's numbers a field shows, or the text of its outline or of the one at its top. Then come those of what is selected on
@@ -1446,7 +1447,8 @@ struct Workspace
 
     // The handles of the selection, or while a mesh is edited the arrows on what is picked of it. What is being played has none.
     private handles(&self, w: real, h: real, hot: Option[Grip] = None) -> &Layout =
-        self.reshaping match
+        if self.running is Some(r) then hand_layout(self, r, w, h, hot)
+        else self.reshaping match
             Some(e) -> reshaping_layout(self, e, w, h, hot)
             None -> if plays_selection(self) then layout(new_document(), self.camera, w, h) else layout(self.doc, self.camera, w, h, hot)
 
@@ -1463,7 +1465,7 @@ struct Workspace
             return
 
         self.overlay = self.handles(w, h, hot)
-        self.measured = if self.show_dimensions && !self.is_reshaping() && !plays_selection(self) then measures(self.doc, self.camera, w, h) else Measures(buf(), buf())
+        self.measured = if self.show_dimensions && self.running.is_none() && !self.is_reshaping() && !plays_selection(self) then measures(self.doc, self.camera, w, h) else Measures(buf(), buf())
 
         for s in self.measured.strokes.view() do self.overlay.strokes.push(s)
         for s in view_cube(self.camera, w, h, self.look().palette).strokes.view() do self.overlay.strokes.push(s)
@@ -1596,7 +1598,7 @@ struct Workspace
     // part of what is already selected. With `adding` it joins the selection or leaves it, and a click on
     // nothing changes nothing, so a slip does not lose what has been gathered. The second press of a double click on a
     // shape that has an outline, or could be drawn as one, puts it on the drawing board.
-    click(&self, x: int, y: int, r: Rect, adding: bool = false, presses: int = 1)
+    click(&self, x: int, y: int, r: Rect, adding: bool = false, presses: int = 1, whole: bool = false)
         val lx = real(x - r.x)
         val ly = real(y - r.y)
 
@@ -1618,7 +1620,7 @@ struct Workspace
 
         // While the scene runs a thing is where it is seen.
         val picked = self.running match
-            Some(r) -> r.met_by(ray)
+            Some(one) -> choose_thing(one, ray, whole)
             None -> pick(self.doc, ray)
 
         picked match
@@ -1701,6 +1703,19 @@ struct Workspace
         self.changed()
     end finish_box
 
+    // While the scene runs a press that has just come takes the thing it is on, and on anything else the drag is the view's.
+    private press_scene(&self, one: &Running, c: *Canvas, r: Rect)
+        val (px, py) = c.press_origin()
+        val open = c.covering().map(k -> k.clear(px, py)).unwrap_or(true)
+
+        if !c.held(PointerButton.Primary) || !r.holds(px, py) || !open then return
+
+        val (x, y, w, h) = (real(px - r.x), real(py - r.y), real(r.w), real(r.h))
+
+        if view_cube(self.camera, w, h).holds(x, y) then return
+        if !begin_hold(self, one, x, y, w, h, c.modifiers().alt) then self.gesture = Gesture.Orbit
+    end press_scene
+
     // However many frames it takes, a drag is one undo step.
     private start_edit(&self, d: Drag)
         var carried: Buf[(int, Transform)] = buf()
@@ -1744,6 +1759,9 @@ struct Workspace
     // Whether something is being dragged: a shape, part of an outline, or the slider of a parameter.
     is_editing(&self) -> bool = self.is_dragging() || self.scripts.is_sliding()
 
+    // Whether the view has to stay as it is for what is being dragged in it.
+    private holds_view(&self) -> bool = self.is_editing() || self.gesture is Holding(_)
+
     // The same for what is dragged in the view.
     private is_dragging(&self) -> bool =
         self.gesture match
@@ -1780,16 +1798,21 @@ struct Workspace
                     if p.key == Key.Enter then self.accept_hollow()
                     if p.key == Key.Escape then self.cancel_hollow()
 
+            if !c.held(PointerButton.Primary) then end_hold(self)
+
             self.lay_out(real(r.w), real(r.h))
 
             return
 
         if looked_through(self).is_some() then return self.looking_input(c, r)
 
+        if self.running is Some(one) && self.gesture is Idle then self.press_scene(one, c, r)
+
         val (ox, oy) = c.drag_by(r, 1, PointerButton.Primary, CLICK_SLOP, CLICK_SLOP)
 
         if ox != 0 || oy != 0
             self.gesture match
+                Holding(h) -> self.gesture = Gesture.Holding(Holding(h.drag, true))
                 Idle ->
                     val (bx, by) = c.press_origin()
 
@@ -1801,6 +1824,7 @@ struct Workspace
             Orbit -> if ox != 0 || oy != 0 then self.camera.orbit(real(ox), real(oy))
             Edit(d) -> self.follow(d, c, r)
             Pulling(p) -> follow_pull(self, p, c, r)
+            Holding(h) -> if h.moving && self.running is Some(one) then follow_hold(self, one, h, c, r)
             Box(sx, sy) ->
                 val (px, py) = c.pointer()
 
@@ -1812,16 +1836,17 @@ struct Workspace
         for button in [PointerButton.Middle, PointerButton.Secondary]
             val (px, py) = c.drag_by(r, 2, button, 0, 0)
 
-            if (px != 0 || py != 0) && !self.is_editing() then self.camera.pan(real(px), real(py), real(r.h))
+            if (px != 0 || py != 0) && !self.holds_view() then self.camera.pan(real(px), real(py), real(r.h))
 
         val (_, wheel) = c.wheel(r)
 
-        if wheel != 0 && !self.is_editing() then self.camera.zoom(real(wheel))
+        if wheel != 0 && !self.holds_view() then self.camera.zoom(real(wheel))
 
         if !c.held(PointerButton.Primary)
             self.gesture match
                 Box(_, _) -> self.finish_box(real(r.w), real(r.h))
                 Pulling(p) -> end_pull(self, p)
+                Holding(_) -> end_hold(self)
                 _ -> ()
 
             if self.is_dragging()
@@ -1838,7 +1863,7 @@ struct Workspace
             val (x, y) = c.press_origin()
 
             self.tap_waiting = false
-            self.click(x, y, r, c.modifiers().shift, self.presses)
+            self.click(x, y, r, c.modifiers().shift, self.presses, c.modifiers().alt)
 
         c.hit(r, () -> self.tap_waiting = true)
 
@@ -1853,6 +1878,12 @@ struct Workspace
 
         val hot = self.hot_grip(c, r)
 
+        if self.running is Some(one)
+            val (x, y) = c.pointer()
+            val on_cube = view_cube(self.camera, real(r.w), real(r.h)).holds(real(x - r.x), real(y - r.y))
+
+            mark_things(self, one, c, r, hot.is_none() && !on_cube && self.gesture_is_idle())
+
         if self.reshaping is Some(e)
             val (x, y) = c.pointer()
             val on_cube = view_cube(self.camera, real(r.w), real(r.h)).holds(real(x - r.x), real(y - r.y))
@@ -1866,6 +1897,7 @@ struct Workspace
     // turned, and Escape goes back to the window's own view.
     private looking_input(&self, c: *Canvas, r: Rect)
         self.tap_waiting = false
+        end_hold(self)
         self.gesture = Gesture.Idle
         c.hit(r, () -> ())
         self.typing = c.focus() != NOBODY
@@ -1893,6 +1925,7 @@ struct Workspace
         self.gesture match
             Edit(d) -> return d.grip
             Pulling(p) -> return p.grip
+            Holding(h) -> return h.drag.grip
             Orbit -> return None
             Box(_, _) -> return None
             Idle -> ()
@@ -1927,7 +1960,7 @@ struct Workspace
             self.renderer.draw(f.device, f.cmd, f.color, f.depth, viewport_depth_format(f.device), VIEWPORT_COLOR_FORMAT,
                                scene_now(self), self.camera, real(f.rect.w), real(f.rect.h), scale, self.overlay.strokes.view(),
                                self.printer, self.show_volume, self.look().palette,
-                               self.reshaping.map(e -> reshaping_scene(e)), shown_step(self))
+                               self.reshaping.map(e -> reshaping_scene(e)), shown_step(self), marked_things(self).view())
         , (c, r) -> self.input(c, r), live = false)
 
         self.view = Some(v)
@@ -2530,7 +2563,7 @@ struct Workspace
         if self.problem.read() != "" then self.problem.read()
         elif self.board_word() != "" then self.board_word()
         elif self.outline_problem() != "" then self.outline_problem()
-        elif self.running.is_some() then "The scene runs. Stop puts everything back where the document has it."
+        elif self.running is Some(r) then running_hints(r)
         elif looked_through(self) is Some(c) then s"Looking through the camera ${c.name}. Escape goes back."
         else
             self.board match

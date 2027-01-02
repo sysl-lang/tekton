@@ -1,0 +1,127 @@
+module sh.sysl.tekton.interface
+
+import sh.sysl.tekton.document.Transform
+import sh.sysl.tekton.handles.{Drag, DragKeys, Grip, Layout, Standing, body_drag, grip_drag, moving_layout}
+import sh.sysl.tekton.joints.Place
+import sh.sysl.tekton.running.{Running, body_under, box_of, corners_round, hold_at, let_go_of_hand, lowest_of, stage_parts, take_in_hand}
+import sh.sysl.tekton.document.affine_at
+import sh.sysl.tekton.space.{Ray, Vec3}
+import sh.sysl.ui.*
+import sh.sysl.ui_sdl.redraw
+import sysl.buf.{Buf, buf}
+
+// Moving the things of a scene that runs with the mouse, which changes that scene and nothing of the document.
+//
+// **The gestures are those of the ordinary window**: a drag on a thing slides it level, the arrow over it raises it, and the curve at its foot turns it about the
+// vertical through its middle, by the steps of the grid and by 15° unless Shift is held. What is taken is what a script shows by a name, by itself, or else
+// the whole thing on the ground; with Option held it is always the whole.
+//
+// **A press takes the thing at once**, before the pointer has moved, and so stops what was moving it: a thing that went on would have gone from under the pointer.
+
+// A thing in hand: how the drag began, and whether the pointer has moved far enough since to be one.
+struct Holding
+    drag: Drag
+    moving: bool
+end Holding
+
+// How a body stands, for the handles on it, or nothing where nothing solid is on it.
+private standing_of(r: &Running, body: int) -> Option[Standing]
+    val local = box_of(r, body)?
+    val place = r.place_of(body)
+
+    Some(Standing(Transform(place.at, place.turn, Vec3(1.0, 1.0, 1.0)), local, corners_round(local, affine_at(place))))
+end standing_of
+
+// The handles on what was last taken or clicked.
+private[interface] hand_layout(w: &Workspace, r: &Running, width: real, height: real, hot: Option[Grip]) -> &Layout =
+    r.hand.chosen.and_then(body -> standing_of(r, body)) match
+        Some(s) -> moving_layout(s, w.camera, width, height, hot)
+        None -> Layout(buf(), buf())
+
+// The button went down at this point of the viewport, beside the view cube: take the handle that is there, or the thing. Says whether there was one.
+private[interface] begin_hold(w: &Workspace, r: &Running, x: real, y: real, width: real, height: real, whole: bool) -> bool
+    val ray = w.camera.ray(x, y, width, height)
+    val grip = hand_layout(w, r, width, height, None).grip_at(x, y)
+    val met = body_under(r, ray, whole)
+    val body = if grip.is_some() then r.hand.chosen else met.map(m -> m.0)
+
+    if body is Some(b) && standing_of(r, b) is Some(s)
+        // What is taken stands still from here on, so that it is dragged from where it was pressed.
+        val drag = grip match
+            Some(g) -> grip_drag(b, s, lowest_of(r, b), w.camera, g, width, height, x, y)
+            None -> Some(body_drag(b, s, ray.at(met.unwrap().1), x, y))
+
+        if drag is Some(d)
+            take_in_hand(r, b)
+            w.doc.select(Some(r.bodies[usize(b)].item))
+            w.gesture = Gesture.Holding(Holding(d, false))
+            w.problem.set("")
+            w.changed()
+            return true
+    end if
+
+    false
+end begin_hold
+
+// Bring what is held to where the pointer has it.
+private[interface] follow_hold(w: &Workspace, r: &Running, h: Holding, c: *Canvas, at: Rect)
+    val (x, y) = c.pointer()
+    val keys = c.modifiers()
+    val t = h.drag.transform_at(w.camera, real(at.w), real(at.h), real(x - at.x), real(y - at.y), DragKeys(w.grid, keys.shift, false))
+    val place = Place(t.translation, t.rotation)
+
+    if r.hand.has(h.drag.id) == Some(place) then return
+
+    hold_at(r, place)
+    redraw()
+end follow_hold
+
+// Let go of what is held, if anything is. The press is over with it where `spent` is given, though the button may still be down.
+private[interface] end_hold(w: &Workspace, spent: bool = false)
+    if w.gesture is Holding(_)
+        w.gesture = Gesture.Idle
+        w.menu_press = w.menu_press || spent
+
+        if w.running is Some(r) then let_go_of_hand(r)
+
+        w.changed()
+end end_hold
+
+// What a click does, which is a press and a release at one place: the thing there is the one with the handles, and stands still if it was moving. Answers the
+// thing on the ground that it belongs to.
+private[interface] choose_thing(r: &Running, ray: Ray, whole: bool) -> Option[int]
+    val body = body_under(r, ray, whole) match
+        Some(met) -> met.0
+        None ->
+            r.hand.chosen = None
+            return None
+
+    take_in_hand(r, body)
+    let_go_of_hand(r)
+    Some(r.bodies[usize(body)].item)
+end choose_thing
+
+// Show what is taken, and what a press would take, as such.
+private[interface] mark_things(w: &Workspace, r: &Running, c: *Canvas, at: Rect, free: bool)
+    val (x, y) = c.pointer()
+
+    r.hand.under = if free && at.holds(x, y) then
+            body_under(r, w.camera.ray(real(x - at.x), real(y - at.y), real(at.w), real(at.h)), c.modifiers().alt).map(met -> met.0)
+        else None
+end mark_things
+
+// The numbers of the parts to draw as under the pointer, and the scene told which are taken.
+private[interface] marked_things(w: &Workspace) -> Buf[int]
+    val r = w.running match
+        Some(one) -> one
+        None -> return buf()
+
+    r.scene().selection = r.hand.chosen.map(body -> stage_parts(r, body)).unwrap_or_else(() -> buf())
+    r.hand.under.map(body -> stage_parts(r, body)).unwrap_or_else(() -> buf())
+end marked_things
+
+// What the line along the bottom says while a scene runs.
+private[interface] running_hints(r: &Running) -> string =
+    r.hand.held match
+        Some(h) -> s"Holding ${r.bodies[usize(h.body)].name}. Shift: no snapping"
+        None -> "The scene runs. Drag a thing to move it, its arrow to raise it, its curve to turn it. Option: the whole of it. Stop puts everything back."

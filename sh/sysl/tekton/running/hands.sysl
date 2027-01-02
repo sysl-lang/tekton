@@ -1,0 +1,179 @@
+module sh.sysl.tekton.running
+
+import sh.sysl.tekton.document.{Affine, affine_at}
+import sh.sysl.tekton.joints.Place
+import sh.sysl.tekton.picking.ray_mesh
+import sh.sysl.tekton.space.{Aabb, Ray, Vec3}
+import sysl.buf.{Buf, buf}
+import sysl.encoding.json.quoted
+
+// A person's hand in a scene that runs: what it holds, where it has that, and what it last let go of.
+//
+// **What is held stands where the hand has it in the scene**, whatever carries it goes on doing, and what stands on it goes with it. To take a thing ends the
+// command that was moving it, and no other: its joints, what stands on it and everything else go on. Until it is let go it is not to be moved or turned by a
+// command (`free_of_hand`). Let go, it goes with what carries it again, from where it is.
+
+// What is held: since which step, where it was taken and where it is, both in the scene, and whether a command was moving it.
+struct Held
+    body: int
+    since: long
+    from: Place
+    place: Place
+    took_over: bool
+end Held
+
+// What was let go, at which step, and where.
+struct LetGo
+    body: int
+    at: long
+    from: Place
+    place: Place
+    took_over: bool
+end LetGo
+
+struct Hand
+    held: Option[Held]
+    let_go: Option[LetGo]
+
+    // How many times something was let go, which tells two of them apart that came while no time passed.
+    times: int
+
+    // What was last taken or clicked, which is shown with its handles, and what the pointer is over.
+    chosen: Option[int]
+    under: Option[int]
+
+    // Where the hand has this body, if it holds it.
+    has(&self, body: int) -> Option[Place] = self.held.filter(h -> h.body == body).map(h -> h.place)
+end Hand
+
+private[running] empty_hand() -> &Hand = Hand(None, None, 0, None, None)
+
+// The body that the nearest part this ray meets is on, and how far along the ray that is. With `whole` it is the thing on the ground that part belongs to.
+body_under(r: &Running, ray: Ray, whole: bool = false) -> Option[(int, real)]
+    val things = r.scene().items()
+    val stands = r.stage.stands.unwrap().at
+    var best: Option[(int, real)] = None
+
+    for i in 0..<r.parts.len()
+        val back = stands[i].undone()
+
+        if ray_mesh(Ray(back.apply(ray.origin), back.turned(ray.direction)), r.stage.mesh_of(things[i])) is Some(along)
+            if best.map(b -> along < b.1).unwrap_or(true) then best = Some((r.parts[i].mount.body, along))
+
+    best.map(b -> (if whole then r.ground_of(b.0) else b.0, b.1))
+end body_under
+
+// The numbers on the stage of the parts that are on a body, or on what goes with it.
+stage_parts(r: &Running, body: int) -> Buf[int]
+    val things = r.stage.items()
+    val out: Buf[int] = buf()
+
+    for i in 0..<r.parts.len() do if r.is_on(r.parts[i].mount.body, body) then out.push(things[i].id)
+
+    out
+end stage_parts
+
+// The box round all that is on a body, along the body's own axes, or nothing where nothing solid is. Each part counts as the box round it in its own space.
+box_of(r: &Running, body: int) -> Option[Aabb]
+    val things = r.scene().items()
+    val stands = r.stage.stands.unwrap().at
+    val back = affine_at(r.place_of(body)).undone()
+    var box: Option[Aabb] = None
+
+    for i in 0..<r.parts.len()
+        val mesh = r.stage.mesh_of(things[i])
+
+        if mesh.indices.len() > 0 && r.is_on(r.parts[i].mount.body, body)
+            val own = corners_round(mesh.bounds, back.after(stands[i]))
+
+            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
+    end for
+
+    box
+end box_of
+
+// The box along the axes of the space that `to` leads to, round the corners of this one.
+corners_round(b: Aabb, to: Affine) -> Aabb
+    var out = Aabb(to.apply(b.min), to.apply(b.min))
+
+    for (x, y, z) in [(b.min.x, b.min.y, b.max.z), (b.min.x, b.max.y, b.min.z), (b.min.x, b.max.y, b.max.z), (b.max.x, b.min.y, b.min.z),
+                      (b.max.x, b.min.y, b.max.z), (b.max.x, b.max.y, b.min.z), (b.max.x, b.max.y, b.max.z)]
+        val p = to.apply(Vec3(x, y, z))
+
+        out = out.joined(Aabb(p, p))
+
+    out
+end corners_round
+
+// How low in the scene what is on a body comes, by its triangles.
+lowest_of(r: &Running, body: int) -> real
+    val scene = r.scene()
+    val things = scene.items()
+    var low = real.infinity()
+
+    for i in 0..<r.parts.len()
+        if r.stage.mesh_of(things[i]).indices.len() > 0 && r.is_on(r.parts[i].mount.body, body) then low = low.min(scene.bounds_of(things[i]).min.z)
+
+    low
+end lowest_of
+
+// Take hold of a body where it is at this moment. What a hand has already is let go first.
+take_in_hand(r: &Running, body: int)
+    let_go_of_hand(r)
+
+    val b = r.bodies[usize(body)]
+    val place = r.place_of(body)
+
+    r.hand.held = Some(Held(body, r.steps, place, place, !b.has_arrived()))
+    r.hand.chosen = Some(body)
+    b.glide = None
+    b.turning = None
+    rest_at(r, body, place)
+end take_in_hand
+
+// Have what is held stand here in the scene, or do nothing where nothing is held.
+hold_at(r: &Running, place: Place)
+    if r.hand.held is Some(h)
+        r.hand.held = Some(Held(h.body, h.since, h.from, place, h.took_over))
+        rest_at(r, h.body, place)
+end hold_at
+
+// Let go of what is held, which stays where it is on what carries it. **It is told of where the hand changed something**: where it moved the thing, or ended a
+// command that did.
+let_go_of_hand(r: &Running)
+    if r.hand.held is Some(h)
+        r.hand.held = None
+        rest_at(r, h.body, h.place)
+
+        if h.took_over || h.place != h.from
+            r.hand.let_go = Some(LetGo(h.body, r.steps, h.from, h.place, h.took_over))
+            r.hand.times += 1
+end let_go_of_hand
+
+// Put a body at a place in the scene, still on what carries it.
+private rest_at(r: &Running, body: int, place: Place)
+    val b = r.bodies[usize(body)]
+
+    b.now = still(b.on.map(under -> r.place_of(under).undone().carrying(place)).unwrap_or(place))
+    r.touched()
+end rest_at
+
+// Refuse a command that is to move what is held, which changes nothing.
+private[running] free_of_hand(r: &Running, body: int) -> Result[unit, Declined]
+    if r.hand.has(body).is_none() then return Ok(())
+
+    Err(Declined(409, s"Somebody is holding ${quoted(r.bodies[usize(body)].name)}: send it again once `holds` of the scene's `hand` is null"))
+
+// What the hand does and did, as JSON:
+//
+// - `holds`, `null` or the `id` and the `name` of what is held, as `things` has them, `since` which second, and whether it `took_over` from a command;
+// - `let_go`, `null` or the same of what was last let go, the second `at` which it was, where it was taken, `from`, and where it was left, `position` and `rotation`;
+// - `times`, how many times something was let go.
+private[running] hand_json(r: &Running) -> string
+    val who = (body: int) -> s"\"id\":${r.bodies[usize(body)].item},\"name\":${quoted(r.bodies[usize(body)].name)}"
+    val holds = r.hand.held.map(h -> s"{${who(h.body)},\"since\":${number(seconds_of(h.since))},\"took_over\":${h.took_over}}").unwrap_or("null")
+    val left = r.hand.let_go.map(l -> s"{${who(l.body)},\"at\":${number(seconds_of(l.at))},\"took_over\":${l.took_over},\"from\":${vector(l.from.at)}," +
+                                      s"\"position\":${vector(l.place.at)},\"rotation\":${turn(l.place.turn)}}").unwrap_or("null")
+
+    s"{\"holds\":${holds},\"let_go\":${left},\"times\":${r.hand.times}}"
+end hand_json
