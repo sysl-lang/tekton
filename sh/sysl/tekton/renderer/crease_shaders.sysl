@@ -98,6 +98,60 @@ val CREASE_SHADERS: string = raw"""
         }
     }
 
+    // The nearest front of anything that stands in the scene before `far`, as `look_in` finds it in one mesh.
+    static bool look(float3 from, float3 along, constant Creases& c, texture2d<float> nodes, texture2d<float> faces, texture2d<float> stands,
+                     thread float& far, thread float3& met) {
+        bool found = false;
+        float3 over = one_over(along);
+        uint waiting[64];
+        int held = 0;
+        uint at = 0;
+
+        while (true) {
+            uint t = at * 4;
+            float4 box[4] = { texel(stands, t), texel(stands, t + 1), texel(stands, t + 2), texel(stands, t + 3) };
+            int next = -1;
+
+            for (int side = 0; side < 2; side++) {
+                float4 low = box[side * 2];
+                float4 high = box[side * 2 + 1];
+                float near;
+
+                if (high.w < 0.0 || !meets(low.xyz, high.xyz, from, over, far, near)) continue;
+
+                if (high.w == 0.0) {
+                    if (next >= 0) waiting[held++] = uint(next);
+
+                    next = int(low.w);
+                    continue;
+                }
+
+                for (uint i = uint(low.w); i < uint(low.w) + uint(high.w); i++) {
+                    uint stand = uint(c.stands.x) + i * 5;
+                    float3 x = texel(stands, stand).xyz;
+                    float3 y = texel(stands, stand + 1).xyz;
+                    float3 zz = texel(stands, stand + 2).xyz;
+                    float3 o = texel(stands, stand + 3).xyz;
+                    float4 where = texel(stands, stand + 4);
+                    float3 own = float3(0.0);
+                    bool here = false;
+
+                    look_in(nodes, faces, uint(where.x), uint(where.y), where.z, x * from.x + y * from.y + zz * from.z + o,
+                            x * along.x + y * along.y + zz * along.z, far, own, here);
+
+                    if (here) {
+                        met = float3(dot(x, own), dot(y, own), dot(zz, own));
+                        found = true;
+                    }
+                }
+            }
+
+            if (next >= 0) at = uint(next);
+            else if (held > 0) at = waiting[--held];
+            else return found;
+        }
+    }
+
     // How much of what is round a place on a surface is near to it, from 0 where there is nothing to 1. The ways it looks are the same for
     // every place of the scene, and only the four pixels that are averaged into one have different ones. **So it is a matter of
     // the scene alone**: nothing of it stirs when the view turns, and there is no grain in it.
@@ -112,7 +166,7 @@ val CREASE_SHADERS: string = raw"""
         for (int k = 0; k < ways; k++) {
             float z = 1.0 - (2.0 * float(k) + 0.25 + 0.5 * turn) / float(ways);
             float r = sqrt(max(1.0 - z * z, 0.0));
-            float angle = 2.39996323 * float(k) + 1.5707963 * turn * 0.618;
+            float angle = 2.39996323 * (4.0 * float(k) + turn);
             float3 along = float3(r * cos(angle), r * sin(angle), z);
             float weight = dot(smooth, along);
 
@@ -125,10 +179,6 @@ val CREASE_SHADERS: string = raw"""
             float far = reach;
             float3 met = float3(0.0);
             bool found = false;
-            float3 over = one_over(along);
-            uint waiting[64];
-            int held = 0;
-            uint at = 0;
 
             if (c.about.y > 0.5 && from.z >= 0.0 && along.z < 0.0 && -from.z / along.z < far) {
                 far = -from.z / along.z;
@@ -136,50 +186,7 @@ val CREASE_SHADERS: string = raw"""
                 found = true;
             }
 
-            while (true) {
-                uint t = at * 4;
-                float4 box[4] = { texel(stands, t), texel(stands, t + 1), texel(stands, t + 2), texel(stands, t + 3) };
-                int next = -1;
-
-                for (int side = 0; side < 2; side++) {
-                    float4 low = box[side * 2];
-                    float4 high = box[side * 2 + 1];
-                    float near;
-
-                    if (high.w < 0.0 || !meets(low.xyz, high.xyz, from, over, far, near)) continue;
-
-                    if (high.w == 0.0) {
-                        if (next >= 0) waiting[held++] = uint(next);
-
-                        next = int(low.w);
-                        continue;
-                    }
-
-                    for (uint i = uint(low.w); i < uint(low.w) + uint(high.w); i++) {
-                        uint stand = uint(c.stands.x) + i * 5;
-                        float3 x = texel(stands, stand).xyz;
-                        float3 y = texel(stands, stand + 1).xyz;
-                        float3 zz = texel(stands, stand + 2).xyz;
-                        float3 o = texel(stands, stand + 3).xyz;
-                        float4 where = texel(stands, stand + 4);
-                        float3 own = float3(0.0);
-                        bool here = false;
-
-                        look_in(nodes, faces, uint(where.x), uint(where.y), where.z, x * from.x + y * from.y + zz * from.z + o,
-                                x * along.x + y * along.y + zz * along.z, far, own, here);
-
-                        if (here) {
-                            met = float3(dot(x, own), dot(y, own), dot(zz, own));
-                            found = true;
-                        }
-                    }
-                }
-
-                if (next >= 0) at = uint(next);
-                else if (held > 0) at = waiting[--held];
-                else break;
-            }
-
+            if (look(from, along, c, nodes, faces, stands, far, met)) found = true;
             if (!found) continue;
 
             // A face that turns but little from this one is the same surface going on, and no wall beside it.
@@ -200,28 +207,31 @@ val CREASE_SHADERS: string = raw"""
     fragment float4 crease_fragment(Surface in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
                                     texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]],
                                     texture2d<float> stands [[texture(2)]]) {
-        float3 n = normalize(cross(dfdx(in.world), dfdy(in.world)));
+        float3 to_eye = normalize(u.eye.xyz - in.world);
 
-        if (dot(n, u.eye.xyz - in.world) < 0.0) n = -n;
+        // It is looked from a little nearer to the eye, as far as one pixel of the finished picture is wide, which is two of these. Where two walls meet
+        // a pixel may be found a hair behind the other one, which then would not darken it; the way to the eye is open, so there it is before both. And what
+        // is finer than the picture shows makes no specks in it.
+        float3 up = float3(u.view_projection[0][1], u.view_projection[1][1], u.view_projection[2][1]);
+        float pixel = 2.0 * (u.view_projection * float4(in.world, 1.0)).w / (length(up) * u.size.y);
+        float off = 2.0 * pixel + 0.000002 * length(in.world);
+        float3 from = in.world + to_eye * off;
 
+        // The face that is seen is asked for where it is. The slope of the position across the pixel would say how it lies too, but not at its
+        // edges, where the pixel beside may be of another.
+        float far = 1.5 * off;
+        float3 met = float3(0.0);
+
+        // Past an edge of it by less than a pixel there is nothing, and nothing beside it either.
+        if (!look(from, -to_eye, c, nodes, faces, stands, far, met)) return float4(0.0);
+
+        float3 n = normalize(met);
         float3 smooth = u.size.w > 0.5 ? normalize(in.normal) : n;
-
-        // Where two walls meet a pixel may be found a hair behind the other one, which then would not darken it. The way to the eye is open, so
-        // a part of a pixel nearer to that it is before both.
-        float hair = 0.02 * length(fwidth(in.world)) + 0.000002 * length(in.world);
-        float3 from = in.world + normalize(u.eye.xyz - in.world) * hair;
 
         return float4(near_things(from, n, smooth, uint2(in.position.xy), c, nodes, faces, stands), 0.0, 0.0, 1.0);
     }
 
-    // The ground, farther than everything and nearer than nothing, so that it is found only where nothing else is.
-    vertex Ground far_ground_vertex(uint id [[vertex_id]], constant Uniforms& u [[buffer(0)]]) {
-        Ground out = ground_vertex_at(id, u);
-
-        out.position.z = out.position.w * 0.99999994;
-        return out;
-    }
-
+    // The ground, drawn at a depth farther than everything and nearer than nothing, so that it is found only where nothing else is.
     fragment float4 ground_crease_fragment(Ground in [[stage_in]], constant Uniforms& u [[buffer(0)]], constant Creases& c [[buffer(1)]],
                                            texture2d<float> nodes [[texture(0)]], texture2d<float> faces [[texture(1)]],
                                            texture2d<float> stands [[texture(2)]]) {
@@ -242,7 +252,7 @@ val CREASE_SHADERS: string = raw"""
 
         if (near <= 0.0) return lit;
 
-        float3 left = (1.0 - near) / (1.0 - 0.8 * u.color.rgb * near);
+        float3 left = (1.0 - near) / (1.0 - 0.6 * u.color.rgb * near);
 
         return float4(lit.rgb * mix(float3(1.0), left, c.about.w), lit.a);
     }
