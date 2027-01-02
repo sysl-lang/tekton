@@ -1,0 +1,121 @@
+module sh.sysl.tekton.picture
+
+import sh.sysl.png
+import sysl.buf.{Buf, Frozen, buf}
+
+// Pictures that came from no file: pixels that were drawn, and how they are held.
+//
+// **They are held packed**, since a document, its undo steps and every step of a played parameter may each have one of its own. A screen with some lines of text
+// on it comes to a tenth of its pixels or so, and one that is full of small text to a third or a half.
+//
+// The pixels go from left to right and from the top down, four bytes each: red, green, blue and how solid it is, the colours as they were given and not less for what
+// is clear. They are in stretches, each of two bytes and what those say: how many pixels it is, up to `LONGEST`, the low byte first, and with the highest bit set
+// one pixel that is there so many times, and otherwise each of them.
+
+private const LONGEST: usize = 32767
+private const SAME: usize = 32768
+
+// Fewer equal pixels than this are not worth a stretch.
+private const WORTH: usize = 4
+
+// The picture of these pixels, of which there are as many as its sides say.
+drawn_picture(width: usize, height: usize, pixels: []const u8) -> &sync Picture
+    assert(pixels.len == width * height * 4 && width > 0 && height > 0, "as many pixels as the picture has")
+
+    val bytes: &sync Frozen[u8] = packed(pixels).freeze()
+    val (a, b) = mark_of(bytes.view())
+
+    // Two of other sides may have the same pixels.
+    Picture(bytes, width, height, (a ^ u64(width), b), true)
+end drawn_picture
+
+private[picture] packed(pixels: []const u8) -> Buf[u8]
+    val out: Buf[u8] = buf()
+    val count = pixels.len / 4
+    val same = (a: usize, b: usize) ->
+        pixels[4 * a] == pixels[4 * b] && pixels[4 * a + 1] == pixels[4 * b + 1] && pixels[4 * a + 2] == pixels[4 * b + 2] && pixels[4 * a + 3] == pixels[4 * b + 3]
+    var (at, waiting) = (0usize, 0usize)
+
+    while at < count
+        var end_ = at + 1
+
+        while end_ < count && end_ - at < LONGEST && same(at, end_) do end_ += 1
+
+        if end_ - at >= WORTH
+            put_each(out, pixels, waiting, at)
+            out.extend([u8((end_ - at) & 255), u8((end_ - at | SAME) >> 8)])
+            out.extend(pixels[4 * at..<4 * at + 4])
+            waiting = end_
+
+        at = end_
+    end while
+
+    put_each(out, pixels, waiting, count)
+    out
+end packed
+
+// The pixels from one to before another, as they are.
+private put_each(out: Buf[u8], pixels: []const u8, from: usize, to: usize)
+    var at = from
+
+    while at < to
+        val many = (to - at).min(LONGEST)
+
+        out.extend([u8(many & 255), u8(many >> 8)])
+        out.extend(pixels[4 * at..<4 * (at + many)])
+        at += many
+end put_each
+
+private[picture] unpacked(picture: &sync Picture) -> Buf[u8]
+    val out: Buf[u8] = buf()
+    val from = picture.bytes.view()
+    var at = 0usize
+
+    out.reserve(picture.width * picture.height * 4)
+
+    while at < from.len
+        val said = usize(from[at]) | usize(from[at + 1]) << 8
+        val many = said & LONGEST
+
+        at += 2
+
+        if said >= SAME
+            val pixel = from[at..<at + 4]
+
+            for _ in 0..<many do out.extend(pixel)
+
+            at += 4
+        else
+            out.extend(from[at..<at + 4 * many])
+            at += 4 * many
+    end while
+
+    out
+end unpacked
+
+// The pixels of any picture, four bytes each, as a drawn one has them.
+straight_pixels(picture: &sync Picture) -> Buf[u8]
+    if picture.drawn then return unpacked(picture)
+
+    val image = image_of(picture)
+    val out: Buf[u8] = buf()
+
+    out.reserve(picture.width * picture.height * 4)
+
+    for y in 0..<picture.height
+        for x in 0..<picture.width
+            val p = image.at(x, y)
+
+            out.extend([p.r, p.g, p.b, p.a])
+
+    out
+end straight_pixels
+
+// A picture as a PNG file: the one it came from, or for one that was drawn a file with the very same pixels.
+file_of(picture: &sync Picture) -> &sync Frozen[u8]
+    if !picture.drawn then return picture.bytes
+
+    val pixels = unpacked(picture)
+
+    png.encode(png.image(picture.width, picture.height, 6, 8, pixels.view()).expect("as many pixels as the picture has")).expect("a picture is a PNG").freeze()
+end file_of

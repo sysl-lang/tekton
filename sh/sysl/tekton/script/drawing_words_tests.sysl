@@ -1,0 +1,211 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.png.{encode, image}
+import sh.sysl.tekton.data.byte_file
+import sh.sysl.tekton.document.{Contents, FileKind, Node, Setting, new_document}
+import sh.sysl.tekton.picture.{Picture, straight_pixels}
+import sysl.buf.Buf
+import sysl.text.from_utf8
+
+// The words that draw a picture: what each draws, what each refuses, and that playing one joins no solid again.
+
+private val FONT = embed("JetBrainsMono-Regular.ttf")
+
+private find(kind: FileKind, name: string) -> Result[Contents, string] =
+    name match
+        "two.png" -> byte_file(encode(image(2, 1, 2, 8, [u8(255), 0, 0, 0, 0, 255]).unwrap()).unwrap().view()).map(b -> Contents.OfBytes(b))
+        "JetBrainsMono-Regular.ttf" -> byte_file(FONT).map(b -> Contents.OfBytes(b))
+        _ -> Err(s"there is no \"${name}\" in the script's folder")
+
+private ran(source: string) -> &Run = run_script(source, "test.sl", find = find).map_err(why -> s"${source}: ${why}").unwrap()
+
+// The picture this makes, put on a box.
+private made(words: string) -> &sync Picture = ran(s"show(box(9, 9, 9).pictured(${words}, { wrap: \"flat\" }))").parts[0].picture.unwrap().picture
+
+// One of its pixels, red, green, blue and how solid.
+private at(p: &sync Picture, x: usize, y: usize) -> (u8, u8, u8, u8)
+    val all = straight_pixels(p)
+    val i = (y * p.width + x) * 4
+
+    (all[i], all[i + 1], all[i + 2], all[i + 3])
+end at
+
+private refused(words: string) -> string
+    run_script("\n" + words + "\nshow(box(1, 1, 1))", "test.sl", find = find) match
+        Ok(_) -> panic(s"${words} was taken")
+        Err(why) ->
+            assert_eq(why.line, Some(2), words)
+            why.sentence
+end refused
+
+private val RED: (u8, u8, u8, u8) = (255, 0, 0, 255)
+private val GREEN: (u8, u8, u8, u8) = (0, 255, 0, 255)
+private val CLEAR: (u8, u8, u8, u8) = (0, 0, 0, 0)
+
+@test
+each_word_draws_what_it_says()
+    val plain_one = made("picture(20, 10, \"#00ff00\")")
+
+    assert_eq((plain_one.width, plain_one.height, at(plain_one, 19, 9), plain_one.drawn), (20usize, 10usize, GREEN, true))
+    assert_eq(at(made("picture(2, 2)"), 1, 1), CLEAR, "no ground")
+    assert_eq(at(made("picture(2, 2, \"#01020304\")"), 0, 0), (1u8, 2u8, 3u8, 4u8))
+
+    val filled = made("picture(20, 10, \"#00ff00\").rectangle(2, 3, 4, 5, \"#ff0000\")")
+
+    assert_eq((at(filled, 2, 3), at(filled, 5, 7), at(filled, 6, 7), at(filled, 1, 3), at(filled, 2, 8)), (RED, RED, GREEN, GREEN, GREEN))
+
+    val edge = made("picture(20, 10, \"#00ff00\").rectangle(2, 2, 10, 6, \"#ff0000\", { outline: 1 })")
+
+    assert_eq((at(edge, 2, 2), at(edge, 11, 7), at(edge, 3, 3)), (RED, RED, GREEN))
+
+    val round = made("picture(20, 20, \"#00ff00\").circle(10, 10, 12, \"#ff0000\").circle(10, 10, 20, \"#ff0000\", { outline: 2 })")
+
+    assert_eq((at(round, 10, 10), at(round, 0, 0), at(round, 10, 1), at(round, 10, 3)), (RED, GREEN, RED, GREEN))
+
+    val line = made("picture(20, 10, \"#00ff00\").line(0, 2.5, 20, 2.5, \"#ff0000\").line(10, 5, 10, 10, \"#ff0000\", { width: 4 })")
+
+    assert_eq((at(line, 0, 2), at(line, 19, 2), at(line, 5, 3), at(line, 8, 5), at(line, 11, 9), at(line, 12, 9)), (RED, RED, GREEN, RED, RED, GREEN))
+
+    val dots = made("picture(4, 4, \"#00ff00\").pixel(1, 2, \"#ff0000\").pixel(9, 9, \"#ff0000\").pixel(-1, 0, [255, 0, 0])")
+
+    assert_eq((at(dots, 1, 2), at(dots, 2, 1), at(dots, 0, 0)), (RED, GREEN, GREEN))
+
+    val copied = made("picture(6, 4, \"#00ff00\").picture(1, 1, \"two.png\").picture(4, 2, picture(1, 1, \"#ff0000\"))")
+
+    assert_eq((at(copied, 1, 1), at(copied, 2, 1), at(copied, 4, 2), at(copied, 3, 1)), (RED, (0u8, 0u8, 255u8, 255u8), RED, GREEN))
+
+    val sum = made("picture(6, 4, \"#00ff00\").computed((x, y) -> if y == 3 then null else if x == 5 then \"#ff0000\" else [x, y, 7, 255])")
+
+    assert_eq((at(sum, 2, 1), at(sum, 5, 0), at(sum, 0, 3)), ((2u8, 1u8, 7u8, 255u8), RED, GREEN))
+end each_word_draws_what_it_says
+
+@test
+words_are_drawn_in_the_font_that_is_named()
+    val inked = (words: string) ->
+        var (first, last) = (1000usize, 0usize)
+        val p = made(words)
+
+        for x in 0..<p.width do for y in 0..<p.height do if at(p, x, y) != GREEN
+            first = first.min(x)
+            last = last.max(x)
+
+        (first, last)
+    val mono = (words: string) -> inked(s"picture(60, 12, \"#00ff00\").text(0, 10, \"${words}\", \"#ff0000\", { size: 8, font: \"JetBrainsMono-Regular.ttf\" })")
+    val own = (words: string) -> inked(s"picture(60, 12, \"#00ff00\").text(0, 10, \"${words}\", \"#ff0000\", { size: 8 })")
+
+    assert_eq(mono("iiii|").0, mono("i").0)
+    assert_eq(mono("iiii|"), (mono("i").0, mono("WWWW|").1), "as far along after thin letters as after wide ones")
+    assert(own("iiii|").1 + 10 < own("WWWW|").1, "which Tekton's own are not")
+    assert_eq(at(made("picture(9, 9, \"#00ff00\").text(1, 8, \"\", \"#ff0000\")"), 4, 4), GREEN, "no words")
+end words_are_drawn_in_the_font_that_is_named
+
+@test
+the_room_words_take_is_told()
+    val told = ran("val a = text_size(\"ab\", { size: 20 })\nval b = text_size(\"ab\\nabab\", { size: 20, align: \"end\" })\nval c = text_size(\"\", { size: 20 })\n" +
+                   "print(a.width > 20, a.end[0] == a.width, a.end[1], b.width > a.width, b.end[0], b.end[1] == b.line, c.width, c.line == a.line)\n" +
+                   "print(picture(3, 4))\nshow(box(1, 1, 1))").printed
+
+    assert_eq(told, "true true 0 true 0 true 0 true\nPicture 3 x 4 pixels\n")
+end the_room_words_take_is_told
+
+@test
+a_picture_is_a_value_and_may_say_what_glows()
+    val parts = ran("val a = picture(2, 1, \"#00ff00\")\nval b = a.pixel(0, 0, \"#ff0000\")\nval c = a.pixel(1, 0, \"#ff0000\")\n" +
+                    "for p in [a, b, c] do show(box(9, 9, 9).pictured(p, { wrap: \"flat\", glow: b }))").parts
+    val first = (i: usize) -> (at(parts[i].picture.unwrap().picture, 0, 0), at(parts[i].picture.unwrap().picture, 1, 0))
+
+    assert_eq((first(0), first(1), first(2)), ((GREEN, GREEN), (RED, GREEN), (GREEN, RED)))
+    assert(parts[0].picture.unwrap().glow.unwrap() === parts[1].picture.unwrap().picture, "drawn once")
+end a_picture_is_a_value_and_may_say_what_glows
+
+@test
+each_thing_that_cannot_be_drawn_is_refused_at_its_line()
+    val on = (rest: string) -> refused("picture(20, 10)" + rest)
+    val color = "a colour such as \"#ff8800\", or \"#ff880080\" for one that is half clear"
+
+    assert_eq(refused("picture(0, 5)"), "the width of `picture` must be a whole number from 1 to 16384, and this is 0")
+    assert_eq(refused("picture(5, 2.5)"), "the height of `picture` must be a whole number from 1 to 16384, and this is 2.5")
+    assert_eq(refused("picture(16384, 16384)"), "a picture may have at most 40 million pixels, and this is 16384 by 16384")
+    assert_eq(refused("picture(5)"), "`picture` takes a width and a height in pixels, and the colour of the ground, and this gives it 1 value")
+    assert_eq(refused("picture(5, 5, \"red\")"), s"`picture` takes ${color}, and this is the text \"red\"")
+    assert_eq(on(".rectangle(1, 1, 0, 5, \"#ff0000\")"), "the width of `.rectangle` of a picture must be more than 0, and this is 0")
+    assert_eq(on(".rectangle(1, 1, 5, 5)"), "`.rectangle` of a picture takes x and y of its top left corner, a width, a height and a colour, and this gives it 4 values")
+    assert_eq(on(".rectangle(1, 1, 5, 5, \"#ff0000\", { width: 1 })"), "`.rectangle` of a picture has no option `width`: it has `outline`")
+    assert_eq(on(".circle(1, 1, 5, \"#ff0000\", { outline: 0 })"), "`outline` of `.circle` of a picture must be more than 0, and this is 0")
+    assert_eq(on(".circle(1, 1e9, 5, \"#ff0000\")"), "a place in `.circle` of a picture may be at most 100000 pixels from the corner, and this is 1000000000")
+    assert_eq(on(".line(1, 1, 0 / 0.0, 5, \"#ff0000\")"), "the x of `.line` of a picture must be a finite number, and this is not a number")
+    assert_eq(on(".pixel(1.5, 1, \"#ff0000\")"), "the column of `.pixel` of a picture must be a whole number from -100000 to 100000, and this is 1.5")
+
+    for bad in ["[1, 2]", "[1, 2, 300]", "[1, 2, -1]", "[1, 2, 0 / 0.0]", "[1, 2, 3, 4, 5]", "\"#12345\"", "\"#1234567\"", "\"#1234567g\"", "7"]
+        assert(on(s".pixel(1, 1, ${bad})").starts_with(s"`.pixel` of a picture takes ${color}, and this is "), bad)
+
+    assert_eq(on(".picture(1, 1, 5)"), "`.picture` of a picture takes another, or the name of a PNG file in quotes, last, and this is 5")
+    assert_eq(on(".picture(1, 1, \"gone.png\")"), "there is no \"gone.png\" in the script's folder")
+    assert_eq(on(".text(1, 1, 5, \"#ff0000\")"), "`.text` of a picture takes its words in quotes, and this is 5")
+    assert_eq(on(".text(1, 1, \"a\", \"#ff0000\", { size: 0.5 })"), "`size` of `.text` of a picture must be from 1 to 1000 pixels, and this is 0.5")
+    assert_eq(on(".text(1, 1, \"a\", \"#ff0000\", { align: \"left\" })"), "`align` of `.text` of a picture must be \"start\", \"middle\" or \"end\", and this is the text \"left\"")
+    assert_eq(on(".text(1, 1, \"a\", \"#ff0000\", { font: \"two.png\" })"), "\"two.png\" is no font: a TrueType or OpenType file (.ttf, .otf or .ttc) is wanted")
+    assert_eq(on(".computed(5)"), "`.computed` of a picture takes a function of a column and a row, and this is 5")
+    assert_eq(on(".computed((x, y) -> x)"), s"the function of `.computed` of a picture must answer ${color}, or a list of 3 or 4 numbers from 0 to 255, and at column 0 and row 0 this is 0")
+    assert_eq(on(".computed((x, y) -> box(0, 1, 1))"), "the function of `.computed` of a picture could not say what is at column 0 and row 0, on line 2: the width of `box` must be more than 0, and this is 0")
+    assert_eq(refused("show(picture(5, 5))"), "`show` takes one solid, and this is a picture")
+    assert_eq(refused("box(1, 1, 1).pictured(picture(5, 5))"), "`.pictured` needs `wrap`, which is \"ball\", \"round\" or \"flat\"")
+end each_thing_that_cannot_be_drawn_is_refused_at_its_line
+
+@test
+too_much_drawing_is_refused_and_a_loop_without_an_end_is_stopped()
+    var many = "picture(5000, 5000)"
+
+    for _ in 0..<17 do many = many + ".rectangle(0, 0, 5000, 5000, \"#ff0000\")"
+
+    val full = refused(many)
+
+    assert(full.starts_with("the pictures of this script have too much drawn in them: it may go through at most 400 million pixels altogether"), full)
+
+    val ended = run_script("show(box(1, 1, 1).pictured(picture(4000, 4000).computed((x, y) -> \"#ff0000\"), { wrap: \"flat\" }))", "a.sl").err().unwrap()
+
+    assert(ended.sentence.contains("too much to do"), ended.sentence)
+end too_much_drawing_is_refused_and_a_loop_without_an_end_is_stopped
+
+@test
+a_played_step_changes_the_picture_and_not_the_solids()
+    val doc = new_document()
+    val source = "val t = param(\"t\", 0, { min: 0, max: 10, play: 1 })\n" +
+                 "val p = picture(40, 12, \"#000000\").text(1, 10, \"growing on\".slice(0, integer(t)), \"#ffffff\", { size: 8 })\n" +
+                 "show(box(40, 4, 12).pictured(p, { wrap: \"flat\", axis: \"y\", glow: p }) - cylinder(2, 40))\nshow(box(5, 50, 5))"
+    val id = add_script(doc, "a.sl", source).map_err(why -> s"${why}").unwrap()
+    val item = doc.find(id).unwrap()
+    val mesh = doc.mesh_of(item)
+    val builds = doc.builds
+    val shown = (n: &Node) -> n.children[0].children[0].picture.unwrap().picture
+    var like = item
+    var before = shown(item)
+
+    for t in [1.0, 2.0, 5.0, 10.0]
+        like = played_item(doc, id, "t", t, like).map_err(why -> s"${why}").unwrap()
+        assert(shown(like).mark != before.mark, s"${t}")
+        assert(doc.mesh_of(like) === mesh, "the joined solid's triangles are the same")
+        before = shown(like)
+
+    like = played_item(doc, id, "t", 10.0, like).map_err(why -> s"${why}").unwrap()
+    assert(shown(like).mark == before.mark, "the same again")
+    assert_eq(doc.builds, builds, "and the kernel was asked for nothing")
+end a_played_step_changes_the_picture_and_not_the_solids
+
+@test
+the_monitor_fills_and_its_cursor_blinks()
+    val source = from_utf8(embed("monitor.sl")).unwrap()
+    val screen = (time: real) ->
+        val run = run_script(source, "monitor.sl", [("time", Setting.Number(time))], find = find).map_err(why -> s"${why}").unwrap()
+
+        if time == 0.0 then script_document(run).unwrap()
+
+        assert(run.parts[1].picture.unwrap().glow.unwrap() === run.parts[1].picture.unwrap().picture)
+        run.parts[1].picture.unwrap().picture
+
+    assert_eq((screen(0.0).width, screen(0.0).height), (640usize, 400usize))
+    assert(screen(0.0).mark != screen(2.0).mark && screen(2.0).mark != screen(4.0).mark, "more words")
+    assert(screen(11.0).mark != screen(11.25).mark, "off and on")
+    assert(screen(11.0).mark == screen(11.5).mark, "and as it was")
+end the_monitor_fills_and_its_cursor_blinks

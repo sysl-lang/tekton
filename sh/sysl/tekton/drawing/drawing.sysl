@@ -1,0 +1,303 @@
+module sh.sysl.tekton.drawing
+
+import sh.sysl.tekton.lettering.{Align, Face, Typeset, capital_height, typeset}
+import sh.sysl.tekton.picture.{Picture, drawn_picture, straight_pixels}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.pi
+
+// Drawing pictures: shapes, words, other pictures and pixels, one over the other, as a screen or a sign has them.
+//
+// This touches no disk, no document and no graphics device, and knows nothing of scripts.
+//
+// **Places are in pixels from the top left corner of the picture**, x to the right and y down, and stand between the pixels: the first pixel goes from 0 to 1. So a
+// rectangle with whole numbers has sharp edges, and anything else has edges as smooth as 255 steps make them.
+//
+// **A drawing is a list of what is to be drawn, and never changes.** Drawing on one answers another, which has the list in common with the first as long as
+// nothing else is drawn on that, so a thousand words drawn one after the other are held once. The pixels are made when a picture is asked for.
+// The same list always makes the same bytes.
+
+// The most places may be from the corner, which leaves room for whole numbers to hold them.
+const MOST_PLACE: real = 100000.0
+
+// How far a side may be from the curve it stands for, in pixels.
+private const OFF_CURVE: real = 0.02
+
+// A letter begins at the nearest of so many places in a pixel. So letters keep the distances the font has to within an eighth of a pixel, and no more than four pictures
+// of each letter are made.
+private const PLACES: int = 4
+
+// A font at one size, and the letters that were drawn in it.
+struct Ink
+    face: &Face
+
+    // How many pixels a unit of the font is.
+    scale: real
+    private masks: Map[int, Mask]
+end Ink
+
+// This font where a capital H is so many pixels high.
+new_ink(face: &Face, size: real) -> Result[&Ink, string] = capital_height(face).map(high -> made_ink(face, size / high))
+
+private made_ink(face: &Face, scale: real) -> &Ink = Ink(face, scale, map())
+
+impl Ink
+    // What a letter covers whose pen stands at the first of a pixel's places, or `place` further.
+    private mask(&self, glyph: int, place: int) -> Result[Mask, string]
+        val key = glyph * PLACES + place
+
+        if self.masks.get(key) is Some(known) then return Ok(known)
+
+        val rings = self.face.font.outline(glyph, OFF_CURVE, self.scale).map_err(why -> s"a letter of ${self.face.called} cannot be drawn: ${why.message()}")?
+        val turned: Buf[Buf[Vec2]] = buf()
+
+        for ring in rings.view()
+            val out: Buf[Vec2] = buf()
+
+            for p in ring.view() do out.push(Vec2(p.x + real(place) / real(PLACES), 0.0 - p.y))
+
+            turned.push(out)
+
+        val made = covered(turned.view(), field_of(turned.view()))
+
+        self.masks.put(key, made)
+        Ok(made)
+    end mask
+end Ink
+
+// Words as they are to stand: how far apart, how many times the font's own size from one line to the next, and which point of each line stands at the place they are given.
+struct Manner
+    align: Align
+    spacing: real
+    line: real
+end Manner
+
+// A letter at its pixel.
+private struct Letter
+    mask: Mask
+    x: int
+    y: int
+
+// Words that are laid out at a place.
+struct Writing
+    private letters: Buf[Letter]
+
+    // The widest line, from where its pen began to where it came, and how far one line is below another, which is a whole number of pixels.
+    width: real
+    line: real
+
+    // Where the next letter would begin.
+    end_: Vec2
+end Writing
+
+// Lay words out with the first line standing on `at.y`, **which goes to a whole pixel**, so that what stands on the line has a sharp foot. Words may be empty.
+//
+// A line begins, is in the middle or ends where the pen does, and not where the ink does, so that lines in a font of equal widths stand in columns.
+// The letters may come to `most` pixels.
+writing(ink: &Ink, words: string, at: Vec2, manner: Manner, most: long) -> Result[Writing, string]
+    val set = typeset(ink.face, words, manner.spacing)?
+    val line = (manner.line * ink.scale * real(ink.face.font.units_per_em)).round().max(1.0)
+    val letters: Buf[Letter] = buf()
+    val start = (i: usize) ->
+        val wide = set.widths[i] * ink.scale
+
+        at.x - (manner.align match
+            Start -> 0.0
+            Middle -> wide / 2.0
+            End -> wide)
+    val foot = at.y.round()
+    var pixels: long = 0
+
+    for s in set.signs.view()
+        val (x, y) = (start(s.line) + s.at * ink.scale, foot + real(s.line) * line)
+
+        // Far off every picture.
+        if x.abs() > 2.0 * MOST_PLACE || y.abs() > 2.0 * MOST_PLACE then continue
+
+        val place = int((x * real(PLACES)).round())
+        val part = (place % PLACES + PLACES) % PLACES
+
+        val mask = ink.mask(s.glyph, part)?
+
+        pixels += long(mask.width) * long(mask.height)
+
+        if pixels > most then return Err(s"these words come to more than ${most} pixels")
+
+        letters.push(Letter(mask, (place - part) / PLACES, int(y)))
+    end for
+
+    val last = set.widths.len() - 1
+    var width = 0.0
+
+    for w in set.widths.view() do width = width.max(w * ink.scale)
+
+    Ok(Writing(letters, width, line, Vec2(start(last) + set.widths[last] * ink.scale, foot + real(last) * line)))
+end writing
+
+enum Stroke
+    // A rectangle, or its edge of this thickness, which lies inside of it.
+    Rectangle(low: Vec2, high: Vec2, edge: Option[real], paint: Paint)
+
+    // A shape by its closed rings.
+    Shape(rings: Buf[Buf[Vec2]], paint: Paint)
+    Words(words: Writing, paint: Paint)
+
+    // Another picture as it is, with its top left corner here.
+    Copied(picture: &sync Picture, x: int, y: int)
+    Pixel(x: int, y: int, paint: Paint)
+
+    // A colour for every pixel, four bytes each.
+    Each(pixels: Buf[u8])
+end Stroke
+
+struct Drawing
+    width: int
+    height: int
+    ground: Paint
+
+    // What is drawn is the first `count` of these. The rest was drawn on another drawing that began as this one.
+    private strokes: Buf[Stroke]
+    private count: usize
+
+    // How many pixels are gone through to make it.
+    cost: long
+    private made: Option[&sync Picture]
+end Drawing
+
+new_drawing(width: int, height: int, ground: Paint) -> &Drawing = Drawing(width, height, ground, buf(), 0, long(width) * long(height), None)
+
+impl Drawing
+    private all(&self) -> Field = Field(0, 0, self.width, self.height)
+
+    // This with one thing more drawn over it.
+    with(&self, s: Stroke) -> &Drawing
+        val strokes = if self.strokes.len() == self.count then self.strokes else self.beginning()
+
+        strokes.push(s)
+        Drawing(self.width, self.height, self.ground, strokes, self.count + 1, self.cost + self.cost_of(s), None)
+    end with
+
+    private beginning(&self) -> Buf[Stroke]
+        val out: Buf[Stroke] = buf()
+
+        out.extend(self.strokes.view()[0..<self.count])
+        out
+    end beginning
+
+    // How many strokes `with` has to copy, which is none for a drawing that nothing else was drawn on.
+    to_copy(&self) -> usize = if self.strokes.len() == self.count then 0 else self.count
+
+    // How many pixels a stroke goes through.
+    cost_of(&self, s: Stroke) -> long =
+        s match
+            Rectangle(low, high, _, _) -> field_round(low, high).shared(self.all()).pixels
+            Shape(rings, _) -> field_of(rings.view()).shared(self.all()).pixels
+            Words(w, _) ->
+                var sum: long = 0
+
+                for l in w.letters.view() do sum += long(l.mask.width) * long(l.mask.height) + 1
+
+                sum
+            Copied(p, _, _) -> long(p.width) * long(p.height)
+            Pixel(_, _, _) -> 1
+            Each(_) -> self.all().pixels
+
+    // The picture it is, made the first time it is asked for.
+    picture(&self) -> &sync Picture
+        if self.made is Some(p) then return p
+
+        val pixels: Buf[u8] = buf()
+
+        pixels.reserve(usize(self.width) * usize(self.height) * 4)
+
+        for _ in 0..<usize(self.width) * usize(self.height) do pixels.extend([self.ground.red, self.ground.green, self.ground.blue, self.ground.solid])
+
+        val canvas = Canvas(self.width, self.height, pixels)
+
+        for s in self.strokes.view()[0..<self.count] do draw(canvas, s)
+
+        val made = drawn_picture(usize(self.width), usize(self.height), pixels.view())
+
+        self.made = Some(made)
+        made
+    end picture
+end Drawing
+
+private draw(canvas: Canvas, s: Stroke) =
+    s match
+        Rectangle(low, high, edge, paint) -> rectangle(canvas, low, high, edge, paint)
+        Shape(rings, paint) -> canvas.through(covered(rings.view(), field_of(rings.view()).shared(canvas.all())), 0, 0, paint)
+        Words(w, paint) -> for l in w.letters.view() do canvas.through(l.mask, l.x, l.y, paint)
+        Copied(p, x, y) -> canvas.copied(straight_pixels(p).view(), int(p.width), int(p.height), x, y)
+        Pixel(x, y, paint) -> if x >= 0 && y >= 0 && x < canvas.width && y < canvas.height then canvas.lay((usize(y) * usize(canvas.width) + usize(x)) * 4, paint, 255)
+        Each(pixels) -> canvas.copied(pixels.view(), canvas.width, canvas.height, 0, 0)
+
+// How much of the pixel that begins at `i` lies between two places.
+private overlap(i: int, low: real, high: real) -> real = (high.min(real(i) + 1.0) - low.max(real(i))).max(0.0)
+
+private rectangle(canvas: Canvas, low: Vec2, high: Vec2, edge: Option[real], paint: Paint)
+    val here = field_round(low, high).shared(canvas.all())
+
+    // What is left out in the middle, or nothing.
+    val in_ = edge.unwrap_or(0.0)
+    val hollow = edge.is_some() && low.x + 2.0 * in_ < high.x && low.y + 2.0 * in_ < high.y
+
+    for y in here.top..<here.bottom
+        val (tall, out_tall) = (overlap(y, low.y, high.y), if hollow then overlap(y, low.y + in_, high.y - in_) else 0.0)
+        var at = (usize(y) * usize(canvas.width) + usize(here.left)) * 4
+
+        for x in here.left..<here.right
+            val cover = tall * overlap(x, low.x, high.x) - (if out_tall > 0.0 then out_tall * overlap(x, low.x + in_, high.x - in_) else 0.0)
+
+            if cover > 0.0 then canvas.lay(at, paint, u32(int(cover * 255.0 + 0.5)))
+
+            at += 4
+end rectangle
+
+// A disc of this diameter, or its edge of this thickness, which lies inside of it.
+disc(middle: Vec2, diameter: real, edge: Option[real]) -> Buf[Buf[Vec2]]
+    val out: Buf[Buf[Vec2]] = buf()
+    val r = diameter / 2.0
+
+    out.push(round_ring(middle, r, 1.0))
+
+    if edge is Some(e) && e < r then out.push(round_ring(middle, r - e, -1.0))
+
+    out
+end disc
+
+private round_ring(middle: Vec2, r: real, way: real) -> Buf[Vec2]
+    val out: Buf[Vec2] = buf()
+
+    // A multiple of four, so that it is the same on every side.
+    val n = int((pi / (2.0 * OFF_CURVE / r).sqrt().min(1.0) / 4.0).ceil()).max(2) * 4
+
+    // The corners lie as far outside of the circle as makes its area what it is to be.
+    val each = 2.0 * pi / real(n)
+    val to = r * (each / each.sin()).sqrt()
+
+    for i in 0..<n
+        val a = way * each * real(i)
+
+        out.push(middle + Vec2(a.cos(), a.sin()) * to)
+
+    out
+end round_ring
+
+// A straight line this wide, whose ends are square and go no further than it does.
+bar(from: Vec2, to: Vec2, width: real) -> Buf[Buf[Vec2]]
+    val out: Buf[Buf[Vec2]] = buf()
+    val long_ = (to - from).length()
+
+    if long_ == 0.0 then return out
+
+    val along = (to - from) * (1.0 / long_)
+    val side = Vec2(0.0 - along.y, along.x) * (width / 2.0)
+    val ring: Buf[Vec2] = buf()
+
+    for p in [from - side, to - side, to + side, from + side] do ring.push(p)
+
+    out.push(ring)
+    out
+end bar

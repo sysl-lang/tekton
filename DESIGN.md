@@ -322,7 +322,7 @@ show(sphere(120).pictured("globe.png", { wrap: "ball" }).turned(0, 23.4, 0))
   below it. A picture shows on a group that is drawn in one colour too.
 - **A solid that is bent, pulled, made soft or made an editable mesh has no picture any more**, since it is another shape: a picture
   is put on after that. Parts of a hull show none. The slices of `--views` and every exported STL and 3MF have no pictures.
-- **Only PNG is read**, up to 16384 pixels on a side and 40 million altogether. Every bit depth and kind is shown as 8 bits a channel.
+- **Of files only PNG is read**, up to 16384 pixels on a side and 40 million altogether. Every bit depth and kind is shown as 8 bits a channel.
 - **Model files' own places in a picture** (`vt` in an OBJ) are passed over. They belong to corners, where these are worked out from
   the solid, so they would be another kind of `Wrap`, with numbers beside the corners.
 - **A solid without a picture is drawn by the shaders it always was**, and every solid without one costs one test.
@@ -330,6 +330,66 @@ show(sphere(120).pictured("globe.png", { wrap: "ball" }).turned(0, 23.4, 0))
 A document holds the PNG as it was read (§ Files). The picture is unpacked once for as long as the document holds the
 file, and once more by a thread that joins an item or works out the steps of a played parameter, since it reads the document for itself. A map of 4096 x 2048
 pixels in a file of 12 MB makes a `--picture` 0.7 seconds longer.
+
+### Pictures that a script draws
+
+`.pictured` takes a picture that the script draws as it takes a file's name, for the solid and for `glow:` (`script/drawing_words.sysl`; the drawing itself is `drawing/`,
+which knows nothing of slate, and how the pixels are held is `picture/drawn.sysl`). So a screen, a gauge or a sign says what the script works out:
+
+```slate
+val page = picture(640, 400, "#0b1a12").text(14, 30, "READY", "#7dffa8").rectangle(14, 40, 9, 16, "#7dffa8")
+
+show(box(320, 4, 200).pictured(page, { wrap: "flat", axis: "y", glow: page }))
+```
+
+| word | what it draws |
+|---|---|
+| `picture(w, h)`, `picture(w, h, color)` | a picture of so many pixels, clear or of one colour |
+| `.rectangle(x, y, w, h, color)` | from its top left corner |
+| `.circle(x, y, d, color)` | about its middle, `d` across |
+| `{ outline: 2 }` last | for these two: only an edge so thick, which lies inside of the shape |
+| `.line(x1, y1, x2, y2, color)` | 1 pixel wide, or `{ width: 3 }`, with square ends that go no further than it does |
+| `.text(x, y, "words", color)` | the first line stands on `y` and begins at `x`. Options: `size`, how high a capital H is in pixels, 1 to 1000, or 10; and `font`, `align`, `spacing` and `line` as `lettering` has them |
+| `.picture(x, y, other)` | another picture, or a PNG by its name, at its own size, with its top left corner there |
+| `.pixel(column, row, color)` | one pixel |
+| `.computed((x, y) -> color)` | every pixel by a function of its column and row, where null leaves it as it is |
+| `text_size("words", { size, font, ... })` | no picture: how wide words are, as `width`, how far one line is below another, as `line`, and as `end` where the next letter would begin if the words began at 0, 0, which is where a cursor goes |
+
+- **Places are pixels from the top left corner, x to the right and y down**, and lie between the pixels, so a rectangle with whole numbers has sharp edges. Every other edge is smooth:
+  how much of each pixel a shape covers is worked out, not sampled.
+- **A colour** is `"#rrggbb"`, or `"#rrggbbaa"` whose last two digits are how solid it is, or a list of three or four numbers from 0 to 255. What is half clear is mixed with what
+  is under it. Where the picture itself is clear the solid's own colour shows.
+- **Each word answers a new picture** and leaves the one before the dot as it was, so one drawing can be the beginning of several.
+- **Text stands on a whole row of pixels and its lines are whole rows apart**, so its foot is sharp; along the line a letter begins at the nearest quarter of a pixel. Lines are aligned by
+  where the pen goes and not by the ink, unlike `lettering`'s, so a font of equal widths stands in columns. Tekton has only Barlow built in: a font of equal widths is a file beside the script.
+- **The script is the source.** A scripted item's file says nothing of the picture, which is drawn again when it is opened, to the same bytes. A part that is no script's any more, one that was
+  ungrouped, has its picture in the file as a PNG with the same pixels (§ Files).
+- **Limits**: a side of 16384 pixels and 40 million altogether, as for a PNG; places up to 100000 pixels from the corner; 20000 bytes of words at a time; and for a whole script 400 million pixels
+  gone through, counting each thing that is drawn over another. `.computed` has the script's own limit of steps, which ends it at somewhat over a million pixels.
+
+`script/monitor.sl` is a monitor whose lines appear letter by letter before a cursor that blinks.
+
+**Played** (§ Playing a parameter), each step draws its picture anew, and no solid is joined again where nothing else changed. What a picture costs, in processor time on a busy machine, and holds:
+
+| | 640 x 400 | 1920 x 1080 |
+|---|---|---|
+| drawing, packing and marking a ground with one small thing on it | 1 ms | 10 ms |
+| the same full of small text from edge to edge | 3 ms | 24 ms |
+| making its smaller sizes and sending it to the device | 4 ms | 13 ms |
+| `.computed`, every pixel by a short function | 170 ms | refused: too many steps |
+| held, packed, when full of small text | 0.5 MB | 2.7 MB |
+| on the device | 1.4 MB | 11 MB |
+
+What it does badly:
+
+- **The steps of a long play of a large screen do not fit.** Every step's picture is kept, and its copy on the device is most of it. 12 seconds are 360 steps: at 640 x 400 that is up to 500 MB, at
+  1920 x 1080 4 GB, where 1 GB is the limit, so every fourth step is kept and it plays at 7 a second. The pictures are counted, equal ones once, so the limit holds. The cure would be to keep the
+  steps' pictures packed, and on the device only the one that is shown, written over as the play goes on: 11 MB at 1920 x 1080 in the place of 4 GB, for some 13 ms a step.
+  `--frames` has all the steps whatever they come to.
+- `glow:` with a screen's own picture makes it somewhat brighter than its colours, since what is dark in it is lit as ever. `.glowing(1)` without `glow:` shows the picture's very colours.
+- A picture is drawn whole each time, however little is new in it.
+- No curves, polygons, turned text or turned and resized pictures. No ligatures or right to left scripts, as in `lettering`.
+- A font with no glyph for a character is refused and no other font is asked.
 
 ### Parts that glow
 
@@ -539,7 +599,7 @@ models = [
 - **A picture a script puts on a part** is such a file, and nothing is written of it but the file, since the script puts it on again. A part that
   no script makes, as after Ungroup, says its own: `picture = { id = 1, wrap = flat, axis = x, turn = 0.0, repeat = [2, 3], move = [0.5, 0.0],
   back = [false, true, false] }`, where `back` is the axes it is mirrored on, and the document has a list `pictures` of an `id` and its `bytes`, once
-  for each picture however many parts have it. A picture that nothing has on it, one that is not there and one that is no PNG are refused.
+  for each picture however many parts have it. One that a script drew is a PNG made of its pixels there. A picture that nothing has on it, one that is not there and one that is no PNG are refused.
 - **How a part glows** is the script's too. A part that no script makes any more has `glow = { amount = 0.3, color = "ffd080" }`, the colour only where it glows in
   another than its own, and its picture a `glow = 2`, the `id` of the one that says where. Either makes the file format 14, as a picture does.
 - **Opening reads no model and no data from the disk.** A name the document has nothing for is the script's failure, like any other.
@@ -1119,6 +1179,7 @@ build on an Apple silicon Mac.
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
 | model files | `models`: other programs' files into closed solids (§ Reading model files) |
 | pictures | `picture`: a PNG, and how it lies on a solid, under `data`, `document` and `renderer` (§ Pictures on parts) |
+| drawing | `drawing`: shapes, words and pixels into a picture, over `picture` and `lettering`, under `script` (§ Pictures that a script draws) |
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
 | scripting | slate, embedded in the application (§ Scripting) |
@@ -1150,7 +1211,7 @@ show(lid.at(0, 50, 0))
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
 made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it, `script/screw_jar.sl` a jar with a lid that screws on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/soft_lever.sl` another with a soft volume under its surface, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
-(§ Soft shapes), `script/twist_vase.sl` is one mesh in several forms, `script/globe.sl` has a picture round a ball, and `script/signals.sl` has lamps that blink. The tests run them all.
+(§ Soft shapes), `script/twist_vase.sl` is one mesh in several forms, `script/globe.sl` has a picture round a ball, `script/monitor.sl` a screen that the script draws, and `script/signals.sl` has lamps that blink. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -1181,6 +1242,7 @@ measure.
 | `.mirrored("x")` | reflected through the plane where that axis is 0 |
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
 | `.pictured("map.png", { wrap: "ball" })` | a PNG beside the script wrapped round the solid, `"ball"` or `"round"`, or laid on it, `"flat"`, with `axis`, `turn`, `repeat` and `move`, and with `glow`, another PNG, where it glows (§ Pictures on parts) |
+| `picture(w, h, color)` and the words after its dot | a picture that the script draws, for `.pictured` in the place of a file's name (§ Pictures that a script draws) |
 | `.glowing(0.5)`, `.glowing("#ffd080")`, `.glowing("#ffd080", 2)` | light of its own, from 0 for none to 10, where at 1 it shows its colour whatever the light; in another colour if one is given (§ Parts that glow) |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
@@ -1704,7 +1766,7 @@ belt and gears, of 17 parts, took on the machine this was measured on:
   to the device once. That holds while the box round the whole item stays the same, since the kernel orders its triangles by it; and parts that
   touch are one piece, so most of the engine is kept anew for each step.
 - **The colours are worked out once, with the step**, and never while it plays. Where nothing but colour, picture and glow differs from the step before, no solid is joined.
-- **What is kept comes to at most 1 GB**, the device's copy counted. Where the steps do not fit, every second or fourth of them is
+- **What is kept comes to at most 1 GB**, the device's copy counted and the pictures on the parts too. Where the steps do not fit, every second or fourth of them is
   kept, which the panel says too.
 - **Any other change throws them away**: another parameter, the script, the item's place or size, or anything else in the document. This is seen
   by the document's root, once each frame.

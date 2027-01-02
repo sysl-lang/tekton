@@ -167,4 +167,6 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 The font that `lettering` uses where a script names no other is Barlow Medium, © The Barlow Project Authors
 (https://github.com/jpt/barlow), under the [SIL Open Font License 1.1](sh/sysl/tekton/lettering/barlow/OFL.txt). It is in the
 program unchanged, and the package has its licence in `share/tekton/licenses/barlow.txt`. The letters the tests measure are of
-Inter, © The Inter Project Authors, under the [same licence](sh/sysl/tekton/lettering/inter/OFL.txt).
+Inter, © The Inter Project Authors, under the [same licence](sh/sysl/tekton/lettering/inter/OFL.txt). The example `monitor.sl` writes in JetBrains Mono, © The JetBrains Mono
+Project Authors (https://github.com/JetBrains/JetBrainsMono), under the [same licence](sh/sysl/tekton/script/JetBrainsMono-OFL.txt) too; its font file and
+licence lie beside it.
