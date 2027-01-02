@@ -1707,6 +1707,27 @@ joints (§ Driving it without a person), and its cameras and range finders answe
 - **A place and an angle are the scene's**, also for what goes with something else, and where that is when it is told. `to` turns the short way; `by` turns all
   the way, as many times round as it says.
 
+**A person moves things in it with the mouse**, running or paused, by the gestures of the ordinary window:
+
+| gesture | what it does |
+|---|---|
+| press a thing and drag | slides it level, by the grid |
+| drag the arrow over what was last pressed | raises and lowers it, down to the ground |
+| drag the curve at its foot | turns it about the vertical through its middle, by 15° |
+| Shift, with any of them | no grid and no steps |
+| Option, and press | takes the whole thing on the ground, where a part of it has a name of its own |
+| click | stops a thing that is moving, and puts the arrow and the curve on it |
+| drag beside the things | turns the view; panning and zooming wait while something is held |
+
+- **What is taken is a body**: what a script shows by a `name`, by itself, or else the whole thing on the ground. A part on a joint takes all that it is a part of; no joint is bent by hand.
+- **It changes the running scene and nothing else**, not the document, undo or the file, and Stop puts all back. A scene that ends in the middle of a drag ends that too.
+- **A press takes a thing at once**, so one that is moving is stopped under the pointer. The command that moved and turned it ends; its joints, what stands on it and all else go on.
+- **A command to move or turn what is held is refused** with a 409 and does nothing: a hand and a program would pull at one thing. Its joints are set all the same.
+- **What is held stays where the hand has it in the scene**, though what carries it moves. Let go, it goes with its carrier again from there.
+- **The state says so** in `hand`: what it `holds`, what was last `let_go`, when and from where to where, and how many `times`. A press that changed nothing is not told of.
+- Things go through one another, `Rigid` or not, and nothing climbs onto what is under it or falls: a thing stays at the height it has until the arrow is dragged.
+  What is held counts as standing still: its `speed` is 0 and it has `arrived`.
+
 **A chain of joints works out its own values** for where a point of its last part is to come, or what a direction of it is to point at:
 
 ```
@@ -1772,7 +1793,7 @@ wait?name=crane&limit=20
 `script/pointer.sl` and `script/pointer.txt` are an example. A command takes 1 to 3 ms on a chain of 7 joints and 3 to 11 on one of 20, a straight line among them.
 
 What it does not do: the joints of `skinned` bend one solid, which would have to be made again, so they stand as the script set them and a command for one is
-refused. What is in a group that cuts, or an item that is hollowed or is a hole, moves as one thing. A thing turns about its own origin.
+refused. What is in a group that cuts, or an item that is hollowed or is a hole, moves as one thing. A `turn` goes about the thing's own origin.
 Parts that touch are drawn each by itself, so two faces in one place may show through one another.
 
 **Without a window** a file has the commands, each line the seconds and then what is asked over the socket:
@@ -2119,7 +2140,9 @@ Everything runs without a window, so a test or an agent can use the application 
     mesh being edited as above. With nothing to undo it is a 409.
   - **`POST /tekton/run`** runs the scene (§ A scene that runs), or goes on with one that is paused; `/tekton/run/pause` holds it and `/tekton/run/stop` ends it. Each
     answers what `GET /tekton/run` does: the `time`, whether all has `arrived` and in how many seconds it will, `arrives_in`; the `things`, each with its
-    `position`, `rotation`, `velocity`, `spin`, `target` and who it is `held_by`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`.
+    `position`, `rotation`, `velocity`, `spin`, `target`, who it is `held_by` and whether it is `fixed`; and the `joints`, each with its `value`, its range `from` and `to`, `speed` and `target`;
+    and `hand`: what a person `holds`, `null` or its `id` and `name`, `since` when and whether it `took_over` from a command, what was last `let_go`, `at` which second, `from` where
+    and its `position` and `rotation` now, and how many `times` something was. `/drag` and `/click` move things as a person's mouse does.
   - While it runs, **`/tekton/run/move?name=crate&to=100,0,0&in=2`** sends a thing to a place in the scene, or `by` a way; **`/tekton/run/turn?id=1&by=90&axis=z&in=2`** turns it by an
     angle, or `to` one; **`/tekton/run/joints?to={"boom":40,"neck":{"bend":10}}&speed=60`** sets joints, which arrive together, or moves them `by` so much;
     **`/tekton/run/reach?joint=hand&to=100,0,50&in=2`** brings a part to a place or a thing, and **`/tekton/run/aim?range_finder=tip&thing=crate`** points one at it (§ A scene that runs);

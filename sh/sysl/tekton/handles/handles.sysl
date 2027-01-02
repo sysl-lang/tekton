@@ -1,8 +1,8 @@
 module sh.sysl.tekton.handles
 
 import sh.sysl.tekton.camera.Camera
-import sh.sysl.tekton.document.{Document, Node}
-import sh.sysl.tekton.space.{Vec3, vec3}
+import sh.sysl.tekton.document.{Document, Node, Transform}
+import sh.sysl.tekton.space.{Aabb, Vec3, vec3}
 import sysl.buf.{Buf, buf}
 import sysl.math.{max, min}
 
@@ -204,13 +204,26 @@ end arc_direction
 
 // The point an arc is drawn around, and a turn by it measured about: the shape's middle, or for the turn about
 // z the same line at the height of the shape's base. The shape still turns about its middle.
-pivot_of(doc: &Document, node: &Node, axis: int) -> Vec3
-    val c = node.transform.apply(doc.local_bounds(node).center())
+pivot_of(doc: &Document, node: &Node, axis: int) -> Vec3 = pivot_in(solid_of(doc, node), axis)
 
-    if axis == 2 then Vec3(c.x, c.y, doc.bounds_of(node).min.z) else c
+private[handles] pivot_in(s: Standing, axis: int) -> Vec3
+    val c = s.middle()
+
+    if axis == 2 then Vec3(c.x, c.y, s.round.min.z) else c
 
 // The world axis of a `Turn`.
 world_axis(axis: int) -> Vec3 = vec3(if axis == 0 then [1.0, 0.0, 0.0] else if axis == 1 then [0.0, 1.0, 0.0] else [0.0, 0.0, 1.0])
+
+// What handles are put on: how it stands, its box in its own space, and the box round it in the world.
+struct Standing
+    at: Transform
+    local: Aabb
+    round: Aabb
+
+    middle(self) -> Vec3 = self.at.apply(self.local.center())
+end Standing
+
+private[handles] solid_of(doc: &Document, node: &Node) -> Standing = Standing(node.transform, doc.local_bounds(node), doc.bounds_of(node))
 
 // The handles of the selection, if there is one, through this camera, in a viewport this many points across.
 // `hot` is the handle to show as under the pointer.
@@ -223,31 +236,18 @@ layout(doc: &Document, camera: &Camera, width: real, height: real, hot: Option[G
 
     if width <= 0.0 || height <= 0.0 then return out
 
-    val t = node.transform
-    val b = doc.local_bounds(node)
-
+    val s = solid_of(doc, node)
+    val (t, b) = (s.at, s.local)
     val at = (p: Vec3) ->
         camera.project(p, width, height) match
             Some((x, y)) -> Some(Dot(x, y))
             None -> None
 
-    var corners: Buf[Option[Dot]] = buf()
+    val corners = add_box(out, s, camera, width, height)
 
-    for z in [b.min.z, b.max.z]
-        for (x, y) in [(b.min.x, b.min.y), (b.max.x, b.min.y), (b.max.x, b.max.y), (b.min.x, b.max.y)]
-            corners.push(at(t.apply(Vec3(x, y, z))))
+    for axis in 0..<3 do add_arc(out, s, camera, width, height, axis, hot)
 
-    for (i, j) in [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
-        corners[i] match
-            Some(p) ->
-                corners[j] match
-                    Some(q) -> out.line(p, q, BOX_RADIUS, BOX_LINE)
-                    None -> ()
-            None -> ()
-
-    for axis in 0..<3 do add_arc(out, doc, node, camera, width, height, axis, hot)
-
-    add_arrow(out, doc, node, camera, width, height, hot)
+    add_arrow(out, s, camera, width, height, hot)
 
     // Height first, then the corners on top of it. Seen along the shape's own up, the height dot has no
     // direction to be dragged in and would cover the shape's middle, so it is left off.
@@ -266,19 +266,43 @@ layout(doc: &Document, camera: &Camera, width: real, height: real, hot: Option[G
     out
 end layout
 
+// The handles of a thing that keeps its size, which are its box, the arrow to raise it and the curve that turns it about the vertical.
+moving_layout(s: Standing, camera: &Camera, width: real, height: real, hot: Option[Grip] = None) -> &Layout
+    val out: &Layout = Layout(buf(), buf())
+
+    if width <= 0.0 || height <= 0.0 then return out
+
+    _ = add_box(out, s, camera, width, height)
+    add_arc(out, s, camera, width, height, 2, hot)
+    add_arrow(out, s, camera, width, height, hot)
+    out
+end moving_layout
+
+// The thin box, and where its corners land, those of its base first.
+private add_box(out: &Layout, s: Standing, camera: &Camera, width: real, height: real) -> Buf[Option[Dot]]
+    val b = s.local
+    val corners: Buf[Option[Dot]] = buf()
+
+    for z in [b.min.z, b.max.z]
+        for (x, y) in [(b.min.x, b.min.y), (b.max.x, b.min.y), (b.max.x, b.max.y), (b.min.x, b.max.y)]
+            corners.push(camera.project(s.at.apply(Vec3(x, y, z)), width, height).map(p -> Dot(p.0, p.1)))
+
+    for (i, j) in [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        if (corners[i], corners[j]) is (Some(p), Some(q)) then out.line(p, q, BOX_RADIUS, BOX_LINE)
+
+    corners
+end add_box
+
 private[handles] sized(radius: real, grip: Grip, hot: Option[Grip]) -> real =
     if hot == Some(grip) then radius * HOT_GROWTH else radius
 
 // The radius an arc runs at: clear of the shape's corners, by a gap that is the same on the screen.
-private arc_radius(doc: &Document, node: &Node, camera: &Camera, height: real) -> real
-    val size = doc.size_of(node)
-    val centre = node.transform.apply(doc.local_bounds(node).center())
+private arc_radius(s: Standing, camera: &Camera, height: real) -> real =
+    s.local.size().times(s.at.scale).length() * 0.5 + ARC_GAP * camera.world_per_point(s.middle(), height)
 
-    size.length() * 0.5 + ARC_GAP * camera.world_per_point(centre, height)
-
-private add_arc(out: &Layout, doc: &Document, node: &Node, camera: &Camera, width: real, height: real, axis: int, hot: Option[Grip])
-    val centre = pivot_of(doc, node, axis)
-    val radius = arc_radius(doc, node, camera, height)
+private add_arc(out: &Layout, s: Standing, camera: &Camera, width: real, height: real, axis: int, hot: Option[Grip])
+    val centre = pivot_in(s, axis)
+    val radius = arc_radius(s, camera, height)
     val per_point = camera.world_per_point(centre, height)
     val half = (ARC_LENGTH * per_point / radius).min(1.2) * 0.5
     val middle = arc_direction(axis, camera)
@@ -307,10 +331,10 @@ private add_arc(out: &Layout, doc: &Document, node: &Node, camera: &Camera, widt
 end add_arc
 
 // Where the arrow stands: over the shape's middle, level with its highest point.
-above(doc: &Document, node: &Node) -> Vec3
-    val c = node.transform.apply(doc.local_bounds(node).center())
+private[handles] above(s: Standing) -> Vec3
+    val c = s.middle()
 
-    Vec3(c.x, c.y, doc.bounds_of(node).max.z)
+    Vec3(c.x, c.y, s.round.max.z)
 
 // Which way up is on the screen at a point, at length one: straight up the screen when looking so nearly
 // along the vertical that it has no direction of its own.
@@ -336,8 +360,8 @@ end screen_up
 
 // The arrow, unless the view looks along the vertical: from straight above it would stand on the shape's middle
 // pointing nowhere, and a press there is for moving the shape.
-private add_arrow(out: &Layout, doc: &Document, node: &Node, camera: &Camera, width: real, height: real, hot: Option[Grip])
-    val base = above(doc, node)
+private add_arrow(out: &Layout, s: Standing, camera: &Camera, width: real, height: real, hot: Option[Grip])
+    val base = above(s)
 
     if end_on(camera, base, Vec3(0.0, 0.0, 1.0), width, height) then return
 

@@ -1,0 +1,300 @@
+module sh.sysl.tekton.interface
+@tests
+
+import sh.sysl.tekton.files.document_text
+import sh.sysl.tekton.handles.Grip
+import sh.sysl.tekton.joints.DEGREE
+import sh.sysl.tekton.running.{Running, running_json, stage_parts}
+import sh.sysl.tekton.script.add_script
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.ui.*
+
+// Moving the things of a running scene with the mouse, through the same canvas calls a window makes.
+
+private val AT: Rect = Rect(0, 0, 900, 600)
+
+private const SHOP: string = "show(box(20, 20, 20), { name: \"crate\" })\nshow(box(20, 20, 20).at(21, 0, 0), { name: \"tin\" })\nshow(box(60, 60, 4).at(0, 80, 0))"
+
+private paint(w: &Workspace, c: *Recorder)
+    w.next_frame(0.0)
+    render(w.viewport(), c, AT)
+end paint
+
+private shop(time: &Signal[real]) -> &Workspace
+    val w = new_workspace()
+
+    add_script(w.doc, "shop.sl", SHOP).unwrap()
+    w.doc.select(None)
+    w.clock = () -> time.read()
+    w.camera.target = Vec3(0.0, 0.0, 10.0)
+    run_scene(w).unwrap()
+    w
+end shop
+
+private body(r: &Running, name: string) -> int
+    for i in 0..<r.bodies.len() do if r.bodies[i].name == name then return int(i)
+
+    panic(s"no ${name}")
+end body
+
+private place(w: &Workspace, name: string) -> Vec3
+    val r = w.running.unwrap()
+
+    r.place_of(body(r, name)).at
+end place
+
+// Where the middle of the top of one of the boxes lands in the view.
+private top(w: &Workspace, name: string) -> (int, int)
+    val (x, y) = w.camera.project(place(w, name) + Vec3(0.0, 0.0, 20.0), 900.0, 600.0).unwrap()
+
+    (int(x.round()), int(y.round()))
+end top
+
+private press(w: &Workspace, c: *Recorder, x: int, y: int)
+    c.point(x, y, false)
+    paint(w, c)
+    c.point(x, y, true)
+    paint(w, c)
+end press
+
+private drag_to(w: &Workspace, c: *Recorder, x: int, y: int)
+    c.point(x, y, true)
+    paint(w, c)
+
+private let_go(w: &Workspace, c: *Recorder, x: int, y: int)
+    c.release(x, y)
+    paint(w, c)
+
+private holds(w: &Workspace) -> string
+    val r = w.running.unwrap()
+
+    r.hand.held.map(h -> r.bodies[usize(h.body)].name).unwrap_or("nothing")
+end holds
+
+private told(w: &Workspace, word: string, parameters: string) = tell_scene(w, word, parameters).map_err(why -> why.why).unwrap()
+
+@test
+private a_drag_slides_the_thing_and_nothing_of_the_document()
+    for paused in [false, true]
+        val time = signal(0.0)
+        val w = shop(time)
+        val (root, text, dirty, can_undo) = (w.doc.root, document_text(w.doc), w.doc.is_dirty(), w.doc.can_undo)
+        val turn = w.camera.turn
+        var c = recorder()
+
+        if paused then pause_scene(w).unwrap()
+
+        val (x, y) = top(w, "crate")
+
+        press(w, &c, x, y)
+        assert_eq(holds(w), "crate", "a press takes it")
+        drag_to(w, &c, x + 2, y)
+        assert_eq(place(w, "crate"), Vec3(0.0, 0.0, 0.0), "a wobble moves nothing")
+        drag_to(w, &c, x + 60, y + 20)
+        assert(w.pace() is Running, "pictures follow one another")
+
+        val at = place(w, "crate")
+
+        assert(at.x > 5.0 && at.z == 0.0 && at.x == at.x.round() && at.y == at.y.round(), s"level, by the grid: ${at.x}, ${at.y}, ${at.z}")
+        assert_eq((place(w, "tin"), place(w, "shop")), (Vec3(21.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0)), "and alone")
+        let_go(w, &c, x + 60, y + 20)
+        assert_eq((holds(w), place(w, "crate")), ("nothing", at))
+        assert_eq(w.running.unwrap().hand.times, 1)
+        assert(w.camera.turn == turn, "the view stays")
+        assert(w.doc.root === root && document_text(w.doc) == text && w.doc.is_dirty() == dirty && w.doc.can_undo == can_undo, "the document and undo as they were")
+        stop_scene(w)
+        assert(w.doc.root === root && scene_now(w) === w.doc)
+    end for
+end a_drag_slides_the_thing_and_nothing_of_the_document
+
+@test
+private a_moving_thing_is_taken_where_it_was_pressed()
+    val time = signal(0.0)
+    val w = shop(time)
+    var c = recorder()
+
+    told(w, "move", "name=crate&by=0,0,40&in=4&ease=no")
+    told(w, "move", "name=tin&by=0,0,40&in=4&ease=no")
+    time.set(1.0)
+    paint(w, &c)
+
+    val (x, y) = top(w, "crate")
+
+    press(w, &c, x, y)
+    time.set(2.0)
+    drag_to(w, &c, x, y)
+    assert_eq((place(w, "crate"), place(w, "tin").z), (Vec3(0.0, 0.0, 10.0), 20.0))
+    assert_eq(tell_scene(w, "move", "name=crate&by=0,0,1").unwrap_err().status, 409)
+    drag_to(w, &c, x + 50, y)
+    assert(place(w, "crate").x > 4.0 && place(w, "crate").z == 10.0)
+    let_go(w, &c, x + 50, y)
+    time.set(9.0)
+    paint(w, &c)
+    assert(place(w, "crate").z == 10.0 && place(w, "tin").z == 40.0)
+    assert(running_json(w.running.unwrap()).contains("\"took_over\":true"))
+end a_moving_thing_is_taken_where_it_was_pressed
+
+@test
+private the_arrow_raises_and_the_curve_turns()
+    val time = signal(0.0)
+    val w = shop(time)
+    var c = recorder()
+    val (x, y) = top(w, "crate")
+
+    press(w, &c, x, y)
+    let_go(w, &c, x, y)
+    assert_eq(w.running.unwrap().hand.times, 0, "a click is no move")
+
+    val spot = (g: Grip) ->
+        val (a, b) = hand_layout(w, w.running.unwrap(), 900.0, 600.0, None).spot(g).unwrap()
+
+        (int(a.round()), int(b.round()))
+    val (ax, ay) = spot(Grip.Raise)
+
+    press(w, &c, ax, ay)
+    drag_to(w, &c, ax, ay - 40)
+
+    val up = place(w, "crate")
+
+    assert(up.z > 3.0 && up.x == 0.0 && up.y == 0.0 && up.z == up.z.round(), s"${up.z}")
+    drag_to(w, &c, ax, ay + 400)
+    assert_eq(place(w, "crate").z, 0.0, "no lower than the ground")
+    let_go(w, &c, ax, ay + 400)
+
+    val (tx, ty) = spot(Grip.Turn(2))
+
+    press(w, &c, tx, ty)
+    drag_to(w, &c, tx + 90, ty - 30)
+
+    val r = w.running.unwrap()
+    val ahead = r.place_of(body(r, "crate")).direction(Vec3(1.0, 0.0, 0.0))
+    val degrees = ahead.y.atan2(ahead.x) / DEGREE
+
+    assert(degrees.abs() > 10.0 && (degrees / 15.0 - (degrees / 15.0).round()).abs() < 1.0e-6 && ahead.z.abs() < 1.0e-9, s"by steps of 15: ${degrees}")
+    assert(place(w, "crate").length() < 1.0e-9, "about its middle")
+    assert(hand_layout(w, r, 900.0, 600.0, None).spot(Grip.Stretch).is_none() && hand_layout(w, r, 900.0, 600.0, None).spot(Grip.Turn(0)).is_none())
+    let_go(w, &c, tx + 90, ty - 30)
+end the_arrow_raises_and_the_curve_turns
+
+@test
+private two_close_together_and_the_whole_with_option()
+    val time = signal(0.0)
+    val w = shop(time)
+    var c = recorder()
+    val (x, y) = top(w, "tin")
+
+    press(w, &c, x, y)
+    assert_eq(holds(w), "tin")
+    let_go(w, &c, x, y)
+    c.chord.keys = Modifiers(false, false, true, false)
+    press(w, &c, x, y)
+    assert_eq(holds(w), "shop")
+    drag_to(w, &c, x + 50, y)
+
+    val by = place(w, "shop")
+
+    assert(by.x > 4.0 && place(w, "tin") - Vec3(21.0, 0.0, 0.0) == by, "what is on it goes along")
+    let_go(w, &c, x + 50, y)
+end two_close_together_and_the_whole_with_option
+
+@test
+private it_is_let_go_outside_the_window()
+    val time = signal(0.0)
+    val w = shop(time)
+    var c = recorder()
+    val (x, y) = top(w, "crate")
+
+    press(w, &c, x, y)
+    drag_to(w, &c, 1500, y)
+    drag_to(w, &c, -900, -900)
+    assert(place(w, "crate").is_finite() && holds(w) == "crate")
+    let_go(w, &c, -900, -900)
+
+    val at = place(w, "crate")
+
+    assert_eq(holds(w), "nothing")
+    c.point(x, y, false)
+    paint(w, &c)
+    assert(place(w, "crate") == at)
+end it_is_let_go_outside_the_window
+
+// What ends the scene in the middle of a drag ends that too, and the rest of the press does nothing, to another scene either.
+@test
+private the_end_of_the_scene_ends_the_drag()
+    for change in [false, true]
+        val time = signal(0.0)
+        val w = shop(time)
+        var c = recorder()
+        val (x, y) = top(w, "crate")
+
+        press(w, &c, x, y)
+        drag_to(w, &c, x + 60, y)
+
+        if change then assert(w.doc.undo()) else stop_scene(w)
+
+        val root = w.doc.root
+        val turn = w.camera.turn
+
+        drag_to(w, &c, x + 90, y)
+        assert(w.running.is_none() && w.gesture is Idle && w.doc.root === root)
+        drag_to(w, &c, x, y)
+
+        if !change
+            run_scene(w).unwrap()
+            drag_to(w, &c, x + 3, y)
+            assert_eq((holds(w), place(w, "crate")), ("nothing", Vec3(0.0, 0.0, 0.0)))
+
+        let_go(w, &c, x + 90, y)
+        assert(w.doc.root === root && w.camera.turn == turn && w.doc.can_undo == !change)
+    end for
+end the_end_of_the_scene_ends_the_drag
+
+@test
+private what_is_taken_and_what_is_under_the_pointer_are_marked()
+    val time = signal(0.0)
+    val w = shop(time)
+    var c = recorder()
+    val r = w.running.unwrap()
+    val (x, y) = top(w, "crate")
+    val parts = (name: string) -> stage_parts(r, body(r, name))
+
+    c.point(x, y, false)
+    paint(w, &c)
+    assert_eq((marked_things(w), r.scene().selection.len()), (parts("crate"), 0usize))
+    press(w, &c, x, y)
+    assert_eq((marked_things(w).len(), r.scene().selection), (0usize, parts("crate")))
+    assert(w.status().starts_with("Holding crate"), w.status())
+    let_go(w, &c, x, y)
+    c.point(3, 590, false)
+    paint(w, &c)
+    assert_eq((marked_things(w).len(), r.scene().selection), (0usize, parts("crate")), "it stays the one with the handles")
+    press(w, &c, 3, 590)
+    let_go(w, &c, 3, 590)
+    assert_eq(marked_things(w).len() + r.scene().selection.len(), 0usize)
+end what_is_taken_and_what_is_under_the_pointer_are_marked
+
+// Beside the things a drag turns the view, and the wheel and the right button work but while something is held.
+@test
+private the_view_turns_as_ever()
+    val time = signal(0.0)
+    val w = shop(time)
+    var c = recorder()
+    val turn = w.camera.turn
+
+    press(w, &c, 5, 590)
+    drag_to(w, &c, 60, 590)
+    let_go(w, &c, 60, 590)
+    assert(w.camera.turn != turn && holds(w) == "nothing" && w.running.unwrap().hand.times == 0)
+
+    val (x, y) = top(w, "crate")
+    val distance = w.camera.distance
+
+    press(w, &c, x, y)
+    c.spin(0.0, 50.0)
+    drag_to(w, &c, x, y)
+    assert_eq(w.camera.distance, distance)
+    let_go(w, &c, x, y)
+    c.spin(0.0, 50.0)
+    paint(w, &c)
+    assert(w.camera.distance != distance)
+end the_view_turns_as_ever
