@@ -1745,7 +1745,8 @@ release?thing=crate
   way: it simply goes along. Let go, it stays where it is, goes again with what carried it before, and may be sent about.
 - `joint`, with `id` or `name` where two have one, is the part that holds; `name` or `id` alone is a thing that does, which needs no joints. `thing` or `thing_id` is what it takes.
 - **`within` takes it only if the surfaces are that near**, and refuses with the distance there is otherwise. That is between the triangles as they stand, those of the part with what is fixed to it
-  and those of the thing with what goes with it: 0 where they touch or cross, and for one wholly inside the other the way to the surface round it.
+  and those of the thing with what goes with it: 0 where they touch or cross, and for one wholly inside the other the way to the surface round it. It takes some 5 ms for a part with the thing beside it, and
+  a tenth of a second where there are a quarter of a million triangles.
 - **The answer** has where it is held, `at`: its origin in the part's own coordinates, which is a `point` that `reach` takes, so `reach?joint=hand&point=<at>&to=50,0,20` sets it down there. And the
   `distance` where `within` was given, and `taken_from`.
 - **What another holds is handed over**, and `taken_from` names who had it. **Nothing takes itself or what carries it**, or would carry it again once let go.
