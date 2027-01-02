@@ -1049,7 +1049,7 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
 (§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
@@ -1093,6 +1093,7 @@ measure.
 | `hull(a, b, ...)`, `hull(list)` | the smallest solid without dents that holds them all, a tight skin round them; of outlines, an outline (A hull, below) |
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
 | `circle(d)` | a round outline about the origin |
+| `lettering("words")`, `lettering("words", { size, font, align, spacing, line })` | words as an outline, in Tekton's font or one beside the script (Lettering, below) |
 | `.at(x, y)` of an outline, `a - b` of two | moved by that much; an opening cut in it |
 | `.pulled_up(h)` | a solid of an outline, straight up |
 | `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
@@ -1204,6 +1205,47 @@ val arm = hull(circle(22), circle(16).at(60, 0)).pulled_up(7)
 - What leaves no volume is refused: a part of which a cut left nothing, by its own reason, and parts in one plane.
 
 `script/crank_handle.sl` has both kinds.
+
+**Lettering** is words as an outline, to pull up, cut in or do anything else with that an outline is good for (`lettering/`, which knows
+nothing of slate; the word is `script/lettering_words.sysl`):
+
+```slate
+val name = lettering("WORKSHOP\nshelf 3", { size: 8, align: "middle" })
+
+show(box(70, 30, 3) + name.pulled_up(1.8).at(0, 2, 2))
+```
+
+| option | what, and what it is without it |
+|---|---|
+| `size` | how high a capital H is, in mm, since that is what a ruler finds on a label: 0.5 to 1000, or 10. A round letter reaches a little past it, and `g` below the line |
+| `font` | a font file beside the script, or Tekton's own font |
+| `align` | `"start"`, `"middle"` or `"end"`: which point of each line stands where x is 0. It goes by what is drawn, so the first letter begins exactly there, and spaces at the ends of a line do nothing |
+| `spacing` | how many times as far as the font has it each letter is from the one before: 0.1 to 10, or 1 |
+| `line` | from one baseline to the next, in times the font's own size (its em, which is 1.43 times the capitals of Tekton's own font): 0.1 to 10, or 1.2 |
+
+- **The letters of the first line stand on y = 0**, and the other lines, one after each `\n`, are below it.
+- **A letter's curves are kept as the font has them**, so `sides` cuts them where they are pulled up. Letters that touch or overlap are one
+  piece. Only the contours that meet are cut into straight sides for that, as many as keep each within 0.01 mm of its curve, whatever the size.
+  Two letters that touch at a single point are neither joined nor apart, and are refused.
+- **A longer text has all its curves cut so.** An outline may come to 5000 points, its curves counted at 64 sides to a whole turn, which is some
+  30 letters of Tekton's font: a round letter is many short curves. Cut to 0.01 mm they need fewer sides the smaller they are. An English sentence of
+  some 100 characters fits at a size of 5 mm, 74 at 12 mm and 32 at 100 mm, and a third more of it in capitals. What is longer still is refused, and
+  is made in several pieces. `sides` does nothing to curves that are cut.
+- **What is inside goes by the font's rule**: where its contours go round a point other than 0 times. An outline is filled where an odd number of loops
+  go round, so a contour with the inside on both its sides is left out.
+- **Pairs such as AV stand closer where the font says so**, as far as `stb` reads it: all of a font's `kern` table, or where the font has a GPOS
+  table the plain pairs in that. It reads no Extension lookups, in which many newer fonts keep most of their pairs, and only the first part of the table that has the left letter.
+  Of the 812 pairs Tekton's own font has among the letters, figures and signs of a plain keyboard it reads 748 right. A font without what it reads is set by its widths alone.
+- **One character is one shape, from left to right.** There are no ligatures, no joined scripts such as Arabic, and no accents put on letters: `é` has to be
+  one character, which it is as keyboards type it. Of a collection (`.ttc`) the first font is used, and of a variable font its usual weight.
+- **A font file is TrueType or OpenType**, and is checked in every table before a letter is read of it. It goes by a data file's rule for its name, and the document holds it
+  as bytes (§ Files), so a script opens the same elsewhere.
+- **Tekton's own font is Barlow Medium, and it never changes.** It is in the program, and a document that uses it holds no font and does not name it; with another in its place
+  old documents would come out otherwise. A second font would need a name of its own.
+- Refused at their line: no words, only spaces, a character the font lacks, by name and number, what is no font or a broken one, and a font with no H to measure
+  by.
+
+`script/name_tag.sl` has a name that stands up from a tag and a line cut into it.
 
 **A model file is a solid like any other** (`script/model.sysl`):
 

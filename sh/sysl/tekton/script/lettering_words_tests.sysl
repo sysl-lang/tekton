@@ -1,0 +1,168 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.tekton.data.byte_file
+import sh.sysl.tekton.document.{Contents, Document, FileKind, Setting, new_document}
+import sh.sysl.tekton.kernel.surfaces_of
+import sh.sysl.tekton.space.Vec3
+import sysl.text.from_utf8
+
+// The word `lettering`: what is made of it, the font it is given, and what it refuses. What the letters themselves are is in
+// `lettering/tests.sysl`, against the same font.
+
+private val FONT = embed("../lettering/inter/inter-ascii.ttf")
+private val TAG = from_utf8(embed("name_tag.sl")).unwrap()
+
+// An H of this font at this size is 11.62 mm wide, 14.9 mm high and covers 69.7576 square millimetres.
+private const LARGE: string = "{ size: 14.9, font: \"inter.ttf\" }"
+
+private find(kind: FileKind, name: string) -> Result[Contents, string] =
+    (kind, name) match
+        (AsBytes, "inter.ttf") -> byte_file(FONT).map(b -> Contents.OfBytes(b))
+        (AsBytes, "cut.ttf") -> byte_file(FONT[0..<1000]).map(b -> Contents.OfBytes(b))
+        (AsBytes, "notes.txt") -> byte_file("hello".bytes).map(b -> Contents.OfBytes(b))
+        _ -> Err(s"there is no \"${name}\" in the script's folder")
+
+private made(source: string) -> &Document =
+    script_document(run_script(source, "test.sl", find = find).map_err(why -> s"${why}").unwrap()).unwrap()
+
+private volume(source: string) -> real
+    val doc = made(source)
+
+    doc.solid_of(doc.items()[0]).volume()
+
+private pieces(source: string) -> usize
+    val doc = made(source)
+
+    surfaces_of(doc.solid_of(doc.items()[0])).len()
+
+// ## What is made of it
+
+@test
+words_are_pulled_up_to_their_area_times_their_height()
+    assert_near(volume(s"show(lettering(\"H\", ${LARGE}).pulled_up(2))"), 139.5152, 1.0e-3, "one letter")
+    assert_near(volume(s"show(lettering(\"HI H\", ${LARGE}).pulled_up(3))"), 3.0 * (2.0 * 69.7576 + 28.31), 1.0e-3, "a word and another")
+    assert_eq(pieces(s"show(lettering(\"HiH\", ${LARGE}).pulled_up(3))"), 4usize, "each letter by itself, and the dot of the i")
+    assert_box(made(s"show(lettering(\"H\", ${LARGE}).pulled_up(2))").solid_bounds().unwrap(), Vec3(0.0, 0.0, 0.0), Vec3(11.62, 14.9, 2.0), "on the ground, its foot where y is 0")
+end words_are_pulled_up_to_their_area_times_their_height
+
+@test
+words_are_cut_into_a_plate_and_stand_on_it()
+    val plate = "val plate = box(40, 30, 4)\n"
+
+    assert_near(volume(plate + s"show(plate - lettering(\"H\", ${LARGE}).pulled_up(9).at(-6, -7, 3))"), 4800.0 - 69.7576, 1.0e-2, "a millimetre deep")
+    assert_near(volume(plate + s"show(plate + lettering(\"H\", ${LARGE}).pulled_up(2).at(-6, -7, 3))"), 4800.0 + 69.7576, 1.0e-2, "a millimetre high")
+
+    // What is inside an O stays in a plate the O is cut right through.
+    assert_eq(pieces(plate + s"show(plate - lettering(\"O\", ${LARGE}).pulled_up(9).at(-6, -7, -1))"), 2usize)
+end words_are_cut_into_a_plate_and_stand_on_it
+
+@test
+they_are_an_outline_like_any_other()
+    val h = s"lettering(\"H\", ${LARGE})"
+
+    assert_near(volume(s"show((outline([[-5, -5], [20, -5], [20, 20], [-5, 20]]) - ${h}).pulled_up(1))"), 625.0 - 69.7576, 1.0e-3, "cut out of another")
+    assert_near(volume(s"show(hull(${h}).pulled_up(1))"), 11.62 * 14.9, 1.0e-3, "a hull round it")
+    assert_near(made(s"show(${h}.at(5, 6).pulled_up(1))").solid_bounds().unwrap().min.y, 6.0, 1.0e-4, "moved")
+end they_are_an_outline_like_any_other
+
+@test
+without_options_it_is_in_tektons_own_font_ten_millimetres_high()
+    val box = box_from("show(lettering(\"Hi\").pulled_up(1))")
+
+    assert_near(box_from("show(lettering(\"H\").pulled_up(1))").max.y, 10.0, 1.0e-4, "a capital")
+    assert_near(box.min.x, 0.0, 1.0e-4, "from where x is 0")
+    assert_near(box_from("show(lettering(\"Hi\", { align: \"middle\" }).pulled_up(1))").max.x, box.max.x / 2.0, 1.0e-4, "about the middle")
+    assert_near(box_from("show(lettering(\"Hi\", { align: \"end\" }).pulled_up(1))").max.x, 0.0, 1.0e-4, "up to it")
+    assert(box_from("show(lettering(\"Hi\", { spacing: 2 }).pulled_up(1))").max.x > box.max.x + 3.0, "twice as far apart")
+    assert_near(box_from("show(lettering(\"H\\nH\").pulled_up(1))").min.y,
+                1.2 * box_from("show(lettering(\"H\\nH\", { line: 1 }).pulled_up(1))").min.y, 1.0e-3, "1.2 from line to line")
+    assert_eq(run_script("show(lettering(\"Hi\").pulled_up(1))", "a.sl").unwrap().files.len(), 0, "and the document holds no font")
+end without_options_it_is_in_tektons_own_font_ten_millimetres_high
+
+// ## The font
+
+@test
+the_font_is_read_once_and_held_with_the_script()
+    val run = run_script(s"val a = lettering(\"H\", ${LARGE})\nshow((a - lettering(\"I\", { size: 1, font: \"./inter.ttf\" }).at(0.5, 5)).pulled_up(1))", "a.sl", find = find).unwrap()
+
+    assert_eq((run.files.len(), run.files[0].kind, run.files[0].name), (1usize, FileKind.AsBytes, "inter.ttf"))
+    assert(run.files[0].bytes().unwrap().bytes.view() == FONT)
+end the_font_is_read_once_and_held_with_the_script
+
+@test
+an_item_is_made_anew_with_the_font_it_holds()
+    val doc = new_document()
+    val source = s"val wide = param(\"tall\", 1, { min: 1, max: 9 })\nshow(lettering(\"H\", ${LARGE}).pulled_up(wide))"
+    val id = add_script(doc, "a.sl", source, find = find).map_err(why -> s"${why}").unwrap()
+
+    set_parameter(doc, id, "tall", Setting.Number(3.0)).map_err(why -> s"${why}").unwrap()
+    assert_near(doc.solid_of(doc.items()[0]).volume(), 3.0 * 69.7576, 1.0e-3, "with nothing to find it in")
+end an_item_is_made_anew_with_the_font_it_holds
+
+// ## What is refused
+
+private refused(call: string, wanted: string)
+    val why = run_script("val a = 1\nshow(" + call + ".pulled_up(1))", "test.sl", find = find) match
+        Ok(_) -> panic(s"this ran: ${call}")
+        Err(failure) -> failure
+
+    assert_eq(why.sentence, wanted, call)
+    assert_eq(why.line, Some(2), call)
+end refused
+
+@test
+what_cannot_be_lettered_is_refused_at_its_line()
+    refused("lettering(\"\")", "`lettering` was given no words")
+    refused("lettering(\"  \")", "`lettering` was given only spaces, which draw nothing")
+    refused("lettering(\"a日\")", "Tekton's own font has no character \"日\" (U+65E5)")
+    refused("lettering(\"é\", { font: \"inter.ttf\" })", "\"inter.ttf\" has no character \"é\" (U+00E9)")
+    refused("lettering(12)", "`lettering` takes its words in quotes, and this is 12")
+    refused("lettering()", "`lettering` takes words in quotes, and this gives it nothing")
+    refused("lettering(\"a\", \"b\")", "`lettering` takes words in quotes, and this gives it 2 values")
+    refused("lettering(\"a\", { bold: true })", "`lettering` has no option `bold`: it has `size`, `font`, `align`, `spacing` and `line`")
+end what_cannot_be_lettered_is_refused_at_its_line
+
+@test
+options_out_of_their_range_are_refused()
+    for (given, told) in [("0", "0"), ("-3", "-3"), ("0.4", "0.4"), ("1001", "1001")]
+        refused(s"lettering(\"a\", { size: ${given} })", s"`size` of `lettering` must be from 0.5 to 1000 mm, and this is ${told}")
+
+    refused("lettering(\"a\", { size: 1 / 0.0 })", "`size` of `lettering` must be a finite number, and this is infinite")
+    refused("lettering(\"a\", { size: \"large\" })", "`size` of `lettering` must be a number, and this is the text \"large\"")
+    refused("lettering(\"a\", { spacing: 0 })", "`spacing` of `lettering` must be from 0.1 to 10, and this is 0")
+    refused("lettering(\"a\", { line: 11 })", "`line` of `lettering` must be from 0.1 to 10, and this is 11")
+    refused("lettering(\"a\", { align: \"left\" })", "`align` of `lettering` must be \"start\", \"middle\" or \"end\", and this is the text \"left\"")
+    refused("lettering(\"a\", { align: 1 })", "`align` of `lettering` must be \"start\", \"middle\" or \"end\", and this is 1")
+end options_out_of_their_range_are_refused
+
+@test
+a_font_that_cannot_be_used_is_refused()
+    refused("lettering(\"a\", { font: 3 })", "`font` of `lettering` must be the name of a font file in quotes, and this is 3")
+    refused("lettering(\"a\", { font: \"\" })", "`font` takes the name of a file, and this one is empty")
+    refused("lettering(\"a\", { font: \"../a.ttf\" })", "`font` reads files beside the script or in a folder there, and \"../a.ttf\" leads out of it")
+    refused("lettering(\"a\", { font: \"gone.ttf\" })", "there is no \"gone.ttf\" in the script's folder")
+    refused("lettering(\"a\", { font: \"notes.txt\" })", "\"notes.txt\" is no font: a TrueType or OpenType file (.ttf, .otf or .ttc) is wanted")
+
+    val why = run_script("lettering(\"a\", { font: \"cut.ttf\" })", "test.sl", find = find) match
+        Ok(_) -> panic("a font cut short was read")
+        Err(failure) -> failure.sentence
+
+    assert(why.starts_with("\"cut.ttf\" cannot be used: the font is malformed: "), why)
+end a_font_that_cannot_be_used_is_refused
+
+// ## The example
+
+@test
+the_tag_is_one_solid_at_every_size()
+    for (wide, thick, size, raised, cut) in [(66.0, 2.4, 7.0, 0.8, 0.6), (40.0, 1.6, 4.0, 0.4, 1.0), (120.0, 5.0, 10.0, 2.0, 0.2)]
+        val set = [("wide", Setting.Number(wide)), ("thick", Setting.Number(thick)), ("size", Setting.Number(size)), ("raised", Setting.Number(raised)), ("cut", Setting.Number(cut))]
+        val doc = script_document(run_script(TAG, "name_tag.sl", set).map_err(why -> s"${why}").unwrap()).unwrap()
+        val solid = doc.solid_of(doc.items()[0])
+
+        // The name has no piece that stands by itself but its letters, which are all on the plate.
+        assert_eq((surfaces_of(solid).len(), solid.genus()), (1usize, 1), s"${wide}")
+        assert_near(doc.solid_bounds().unwrap().size().x, wide, 1.0e-4, "the words stay on the plate")
+        assert_near(doc.solid_bounds().unwrap().size().z, thick + raised, 1.0e-4, "the name stands up from it")
+    end for
+end the_tag_is_one_solid_at_every_size
