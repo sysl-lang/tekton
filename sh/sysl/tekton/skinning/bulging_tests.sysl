@@ -1,0 +1,415 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.manifold.{Manifold, cube, cylinder}
+import sh.sysl.tekton.joints.{GROUND, HERE, Place, Tree, fixed, hinge, new_tree, slider}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Soft volumes under rods and posts of known size.
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+private val Y: Vec3 = Vec3(0.0, 1.0, 0.0)
+private val Z: Vec3 = Vec3(0.0, 0.0, 1.0)
+
+private set(t: &Tree, values: []const real) -> Buf[Place]
+    var pose = t.start()
+
+    for i in 0..<values.len do pose = pose.with(int(i), [values[i], 0.0, 0.0])
+
+    t.places(pose)
+end set
+
+private over(v: real, from: real, to: real) -> real = eased((v - from) / (to - from))
+
+// Bind a surface to a tree whose parts have the shares that `shared` says at each place, one for what stands still and then one for each part.
+private given(s: &Surface, t: &Tree, shared: (Vec3) -> []real) -> &Bound
+    val (start, of, amounts) = (buf[u32](), buf[u16](), buf[real]())
+
+    for p in s.at.view()
+        start.push(u32(of.len()))
+
+        val own = shared(p)
+
+        for i in 0..<own.len do if own[i] > 0.0
+            of.push(u16(i))
+            amounts.push(own[i])
+
+    start.push(u32(of.len()))
+    bound_as_given(s.at, s.triangles, t, t.places(t.start()), Parted(start, of, amounts))
+end given
+
+// A solid's surface with sides no longer than some 3 mm near the points.
+private fine(solid: &Manifold, near: []const Vec3) -> &Surface
+    val some: Buf[Vec3] = buf()
+
+    some.extend(near)
+    refined(surface_of_solid(solid), some, 2.0, MOST_BENDING).unwrap()
+end fine
+
+private bulge(from: int, a: Vec3, to: int, b: Vec3, thick: real, swell: real = 1.0, against: []const int = []) -> Bulge
+    val parts: Buf[int] = buf()
+
+    parts.extend(against)
+    Bulge(from, a, to, b, thick, 0.5, swell, thick / 2.0, parts)
+end bulge
+
+private these(all: []const Bulge) -> Buf[Bulge]
+    val out: Buf[Bulge] = buf()
+
+    for b in all do out.push(b)
+
+    out
+end these
+
+private volume(at: Buf[Vec3], triangles: Buf[u32]) -> real
+    var sum = 0.0
+
+    for t in 0..<triangles.len() / 3
+        sum += at[usize(triangles[3 * t])].dot(at[usize(triangles[3 * t + 1])].cross(at[usize(triangles[3 * t + 2])])) / 6.0
+
+    sum
+end volume
+
+private apart(p: Buf[Vec3], q: Buf[Vec3]) -> real
+    var most = 0.0
+
+    for i in 0..<p.len() do most = most.max((p[i] - q[i]).length())
+
+    most
+end apart
+
+// How many faces look against how they look in the other.
+private turned_over(p: Buf[Vec3], q: Buf[Vec3], triangles: Buf[u32]) -> int
+    val look = (at: Buf[Vec3], t: usize) ->
+        val a = at[usize(triangles[3 * t])]
+
+        (at[usize(triangles[3 * t + 1])] - a).cross(at[usize(triangles[3 * t + 2])] - a)
+
+    var n = 0
+
+    for t in 0..<triangles.len() / 3 do if look(p, t).dot(look(q, t)) < 0.0 then n += 1
+
+    n
+end turned_over
+
+// A rod 40 thick between two blocks, the upper of which slides down to the lower by up to 100. All of the rod's length gives.
+private press_tree() -> &Tree
+    val t = new_tree()
+
+    t.add(fixed("foot", GROUND, at(0.0, 0.0, 0.0)))
+    t.add(slider("head", 0, at(0.0, 0.0, 200.0), Z, -150.0, 50.0))
+    t
+end press_tree
+
+private press_shares(p: Vec3) -> []real
+    val s = ((p.z - 20.0) / 160.0).max(0.0).min(1.0)
+
+    [0.0, 1.0 - s, s]
+end press_shares
+
+private press_surface() -> &Surface =
+    fine(cube(100.0, 100.0, 20.0).translate(-50.0, -50.0, 0.0).union(cube(100.0, 100.0, 20.0).translate(-50.0, -50.0, 180.0))
+             .union(cylinder(180.0, 20.0, 20.0, 64).translate(0.0, 0.0, 10.0)), [Vec3(0.0, 0.0, 100.0), Vec3(0.0, 0.0, 50.0), Vec3(0.0, 0.0, 150.0)])
+
+private val LOW: Vec3 = Vec3(0.0, 0.0, 20.0)
+private val HIGH: Vec3 = Vec3(0.0, 0.0, 180.0)
+
+// A rod 40 thick and 300 long, with a hinge in its middle.
+private rod_tree() -> &Tree
+    val t = new_tree()
+
+    t.add(fixed("foot", GROUND, at(0.0, 0.0, 0.0)))
+    t.add(hinge("middle", 0, at(0.0, 0.0, 150.0), Y, -180.0, 180.0))
+    t
+end rod_tree
+
+private rod_shares(p: Vec3) -> []real
+    val s = over(p.z, 125.0, 175.0)
+
+    [0.0, 1.0 - s, s]
+end rod_shares
+
+private rod() -> (&Bound, &Tree)
+    val t = rod_tree()
+
+    (given(fine(cylinder(300.0, 20.0, 20.0, 64), [Vec3(0.0, 0.0, 150.0), Vec3(0.0, 0.0, 90.0), Vec3(0.0, 0.0, 210.0)]), t, rod_shares), t)
+end rod
+
+// On the side the rod bends to, over its hinge.
+private inner() -> Bulge = bulge(0, Vec3(8.0, 0.0, 80.0), 1, Vec3(8.0, 0.0, 220.0), 20.0)
+
+@test
+a_bulge_keeps_its_volume_as_it_shortens()
+    val b = bulge(0, LOW, 1, HIGH, 40.0)
+
+    for long in [160.0, 150.0, 120.0, 80.0, 40.0, 11.0]
+        val thick = b.thickness(long, 160.0)
+
+        assert((thick * thick * long / (40.0 * 40.0 * 160.0) - 1.0).abs() < 1.0e-12, s"${long} long and ${thick} thick")
+
+    // Asked for more it bunches more, and drawn out it thins as its volume has it all the same.
+    val more = bulge(0, LOW, 1, HIGH, 40.0, 3.0)
+    val none = bulge(0, LOW, 1, HIGH, 40.0, 0.0)
+
+    assert((more.thickness(80.0, 160.0) - 40.0 * 8.0.sqrt()).abs() < 1.0e-9)
+    assert((more.thickness(320.0, 160.0) - 40.0 / 2.0.sqrt()).abs() < 1.0e-9)
+    assert_eq(none.thickness(80.0, 160.0), 40.0)
+    assert_eq(none.thickness(320.0, 160.0), 40.0)
+    assert_eq(more.thickness(0.0, 160.0), 160.0, "never more than four times as thick, with both ends in one place too")
+end a_bulge_keeps_its_volume_as_it_shortens
+
+@test
+the_solid_round_a_bulge_loses_less_as_it_shortens()
+    val t = press_tree()
+    val plain = given(press_surface(), t, press_shares)
+    val soft = plain.with_bulges(these([bulge(0, LOW, 1, HIGH, 40.0)]))
+    val triangles = plain.skin.triangles
+    val was = volume(plain.skin.at, triangles)
+
+    // What is between the blocks, which alone gives.
+    val between = was - 2.0 * 100.0 * 100.0 * 20.0
+
+    for down in [20.0, 40.0, 60.0, 80.0]
+        val now = set(t, [0.0, -down])
+        val (without, with) = (volume(plain.bent(now), triangles), volume(soft.bent(now), triangles))
+        val (lost, kept) = ((was - without) / between, (was - with) / between)
+
+        assert((lost - down / 160.0).abs() < 0.01, s"${lost} is lost without it, down by ${down}")
+        assert(kept > 0.0 && kept < 0.6 * lost, s"${kept} is lost with it, down by ${down}, and ${lost} without")
+    end for
+end the_solid_round_a_bulge_loses_less_as_it_shortens
+
+@test
+at_rest_and_where_no_bulge_changes_nothing_moves()
+    // The same rod on a turntable, which turns both ends of the bulge alike.
+    val t = new_tree()
+
+    t.add(hinge("table", GROUND, at(0.0, 0.0, 0.0), Z, -180.0, 180.0))
+    t.add(hinge("middle", 0, at(0.0, 0.0, 150.0), Y, -180.0, 180.0))
+
+    val (one, _) = rod()
+    val plain = given(one.surface, t, rod_shares)
+    val soft = plain.with_bulges(these([inner()]))
+
+    assert(soft.bent(set(t, [0.0, 0.0])) == plain.skin.at, "at rest")
+    assert(soft.bent(set(t, [37.0, 0.0])) == plain.bent(set(t, [37.0, 0.0])), "turned as a whole")
+    assert(soft.bent(set(t, [37.0, 30.0])) != plain.bent(set(t, [37.0, 30.0])), "and bent it does move")
+    assert(plain.with_bulges(buf()).bent(set(t, [37.0, 30.0])) == plain.bent(set(t, [37.0, 30.0])), "and with none it is as it was")
+
+    // The thickness begins from nothing: there is no step beside rest.
+    assert(apart(soft.bent(set(t, [0.0, 0.01])), plain.bent(set(t, [0.0, 0.01]))) < 0.01)
+end at_rest_and_where_no_bulge_changes_nothing_moves
+
+@test
+a_bulge_grows_on_its_own_side_and_turns_no_face_over()
+    val (plain, t) = rod()
+    val soft = plain.with_bulges(these([inner()]))
+
+    for bend in [15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 120.0]
+        val now = set(t, [0.0, bend])
+        val (p, q) = (plain.bent(now), soft.bent(now))
+        var (in_front, behind) = (0.0, 0.0)
+
+        for i in 0..<p.len()
+            val x = plain.skin.at[i].x
+
+            if x > 10.0 then in_front = in_front.max((p[i] - q[i]).length())
+            if x < -15.0 then behind = behind.max((p[i] - q[i]).length())
+
+        assert(in_front > 4.0 * behind, s"${in_front} and ${behind} bent by ${bend}")
+        assert(volume(q, plain.skin.triangles) > volume(p, plain.skin.triangles), s"bent by ${bend}")
+
+        // Inside a sharp bend faces are turned over by the bending itself.
+        assert_eq(turned_over(p, q, plain.skin.triangles), 0, s"bent by ${bend}")
+    end for
+
+    // Swollen to more than its volume it folds nothing either, as long as the bend is not a sharp one.
+    val b = inner()
+    val more = plain.with_bulges(these([Bulge(b.from, b.at, b.to, b.end, b.thick, b.peak, 4.0, b.reach, b.against)]))
+
+    for bend in [30.0, 45.0, 60.0]
+        val now = set(t, [0.0, bend])
+
+        assert_eq(turned_over(plain.bent(now), more.bent(now), plain.skin.triangles), 0, s"swollen and bent by ${bend}")
+end a_bulge_grows_on_its_own_side_and_turns_no_face_over
+
+@test
+no_step_is_left_where_a_bulge_ends()
+    val (plain, t) = rod()
+    val soft = plain.with_bulges(these([bulge(0, Vec3(0.0, 0.0, 80.0), 1, Vec3(0.0, 0.0, 220.0), 40.0, 5.0)]))
+    val now = set(t, [0.0, 60.0])
+    val (p, q) = (plain.bent(now), soft.bent(now))
+    val triangles = plain.skin.triangles
+
+    // No two corners beside each other are moved very differently for how far apart they are.
+    for i in 0..<triangles.len()
+        val (a, b) = (usize(triangles[i]), usize(triangles[after(i)]))
+        val long = (plain.skin.at[a] - plain.skin.at[b]).length()
+        val apart = ((q[a] - p[a]) - (q[b] - p[b])).length()
+
+        assert(apart <= 1.2 * long, s"${apart} over ${long}, at ${plain.skin.at[a].z}")
+end no_step_is_left_where_a_bulge_ends
+
+@test
+what_is_mirrored_bulges_as_its_mirror_image()
+    val (one, t) = rod()
+    val turned: Buf[u32] = buf()
+    val (there, back) = (buf[Vec3](), one.surface.triangles)
+
+    for p in one.surface.at.view() do there.push(Vec3(-p.x, p.y, p.z))
+    for i in 0..<back.len() / 3 do turned.extend([back[3 * i], back[3 * i + 2], back[3 * i + 1]])
+
+    val other = given(surface_of(there, turned), t, rod_shares)
+    val b = inner()
+    val mirrored = Bulge(b.from, Vec3(-b.at.x, b.at.y, b.at.z), b.to, Vec3(-b.end.x, b.end.y, b.end.z), b.thick, b.peak, b.swell, b.reach, b.against)
+    val p = one.with_bulges(these([b])).bent(set(t, [0.0, 70.0]))
+    val q = other.with_bulges(these([mirrored])).bent(set(t, [0.0, -70.0]))
+
+    for v in q.view() do assert(v.x.is_finite())
+    for i in 0..<q.len() do q[i] = Vec3(-q[i].x, q[i].y, q[i].z)
+
+    assert(apart(p, q) < 1.0e-6, s"${apart(p, q)}")
+end what_is_mirrored_bulges_as_its_mirror_image
+
+// A post that is pressed shorter, 30 from a stiff wall on the same base.
+private beside_a_wall() -> (&Bound, &Tree)
+    val t = new_tree()
+
+    t.add(fixed("base", GROUND, at(0.0, 0.0, 0.0)))
+    t.add(slider("head", 0, at(0.0, 0.0, 200.0), Z, -150.0, 50.0))
+    t.add(fixed("wall", 0, at(60.0, 0.0, 0.0)))
+
+    val solid = cube(160.0, 120.0, 20.0).translate(-50.0, -60.0, 0.0).union(cylinder(200.0, 20.0, 20.0, 64))
+        .union(cube(20.0, 120.0, 220.0).translate(50.0, -60.0, 0.0))
+    val s = fine(solid, [Vec3(0.0, 0.0, 100.0), Vec3(0.0, 0.0, 50.0), Vec3(0.0, 0.0, 150.0), Vec3(50.0, 0.0, 100.0)])
+
+    (given(s, t, p ->
+        if p.x > 40.0 && p.z > 19.0 then return [0.0, 0.0, 0.0, 1.0]
+
+        val up = ((p.z - 20.0) / 160.0).max(0.0).min(1.0)
+
+        [0.0, 1.0 - up, up, 0.0]), t)
+end beside_a_wall
+
+@test
+a_bulge_stops_at_what_it_is_against()
+    val (plain, t) = beside_a_wall()
+    val loose = plain.with_bulges(these([bulge(0, LOW, 1, HIGH, 40.0, 6.0)]))
+    val pressed = plain.with_bulges(these([bulge(0, LOW, 1, HIGH, 40.0, 6.0, [2])]))
+    var met = false
+
+    // How far into the wall, which begins at 50, the post goes.
+    val deep = (at: Buf[Vec3]) ->
+        var most = -1000.0
+
+        for i in 0..<at.len() do if plain.skin.at[i].x < 40.0 && plain.skin.at[i].z > 25.0 then most = most.max(at[i].x - 50.0)
+
+        most
+
+    for down in [10.0, 30.0, 50.0, 70.0, 80.0]
+        val now = set(t, [0.0, -down, 0.0])
+        val (p, q) = (pressed.bent(now), loose.bent(now))
+
+        if deep(q) > 0.0 then met = true
+
+        assert(deep(p) <= 0.0, s"down by ${down} it is ${deep(p)} in the wall, and ${deep(q)} where it does not give way")
+        assert_eq(turned_over(plain.bent(now), p, plain.skin.triangles), 0, s"down by ${down}")
+
+        for i in 0..<p.len() do if plain.skin.at[i].x > 49.0 && plain.skin.at[i].z > 21.0
+            assert(p[i] == plain.bent(now)[i], "the wall itself stays where it is")
+            break
+    end for
+
+    assert(met, "without it the post goes into the wall")
+    assert(deep(pressed.bent(set(t, [0.0, -80.0, 0.0]))) > -5.0, "and with it the post lies against the wall")
+end a_bulge_stops_at_what_it_is_against
+
+@test
+a_layer_goes_out_with_what_is_under_it()
+    val t = press_tree()
+    val plain = given(press_surface(), t, press_shares)
+    val soft = plain.with_bulges(these([bulge(0, LOW, 1, HIGH, 40.0, 2.0)]))
+    val sleeve = surface_of_solid(cylinder(100.0, 23.0, 23.0, 64).difference(cylinder(120.0, 21.0, 21.0, 64).translate(0.0, 0.0, -10.0)).translate(0.0, 0.0, 50.0))
+    val layer = lying_on(soft, sleeve).unwrap()
+
+    for down in [0.0, 30.0, 60.0, 90.0]
+        val now = set(t, [0.0, -down])
+        val skin = faces_of(surface_of(soft.bent(now), soft.skin.triangles))
+        val (nearest, farthest) = range_of(skin, layer.bent(soft, now))
+
+        assert(nearest > 0.3 && farthest < 4.0, s"down by ${down} the sleeve is from ${nearest} to ${farthest} off")
+    end for
+end a_layer_goes_out_with_what_is_under_it
+
+private range_of(faces: &Faces, points: Buf[Vec3]) -> (real, real)
+    var (least, most) = (real.infinity(), -real.infinity())
+
+    for p in points.view()
+        val spot = faces.nearest(p, NO_WAY, -1.0, None).unwrap()
+        val far = if (p - spot.at).dot(faces.up(spot)) < 0.0 then -spot.far else spot.far
+
+        least = least.min(far)
+        most = most.max(far)
+
+    (least, most)
+end range_of
+
+@test
+a_position_is_the_same_whatever_came_before_it()
+    val (plain, t) = rod()
+    val all = these([inner(), bulge(0, Vec3(-8.0, 0.0, 60.0), 1, Vec3(-8.0, 0.0, 200.0), 16.0, 4.0)])
+    val played = plain.with_bulges(all)
+    var last = buf[Vec3]()
+
+    for k in 0..9 do last = played.bent(set(t, [0.0, real(k) * 10.0]))
+
+    assert(plain.with_bulges(all).bent(set(t, [0.0, 90.0])) == last)
+    assert(plain.with_bulges(all).bent(set(t, [0.0, 40.0])) == played.bent(set(t, [0.0, 40.0])), "and backwards")
+end a_position_is_the_same_whatever_came_before_it
+
+@test
+a_bulge_lies_on_worked_out_joints_too()
+    val t = rod_tree()
+    val none: Buf[Option[Vec3]] = buf()
+
+    for _ in 0..<2 do none.push(None)
+    none[0] = Some(Vec3(0.0, 0.0, 150.0))
+
+    val plain = bound(surface_of_solid(cylinder(300.0, 20.0, 20.0, 64)), t, t.places(t.start()), none).unwrap()
+    val soft = plain.with_bulges(these([bulge(0, Vec3(8.0, 0.0, 80.0), 1, Vec3(8.0, 0.0, 220.0), 20.0, 2.0, [0])]))
+    val now = set(t, [0.0, 60.0])
+    val (p, q) = (plain.bent(now), soft.bent(now))
+
+    assert(volume(q, plain.skin.triangles) > volume(p, plain.skin.triangles))
+
+    for i in 0..<p.len() do if plain.skin.at[i].z < 100.0 then assert(p[i] == q[i], "what is given way to does not bulge")
+
+    assert_eq(soft.bulge_lengths(t.places(t.start())).len, 1)
+    assert((soft.bulge_lengths(t.places(t.start()))[0] - 140.0).abs() < 1.0e-9)
+    assert(soft.bulge_lengths(now)[0] < 130.0)
+end a_bulge_lies_on_worked_out_joints_too
+
+@test
+an_open_surface_bulges_too()
+    val (one, t) = rod()
+    val (s, left) = (one.surface, buf[u32]())
+
+    // Without what lies over the lower end.
+    for i in 0..<s.triangles.len() / 3
+        val k = 3 * i
+
+        if (0..2).any(j -> s.at[usize(s.triangles[k + usize(j)])].z > 1.0) then left.extend([s.triangles[k], s.triangles[k + 1], s.triangles[k + 2]])
+
+    assert(left.len() < s.triangles.len())
+
+    val open = given(surface_of(s.at, left), t, rod_shares)
+    val now = set(t, [0.0, 60.0])
+    val (p, q) = (open.bent(now), open.with_bulges(these([inner()])).bent(now))
+
+    for v in q.view() do assert(v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+
+    // The hole is far from the bulge, so it is there as on the closed one.
+    assert(apart(q, one.with_bulges(these([inner()])).bent(now)) < 0.01)
+    assert(apart(p, q) > 0.2)
+end an_open_surface_bulges_too

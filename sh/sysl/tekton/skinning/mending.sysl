@@ -30,10 +30,6 @@ private const REACH: real = 0.03
 // How much of that reach what is taken back of a turn is smoothed by. By all of it, a band that stood up would begin to stand up again.
 private const TURN_REACH: real = 1.0 / 3.0
 
-// The least reach there is, as a part of the surface round the corner. Less than this moves nothing that could be seen, and a coarse surface, whose corners
-// are as far apart as it bends, has nothing to smooth.
-private const LEAST_REACH: real = 0.1
-
 // Between these a turn about a part's own line is let go again, in degrees: at half a turn there is no saying which way round it went.
 private const TURN_KEPT: real = 150.0
 private const TURN_LOST: real = 180.0
@@ -45,10 +41,9 @@ private const SWING_KEPT: real = 0.35
 // How flat the smoothed surface may be pressed, as a part of its size before, for the way it is turned to be trusted whole.
 private const FLAT: real = 0.05
 
-// How near the smoothing comes to its end, as a part of the size of the surface, and the steps after which it is taken as it is.
+// How near the smoothing comes to its end, as a part of the size of the surface.
 private const NEAR: real = 1.0e-7
 private const VERY_NEAR: real = 1.0e-11
-private const MOST_ROUNDS: int = 2000
 
 // What is known of a surface and its shares before it is bent.
 private[skinning] struct Mending
@@ -60,15 +55,8 @@ private[skinning] struct Mending
     // For each share how much of its part's turn about that line it does not take.
     back: []real
 
-    // The corners that are smoothed, and for each corner its number among them or `HELD`.
-    loose: Buf[u32]
-    number: []u32
-
-    // For each of those the corners beside it, `start[i]..<start[i + 1]` of `beside`, by what weight it is drawn to each, and by what to itself.
-    start: []u32
-    beside: Buf[u32]
-    weight: Buf[real]
-    area: []real
+    // The corners that are smoothed, and how each is drawn to those beside it.
+    ring: &Smoothing
 
     // The smoothed surface as it was made, which way it looks at each corner, and by how much that counts against the sides there.
     even: Buf[Vec3]
@@ -97,7 +85,7 @@ private[skinning] struct Mending
             Some(back) ->
                 val even = back.copy()
 
-                self.settle(back, even, TURN_REACH, near)
+                self.ring.settle(back, even, TURN_REACH, near)
                 even
             None ->
                 val none: Buf[Vec3] = buf()
@@ -105,7 +93,7 @@ private[skinning] struct Mending
                 for _ in 0..<plain.len() do none.push(NOWHERE)
                 none
 
-        if self.loose.len() > 0 then self.make_even(b, plain, out, near)
+        if self.ring.loose.len() > 0 then self.make_even(b, plain, out, near)
 
         out
     end moved
@@ -169,14 +157,14 @@ private[skinning] struct Mending
         // Begun at the smoothed surface as its joints would take it, which is right already wherever one part has all that is near.
         for v in 0..<at.len()
             from.push(plain[v].apply(at[v]))
-            to.push(if self.number[v] == HELD then from[v] else plain[v].apply(self.even[v]))
+            to.push(if self.ring.number[v] == HELD then from[v] else plain[v].apply(self.even[v]))
 
-        self.settle(from, to, 1.0, near)
+        self.ring.settle(from, to, 1.0, near)
 
         val looks = looks_of(to, b.skin.triangles)
 
-        for i in 0..<self.loose.len()
-            val v = usize(self.loose[i])
+        for i in 0..<self.ring.loose.len()
+            val v = usize(self.ring.loose[i])
             val sides = self.sides(i, to, looks)
             val trusted = if self.large[i] > 0.0 then eased(sides.size() / self.large[i] / FLAT) else 0.0
 
@@ -186,15 +174,15 @@ private[skinning] struct Mending
     // How the sides round smoothed corner `i` and the way the surface looks there have come to lie with the corners at `to`, against the smoothed
     // surface as it was made. The turn that is nearest to this is the surface's own there.
     private sides(&self, i: usize, to: Buf[Vec3], looks: []Vec3) -> Bone
-        val v = usize(self.loose[i])
+        val v = usize(self.ring.loose[i])
         val first = looks[v] * self.weighs[i]
         val up = self.looks[v]
         var (x, y, z) = (first * up.x, first * up.y, first * up.z)
 
-        for k in usize(self.start[i])..<usize(self.start[i + 1])
-            val w = usize(self.beside[k])
+        for k in usize(self.ring.start[i])..<usize(self.ring.start[i + 1])
+            val w = usize(self.ring.beside[k])
             val was = self.even[w] - self.even[v]
-            val side = (to[w] - to[v]) * self.weight[k]
+            val side = (to[w] - to[v]) * self.ring.weight[k]
 
             x = x + side * was.x
             y = y + side * was.y
@@ -202,80 +190,6 @@ private[skinning] struct Mending
 
         Bone(x, y, z, NOWHERE)
     end sides
-
-    // Smooth a surface whose corners are at `from`: find `to`, which begins near it, with area (to - from) = the sum of weight (beside - to) for each smoothed
-    // corner, where each weight is `reach` of what it is. The others stay where `to` has them.
-    //
-    // **By conjugate gradients, the three numbers of a place together.** `near` is how little a corner may still move for it to be done.
-    private settle(&self, from: Buf[Vec3], to: Buf[Vec3], reach: real, near: real)
-        val n = self.loose.len()
-        val r: []Vec3 = [NOWHERE; n]
-        val p: []Vec3 = [NOWHERE; from.len()]
-        val q: []Vec3 = [NOWHERE; n]
-        val scale: []real = [0.0; n]
-        var rz = 0.0
-        var worst = 0.0
-
-        for i in 0..<n
-            val v = usize(self.loose[i])
-            var sum = (from[v] - to[v]) * self.area[i]
-            var own = self.area[i]
-
-            for k in usize(self.start[i])..<usize(self.start[i + 1])
-                val weight = self.weight[k] * reach
-
-                sum = sum + (to[usize(self.beside[k])] - to[v]) * weight
-                own += weight
-
-            r[i] = sum
-            scale[i] = 1.0 / own
-            p[v] = sum * scale[i]
-            rz += sum.dot(p[v])
-            worst = worst.max(p[v].dot(p[v]))
-        end for
-
-        for _ in 0..<MOST_ROUNDS
-            if !(worst > near * near) || !(rz > 0.0) then return
-
-            var pq = 0.0
-
-            for i in 0..<n
-                val v = usize(self.loose[i])
-                var sum = p[v] * (1.0 / scale[i])
-
-                for k in usize(self.start[i])..<usize(self.start[i + 1]) do sum = sum - p[usize(self.beside[k])] * (self.weight[k] * reach)
-
-                q[i] = sum
-                pq += sum.dot(p[v])
-
-            if !(pq > 0.0) then return
-
-            val a = rz / pq
-            var next = 0.0
-
-            worst = 0.0
-
-            for i in 0..<n
-                val v = usize(self.loose[i])
-
-                to[v] = to[v] + p[v] * a
-                r[i] = r[i] - q[i] * a
-
-                val left = r[i].dot(r[i]) * scale[i]
-
-                next += left
-                worst = worst.max(left * scale[i])
-
-            val more = next / rz
-
-            for i in 0..<n
-                val v = usize(self.loose[i])
-
-                p[v] = r[i] * scale[i] + p[v] * more
-
-            rz = next
-        end for
-    end settle
 end Mending
 
 // What is to be known of a surface to mend it, or nothing where no corner is shared by two parts that can move against each other.
@@ -334,50 +248,25 @@ private[skinning] mending_of(skin: &Skin, s: &Surface, tree: &Tree, rest: Buf[Pl
 
     for rim in skin.rims.view() do for v in rim.view() do reach[usize(v)] = 0.0
 
-    val sides = laplacian(s)
-    val loose: Buf[u32] = buf()
-    val number: []u32 = [HELD; corners]
-
-    for v in 0..<corners
-        if sides.area[v] > 0.0 && reach[v] > sides.area[v] * LEAST_REACH && reach[v].is_finite()
-            number[v] = u32(loose.len())
-            loose.push(u32(v))
+    val ring = smoothing_of(laplacian(s), reach)
+    val loose = ring.loose
 
     if !any && loose.len() == 0 then return None
 
-    val first: []u32 = [u32(0); loose.len() + 1]
-    val beside: Buf[u32] = buf()
-    val weight: Buf[real] = buf()
-    val area: []real = [0.0; loose.len()]
-
-    for i in 0..<loose.len()
-        val v = usize(loose[i])
-
-        area[i] = sides.area[v]
-
-        for k in sides.start[v]..<sides.start[v + 1]
-            val w = usize(sides.beside[k])
-
-            beside.push(u32(w))
-            weight.push(sides.weight[k] * (reach[v] + (if number[w] == HELD then 0.0 else reach[w])) / 2.0)
-
-        first[i + 1] = u32(beside.len())
-    end for
-
     val even = s.at.copy()
     val looks: []Vec3 = [NOWHERE; corners]
-    val out: &Mending = Mending(tree, lines, back, loose, number, first, beside, weight, area, even, looks, [0.0; loose.len()], [0.0; loose.len()])
+    val out: &Mending = Mending(tree, lines, back, ring, even, looks, [0.0; loose.len()], [0.0; loose.len()])
 
-    out.settle(s.at, even, 1.0, s.size() * VERY_NEAR)
+    ring.settle(s.at, even, 1.0, s.size() * VERY_NEAR)
     out.looks = looks_of(even, s.triangles)
 
     for i in 0..<loose.len()
         val v = usize(loose[i])
 
-        for k in usize(first[i])..<usize(first[i + 1])
-            val side = even[usize(beside[k])] - even[v]
+        for k in usize(ring.start[i])..<usize(ring.start[i + 1])
+            val side = even[usize(ring.beside[k])] - even[v]
 
-            out.weighs[i] += side.dot(side) * weight[k] / 2.0
+            out.weighs[i] += side.dot(side) * ring.weight[k] / 2.0
 
         out.large[i] = out.sides(i, even, out.looks).size()
 
@@ -435,14 +324,11 @@ private[skinning] eased(t: real) -> real
     u * u * (3.0 - 2.0 * u)
 end eased
 
-// What a corner that is not smoothed has for its number among those that are.
-private const HELD: u32 = 0xffffffff
-
-private val NOWHERE: Vec3 = Vec3(0.0, 0.0, 0.0)
+private[skinning] val NOWHERE: Vec3 = Vec3(0.0, 0.0, 0.0)
 private val NO_BONE: Bone = Bone(NOWHERE, NOWHERE, NOWHERE, NOWHERE)
 
 // Which way a surface looks at each of its corners, of length one.
-private looks_of(at: Buf[Vec3], triangles: Buf[u32]) -> []Vec3
+private[skinning] looks_of(at: Buf[Vec3], triangles: Buf[u32]) -> []Vec3
     val out: []Vec3 = [NOWHERE; at.len()]
 
     for t in 0..<triangles.len() / 3

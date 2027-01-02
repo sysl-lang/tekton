@@ -1,0 +1,307 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.joints.{GROUND, Place}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Soft volumes under a surface with joints in it, which push it out.
+//
+// **A bulge is a spindle between two places, each fastened to a part.** It keeps its volume, so it is as much thicker as the root of how much shorter it has
+// become, or more than that where more is asked for. The surface over it goes out by as much as the spindle does there, along the way it faces, and less the farther
+// it is from the spindle. That is spread over the surface, so that there is no edge where a bulge begins.
+//
+// **It gives way to the parts that are said.** Nothing goes into the surface of those: a corner stops on its way out where it meets it, and how
+// much it is drawn back by is spread the same way, so the surface is pressed flat there. Nor do those parts bulge themselves.
+//
+// It all comes from where the parts stand now and nothing before it, and where no bulge has another length than at rest, nothing moves.
+
+// A bulge, in the space of the surface as it was made.
+struct Bulge
+    // The parts its ends are fastened to, `GROUND` for what stands still, and where.
+    from: int
+    at: Vec3
+    to: int
+    end: Vec3
+
+    // How thick it is at rest where it is thickest, and how far along that is, from 0 to 1.
+    thick: real
+    peak: real
+
+    // How many times over it thickens as it shortens: 1 keeps its volume, and 0 its thickness.
+    swell: real
+
+    // How far outside it the surface still goes with it.
+    reach: real
+
+    // The parts it gives way to.
+    against: Buf[int]
+
+    is_same(self, o: Bulge) -> bool =
+        self.from == o.from && self.at == o.at && self.to == o.to && self.end == o.end && self.thick == o.thick && self.peak == o.peak &&
+            self.swell == o.swell && self.reach == o.reach && self.against == o.against
+
+    // How thick it is when it is so long, and was `rest`. **Drawn out it thins as its volume has it at most**, whatever `swell` is: what is asked for beyond
+    // the volume is for what bunches.
+    thickness(self, long: real, rest: real) -> real
+        val much = if long < rest then self.swell else self.swell.min(1.0)
+
+        self.thick * (rest / long.max(rest * 1.0e-6)).pow(much / 2.0).min(THICKEST)
+    end thickness
+
+    // How thick it is so far along, as a part of where it is thickest: nothing at its ends, and round between them.
+    private[skinning] girth(self, along: real) -> real
+        val t = along.max(0.0).min(1.0).pow(HALF.ln() / self.peak.ln())
+
+        1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0)
+    end girth
+end Bulge
+
+private const HALF: real = 0.5
+
+// As many times as thick as at rest it may become, however short it is.
+private const THICKEST: real = 4.0
+
+// The surface goes with a bulge whole where it faces straight away from it, and not at all where it faces less than a little back: what lies beyond a gap faces it.
+private const FACING_NONE: real = -0.1
+private const FACING_ALL: real = 0.7
+
+// A corner that has this much of its shares in parts that are given way to is theirs, and does not bulge. One with less bulges the less the more it has.
+private const THEIRS: real = 0.7
+
+// How far it is spread over the surface, as a part of a bulge's reach: first, and each time after some of it was stopped.
+private const SPREAD: real = 0.7
+private const SPREAD_BACK: real = 0.45
+
+// How often what was stopped is spread and stopped again.
+private const STOPS: int = 3
+
+// How far off what it gives way to the surface is kept, as a part of the reach.
+private const CLEAR: real = 0.03
+
+// How near the spreading comes to its end, as a part of the size of the surface.
+private const NEAR_ENOUGH: real = 3.0e-5
+
+// And how many times as roughly for how far they go, which only says by how much they are made longer.
+private const ROUGHLY: real = 4.0
+
+// As many times as long as the spreading left it a way may be made at most.
+private const LONGER: real = 1.6
+
+// How much of one bulge a corner has.
+private[skinning] struct Pushed
+    corner: u32
+    bulge: u32
+    much: real
+end Pushed
+
+// What is known of a surface and its bulges before it is bent.
+private[skinning] struct Bulging
+    bulges: Buf[Bulge]
+
+    // How long each is at rest.
+    rest: []real
+    pushed: Buf[Pushed]
+
+    // How much each corner keeps of what it is moved by: less far from every bulge, where the spreading would carry it, and beside the parts that are given way
+    // to. And the triangles of those.
+    kept: []real
+    walls: Buf[u32]
+    clear: real
+    ring: &Smoothing
+
+    // How long each bulge is when the parts stand like this.
+    lengths(&self, rig: &Rig, bones: Buf[Bone]) -> []real
+        val out: []real = [0.0; self.bulges.len()]
+
+        for i in 0..<out.len
+            val b = self.bulges[i]
+
+            out[i] = (bones[usize(rig.bone(b.to))].apply(b.end) - bones[usize(rig.bone(b.from))].apply(b.at)).length()
+
+        out
+    end lengths
+
+    // How far each corner is moved by the bulges, with the corners at `at` and the bones like this. Nothing where no bulge is thicker or thinner than at rest.
+    moved(&self, s: &Surface, rig: &Rig, bones: Buf[Bone], at: Buf[Vec3]) -> Option[Buf[Vec3]]
+        val long = self.lengths(rig, bones)
+        val grown: []real = [0.0; long.len]
+        var any = false
+
+        for i in 0..<long.len
+            // A turn leaves a length the same but for its last figures.
+            if (long[i] - self.rest[i]).abs() <= self.rest[i] * 1.0e-9 then continue
+
+            grown[i] = (self.bulges[i].thickness(long[i], self.rest[i]) - self.bulges[i].thick) / 2.0
+
+            if grown[i] != 0.0 then any = true
+
+        if !any then return None
+
+        // Where several push one corner it goes little farther than the strongest of them would have it.
+        val much: []real = [0.0; at.len()]
+
+        for p in self.pushed.view()
+            val g = grown[usize(p.bulge)] * p.much
+
+            much[usize(p.corner)] += g * g * g
+
+        val looks = looks_of(at, s.triangles)
+        val near = s.size() * NEAR_ENOUGH
+        val by: Buf[Vec3] = buf()
+        val far: Buf[Vec3] = buf()
+
+        by.reserve(at.len())
+        far.reserve(at.len())
+
+        for v in 0..<at.len()
+            val m = (if much[v] < 0.0 then -(-much[v]).cbrt() else much[v].cbrt()) * self.kept[v]
+
+            by.push(if m == 0.0 then NOWHERE else looks[v] * m)
+            far.push(Vec3(m, 0.0, 0.0))
+
+        // Twice, as once over leaves a point where the push is strongest.
+        val out = self.settled(self.settled(by, 1.0, near), 1.0, near)
+
+        // Ways that go out all round a limb are shorter once they are spread, so how far they go is spread by itself and they are made as long as that. In a hollow
+        // they go against each other, and there they stay short.
+        val long_as = self.settled(self.settled(far, 1.0, ROUGHLY * near), 1.0, ROUGHLY * near)
+
+        for v in 0..<out.len()
+            val now = out[v].length()
+
+            if now > 0.0 then out[v] = out[v] * (long_as[v].x.abs() / now).max(1.0).min(LONGER)
+
+        if self.walls.len() > 0 then self.give_way(surface_of(at, self.walls), at, out, near)
+
+        Some(out)
+    end moved
+
+    private settled(&self, by: Buf[Vec3], reach: real, near: real) -> Buf[Vec3]
+        val out = by.copy()
+
+        self.ring.settle(by, out, reach, near)
+
+        for i in self.ring.loose.view() do out[usize(i)] = out[usize(i)] * self.kept[usize(i)]
+
+        out
+    end settled
+
+    // Draw back what would go into what is given way to. How much is drawn back is spread, so that what is round a place where it is pressed goes back with it,
+    // and where nothing is pressed nothing changes.
+    private give_way(&self, wall: &Surface, at: Buf[Vec3], by: Buf[Vec3], near: real)
+        for _ in 0..<STOPS
+            val back: Buf[Vec3] = buf()
+            var any = false
+
+            back.reserve(at.len())
+
+            for v in 0..<at.len()
+                val kept = self.stopped(wall, at[v], by[v])
+
+                if kept < 1.0 then any = true
+
+                back.push(by[v] * (1.0 - kept))
+
+            if !any then return
+
+            val spread = self.settled(back, (SPREAD_BACK / SPREAD) * (SPREAD_BACK / SPREAD), near)
+
+            for v in 0..<at.len() do by[v] = by[v] - spread[v]
+        end for
+
+        for v in 0..<at.len() do by[v] = by[v] * self.stopped(wall, at[v], by[v])
+    end give_way
+
+    // How much of its way a corner may go before it would be in what is given way to.
+    private stopped(&self, wall: &Surface, at: Vec3, by: Vec3) -> real
+        val long = by.length()
+
+        if !(long > 0.0) then return 1.0
+
+        wall.goes_in(at, at + by * ((long + self.clear) / long)) match
+            Some(t) -> ((t * (long + self.clear) - self.clear) / long).max(0.0).min(1.0)
+            None -> 1.0
+    end stopped
+end Bulging
+
+// What is to be known of the bulges under a bound surface.
+private[skinning] bulging_of(b: &Bound, bulges: Buf[Bulge]) -> &Bulging
+    val s = b.surface
+    val corners = s.at.len()
+    val looks = looks_of(s.at, s.triangles)
+    val rest: []real = [0.0; bulges.len()]
+    val pushed: Buf[Pushed] = buf()
+    val reach: []real = [0.0; corners]
+    val theirs = shares_against(b, bulges)
+    val kept: []real = [0.0; corners]
+    val edge: []bool = [false; corners]
+    var clear = 0.0
+
+    for rim in b.skin.rims.view() do for v in rim.view() do edge[usize(v)] = true
+
+    for i in 0..<bulges.len()
+        val one = bulges[i]
+        val line = one.end - one.at
+        val long = line.length()
+
+        rest[i] = long
+        clear = clear.max(one.reach * CLEAR)
+
+        for v in 0..<corners
+            if edge[v] then continue
+
+            val t = (s.at[v] - one.at).dot(line) / (long * long)
+            val off = s.at[v] - (one.at + line * t.max(0.0).min(1.0))
+            val far = off.length()
+            val outside = (far - one.thick / 2.0) / one.reach
+
+            if outside >= 2.0 then continue
+
+            val near = 1.0 - eased(outside - 1.0)
+
+            kept[v] = kept[v].max(near)
+            reach[v] = reach[v].max(one.reach * SPREAD * one.reach * SPREAD * near)
+
+            if outside >= 1.0 || t <= 0.0 || t >= 1.0 then continue
+
+            val facing = if far > 0.0 then looks[v].dot(off) / far else 1.0
+            val much = one.girth(t) * (1.0 - eased(outside)) * eased((facing - FACING_NONE) / (FACING_ALL - FACING_NONE))
+
+            if much > 0.0 then pushed.push(Pushed(u32(v), u32(i), much))
+        end for
+    end for
+
+    for v in 0..<corners do kept[v] *= 1.0 - eased(theirs[v] / THEIRS)
+
+    // What is given way to stays where it is, so that it can be known beforehand where that is.
+    val walls: Buf[u32] = buf()
+
+    for t in 0..<s.count()
+        if (0usize..<3).all(k -> theirs[usize(s.triangles[3 * t + k])] >= THEIRS) then for k in 0usize..<3 do walls.push(s.triangles[3 * t + k])
+
+    Bulging(bulges, rest, pushed, kept, walls, clear, smoothing_of(laplacian(s), reach))
+end bulging_of
+
+// How much of each corner's shares is in the parts that any of the bulges gives way to.
+private shares_against(b: &Bound, bulges: Buf[Bulge]) -> []real
+    val of_bone: []real = [0.0; usize(b.rig.count())]
+    val out: []real = [0.0; b.surface.at.len()]
+    var any = false
+
+    for one in bulges.view()
+        for part in one.against.view()
+            any = true
+            of_bone[usize(b.rig.bone(part))] = 1.0
+
+    if !any then return out
+
+    // The bone half way through a joint is half the part's, and half that of the one that carries it.
+    for i in 0..<b.rig.parts.len()
+        val (own, half) = (b.rig.bone(int(i)), b.rig.half(int(i)))
+
+        if own != half then of_bone[usize(half)] = (of_bone[usize(own)] + of_bone[usize(b.rig.bone(b.rig.parts[i].parent))]) / 2.0
+
+    for v in 0..<out.len do for k in usize(b.start[v])..<usize(b.start[v + 1]) do out[v] += b.shares[k] * of_bone[usize(b.bones[k])]
+
+    out
+end shares_against

@@ -1,0 +1,137 @@
+module sh.sysl.tekton.skinning
+
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+
+// Smoothing what the corners of a surface have, over the surface: where they stand, or how far they are moved.
+
+// The least reach there is, as a part of the surface round the corner. Less than this moves nothing that could be seen, and a coarse surface, whose corners
+// are as far apart as it bends, has nothing to smooth.
+private const LEAST_REACH: real = 0.1
+
+// The steps after which it is taken as it is.
+private const MOST_ROUNDS: int = 2000
+
+// What a corner that is not smoothed has for its number among those that are.
+private[skinning] const HELD: u32 = 0xffffffff
+
+// The corners that are smoothed, and how strongly each is drawn to those beside it. The others are held.
+private[skinning] struct Smoothing
+    // The corners that are smoothed, and for each corner of the surface its number among them or `HELD`.
+    loose: Buf[u32]
+    number: []u32
+
+    // For each of those the corners beside it, `start[i]..<start[i + 1]` of `beside`, by what weight it is drawn to each, and by what to itself.
+    start: []u32
+    beside: Buf[u32]
+    weight: Buf[real]
+    area: []real
+
+    // Smooth a surface whose corners are at `from`: find `to`, which begins near it, with area (to - from) = the sum of weight (beside - to) for each smoothed
+    // corner, where each weight is `reach` of what it is. The others stay where `to` has them.
+    //
+    // **By conjugate gradients, the three numbers of a place together.** `near` is how little a corner may still move for it to be done.
+    settle(&self, from: Buf[Vec3], to: Buf[Vec3], reach: real, near: real)
+        val n = self.loose.len()
+        val r: []Vec3 = [NOWHERE; n]
+        val p: []Vec3 = [NOWHERE; from.len()]
+        val q: []Vec3 = [NOWHERE; n]
+        val scale: []real = [0.0; n]
+        var rz = 0.0
+        var worst = 0.0
+
+        for i in 0..<n
+            val v = usize(self.loose[i])
+            var sum = (from[v] - to[v]) * self.area[i]
+            var own = self.area[i]
+
+            for k in usize(self.start[i])..<usize(self.start[i + 1])
+                val weight = self.weight[k] * reach
+
+                sum = sum + (to[usize(self.beside[k])] - to[v]) * weight
+                own += weight
+
+            r[i] = sum
+            scale[i] = 1.0 / own
+            p[v] = sum * scale[i]
+            rz += sum.dot(p[v])
+            worst = worst.max(p[v].dot(p[v]))
+        end for
+
+        for _ in 0..<MOST_ROUNDS
+            if !(worst > near * near) || !(rz > 0.0) then return
+
+            var pq = 0.0
+
+            for i in 0..<n
+                val v = usize(self.loose[i])
+                var sum = p[v] * (1.0 / scale[i])
+
+                for k in usize(self.start[i])..<usize(self.start[i + 1]) do sum = sum - p[usize(self.beside[k])] * (self.weight[k] * reach)
+
+                q[i] = sum
+                pq += sum.dot(p[v])
+
+            if !(pq > 0.0) then return
+
+            val a = rz / pq
+            var next = 0.0
+
+            worst = 0.0
+
+            for i in 0..<n
+                val v = usize(self.loose[i])
+
+                to[v] = to[v] + p[v] * a
+                r[i] = r[i] - q[i] * a
+
+                val left = r[i].dot(r[i]) * scale[i]
+
+                next += left
+                worst = worst.max(left * scale[i])
+
+            val more = next / rz
+
+            for i in 0..<n
+                val v = usize(self.loose[i])
+
+                p[v] = r[i] * scale[i] + p[v] * more
+
+            rz = next
+        end for
+    end settle
+end Smoothing
+
+// The smoothing of a surface where each corner has its own `reach`: the square of the length it goes over, in square millimetres. Where that is hardly
+// anything the corner is held.
+private[skinning] smoothing_of(sides: Laplacian, reach: []const real) -> &Smoothing
+    val corners = reach.len
+    val loose: Buf[u32] = buf()
+    val number: []u32 = [HELD; corners]
+
+    for v in 0..<corners
+        if sides.area[v] > 0.0 && reach[v] > sides.area[v] * LEAST_REACH && reach[v].is_finite()
+            number[v] = u32(loose.len())
+            loose.push(u32(v))
+
+    val first: []u32 = [u32(0); loose.len() + 1]
+    val beside: Buf[u32] = buf()
+    val weight: Buf[real] = buf()
+    val area: []real = [0.0; loose.len()]
+
+    for i in 0..<loose.len()
+        val v = usize(loose[i])
+
+        area[i] = sides.area[v]
+
+        for k in sides.start[v]..<sides.start[v + 1]
+            val w = usize(sides.beside[k])
+
+            beside.push(u32(w))
+            weight.push(sides.weight[k] * (reach[v] + (if number[w] == HELD then 0.0 else reach[w])) / 2.0)
+
+        first[i + 1] = u32(beside.len())
+    end for
+
+    Smoothing(loose, number, first, beside, weight, area)
+end smoothing_of
