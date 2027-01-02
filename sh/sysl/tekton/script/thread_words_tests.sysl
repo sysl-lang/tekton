@@ -1,0 +1,159 @@
+module sh.sysl.tekton.script
+@tests
+
+import sh.sysl.manifold.Manifold
+import sh.sysl.tekton.document.Setting
+import sh.sysl.tekton.kernel.surfaces_of
+import sh.sysl.tekton.space.Vec3
+import sysl.text.from_utf8
+
+// The word `thread`: what a script makes of it, and what it refuses. The threads themselves are measured in `threads/tests.sysl`.
+
+private val JAR = from_utf8(embed("screw_jar.sl")).unwrap()
+
+private solid_from(source: string) -> &Manifold
+    val doc = document_from(source)
+
+    doc.solid_of(doc.items()[0])
+
+// ## What is made of it
+
+@test
+a_thread_stands_on_the_ground_about_the_axis()
+    assert_box(box_from("show(thread(8, 1.25, 20))"), Vec3(-4.0, -4.0, 0.0), Vec3(4.0, 4.0, 20.0), "a rod")
+    assert_box(box_from("show(thread(8, 1.25, 20).turned(0, 90, 0).at(1, 2, 3))"), Vec3(1.0, -2.0, -1.0), Vec3(21.0, 6.0, 7.0), "turned and moved", 0.01)
+
+@test
+a_size_by_its_name_is_its_diameter_and_coarse_pitch()
+    for (name, size) in [("M3", "3, 0.5"), ("M8", "8, 1.25"), ("M20", "20, 2.5"), ("M1.6", "1.6, 0.35"), ("M64", "64, 6")]
+        assert_near(volume_from(s"show(thread(\"${name}\", 30))"), volume_from(s"show(thread(${size}, 30))"), 1.0e-9, name)
+
+@test
+a_bolt_is_one_solid_with_its_head()
+    val bolt = solid_from("show(polygon_prism(15, 5.3) + thread(\"M8\", 20).at(0, 0, 4.3))")
+
+    assert_eq((surfaces_of(bolt).len(), bolt.genus()), (1usize, 0))
+    assert_near(bolt.volume(), volume_from("show(polygon_prism(15, 5.3))") + volume_from("show(thread(\"M8\", 20))") -
+                               volume_from("show(polygon_prism(15, 5.3) * thread(\"M8\", 20).at(0, 0, 4.3))"), 1.0e-3, "and holds what they do")
+end a_bolt_is_one_solid_with_its_head
+
+@test
+an_inside_thread_is_cut_right_through_a_block_as_high_as_it_is_long()
+    val nut = solid_from("show(polygon_prism(15, 6.5) - thread(\"M8\", 6.5, { inside: true }))")
+
+    assert_eq((surfaces_of(nut).len(), nut.genus()), (1usize, 1), "one hole, and nothing loose in it")
+    assert_near(nut.volume(), volume_from("show(polygon_prism(15, 6.5))") - volume_from("show(thread(\"M8\", 6.5, { inside: true }))"), 1.0e-3, "what is left")
+    assert_near(nut.bounding_box().max().z, 6.5, 1.0e-6, "as high as it was")
+end an_inside_thread_is_cut_right_through_a_block_as_high_as_it_is_long
+
+@test
+a_script_s_bolt_goes_into_its_nut()
+    val parts = "val nut = polygon_prism(15, 6.25) - thread(\"M8\", 6.25, { inside: true })\nval bolt = thread(\"M8\", 20)\n"
+
+    assert(script_document(run_script(parts + "show(nut * bolt.turned(0, 0, 36).at(0, 0, -4.875))", "a.sl").unwrap()).is_err(), "a tenth of a turn up from four pitches down")
+    assert(volume_from(parts + "show(nut * bolt.at(0, 0, -4.375))") > 2.0, "pushed half a pitch")
+end a_script_s_bolt_goes_into_its_nut
+
+@test
+the_usual_clearance_is_a_fifth_of_a_fine_pitch_and_at_most_0_15()
+    for (size, clearance) in [("3, 0.5", "0.1"), ("8, 1.25", "0.15"), ("40, 4", "0.15")]
+        assert_near(volume_from(s"show(thread(${size}, 9, { inside: true }))"), volume_from(s"show(thread(${size}, 9, { inside: true, clearance: ${clearance} }))"), 1.0e-9, size)
+
+@test
+each_option_changes_the_solid()
+    val plain_one = volume_from("show(thread(20, 4, 20))")
+
+    assert(volume_from("show(thread(20, 4, 20, { profile: \"round\" }))") > plain_one + 100.0, "less deep")
+    assert(volume_from("show(thread(20, 4, 20, { sides: 128 }))") > plain_one + 1.0, "nearer to round")
+    assert_near(volume_from("show(thread(20, 4, 20, { left: true }))"), plain_one, 1.0e-3, "the same the other way")
+    assert(volume_from("show(thread(20, 4, 20) * thread(20, 4, 20, { left: true }))") < plain_one - 100.0, "but not the same solid")
+    assert_near(volume_from("show(thread(20, 4, 20, { profile: \"metric\", inside: false, left: false, sides: 64 }))"), plain_one, 1.0e-9, "as it is without them")
+end each_option_changes_the_solid
+
+// ## What is refused
+
+private refused(call: string, wanted: string)
+    val why = failure("val a = 1\nshow(" + call + ")")
+
+    assert_eq(why.sentence, wanted, call)
+    assert_eq(why.line, Some(2), call)
+end refused
+
+@test
+what_makes_no_thread_is_refused_at_its_line()
+    refused("thread(8, 3, 20)", "the pitch of a `thread` 8 mm across may be at most a third of that, 2.667 mm, and this is 3")
+    refused("thread(8, 1.25, 1)", "the length of a `thread` must be at least its pitch, which is 1.25 mm, and this is 1")
+    refused("thread(\"M8\", 1.2)", "the length of a `thread` must be at least its pitch, which is 1.25 mm, and this is 1.2")
+    refused("thread(8, 0.01, 20)", "this `thread` would be made of more than 500000 triangles: give it fewer turns or fewer `sides`")
+    refused("thread(8, 1.25, 4000)", "this `thread` would be made of more than 500000 triangles: give it fewer turns or fewer `sides`")
+    refused("thread(8, 1.0e-300, 20)", "this `thread` would be made of more than 500000 triangles: give it fewer turns or fewer `sides`")
+    refused("thread(5000, 5, 20)", "every side of a shape must be from 0.01 to 4000 mm, and this one would be 5000")
+    refused("thread(0, 1, 20)", "the diameter of `thread` must be more than 0, and this is 0")
+    refused("thread(8, -1, 20)", "the pitch of `thread` must be more than 0, and this is -1")
+    refused("thread(8, 1, 1 / 0.0)", "the length of `thread` must be a finite number, and this is infinite")
+end what_makes_no_thread_is_refused_at_its_line
+
+@test
+what_is_no_size_is_refused()
+    val sizes = "`thread` knows the metric sizes from \"M1.6\" to \"M64\" in their coarse pitch, and not "
+
+    refused("thread(\"M7\", 20)", sizes + "\"M7\": give it a diameter, a pitch and a length")
+    refused("thread(\"m8\", 20)", sizes + "\"m8\": give it a diameter, a pitch and a length")
+    refused("thread(\"\", 20)", sizes + "\"\": give it a diameter, a pitch and a length")
+    refused("thread(8, 20)", "`thread` takes a diameter, a pitch and a length, or a metric size such as \"M8\" in quotes and a length, and the first of these 2 values is 8")
+    refused("thread(\"M8\", 1.25, 20)", "the diameter of `thread` must be a number, and this is the text \"M8\"")
+    refused("thread(\"M8\")", "`thread` takes a diameter, a pitch and a length, or a metric size such as \"M8\" and a length, and this gives it 1 value")
+    refused("thread()", "`thread` takes a diameter, a pitch and a length, or a metric size such as \"M8\" and a length, and this gives it nothing")
+end what_is_no_size_is_refused
+
+@test
+options_that_make_no_sense_are_refused()
+    refused("thread(8, 1, 9, { profile: \"square\" })", "`profile` of `thread` must be \"metric\" or \"round\", and this is the text \"square\"")
+    refused("thread(\"M8\", 9, { profile: \"round\" })", "a metric size such as \"M8\" has the metric profile: give `thread` a diameter and a pitch for a round one")
+    refused("thread(8, 1, 9, { clearance: 0.2 })", "`clearance` is for a `thread` with `inside: true`: the outside one is always its full size")
+    refused("thread(8, 1, 9, { inside: true, clearance: 0.3 })", "`clearance` of a `thread` with a pitch of 1 mm must be from 0 to a quarter of that, 0.25 mm, and this is 0.3")
+    refused("thread(8, 1, 9, { inside: true, clearance: -0.1 })", "`clearance` of a `thread` with a pitch of 1 mm must be from 0 to a quarter of that, 0.25 mm, and this is -0.1")
+    refused("thread(8, 1, 9, { inside: true, clearance: 0.0 / 0.0 })", "`clearance` of `thread` must be a finite number, and this is not a number")
+    refused("thread(8, 1, 9, { inside: 1 })", "`inside` of `thread` must be true or false, and this is 1")
+    refused("thread(8, 1, 9, { left: \"yes\" })", "`left` of `thread` must be true or false, and this is the text \"yes\"")
+    refused("thread(8, 1, 9, { sides: 11 })", "`sides` of `thread` must be a whole number from 12 to 512, and this is 11")
+    refused("thread(8, 1, 9, { starts: 2 })", "`thread` has no option `starts`: it has `inside`, `profile`, `clearance`, `left` and `sides`")
+end options_that_make_no_sense_are_refused
+
+@test
+too_many_threads_are_refused()
+    val why = failure("var all = []\nfor i in 0..<40 do push(all, thread(8, 0.1, 80))\nshow(joined(all))")
+
+    assert_eq(why.line, Some(2))
+    assert_eq(why.sentence, "this script has too many solids built before it ends")
+end too_many_threads_are_refused
+
+// ## The example
+
+private set_of(wide: real, tall: real, wall: real, pitch: real, turns: real, clearance: real) -> [6](string, Setting) =
+    [("wide", Setting.Number(wide)), ("tall", Setting.Number(tall)), ("wall", Setting.Number(wall)), ("pitch", Setting.Number(pitch)),
+     ("turns", Setting.Number(turns)), ("clearance", Setting.Number(clearance))]
+
+@test
+the_jar_and_its_lid_are_two_solids_that_fit_at_every_size()
+    for (wide, tall, wall, pitch, turns, clearance) in [(44.0, 40.0, 2.0, 4.0, 2.0, 0.25), (20.0, 25.0, 4.0, 6.0, 4.0, 0.5), (20.0, 25.0, 1.2, 2.0, 1.0, 0.0), (100.0, 150.0, 4.0, 6.0, 4.0, 0.5)]
+        val set = set_of(wide, tall, wall, pitch, turns, clearance)
+        val doc = script_document(run_script(JAR, "screw_jar.sl", set).map_err(why -> s"${why}").unwrap()).unwrap()
+
+        assert_eq(doc.items().len, 2, "a jar and a lid")
+
+        for item in doc.items() do assert_eq((surfaces_of(doc.solid_of(item)).len(), doc.solid_of(item).genus()), (1usize, 0), s"a cup at ${wide}")
+
+        // The lid turned over and screwed down until it is on the shoulder. Its thread, turned over, is half a turn and its height round.
+        val (jar, lid) = (doc.solid_of(doc.items()[0]), doc.solid_of(doc.items()[1]))
+        val neck = (turns * pitch).min(tall / 2.0)
+        val (jar_high, lid_high) = (jar.bounding_box().max().z, lid.bounding_box().max().z)
+        val middle = (lid.bounding_box().min().x + lid.bounding_box().max().x) / 2.0
+        val over = lid.translate(-middle, 0.0, 0.0).rotate(180.0, 0.0, 0.0).translate(0.0, 0.0, jar_high - neck + lid_high + 0.001)
+        var least = 1.0e9
+
+        for i in 0..<48 do least = least.min(over.rotate(0.0, 0.0, real(i) * 7.5).intersection(jar).volume())
+
+        if clearance > 0.0 then assert_near(least, 0.0, 1.0e-6, s"the lid goes on at ${wide}")
+    end for
+end the_jar_and_its_lid_are_two_solids_that_fit_at_every_size

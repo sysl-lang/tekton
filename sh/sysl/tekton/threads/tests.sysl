@@ -1,0 +1,267 @@
+module sh.sysl.tekton.threads
+@tests
+
+import sh.sysl.manifold.{Manifold, Status, Vec3, cube}
+import sh.sysl.tekton.kernel.surfaces_of
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Threads, measured on the solid: with a ruler along the axis and across it, against the figures of ISO 724, and one in the other.
+
+private const SIDES: int = 64
+
+private wanted(diameter: real, pitch: real, length: real, form: Form = Form.Metric, inside: bool = false, clearance: real = 0.0, left: bool = false,
+               sides: int = SIDES) -> Thread =
+    Thread(form, diameter, pitch, length, inside, clearance, left, sides)
+
+private made(t: Thread) -> &Manifold = solid_of(t).unwrap()
+
+private near(got: real, right: real, tolerance: real, what: string)
+    assert((got - right).abs() <= tolerance, s"${what}: ${got}, not ${right}")
+
+// The least and the most distance from the axis of the corners between two heights.
+private reach(solid: &Manifold, low: real, high: real) -> (real, real)
+    val mesh = solid.to_mesh64()
+    val ps = mesh.vert_properties()
+    val wide = mesh.num_prop()
+    var (least, most) = (1.0e9, 0.0)
+
+    for i in 0..<mesh.num_vert()
+        val (x, y, z) = (ps[wide * i], ps[wide * i + 1], ps[wide * i + 2])
+
+        if z > low && z < high
+            least = least.min((x * x + y * y).sqrt())
+            most = most.max((x * x + y * y).sqrt())
+    end for
+
+    (least, most)
+end reach
+
+// Where a line along the axis, this far from it and at this angle, goes in and out of the solid.
+private crossings(solid: &Manifold, r: real, angle: real, length: real) -> Buf[real]
+    val (x, y) = (r * angle.cos(), r * angle.sin())
+    val out: Buf[real] = buf()
+
+    for hit in solid.ray_cast(Vec3(x, y, -1.0), Vec3(x, y, length + 1.0)).view() do out.push(hit.position.z)
+
+    assert(out.len() % 2 == 0, s"in as often as out: ${out.len()}")
+    out
+end crossings
+
+// How wide a ridge is there, about the middle of the length.
+private ridge(solid: &Manifold, r: real, angle: real, length: real) -> real
+    val at = crossings(solid, r, angle, length)
+    val i = at.len() / 4 * 2
+
+    at[i + 1] - at[i]
+end ridge
+
+// The diameter at which a ridge is as wide as a groove, half a pitch.
+private pitch_diameter(solid: &Manifold, t: Thread, angle: real) -> real
+    var (low, high) = (t.diameter / 2.0 - 0.4 * t.pitch, t.diameter / 2.0 - 0.05 * t.pitch)
+
+    for _ in 0..<40
+        val r = (low + high) / 2.0
+
+        if ridge(solid, r, angle, t.length) > t.pitch / 2.0 then low = r else high = r
+
+    low + high
+end pitch_diameter
+
+// ## Against the standard
+
+// Diameter, pitch, pitch diameter and minor diameter, as ISO 724 prints them.
+private val ISO_724 = [(3.0, 0.5, 2.675, 2.459), (8.0, 1.25, 7.188, 6.647), (20.0, 2.5, 18.376, 17.294)]
+
+@test
+an_outside_metric_thread_has_the_diameters_of_iso_724()
+    for (d, p, d2, d1) in ISO_724
+        val t = wanted(d, p, 10.0 * p)
+        val solid = made(t)
+        val (least, most) = reach(solid, 3.0 * p, 7.0 * p)
+
+        near(2.0 * most, d, 1.0e-6, s"the major diameter of ${d}")
+        near(2.0 * least, d1, 6.0e-4, s"the minor diameter of ${d}")
+
+        // At a corner of its sides, where it has its full size.
+        near(pitch_diameter(solid, t, 1.0e-6), d2, 6.0e-4, s"the pitch diameter of ${d}")
+    end for
+end an_outside_metric_thread_has_the_diameters_of_iso_724
+
+@test
+an_inside_metric_thread_without_clearance_has_them_between_its_flats()
+    val flat = (pi / real(SIDES)).cos()
+
+    for (d, p, d2, d1) in ISO_724
+        val t = wanted(d, p, 10.0 * p, inside = true)
+        val solid = made(t)
+        val (least, most) = reach(solid, 3.0 * p, 7.0 * p)
+
+        near(2.0 * most * flat, d, 1.0e-6, s"the major diameter of ${d}")
+        near(2.0 * least * flat, d1, 6.0e-4, s"the minor diameter of ${d}")
+        near(pitch_diameter(solid, t, 1.0e-6) * flat, d2, 6.0e-4, s"the pitch diameter of ${d}")
+    end for
+end an_inside_metric_thread_without_clearance_has_them_between_its_flats
+
+@test
+the_flanks_of_a_metric_thread_are_sixty_degrees_apart_and_its_flats_an_eighth_and_a_quarter()
+    val (d, p, d1) = (20.0, 2.5, 17.294)
+    val solid = made(wanted(d, p, 25.0))
+    val (inner, outer) = (18.0, 19.0)
+    val narrower = ridge(solid, inner / 2.0, 1.0e-6, 25.0) - ridge(solid, outer / 2.0, 1.0e-6, 25.0)
+
+    near(2.0 * (narrower / (outer - inner)).atan() * 180.0 / pi, 60.0, 0.01, "between the flanks")
+    near(ridge(solid, d / 2.0 - 1.0e-4, 1.0e-6, 25.0), p / 8.0, 1.0e-3, "the flat of the crest")
+    near(p - ridge(solid, d1 / 2.0 + 1.0e-3, 1.0e-6, 25.0), p / 4.0, 3.0e-3, "the flat of the groove")
+end the_flanks_of_a_metric_thread_are_sixty_degrees_apart_and_its_flats_an_eighth_and_a_quarter
+
+@test
+a_thread_goes_up_a_pitch_a_turn_to_the_right_or_to_the_left()
+    for (left, way) in [(false, 1.0), (true, -1.0)]
+        val solid = made(wanted(8.0, 1.25, 12.5, left = left))
+        val middle = (angle: real) ->
+            val at = crossings(solid, 3.7, angle, 12.5)
+            val i = at.len() / 4 * 2
+
+            (at[i] + at[i + 1]) / 2.0
+        val at = crossings(solid, 3.7, 1.0e-6, 12.5)
+
+        near(at[4] - at[2], 1.25, 1.0e-6, "from a ridge to the next")
+        near(middle(1.0e-6) / 1.25, (middle(1.0e-6) / 1.25).round(), 1.0e-3, "a crest where y is 0")
+
+        // An eighth of a turn.
+        near(middle(pi / 4.0) - middle(1.0e-6), way * 1.25 / 8.0, 1.0e-3, s"to the left: ${left}")
+    end for
+end a_thread_goes_up_a_pitch_a_turn_to_the_right_or_to_the_left
+
+@test
+a_round_thread_has_no_corner_and_is_as_deep_as_it_says()
+    val t = wanted(30.0, 4.0, 40.0, Form.Round)
+    val solid = made(t)
+    val (least, most) = reach(solid, 12.0, 28.0)
+
+    near(most, 15.0, 1.0e-6, "its crest")
+    near(most - least, 4.0 / (2.0 * 3.0.sqrt()), 1.0e-6, "its depth")
+    near(pitch_diameter(solid, t, 1.0e-6), 30.0 - 4.0 / (2.0 * 3.0.sqrt()), 1.0e-5, "as wide as its groove halfway")
+
+    // Nearly flat at the crest, steepest halfway, and nowhere steeper than the flank of a metric one.
+    for (r, least_slope, most_slope) in [(14.97, 9.0, 11.0), (14.8, 29.0, 31.0), (14.42, 49.0, 51.0), (14.04, 29.0, 31.0), (13.87, 9.0, 11.0)]
+        val slope = (0.02 / (ridge(solid, r - 0.01, 1.0e-6, 40.0) - ridge(solid, r + 0.01, 1.0e-6, 40.0)) * 2.0).atan() * 180.0 / pi
+
+        assert(slope > least_slope && slope < most_slope, s"${slope} degrees at ${r}")
+end a_round_thread_has_no_corner_and_is_as_deep_as_it_says
+
+// ## The solid
+
+// How much a metric thread holds for each millimetre, from the standard's figures: the mean of the circles it has along one pitch.
+private metric_area(d: real, d1: real) -> real
+    val (big, small) = (d / 2.0, d1 / 2.0)
+    val mean = big * big / 8.0 + small * small / 4.0 + 0.625 * (big * big + big * small + small * small) / 3.0
+
+    mean * real(SIDES) / 2.0 * (2.0 * pi / real(SIDES)).sin()
+end metric_area
+
+@test
+a_thread_holds_what_it_should()
+    for (d, p, _, d1) in ISO_724
+        val one = made(wanted(d, p, 5.0 * p)).volume()
+        val longer = made(wanted(d, p, 12.0 * p)).volume()
+        val right = metric_area(d, d1) * 7.0 * p
+
+        // The ends of both are the same, so what is between them is thread and nothing else.
+        near(longer - one, right, right * 5.0e-4, s"seven turns of ${d}")
+        assert(one < metric_area(d, d1) * 5.0 * p && one > metric_area(d, d1) * 5.0 * p * 0.9, s"the chamfers take a little of ${d}: ${one}")
+    end for
+end a_thread_holds_what_it_should
+
+@test
+every_thread_is_one_closed_solid_of_its_length()
+    for form in [Form.Metric, Form.Round]
+        for inside in [false, true]
+            for left in [false, true]
+                for (d, p, length, sides) in [(8.0, 1.25, 1.25, 64), (8.0, 1.25, 1.3, 64), (8.0, 1.25, 7.77, 64), (3.0, 1.0, 9.0, 64), (1.6, 0.35, 4.0, 12), (30.0, 4.0, 12.0, 96), (300.0, 100.0, 250.0, 33)]
+                    val what = s"${d} x ${p}, ${length} long, round: ${form == Form.Round}, inside: ${inside}, left: ${left}"
+                    val solid = made(wanted(d, p, length, form, inside, if inside then 0.25 * p else 0.0, left, sides))
+                    val box = solid.bounding_box()
+
+                    assert(solid.status() == Status.NoError, what)
+                    assert_eq((surfaces_of(solid).len(), solid.genus()), (1usize, 0), what)
+                    assert(solid.volume() > 0.0, what)
+                    near(box.min().z, 0.0, 1.0e-9, what)
+                    near(box.max().z, length, 1.0e-9, what)
+end every_thread_is_one_closed_solid_of_its_length
+
+@test
+an_outside_thread_begins_under_its_grooves_and_an_inside_one_over_its_crests()
+    val outside = made(wanted(8.0, 1.25, 10.0))
+    val inside = made(wanted(8.0, 1.25, 10.0, inside = true))
+
+    for z in [0.001, 9.999]
+        val (small, large) = (outside.slice(z).bounds().dimensions(), inside.slice(z).bounds().dimensions())
+
+        assert(small.x < 6.647 && small.y < 6.647, s"${small.x} at ${z}")
+        assert(large.x > 8.0 && large.y > 8.0 && large.x < 8.2, s"${large.x} at ${z}")
+end an_outside_thread_begins_under_its_grooves_and_an_inside_one_over_its_crests
+
+// ## One in the other
+
+// A block with a thread cut through it, and what of a bolt is in it: the bolt `up` from where both were made, and turned by this much.
+private block(t: Thread) -> &Manifold = cube(2.0 * t.diameter, 2.0 * t.diameter, t.length).translate(-t.diameter, -t.diameter, 0.0).difference(made(t))
+
+private placed(bolt: &Manifold, up: real, degrees: real) -> &Manifold = bolt.rotate(0.0, 0.0, degrees).translate(0.0, 0.0, up)
+
+@test
+a_bolt_turns_through_its_nut_and_keeps_the_clearance()
+    for (form, d, p, left) in [(Form.Metric, 8.0, 1.25, false), (Form.Metric, 8.0, 1.25, true), (Form.Round, 40.0, 4.0, false)]
+        val c = usual_clearance(p)
+        val nut = block(wanted(d, p, 5.0 * p, form, true, c, left))
+        val bolt = made(wanted(d, p, 12.0 * p, form, left = left))
+
+        for i in 0..<14
+            // No whole number of its sides, nor of its turns.
+            val turned = real(i) * 0.381 - 6.0
+            val inside = placed(bolt, turned * p, (if left then -360.0 else 360.0) * turned)
+
+            near(inside.intersection(nut).volume(), 0.0, 1.0e-9, s"turn ${turned} of ${d}")
+
+            val gap = inside.min_gap(nut, 2.0 * c)
+
+            // The flat sides of both are on the far side of the true surface from the other, by as much as a flat is from its arc.
+            assert(gap > 0.99 * c && gap < 1.01 * c + d * (1.0 - (pi / real(SIDES)).cos()), s"${gap} is kept at turn ${turned} of ${d}")
+        end for
+    end for
+end a_bolt_turns_through_its_nut_and_keeps_the_clearance
+
+@test
+a_bolt_cannot_be_pushed_through_its_nut()
+    for form in [Form.Metric, Form.Round]
+        for c in [0.0, 0.15]
+            val nut = block(wanted(8.0, 1.25, 6.25, form, true, c))
+            val bolt = made(wanted(8.0, 1.25, 15.0, form))
+
+            assert(placed(bolt, -5.0, 0.0).intersection(nut).volume() < 1.0e-6, "as it was made, four pitches down")
+
+            // Half a pitch along without a turn, and as much in turns the wrong way round.
+            val pushed = placed(bolt, -5.0 + 0.625, 0.0).intersection(nut).volume()
+            val wrong = placed(bolt, -5.0 + 0.3125, -90.0).intersection(nut).volume()
+
+            assert(pushed > 2.0, s"${pushed} is in the way")
+            assert(wrong > 2.0, s"${wrong} is in the way")
+        end for
+
+        val left_one = made(wanted(8.0, 1.25, 15.0, form, left = true))
+
+        assert(placed(left_one, -5.0, 0.0).intersection(block(wanted(8.0, 1.25, 6.25, form, true, 0.15))).volume() > 2.0, "a left one in a right one")
+    end for
+end a_bolt_cannot_be_pushed_through_its_nut
+
+@test
+the_widest_clearance_still_holds()
+    for form in [Form.Metric, Form.Round]
+        val nut = block(wanted(20.0, 4.0, 20.0, form, true, MOST_PART * 4.0))
+        val bolt = made(wanted(20.0, 4.0, 60.0, form))
+
+        near(placed(bolt, -20.0, 0.0).intersection(nut).volume(), 0.0, 1.0e-9, "it turns")
+        assert(placed(bolt, -18.0, 0.0).intersection(nut).volume() > 1.0, "and is not pushed through")
+    end for
+end the_widest_clearance_still_holds
