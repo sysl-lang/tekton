@@ -1,0 +1,256 @@
+module sh.sysl.tekton.picture
+
+import sh.sysl.png.{Image, decode}
+import sysl.buf.{Buf, Frozen, buf}
+import sysl.crypto.sha256
+import sysl.math.pi
+
+// Pictures on the surface of a part: what is in an image file, and how it is laid on.
+//
+// This touches no disk, no document and no graphics device. **All of it may be read by any thread at once**, as the triangles of a step are.
+
+// The longest side of a picture, which is the most the graphics device takes, and the most pixels it may have.
+const MAX_PICTURE_SIDE: usize = 16384
+const MAX_PICTURE_PIXELS: usize = 40 * 1024 * 1024
+
+// The most times a picture is repeated each way.
+const MAX_REPEAT: int = 1000
+
+// A picture as its file has it. Two with one mark are the same bytes.
+struct Picture
+    bytes: &sync Frozen[u8]
+    width: usize
+    height: usize
+    mark: (u64, u64)
+end Picture
+
+// The picture in these bytes, or why there is none. All of it is looked through, so one that is answered can be drawn.
+read_picture(bytes: &sync Frozen[u8]) -> Result[&sync Picture, string]
+    val (width, height) = sides_of(bytes.view())?
+
+    _ = decode(bytes.view()).map_err(why -> s"This PNG is damaged: ${why}")?
+
+    val digest = sha256(bytes.view())
+    val word = (from: usize) ->
+        var n = 0u64
+
+        for i in 0..<8 do n = n << 8 | u64(digest[from + usize(i)])
+
+        n
+
+    Ok(Picture(bytes, width, height, (word(0), word(8))))
+end read_picture
+
+private val SIGNATURE: []u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+// How many pixels wide and high a PNG says it is, told before it is unpacked, since a small file may unpack to a great deal.
+private sides_of(bytes: []const u8) -> Result[(usize, usize), string]
+    if bytes.len < 8 || bytes[0..<8] != SIGNATURE[..] then return Err("A picture must be a PNG file, and this is none")
+    if bytes.len < 24 then return Err("This PNG is damaged: the file ends too soon")
+
+    val number = (from: usize) -> usize(bytes[from]) << 24 | usize(bytes[from + 1]) << 16 | usize(bytes[from + 2]) << 8 | usize(bytes[from + 3])
+    val (width, height) = (number(16), number(20))
+
+    if width > MAX_PICTURE_SIDE || height > MAX_PICTURE_SIDE || width * height > MAX_PICTURE_PIXELS
+        return Err(s"A picture may be at most ${MAX_PICTURE_SIDE} pixels wide and high and have ${MAX_PICTURE_PIXELS / (1024 * 1024)} million pixels, and this PNG is ${width} by ${height}")
+
+    Ok((width, height))
+end sides_of
+
+// A picture at one size: four bytes a pixel, red, green and blue already as much less as the pixel is clear, and how solid it is.
+struct Level
+    width: usize
+    height: usize
+    pixels: Buf[u8]
+end Level
+
+// A picture as it is, and then at half the size again and again down to one pixel. **So what is seen from afar is the mean of what is there**,
+// and does not glitter.
+levels_of(picture: &sync Picture) -> Buf[Level]
+    val out: Buf[Level] = buf()
+    val image = decode(picture.bytes.view()).expect("a picture that was looked through")
+
+    out.push(Level(image.width, image.height, pixels_of(image)))
+
+    while out[out.len() - 1].width > 1 || out[out.len() - 1].height > 1 do out.push(halved(out[out.len() - 1]))
+
+    out
+end levels_of
+
+private pixels_of(image: Image) -> Buf[u8]
+    val out: Buf[u8] = buf()
+
+    out.reserve(image.width * image.height * 4)
+
+    if image.kind == 2 && image.depth == 8 && image.keyed == false
+        for i in 0..<image.width * image.height do out.extend([image.data[3 * i], image.data[3 * i + 1], image.data[3 * i + 2], 255])
+
+        return out
+
+    for y in 0..<image.height
+        for x in 0..<image.width
+            val p = image.at(x, y)
+            val a = u32(p.a)
+            val less = (c: u8) -> u8((u32(c) * a + 127) / 255)
+
+            out.extend([less(p.r), less(p.g), less(p.b), p.a])
+
+    out
+end pixels_of
+
+// Where one pixel of a picture that is made smaller comes from along one side: the first of those it is made of, and how much of each of
+// three it has.
+private struct Share
+    first: usize
+    of: [3]u64
+
+private shares(from: usize, to: usize) -> Buf[Share]
+    val out: Buf[Share] = buf()
+
+    for i in 0..<to
+        val (low, high) = (i * from, (i + 1) * from)
+        val first = low / to
+        var of: [3]u64 = [0; 3]
+
+        for k in 0..<3
+            val (a, b) = ((first + k) * to, (first + k + 1) * to)
+
+            if a < high then of[k] = u64(b.min(high) - a.max(low))
+
+        out.push(Share(first, of))
+
+    out
+end shares
+
+private halved(l: Level) -> Level
+    val (width, height) = ((l.width / 2).max(1), (l.height / 2).max(1))
+    val (across, down) = (shares(l.width, width), shares(l.height, height))
+    val whole = u64(l.width) * u64(l.height)
+    val out: Buf[u8] = buf()
+    val from = l.pixels.view()
+
+    out.reserve(width * height * 4)
+
+    for y in 0..<height
+        val rows = down[y]
+
+        for x in 0..<width
+            val columns = across[x]
+            var sum: [4]u64 = [0; 4]
+
+            for j in 0..<3
+                if rows.of[j] > 0
+                    for i in 0..<3
+                        if columns.of[i] > 0
+                            val at = ((rows.first + j) * l.width + columns.first + i) * 4
+                            val much = rows.of[j] * columns.of[i]
+
+                            for k in 0..<4 do sum[k] += much * u64(from[at + k])
+
+            for k in 0..<4 do out.push(u8((sum[k] + whole / 2) / whole))
+    end for
+
+    Level(width, height, out)
+end halved
+
+// How a picture goes round a part or onto it.
+enum Wrap derives Eq
+    // By longitude and latitude about the part's axis, once round and from pole to pole.
+    Ball
+
+    // Once round the axis, and once from one end of the part to the other along it.
+    Round
+
+    // Straight on along the axis, filling the part's sides across it.
+    Flat
+
+// What a script and a file call each.
+wrap_name(w: Wrap) -> string =
+    w match
+        Ball -> "ball"
+        Round -> "round"
+        Flat -> "flat"
+
+wrap_called(name: string) -> Option[Wrap] =
+    name match
+        "ball" -> Some(Ball)
+        "round" -> Some(Round)
+        "flat" -> Some(Flat)
+        _ -> None
+
+// A picture on a part. **It is told in the part's own space**, whatever that is moved, turned or stretched by, and in the box round the part:
+// from -1 to 1 along each side of it.
+struct Pictured
+    picture: &sync Picture
+    wrap: Wrap
+
+    // Which of the part's own axes it is about, or is laid on along: 0, 1 or 2.
+    axis: int
+
+    // How far it is turned, in degrees, to the left as one looks at the part from the end of the axis.
+    turn: real
+
+    // How often it is there from side to side and from top to bottom.
+    across: int
+    down: int
+
+    // How far it is moved to its right and up, as parts of its own sides.
+    right: real
+    up: real
+
+    // Along which of the part's own axes it is a mirror image of itself, since the part has become one of what it was.
+    back: [3]bool
+end Pictured
+
+impl Pictured
+    // Everything that makes it what it is, as text.
+    key(&sync self) -> string
+        val m = self.picture.mark
+
+        s"${m.0}.${m.1} ${wrap_name(self.wrap)} ${self.axis} ${self.turn} ${self.across} ${self.down} ${self.right} ${self.up} ${self.back[0]} ${self.back[1]} ${self.back[2]}"
+    end key
+
+    same_as(&sync self, other: &sync Pictured) -> bool = self === other || self.key() == other.key()
+
+    // The same on the mirror image of the part along some of its own axes.
+    turned_back(&sync self, x: bool, y: bool, z: bool) -> &sync Pictured =
+        Pictured(self.picture, self.wrap, self.axis, self.turn, self.across, self.down, self.right, self.up,
+                 [self.back[0] != x, self.back[1] != y, self.back[2] != z])
+
+    // Which of the part's own axes lead to the picture's right or to where longitude is 0, up or to where it is 90 degrees east, and along the axis, and
+    // whether each is taken the other way.
+    //
+    // A picture that lies flat is seen upright from above, from the right, which is where x leads to, and from the front, where y comes from.
+    ways(&sync self) -> [3](int, bool)
+        var out: [3](int, bool) = self.axis match
+            0 -> [(1, false), (2, false), (0, false)]
+            1 -> if self.wrap == Wrap.Flat then [(0, false), (2, false), (1, true)] else [(2, false), (0, false), (1, false)]
+            _ -> [(0, false), (1, false), (2, false)]
+
+        for i in 0..<3 do out[i] = (out[i].0, out[i].1 != self.back[out[i].0])
+
+        // What lies flat is turned by quarters.
+        if self.wrap == Wrap.Flat
+            for _ in 0..<(int((self.turn / 90.0).round()) % 4 + 4) % 4
+                val (right, up) = (out[0], out[1])
+
+                out[0] = up
+                out[1] = (right.0, !right.1)
+
+        out
+    end ways
+
+    // What takes a place in the picture as its wrap has it, from 0 to 1 from the left and from the top, to what is drawn there: how often, and then how
+    // far along.
+    laid(&sync self) -> [4]real
+        val round = if self.wrap == Wrap.Flat then 0.0 else self.turn / 360.0
+
+        [real(self.across), real(self.down), part_of_one((0.0 - round) * real(self.across) - self.right), part_of_one(self.up)]
+    end laid
+
+    // Whether what is past a side of the picture is the picture again, from side to side and from top to bottom.
+    goes_on(&sync self) -> (bool, bool) =
+        (self.wrap != Wrap.Flat || self.across > 1 || self.right != 0.0, self.down > 1 || self.up != 0.0)
+end Pictured
+
+private part_of_one(x: real) -> real = x - x.floor()

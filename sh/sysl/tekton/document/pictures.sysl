@@ -1,0 +1,79 @@
+module sh.sysl.tekton.document
+
+import sh.sysl.tekton.picture.Pictured
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.Buf
+
+// Pictures on the parts of a group, and where each lies on the one mesh the group has.
+//
+// **A picture is of the solid it was put on and stays with that**, in a group that is drawn in one colour too: where the solid is joined to others, or is cut,
+// what is left of its own surface has the picture. What a hole leaves is no part of that surface.
+
+// Whether a node has a picture that is seen, or a part of it has. What is cut out shows none, nor does what is inside of a shell or a hull.
+shows_pictures(node: &Node) -> bool
+    if node.pictured is Some(known) then return known
+
+    val found = node.picture.is_some() || node.keeps_faces && node.children.view().any(child -> !child.hole && shows_pictures(child))
+
+    node.pictured = Some(found)
+    found
+end shows_pictures
+
+// Whether the parts of a node are told apart when it is drawn, for their colours or for the pictures on them.
+private[document] is_looked_into(node: &Node) -> bool = shows_parts(node) || node.keeps_faces && shows_pictures(node)
+
+// The one colour the parts of a node are in, which is that of what it is in where there is one, and its own where it does not show theirs.
+private[document] color_over(node: &Node, over: Option[int]) -> Option[int] = if over.is_some() || shows_parts(node) then over else Some(node.tint)
+
+// The least a number in `tints_of` is that is not for a picture.
+private const LEAST_COUNT: int = -0x40000000
+
+private[document] is_mark(t: int) -> bool = t < LEAST_COUNT
+
+// Put two numbers that stand for a picture among tints.
+private[document] push_marks(p: &sync Pictured, out: *Buf[int])
+    var digest = 0xcbf29ce484222325u64
+
+    for b in p.key().bytes do digest = (digest ^ u64(b)) *% 0x100000001b3
+
+    for part in [digest, digest >> 32] do out.push(LEAST_COUNT - 1 - int(part & 0x3FFFFFFF))
+end push_marks
+
+// The picture of a part whose own space stands at `place` in that of a mesh, as it lies there.
+private[document] laid_on(doc: &Document, node: &Node, place: Affine) -> Option[&sync LaidPicture]
+    val picture = node.picture?
+    val box = box_uncut(doc, node)?
+    val (middle, half) = (box.center(), box.size() * 0.5)
+
+    // What is flat has room for a picture all the same.
+    val over = (i: int) -> 1.0 / half.axis(i).max(LEAST_HALF)
+    val ways = picture.ways()
+    val row = (i: usize) ->
+        val (axis, back) = ways[i]
+
+        Vec3(0.0, 0.0, 0.0).with_axis(axis, if back then 0.0 - over(axis) else over(axis))
+    val (a, b, c) = (row(0), row(1), row(2))
+    val told = Affine(Vec3(a.x, b.x, c.x), Vec3(a.y, b.y, c.y), Vec3(a.z, b.z, c.z), Vec3(0.0 - a.dot(middle), 0.0 - b.dot(middle), 0.0 - c.dot(middle)))
+
+    // A part that is reflected is so through the middle of its box as it is, with what is cut out of it.
+    val own = if node.mirror.any then told.after(reflection(node.mirror, doc.solid_box(node)?.center())) else told
+
+    Some(LaidPicture(picture, own.after(place.undone())))
+end laid_on
+
+private const LEAST_HALF: real = 1.0e-6
+
+// The box round a node in its own space before any reflection, **as if nothing were cut out of it**, so that a cut leaves the picture where it was.
+private box_uncut(doc: &Document, node: &Node) -> Option[Aabb]
+    if !node.keeps_faces || node.intersects || !node.children.view().any(child -> child.hole) then return doc.solid_box(node)
+
+    var box: Option[Aabb] = None
+
+    for child in node.children.view()
+        if !child.hole && !doc.local_of(child).is_empty()
+            val own = bounds_of_solid(placed_at(doc.local_of(child), affine_of(child.transform)))
+
+            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
+
+    box
+end box_uncut

@@ -1,0 +1,74 @@
+module sh.sysl.tekton.script
+
+import dev.slatelang.slate.host.{Args, HostValue, Slate}
+import sh.sysl.tekton.document.{MAX_SEGMENTS, ROUND_SEGMENTS}
+import sh.sysl.tekton.space.Vec3
+import sh.sysl.tekton.threads.{COARSEST, Form, MAX_THREAD_TRIANGLES, MOST_PART, Thread, metric_size, solid_of as solid_of_thread, triangle_count, usual_clearance}
+
+// The word `thread`: a rod with a screw thread round it, or the room one turns in, to cut out of something.
+
+// The fewest sides a thread has to a turn. With fewer its flats are no longer near the curve they stand for.
+private const LEAST_SIDES: int = 12
+
+private[script] define_thread(s: &Slate, session: &Session) -> Result[unit, string] =
+    define(s, session, "thread", args -> threaded(session, args))
+
+private threaded(session: &Session, args: Args) -> Result[HostValue, string]
+    val c = call(session, "`thread`", args, 0, 2, 3, "a diameter, a pitch and a length, or a metric size such as \"M8\" and a length",
+                 ["inside", "profile", "clearance", "left", "sides"])?
+    val named = c.count == 2
+    val (diameter, pitch) = if named then size_named(c)? else (c.length(0, "diameter")?, c.length(1, "pitch")?)
+    val length = c.length(c.count - 1, "length")?
+    val form = form_of(c)?
+    val inside = c.flag("inside")?
+
+    if named && form == Form.Round then return Err("a metric size such as \"M8\" has the metric profile: give `thread` a diameter and a pitch for a round one")
+
+    side_problem(Vec3(diameter, diameter, length)) match
+        Some(why) -> return Err(why)
+        None -> ()
+
+    val coarsest = COARSEST * diameter
+
+    if pitch > coarsest * (1.0 + 1.0e-9)
+        return Err(s"the pitch of a `thread` ${plain(diameter)} mm across may be at most a third of that, ${thousandths(coarsest)} mm, and this is ${plain(pitch)}")
+
+    if length < pitch then return Err(s"the length of a `thread` must be at least its pitch, which is ${plain(pitch)} mm, and this is ${plain(length)}")
+
+    val wanted = Thread(form, diameter, pitch, length, inside, clearance_of(c, pitch, inside)?, c.flag("left")?, c.sides(ROUND_SEGMENTS, LEAST_SIDES, MAX_SEGMENTS)?)
+    val triangles = triangle_count(wanted)
+
+    if triangles > real(MAX_THREAD_TRIANGLES)
+        return Err(s"this `thread` would be made of more than ${MAX_THREAD_TRIANGLES} triangles: give it fewer turns or fewer `sides`")
+
+    session.charge(1, 0)?
+    session.count_built(usize(triangles))?
+    session.kept(from_surface("Thread", solid_of_thread(wanted)?, UNCOLORED)?)
+end threaded
+
+private size_named(c: Call) -> Result[(real, real), string] =
+    c.at(0) match
+        Text(name) -> metric_size(name).ok_or(s"`thread` knows the metric sizes from \"M1.6\" to \"M64\" in their coarse pitch, and not \"${name}\": give it a diameter, a pitch and a length")
+        _ -> Err(s"`thread` takes a diameter, a pitch and a length, or a metric size such as \"M8\" in quotes and a length, and the first of these 2 values is ${c.given(0)}")
+
+private form_of(c: Call) -> Result[Form, string] =
+    c.option("profile") match
+        None | Some(Text("metric")) -> Ok(Form.Metric)
+        Some(Text("round")) -> Ok(Form.Round)
+        Some(v) -> Err(s"`profile` of `thread` must be \"metric\" or \"round\", and this is ${said(c.session, v)}")
+
+private clearance_of(c: Call, pitch: real, inside: bool) -> Result[real, string]
+    val given = c.option("clearance") match
+        Some(v) -> v
+        None -> return Ok(if inside then usual_clearance(pitch) else 0.0)
+
+    if !inside then return Err("`clearance` is for a `thread` with `inside: true`: the outside one is always its full size")
+
+    val x = number_in(c.session, given, "`clearance` of `thread`")?
+    val most = MOST_PART * pitch
+
+    if x >= 0.0 && x <= most * (1.0 + 1.0e-9) then Ok(x)
+    else Err(s"`clearance` of a `thread` with a pitch of ${plain(pitch)} mm must be from 0 to a quarter of that, ${thousandths(most)} mm, and this is ${plain(x)}")
+end clearance_of
+
+private thousandths(x: real) -> string = plain((x * 1000.0).round() / 1000.0)

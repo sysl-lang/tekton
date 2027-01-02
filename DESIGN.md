@@ -290,12 +290,53 @@ nothing else about it is different: selecting, moving, snapping, contact, measur
   where it is a part of another group that does not show its parts'; where it is made an editable mesh; and where the
   kernel names a solid that no part has. A hole is drawn as every hole is. In the slices of `--views` the whole is one solid.
 
+### Pictures on parts
+
+A script's solid may carry a picture, a PNG wrapped round it or laid on it (`.pictured`, `script/picture_words.sysl`). `picture` reads
+the file and says how one lies, `document/pictures.sysl` says which triangles show which, and `renderer/pictures.sysl` draws them.
+
+```slate
+show(sphere(120).pictured("globe.png", { wrap: "ball" }).turned(0, 23.4, 0))
+```
+
+| `wrap` | where the picture is |
+|---|---|
+| `"ball"` | by longitude and latitude about the solid's z axis, once round and from pole to pole: the left side is at longitude -180, which is -x, the middle at +x, a quarter further at +y, and the top is the north pole |
+| `"round"` | once round the z axis, from the same place, and once up the height. The ends show the colour |
+| `"flat"` | laid on from above, filling the width and the depth, with its right side at +x and its top at +y. Only what faces up shows it |
+
+- **Options**: `axis`, `"x"`, `"y"` or `"z"`, for another axis than z, where a flat picture on `"y"` is seen from the front and one on `"x"` from
+  the right; `turn`, degrees about the axis, a flat picture by quarters only; `repeat`, a whole number or two, across and down, up to 1000;
+  and `move`, `[right, up]` in parts of the picture.
+- **The place is the solid's own**, in the box it has before anything is cut from it. So the picture is moved, turned, scaled, mirrored and
+  jointed with it, in a scene that runs and a film too, and it makes no difference whether the solid is turned before `.pictured` or after.
+  A ball stretched into an egg has its map stretched with it.
+- **The place in the picture is worked out for every pixel**, from where on the solid the pixel is, and not at the corners. So nothing goes
+  through the kernel's joining, a picture does not pinch at the poles or bend with the facets, and a cut leaves the rest of it where it was.
+- **Large pictures do not shimmer**: each is kept at half the size, a quarter and so on. How much of the picture a pixel covers is worked out from
+  the solid's own place, which has no jump at longitude 180 where the two sides meet, so no line shows there.
+- **Clear places show the solid's colour**, and half clear ones a mixture. The light, the creases and the shadow are as they are without a picture.
+- **What a cut opens up is plain**, in the colour it would have had: the inside of a solid has no picture. So are the walls of `.hollow`
+  and a solid that is used as a hole.
+- **In a combination each solid keeps its own picture.** One on a combination is over all of it, in the box of the whole, and hides those
+  below it. A picture shows on a group that is drawn in one colour too.
+- **A solid that is bent, pulled, made soft or made an editable mesh has no picture any more**, since it is another shape: a picture
+  is put on after that. Parts of a hull show none. The slices of `--views` and every exported STL and 3MF have no pictures.
+- **Only PNG is read**, up to 16384 pixels on a side and 40 million altogether. Every bit depth and kind is shown as 8 bits a channel.
+- **Model files' own places in a picture** (`vt` in an OBJ) are passed over. They belong to corners, where these are worked out from
+  the solid, so they would be another kind of `Wrap`, with numbers beside the corners.
+- **A solid without a picture is drawn by the shaders it always was**, and every solid without one costs one test.
+
+A document holds the PNG as it was read (§ Files). The picture is unpacked once for as long as the document holds the
+file, and once more by a thread that joins an item or works out the steps of a played parameter, since it reads the document for itself. A map of 4096 x 2048
+pixels in a file of 12 MB makes a `--picture` 0.7 seconds longer.
+
 ## Files
 
 A document is saved as plain text in `sh.sysl.tekton.files`: HOCON whose first line is `tekton = 2` (`3` when it holds
 an intersection, a hollow shell or Rigid off, `4` when it holds an exact colour, `5` when it holds a sketched shape, `6`
 when it holds a loft, `7` when it holds a scripted item, `8` when it holds a mesh, `9` when a script holds a model file, `10` when it holds an
-editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts, `14` when a script holds a file of any bytes), the format version, read by itself before anything else, so a
+editable mesh, `11` when a script holds a data file, `12` when a group says whether it shows its parts' colours, `13` when a group is the hull of its parts, `14` when a script holds a file of any bytes or a part has a picture), the format version, read by itself before anything else, so a
 newer format is told "too new" whatever else it holds. It holds the tree, `next` (the id the next node gets) and `last`
 (what the next shape is placed beside). Meshes are derived, and the selection and the history belong to a session. Every
 number is written as the shortest text that reads back as the same value, so a saved document comes back bit for bit. A
@@ -443,6 +484,10 @@ models = [
 - **A file of any bytes stands in that list too**, for a word that reads what is neither a model nor text, a font for one. It has
   its `bytes` in base64 where a data file has its `text`, goes by the same rule for its name, and counts against the same limits:
   16 MB for one, and 64 MB for a script with its data files.
+- **A picture a script puts on a part** is such a file, and nothing is written of it but the file, since the script puts it on again. A part that
+  no script makes, as after Ungroup, says its own: `picture = { id = 1, wrap = flat, axis = x, turn = 0.0, repeat = [2, 3], move = [0.5, 0.0],
+  back = [false, true, false] }`, where `back` is the axes it is mirrored on, and the document has a list `pictures` of an `id` and its `bytes`, once
+  for each picture however many parts have it. A picture that nothing has on it, one that is not there and one that is no PNG are refused.
 - **Opening reads no model and no data from the disk.** A name the document has nothing for is the script's failure, like any other.
 - A name no script could give (one with `..` in it), a model that is not there or that no script holds, two of one name in one
   script, a place that is none, and models that place more than 100 million triangles altogether are refused with their line.
@@ -1019,6 +1064,7 @@ build on an Apple silicon Mac.
 | cameras | `lens`: a camera or a range finder in the scene as plain numbers, under `script`, `document`, `facts` and `renderer` (§ Cameras in the scene) |
 | interface | `sysl-lang/syslui` on `sysl-lang/syslui-sdl`, drawn over the viewport |
 | model files | `models`: other programs' files into closed solids (§ Reading model files) |
+| pictures | `picture`: a PNG, and how it lies on a solid, under `data`, `document` and `renderer` (§ Pictures on parts) |
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
 | scripting | slate, embedded in the application (§ Scripting) |
@@ -1049,8 +1095,8 @@ show(lid.at(0, 50, 0))
 ```
 
 `script/hook.sl` is a longer one, a wall hook with countersunk screw holes. `script/rack.sl` is a rack for screwdrivers,
-made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/hose.sl` is one with other solids on it, `script/soft_lever.sl` one that bulges as it bends, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
-(§ Soft shapes), and `script/twist_vase.sl` is one mesh in several forms. The tests run them all.
+made of an outline, with its holes in a row. `script/crank_handle.sl` is a crank made of hulls, `script/name_tag.sl` a tag with words on it, `script/screw_jar.sl` a jar with a lid that screws on it. `script/bottle.sl` is a drawn surface changed by tables. `script/jug.sl` is a surface shaped by areas, `script/ripple_panel.sl` one shaped by numbers the script works out, and `script/grip_sleeve.sl` has a cover over one. `script/robot_arm.sl` is a machine with joints (§ Machines), `script/lizard.sl` is one solid with joints in it, `script/soft_lever.sl` another with a soft volume under its surface, `script/hose.sl` is one with other solids on it, `script/lamp.sl` is a drawn surface that came with its joints and shares, two are soft
+(§ Soft shapes), `script/twist_vase.sl` is one mesh in several forms, and `script/globe.sl` has a picture round a ball. The tests run them all.
 
 **A script describes a solid, and Tekton builds it.** The words answer values made of the document's own operations. No
 triangle passes through slate, and the kernel builds the parts when the script has ended. **Two things are asked of it
@@ -1080,6 +1126,7 @@ measure.
 | `.scaled(f)`, `.scaled(x, y, z)` | sized from the origin |
 | `.mirrored("x")` | reflected through the plane where that axis is 0 |
 | `.colored("#rrggbb")` | a part has one colour, and a combination has its first solid's |
+| `.pictured("map.png", { wrap: "ball" })` | a PNG beside the script wrapped round the solid, `"ball"` or `"round"`, or laid on it, `"flat"`, with `axis`, `turn`, `repeat` and `move` (§ Pictures on parts) |
 | `.rounded(r)`, `.chamfered(r)` | the edges of a box or a cylinder, before it is combined |
 | `.hollow(wall)`, `.hollow(wall, { open: true })` | a shell, closed or open at the top |
 | `.find(question)` | a list of the faces, edges or corners that answer, each a record of its facts |
@@ -1094,6 +1141,7 @@ measure.
 | `outline([[x, y], [x, y, r], ...])` | a flat outline through these points and back to the first; a third number rounds that corner |
 | `circle(d)` | a round outline about the origin |
 | `lettering("words")`, `lettering("words", { size, font, align, spacing, line })` | words as an outline, in Tekton's font or one beside the script (Lettering, below) |
+| `thread(d, pitch, length)`, `thread("M8", length)` | a rod with a screw thread round it, or with `{ inside: true }` the room one turns in, to cut out of something (Screw threads, below) |
 | `.at(x, y)` of an outline, `a - b` of two | moved by that much; an opening cut in it |
 | `.pulled_up(h)` | a solid of an outline, straight up |
 | `.spun()`, `.spun(degrees)` | an outline turned about the line where x is 0: x is how far out, y how high |
@@ -1246,6 +1294,56 @@ show(box(70, 30, 3) + name.pulled_up(1.8).at(0, 2, 2))
   by.
 
 `script/name_tag.sl` has a name that stands up from a tag and a line cut into it.
+
+**A screw thread** is a solid that stands on z = 0 about the z axis (`threads/`, which knows nothing of slate; the word is
+`script/thread_words.sysl`):
+
+```slate
+val bolt = polygon_prism(15, 5.3) + thread("M8", 20).at(0, 0, 4.3)
+val nut = polygon_prism(15, 6.5) - thread("M8", 6.5, { inside: true })
+val neck = thread(50, 4, 9, { profile: "round" })
+```
+
+It takes a diameter, a pitch and a length, or a metric size by its name, `"M1.6"` to `"M64"`, for its diameter and coarse pitch. The
+diameter is across the crests of the outside thread, and the inside one that fits it is made with the same numbers.
+
+| option | what, and what it is without it |
+|---|---|
+| `inside` | `true` for the room an outside thread turns in, which is cut out of a nut or a lid |
+| `profile` | `"metric"`, or `"round"` for containers |
+| `clearance` | of an inside thread: how far its surface is from that of the outside one, 0 to a quarter of the pitch. Without it, 0.15 mm, or a fifth of the pitch where that is less (below 0.75) |
+| `left` | `true` for a left-handed one |
+| `sides` | how many flat sides a turn has, 12 to 512, or 64 |
+
+- **The metric profile is the basic one of ISO 68-1**: flanks 60 degrees apart, a flat of an eighth of the pitch on the crest and of a
+  quarter in the groove. The diameters measured on the solid are those of ISO 724 to 0.0006 mm, for M3, M8 and M20.
+- **The round profile is Tekton's own**: crests and grooves are equal arcs of 120 degrees, 0.289 of the pitch deep, and as steep as a metric flank
+  only where they meet. An arc is six straight pieces. It fits its own inside thread, and is no bottle maker's.
+- **The clearance is the gap, measured square to the two surfaces, when one is in the middle of the other**, and it is the same on the flanks, the
+  crests and the grooves. All of it is in the inside thread; the outside one has its full size. So the crests and grooves of the inside thread are
+  wider across by twice the clearance, a metric flank is farther out by twice it, and a metric nut slides along its bolt by 2.3 times it. 0.15 mm is
+  chosen as what a filament printer with a nozzle of 0.4 mm should keep open; **no print has been tried**. A lid wants more, 0.2 to 0.3.
+- **The flat sides never eat into the clearance**: an outside thread has the corners of its sides on the true surface, an inside one their middles. With 64
+  sides the gap is so at most 0.0012 of the diameter wider than asked.
+- **Both ends are chamfered at 45 degrees**, an outside thread's from just under its grooves and an inside one's from a twentieth of the pitch over its crests, so a
+  thread begins as a ridge that grows from nothing on the rod, with nothing thin standing by itself. An inside thread as long as a block is high
+  goes right through it and has its chamfers at the faces; one that sticks out of the block has them outside, where they cut nothing.
+- **Where the two fit**: in both the middle of a crest is at z = 0 where y is 0 and x more than 0. One stays in the other when it is moved along z by h
+  and turned by 360 h / pitch degrees, the other way round for a left one.
+- The pitch is at most a third of the diameter, the length at least a pitch, and one thread at most 500000 triangles. Those and every option out of its range are refused at
+  the line.
+- **What it costs**, as a whole run of the program that writes an STL: M8 x 20 is 8772 triangles and 0.1 s, a round one 50 across and 40 long with 96 sides 23408 and 0.1 s, 500 turns
+  256580 and 0.4 s. An empty run takes 0.05 s.
+
+What it does badly:
+
+- It has one start, and no way to leave a chamfer off: where a thread joins a head or a body, sink its end in by 0.7 of its pitch, or there is a small groove round the joint.
+- There are no tolerance classes: a real nut or bolt may be tight on a printed one. A metric size has its coarse pitch only.
+- A metric flank hangs over at 30 degrees from level when it is printed standing. Printers bridge so little, but the underside is rougher than the top.
+- **It is a mesh once it is made.** After Ungroup it is a thing called Thread whose diameter and pitch cannot be changed, and it is made in a script only: the palette
+  has none. `.hollow` takes it only up to 5000 triangles.
+
+`script/screw_jar.sl` has both kinds, side by side as they are printed.
 
 **A model file is a solid like any other** (`script/model.sysl`):
 
@@ -2076,8 +2174,15 @@ the outside of it is drawn together by a quarter. On top of a joint that is fold
 - **It is worked out once in a run** for a solid and a skin, and counts against the same limits. 48,672 triangles over 100,352 take 0.15 s, and then 1 ms for a position and 9 ms to make a solid of it;
   12 ms in all in a script.
 - **What mends the surface under it moves it too**, by as much, so it stays over the same place. In a rod wrung by 90 degrees a layer that lay 1 mm off lies from 0.66 to 1 mm off, and by 140 from 0.25.
-- **In the narrow gap under a limb that hangs close**, two corners of a layer side by side may lie over places far apart, one on the limb and one beside it: 3 mm and 35 mm in one case. Raised, the side between them is drawn out fifty times as long, and a few faces there
-  fold over. It is no hole, but shows as a dark line where creases are shaded.
+- **Where a layer goes across a hollow**, as under a limb that hangs close, two of its corners side by side lie over places far apart, one on the limb and one beside it: 3 mm and 35 mm in one case. Raised, the
+  side between them would be drawn out as far as the two go apart, and the faces there fold over. So where the places of a side are more than three times as far apart as its ends, and their shares differ by more than a
+  fiftieth, the corners round it are laid along the surface between the two (`evening.sysl`): down into the hollow and up again, as far off on either side as that way is long. They are then
+  laid evenly among each other, 30 times over. So they still go with places of the surface. Every other corner keeps its place to the last bit, and at rest nothing moves.
+  - In a shell 7 mm off a block with a limb beside it, lifted by 160 degrees, the longest side in the hollow was drawn out 105 times, and is 6.6; 123 sides were folded, and 12 are. Up to 100 degrees none is.
+  - To smooth the shares over the layer itself is simpler and no cure: halfway between two parts far turned, a corner goes straight across and not round, so the layer went up to 9 mm under the surface and its edge was drawn in.
+  - It costs about a microsecond for each corner that is moved and each time: 0.18 s for 7,000 of them, once. A position takes no longer.
+  - **Not where the way over the surface is more than five times as long as straight across**, as from one of two long limbs side by side to the other, or where there is none. A band round both is still drawn out between them.
+  - An open edge that goes across a hollow sinks a little into it, and a thin layer that is drawn out far may still have its two sides come through each other there, which shows as a dark speck at most.
 - **Nothing pushes a layer out.** A sleeve 1 mm off a rod 20 mm thick is from 0.85 to 1.11 mm off it in a bend by 45 degrees, and in one by 90 from 0.99 to 1.19 on the outside, while inside the bend, where the
   rod goes through itself, it is up to 0.54 mm in the rod. So a thin layer shows through at a sharp bend, and waves as high as a bellows' go through each other inside one. A larger `soft` helps: with 2.5, the sleeve and the
   bellows of `script/hose.sl`, 0.4 mm off, do not touch the hose bent by 72 degrees.
@@ -2504,7 +2609,8 @@ their own tests, so most changes never need the whole application linked or a wi
    - **Threads**: a thread shape, outside (a bolt, a bottle's neck) or inside (a nut, a lid), from a diameter,
      a pitch, a length and a profile (ISO metric, or a rounder container thread), with a clearance so a lid
      printed with an inside thread fits a neck printed with the matching outside one. It is a shape like any
-     other, so it is grouped with a cylinder to make a neck, or with a hole to make a lid.
+     other, so it is grouped with a cylinder to make a neck, or with a hole to make a lid. **Done in a script**, as the word `thread`
+     (§ Scripting); not yet in the palette.
    - **Section view**: View → Section cuts the view (not the model) along a plane the user drags, so the walls,
      the fit of a lid and the inside of a hollow are seen in cross-section, the cut faces filled.
    - **Push/pull**: dragging a flat face of a shape moves that face along its normal, lengthening or

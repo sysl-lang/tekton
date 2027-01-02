@@ -5,6 +5,7 @@ import sh.sysl.manifold.{Manifold, circle, cube, cylinder, sphere, batch, batch_
 import sh.sysl.quaternion.Quaternion
 import sh.sysl.tekton.kernel.{exact, solid_of_mesh, surfaces_of}
 import sh.sysl.tekton.models.{Model, Shape as ModelShape}
+import sh.sysl.tekton.picture.Pictured
 import sh.sysl.tekton.profile.Profile
 import sh.sysl.tekton.skin.{Edited, Picked, Skin}
 import sh.sysl.tekton.space.{Aabb, Mat4, Vec3, vec3}
@@ -404,6 +405,12 @@ struct Node
     // The parts it is drawn from while it is not joined. Where the whole stands makes no difference to them.
     apart: Option[&Apart] = None
 
+    // The picture on its surface, which is for the eye alone: the solid is the same with one and without.
+    picture: Option[&sync Pictured] = None
+
+    // Whether it or a part of it has a picture that is seen, once that has been asked (`shows_pictures`).
+    pictured: Option[bool] = None
+
     local = self.derived.local
 
     mesh = self.derived.mesh
@@ -517,7 +524,7 @@ struct Node
     // This node somewhere else: the same triangles, unless they were built at a size `t` changes.
     private with_transform(&self, t: Transform) -> &Node =
         Node(self.id, self.operation, t, self.mirror, self.tint, self.hole, self.clearance, self.shell, self.script,
-             self.children, self.derived_at(t), None, None, self.own_colors, self.apart)
+             self.children, self.derived_at(t), None, None, self.own_colors, self.apart, self.picture)
 
     // This node reflected otherwise and placed by `t`: its own solid is another, made of the same outline.
     //
@@ -527,29 +534,30 @@ struct Node
         self.operation match
             Skinned(skin, name) ->
                 Node(self.id, Operation.Skinned(skin.reflected(m.x, m.y, m.z), name), reflected_place(skin, t, m), NO_MIRROR,
-                     self.tint, self.hole, self.clearance, self.shell, None, self.children, underived(), None, None)
+                     self.tint, self.hole, self.clearance, self.shell, None, self.children, underived(), None, None,
+                     picture = self.picture.map(p -> p.turned_back(m.x, m.y, m.z)))
             _ ->
                 Node(self.id, self.operation, t, m, self.tint, self.hole, self.clearance, self.shell, self.script,
-                     self.children, self.only_drawn(), None, None, self.own_colors)
+                     self.children, self.only_drawn(), None, None, self.own_colors, picture = self.picture)
 
     // This node in another colour, or a group drawn in those of its parts: the same solid in the same place.
     private drawn_in(&self, tint: int, own_colors: bool) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, tint, self.hole, self.clearance, self.shell, self.script,
-             self.children, self.derived, self.solid, self.bounds, own_colors)
+             self.children, self.derived, self.solid, self.bounds, own_colors, picture = self.picture)
 
     // This node as solid or as hole: the same triangles in the same place, but a clearance grows only a hole, so
     // a node with one cuts from somewhere else, and one built at its real size is built again at the new one.
     private with_hole(&self, hole: bool) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, hole, self.clearance, self.shell,
              self.script, self.children, if self.sized_by_scale && self.clearance != 0.0 then underived() else self.derived,
-             if self.clearance == 0.0 then self.solid else None, self.bounds, self.own_colors)
+             if self.clearance == 0.0 then self.solid else None, self.bounds, self.own_colors, picture = self.picture)
 
     // This node with another clearance: the same triangles in the same place, cut from somewhere else; for a
     // hole built at its real size, built again at the size it now cuts.
     private with_clearance(&self, clearance: real) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, clearance, self.shell,
              self.script, self.children, if self.sized_by_scale && self.hole then underived() else self.derived, None,
-             self.bounds, self.own_colors)
+             self.bounds, self.own_colors, picture = self.picture)
 
     // This shape with another number of sides, so nothing derived from the old one holds.
     private with_segments(&self, segments: int) -> &Node =
@@ -572,22 +580,22 @@ struct Node
 
     private with_operation(&self, operation: Operation) -> &Node =
         Node(self.id, operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             self.script, self.children, underived(), None, None, self.own_colors)
+             self.script, self.children, underived(), None, None, self.own_colors, picture = self.picture)
 
     // This node hollowed otherwise: nothing derived from the old shell holds, and what a sketch's outline makes does.
     private with_shell(&self, shell: Shell) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, shell,
-             self.script, self.children, self.only_drawn(), None, None, self.own_colors)
+             self.script, self.children, self.only_drawn(), None, None, self.own_colors, picture = self.picture)
 
     // This node made of other children, so nothing derived from the old ones holds.
     private with_children(&self, children: Buf[&Node]) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             self.script, children.freeze(), underived(), None, None, self.own_colors)
+             self.script, children.freeze(), underived(), None, None, self.own_colors, picture = self.picture)
 
     // This scripted item with what another run of its script made in place of its parts.
     private with_run(&self, script: &Script, parts: Buf[&Node]) -> &Node =
         Node(self.id, self.operation, self.transform, self.mirror, self.tint, self.hole, self.clearance, self.shell,
-             Some(script), parts.freeze(), underived(), None, None, self.own_colors)
+             Some(script), parts.freeze(), underived(), None, None, self.own_colors, picture = self.picture)
 
     // This scripted item as a plain group of the same parts: the same solid, so all that was derived holds.
     //
@@ -596,7 +604,7 @@ struct Node
         val one = if self.own_colors && !self.is_hollow then only_tint(tints_of(self)) else None
 
         Node(self.id, self.operation, self.transform, self.mirror, one.unwrap_or(self.tint), self.hole, self.clearance, self.shell,
-             None, self.children, self.derived, self.solid, self.bounds, self.own_colors && one.is_none())
+             None, self.children, self.derived, self.solid, self.bounds, self.own_colors && one.is_none(), picture = self.picture)
     end without_script
 
     // Why this scripted item has no parts, where its script failed when its file was opened.
@@ -674,7 +682,8 @@ struct Node
         s"${self.id} ${name} ${self.tint} ${self.hole} ${t.translation.x} ${t.translation.y} ${t.translation.z} " +
         s"${q.w} ${q.x} ${q.y} ${q.z} ${t.scale.x} ${t.scale.y} ${t.scale.z}${mirror_text(self.mirror)}" +
         s"${if self.clearance == 0.0 then "" else s" clearance:${self.clearance}"}${shell_text(self.shell)}" +
-        s"${if self.is_group && self.own_colors != self.script.is_some() then s" own_colors:${self.own_colors}" else ""} (${parts})"
+        s"${if self.is_group && self.own_colors != self.script.is_some() then s" own_colors:${self.own_colors}" else ""}" +
+        s"${self.picture.map(p -> s" picture:${p.key()}").unwrap_or("")} (${parts})"
     end model
 
     // The node of this id, this one or one under it.
@@ -2379,7 +2388,7 @@ struct Document
 
         Node(id, node.operation, t, node.mirror, node.tint, node.hole, node.clearance, node.shell, node.script,
              parts.freeze(), node.derived_at(t),
-             if same then node.solid else None, if same then node.bounds else None, node.own_colors)
+             if same then node.solid else None, if same then node.bounds else None, node.own_colors, picture = node.picture)
     end fresh_copy
 
     // The things on the ground that are selected, in the order they stand.
@@ -2942,8 +2951,13 @@ altered(node: &Node, t: Transform, tint: int, hole: bool, shell: Shell) -> &Node
     val n = shelled.with_transform(t).with_hole(hole)
 
     Node(n.id, n.operation, n.transform, n.mirror, tint, n.hole, n.clearance, n.shell, n.script, n.children, n.derived,
-         n.solid, n.bounds, n.own_colors)
+         n.solid, n.bounds, n.own_colors, picture = n.picture)
 end altered
+
+// This node with this picture on it, or with none: the same solid in the same place.
+pictured(node: &Node, picture: Option[&sync Pictured]) -> &Node =
+    Node(node.id, node.operation, node.transform, node.mirror, node.tint, node.hole, node.clearance, node.shell, node.script, node.children,
+         node.derived, node.solid, node.bounds, node.own_colors, picture = picture)
 
 // This node reflected once more along its own y axis, through the middle of its own box, and placed by `t`.
 turned_back(node: &Node, t: Transform) -> &Node = node.with_mirror(t, node.mirror.flipped(1))
@@ -2952,14 +2966,14 @@ turned_back(node: &Node, t: Transform) -> &Node = node.with_mirror(t, node.mirro
 // stands for. So all that was derived holds.
 relabeled(node: &Node, id: int, tint: int, parts: Buf[&Node]) -> &Node =
     Node(id, node.operation, node.transform, node.mirror, tint, node.hole, node.clearance, node.shell, node.script,
-         parts.freeze(), node.derived, node.solid, node.bounds, node.own_colors)
+         parts.freeze(), node.derived, node.solid, node.bounds, node.own_colors, picture = node.picture)
 
 // This node as a thing of a scene that runs, by another id, and all in one tint where one is given. Its solid and its triangles are the same.
 staged(node: &Node, id: int, tint: Option[int]) -> &Node
     val own = node.drawn_in(tint.unwrap_or(node.tint), node.own_colors && tint.is_none())
 
     Node(id, own.operation, own.transform, own.mirror, own.tint, own.hole, own.clearance, own.shell, own.script, own.children, own.derived, own.solid,
-         own.bounds, own.own_colors)
+         own.bounds, own.own_colors, picture = own.picture)
 end staged
 
 // The smallest and largest a side of this node may be made, in millimetres: a sketch may be as thin as an outline is
