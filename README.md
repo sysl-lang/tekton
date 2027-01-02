@@ -138,6 +138,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `joints` | things with joints: hinges, sliders and balls, their ranges, positions and blends of them, and reaching for a point or aiming at one | quaternion |
 | `soft` | soft shapes: eggs and limbs that melt into one another, or are scooped out, as one smooth solid | Manifold, quaternion |
 | `data` | data files: a text, and the table of numbers in it | |
+| `picture` | pictures: a PNG, and how one is wrapped round a solid or laid on it | png |
 | `forms` | one mesh in several forms, what other programs call shape keys: whether meshes are drawn alike, the blend of their forms by amounts, and what a blend comes to | |
 | `skinning` | any closed mesh bent by any tree of joints, loose layers over it, and a smooth seam onto another solid | Manifold, quaternion |
 | `skin` | a solid as a skin of flat faces: finding its faces, edges and corners by a question, and moving, turning, stretching and extruding them | Manifold, quaternion |

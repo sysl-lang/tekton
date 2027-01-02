@@ -1,0 +1,82 @@
+module sh.sysl.tekton.picture
+@tests
+
+import sh.sysl.png.{encode, image}
+import sysl.buf.{Buf, Frozen, buf}
+
+private png(width: usize, height: usize, kind: u8, rows: []const u8) -> &sync Frozen[u8] = encode(image(width, height, kind, 8, rows).unwrap()).unwrap().freeze()
+
+private frozen(bytes: []const u8) -> &sync Frozen[u8]
+    val out: Buf[u8] = buf()
+
+    out.extend(bytes)
+    out.freeze()
+end frozen
+
+private refused(bytes: &sync Frozen[u8]) -> string = read_picture(bytes).err().expect("refused")
+
+@test
+only_a_whole_png_is_a_picture()
+    val good = png(2, 1, 2, [1, 2, 3, 4, 5, 6])
+    val p = read_picture(good).unwrap()
+
+    assert_eq((p.width, p.height), (2usize, 1usize))
+    assert(p.mark == read_picture(frozen(good.view())).unwrap().mark && p.mark != read_picture(png(2, 1, 2, [1, 2, 3, 4, 5, 7])).unwrap().mark)
+
+    val jpeg: []u8 = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 74, 70, 73, 70]
+
+    for other in [frozen([]), frozen(jpeg[..]), frozen("GIF89a and more".bytes), frozen(good.view()[0..<7])]
+        assert_eq(refused(other), "A picture must be a PNG file, and this is none")
+
+    for cut in 8..<good.len() do assert(refused(frozen(good.view()[0..<cut])).starts_with("This PNG is damaged: "), s"cut at ${cut}")
+
+    val spoilt: Buf[u8] = buf()
+
+    spoilt.extend(good.view())
+    spoilt[good.len() - 20] ^= 0x40
+    assert(refused(spoilt.freeze()).starts_with("This PNG is damaged: "))
+end only_a_whole_png_is_a_picture
+
+@test
+a_picture_that_says_it_is_too_large_is_refused_before_it_is_unpacked()
+    for (width, height) in [(20000u32, 1u32), (1u32, 20000u32), (16000u32, 16000u32), (0xFFFFFFFFu32, 0xFFFFFFFFu32)]
+        val bytes: Buf[u8] = buf()
+
+        bytes.extend(png(1, 1, 0, [0]).view())
+
+        for i in 0..<4
+            bytes[16 + usize(i)] = u8(width >> u32(24 - 8 * i) & 0xFF)
+            bytes[20 + usize(i)] = u8(height >> u32(24 - 8 * i) & 0xFF)
+
+        assert_eq(refused(bytes.freeze()),
+                  s"A picture may be at most 16384 pixels wide and high and have 40 million pixels, and this PNG is ${width} by ${height}")
+end a_picture_that_says_it_is_too_large_is_refused_before_it_is_unpacked
+
+@test
+a_picture_is_halved_down_to_one_pixel_by_its_means()
+    val rows: Buf[u8] = buf()
+
+    // Five by three, each pixel a fifteenth part brighter than the one before.
+    for i in 0..<15 do rows.push(u8(i * 15))
+
+    val levels = levels_of(read_picture(png(5, 3, 0, rows.view())).unwrap())
+    val sides: Buf[(usize, usize)] = buf()
+
+    for l in levels.view() do sides.push((l.width, l.height))
+
+    assert(sides.view() == [(5usize, 3usize), (2usize, 1usize), (1usize, 1usize)])
+    assert_eq(levels[2].pixels[0], 105u8, "the mean of all of them")
+    assert_eq(levels[2].pixels[3], 255u8)
+
+    // A clear pixel has no colour to give.
+    val half = levels_of(read_picture(png(2, 1, 6, [200, 100, 0, 255, 255, 255, 255, 0])).unwrap())
+
+    assert(half[1].pixels.view() == [100u8, 50u8, 0u8, 128u8])
+end a_picture_is_halved_down_to_one_pixel_by_its_means
+
+@test
+a_wrap_has_one_name()
+    for w in [Wrap.Ball, Wrap.Round, Wrap.Flat] do assert_eq(wrap_called(wrap_name(w)), Some(w))
+
+    assert_eq(wrap_called("cube"), None)
+end a_wrap_has_one_name

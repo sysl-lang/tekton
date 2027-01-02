@@ -25,11 +25,11 @@ private const LEAST_COVER: real = 0.001
 // The most pairs of triangles that are looked at, past which what is left stays as the kernel has it.
 private const MOST_PAIRS: int = 2000000
 
-// A triangle of the mesh that may be covered: the part it is of with that one's tint, and the one before it in the same cell,
+// A triangle of the mesh that may be covered: the part it is of with that one's look, and the one before it in the same cell,
 // or -1. The triangles themselves, and the smallest box that holds each, are in lists of their own beside these.
 private struct Link
     owner: int
-    tint: int
+    look: int
     before: int
 
 private struct Unders
@@ -42,7 +42,7 @@ private struct Unders
 
     // Lay down a triangle of a part that may be covered in these rooms, if it reaches into one. One that is `turned` has its corners the
     // other way round.
-    private lay(&self, rooms: &Rooms, owner: int, tint: int, a: Vec3, b: Vec3, c: Vec3, turned: bool)
+    private lay(&self, rooms: &Rooms, owner: int, look: int, a: Vec3, b: Vec3, c: Vec3, turned: bool)
         val box = Aabb(least(a, b, c), greatest(a, b, c))
 
         if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f)
@@ -51,7 +51,7 @@ private struct Unders
             val before = self.cells.get(key).unwrap_or(-1)
 
             self.cells.put(key, int(self.links.len()))
-            self.links.push(Link(owner, tint, before))
+            self.links.push(Link(owner, look, before))
             self.boxes.push(box)
             self.faces.push(f)
     end lay
@@ -111,13 +111,13 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
 
         if rooms.each.len() == 0 then continue
 
-        val tint = parts[usize(owners[r])].tint
+        val look = parts[usize(owners[r])].look
         var i = usize(of.starts[r])
 
         while i < usize(of.starts[r + 1])
             val (a, b, c) = (corner(i), corner(i + 1), corner(i + 2))
 
-            u.lay(rooms, owners[r], tint, a, b, c, false)
+            u.lay(rooms, owners[r], look, a, b, c, false)
             i += 3
     end for
 
@@ -134,19 +134,47 @@ private[document] covering_faces(doc: &Document, mesh: &Mesh, of: &Sources, owne
 
         if rooms.each.len() == 0 || pairs > MOST_PAIRS then continue
 
-        val tint = parts[q].tint
         val began = out.len()
+        val from: Buf[u32] = buf()
+        val faces = faces_of(doc, parts, q)
 
-        lay_over(faces_of(doc, parts, q).at.view(), parts[q].space.reflects(), rooms, int(q), tint, u, &pairs, &out)
+        lay_over(faces.at.view(), parts[q].space.reflects(), rooms, int(q), parts[q].look, u, &pairs, &out, from)
 
-        if out.len() > began
-            val first = u32(began / FLOATS_PER_VERTEX)
-
-            runs.push(ColorRun(first, u32(out.len() / FLOATS_PER_VERTEX) - first, tint))
+        if out.len() > began then push_covers(runs, u32(began / FLOATS_PER_VERTEX), from, own_runs(doc, parts[q], faces))
     end for
 
     (out, runs)
 end covering_faces
+
+// The runs of a part's own triangles, by what they are drawn in. What a hole left in it has no picture.
+private own_runs(doc: &Document, part: Shown, faces: &Faces) -> Buf[ColorRun]
+    val out: Buf[ColorRun] = buf()
+
+    if part.laid.is_none()
+        out.push(ColorRun(0, u32(faces.at.len()), part.tint))
+        return out
+
+    val of = sources_of(doc, part.part)
+
+    for r in 0..<of.ids.len() do out.push(ColorRun(of.starts[r], of.starts[r + 1] - of.starts[r], part.tint, if of.cut[r] then None else part.laid))
+
+    out
+end own_runs
+
+// Add the runs of faces that cover others from vertex `first` on, where `from` has for each the corner its triangle begins with in the part, whose own
+// runs are `own`.
+private push_covers(runs: Buf[ColorRun], first: u32, from: Buf[u32], own: Buf[ColorRun])
+    val began = runs.len()
+    var r = 0usize
+
+    for i in 0..<from.len()
+        while from[i] >= own[r].first + own[r].count do r += 1
+
+        if runs.len() > began && runs[runs.len() - 1].looks_as(own[r])
+            runs[runs.len() - 1].count += 3
+        else
+            runs.push(ColorRun(first + u32(i) * 3, 3, own[r].tint, own[r].laid))
+end push_covers
 
 // What one part has in one plane with a later one in another colour, as it was worked out once: the faces, as vertices, with both parts standing
 // where they stood then. It holds wherever the two stand, as long as they stand so to one another.
@@ -154,6 +182,9 @@ struct Shared
     place: Affine
     other: Affine
     faces: Buf[f32]
+
+    // For each triangle of those the corner that the one it is a piece of begins with in the first part's mesh.
+    from: Buf[u32]
 end Shared
 
 // What was worked out for the pairs of parts of an item when it was last drawn from them, by the numbers of their two meshes. Of a part that is on a
@@ -178,6 +209,7 @@ private[document] covering_parts(doc: &Document, parts: *Buf[Shown], before: Opt
     for back in 1..<parts.len()
         val q = parts.len() - 1 - back
         val began = out.len()
+        val from: Buf[u32] = buf()
 
         for r in q + 1..<parts.len()
             if room_of(parts, boxes, q, r) is Some(room)
@@ -191,17 +223,47 @@ private[document] covering_parts(doc: &Document, parts: *Buf[Shown], before: Opt
                 now.pairs.get(key).unwrap().push(found)
                 put_faces(out, found, parts[q].space)
 
+                if parts[q].colors.is_some() then from.extend(found.from.view())
+
                 if found.faces.len() > 0 then step_of[q] = step_of[q].max(step_of[r] + 1)
 
         if out.len() > began
             val first = u32(began / FLOATS_PER_VERTEX)
+            val before = runs.len()
 
-            runs.push(ColorRun(first, u32(out.len() / FLOATS_PER_VERTEX) - first, parts[q].tint))
-            steps.push(step_of[q])
+            parts[q].colors match
+                Some(own) -> for run in told_runs(from, own, first, parts[q].space.undone()).view() do runs.push(run)
+                None -> runs.push(ColorRun(first, u32(out.len() / FLOATS_PER_VERTEX) - first, parts[q].tint))
+
+            for _ in before..<runs.len() do steps.push(step_of[q])
     end for
 
     (Colors(buf(), out, runs, steps), now)
 end covering_parts
+
+// The runs of faces that cover others from vertex `first` on, of a part that is drawn in these colours by its own mesh, with what takes a place in the
+// item's space into the part's. A triangle may come after one that is later in the mesh, since the faces over each other part are by themselves.
+private told_runs(from: Buf[u32], own: &Colors, first: u32, back: Affine) -> Buf[ColorRun]
+    val out: Buf[ColorRun] = buf()
+    val moved: Buf[ColorRun] = buf()
+    var r = 0usize
+
+    for run in own.runs.view() do moved.push(ColorRun(run.first, run.count, run.tint, run.laid.map(l -> moved_laid(l, back))))
+
+    for i in 0..<from.len()
+        if from[i] < moved[r].first then r = 0
+
+        while from[i] >= moved[r].first + moved[r].count do r += 1
+
+        if out.len() > 0 && out[out.len() - 1].looks_as(moved[r])
+            out[out.len() - 1].count += 3
+        else
+            out.push(ColorRun(first + u32(i) * 3, 3, moved[r].tint, moved[r].laid))
+
+    out
+end told_runs
+
+private moved_laid(l: &sync LaidPicture, back: Affine) -> &sync LaidPicture = LaidPicture(l.picture, l.into.after(back))
 
 // What was found for two parts that stood to one another as these two do.
 private known_shared(before: Option[&Covered], key: (int, int), place: Affine, other: Affine) -> Option[&Shared]
@@ -240,6 +302,7 @@ private shared_faces(doc: &Document, parts: *Buf[Shown], q: usize, r: usize, roo
     val under = parts[r].faces.unwrap().at.view()
     val over = parts[q].faces.unwrap().at.view()
     var out: Buf[f32] = buf()
+    val from: Buf[u32] = buf()
     var pairs = 0
     var t = 0usize
 
@@ -248,16 +311,18 @@ private shared_faces(doc: &Document, parts: *Buf[Shown], q: usize, r: usize, roo
     val turned = parts[r].space.reflects()
 
     while t < under.len
-        u.lay(rooms, 1, parts[r].tint, under[t], under[t + 1], under[t + 2], turned)
+        u.lay(rooms, 1, parts[r].look, under[t], under[t + 1], under[t + 2], turned)
         t += 3
 
-    if u.links.len() > 0 then lay_over(over, parts[q].space.reflects(), rooms, 0, parts[q].tint, u, &pairs, &out)
+    if u.links.len() > 0 then lay_over(over, parts[q].space.reflects(), rooms, 0, parts[q].look, u, &pairs, &out, from)
 
-    Shared(parts[q].space, parts[r].space, out)
+    Shared(parts[q].space, parts[r].space, out, from)
 end shared_faces
 
-// Cover what these triangles of a part, three corners to each, share with those of later ones that were laid down.
-private lay_over(from: []const Vec3, turned: bool, rooms: &Rooms, q: int, tint: int, u: &Unders, pairs: *int, out: *Buf[f32])
+// Cover what these triangles of a part, three corners to each, share with those of later ones that were laid down. `origins` is given, for every
+// triangle that covers something, the corner that the one it is a piece of begins with.
+private lay_over(from: []const Vec3, turned: bool, rooms: &Rooms, q: int, look: int, u: &Unders, pairs: *int, out: *Buf[f32], origins: Buf[u32])
+    val began = out.len()
     var t = 0usize
 
     while t < from.len
@@ -265,7 +330,9 @@ private lay_over(from: []const Vec3, turned: bool, rooms: &Rooms, q: int, tint: 
         val box = Aabb(least(a, b, c), greatest(a, b, c))
 
         // A reflection turns the corners of every triangle the other way round.
-        if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f) then cover_all(f, box, q, tint, u, pairs, out)
+        if rooms.hold(box) && (if turned then face_of(a, c, b) else face_of(a, b, c)) is Some(f) then cover_all(f, box, q, look, u, pairs, out)
+
+        while origins.len() * 3 * FLOATS_PER_VERTEX < out.len() - began do origins.push(u32(t))
 
         t += 3
 end lay_over
@@ -297,7 +364,7 @@ private beside(v: real) -> (real, real)
 end beside
 
 // Cover what a face of part `q` shares with those of later ones in another colour.
-private cover_all(f: Face, box: Aabb, q: int, tint: int, u: &Unders, pairs: *int, out: *Buf[f32])
+private cover_all(f: Face, box: Aabb, q: int, look: int, u: &Unders, pairs: *int, out: *Buf[f32])
     val k = cells_of(f)
     val edge = Vec3(ONE_PLANE, ONE_PLANE, ONE_PLANE)
     val wide = Aabb(box.min - edge, box.max + edge)
@@ -314,7 +381,7 @@ private cover_all(f: Face, box: Aabb, q: int, tint: int, u: &Unders, pairs: *int
         while at >= 0 && *pairs <= MOST_PAIRS
             val link = u.links[usize(at)]
 
-            if link.owner > q && link.tint != tint
+            if link.owner > q && link.look != look
                 *pairs += 1
 
                 if meet(wide, u.boxes[usize(at)]) then cover(f, u.faces[usize(at)], out)
@@ -355,7 +422,7 @@ end boxes_of
 
 // What the boxes of two parts in different colours share, and a little more, if they do.
 private room_of(parts: *Buf[Shown], boxes: Buf[Option[Aabb]], first: usize, later: usize) -> Option[Aabb]
-    if parts[first].tint == parts[later].tint then return None
+    if parts[first].look == parts[later].look then return None
 
     val (a, b) = (boxes[first]?, boxes[later]?)
     val room = Aabb(Vec3(a.min.x.max(b.min.x) - ONE_PLANE, a.min.y.max(b.min.y) - ONE_PLANE, a.min.z.max(b.min.z) - ONE_PLANE),
