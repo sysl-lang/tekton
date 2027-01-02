@@ -16,12 +16,20 @@ const MAX_PICTURE_PIXELS: usize = 40 * 1024 * 1024
 // The most times a picture is repeated each way.
 const MAX_REPEAT: int = 1000
 
-// A picture as its file has it. Two with one mark are the same bytes.
+// A picture as its file has it, or as it was drawn. Two with one mark are the same bytes.
 struct Picture
+    // A PNG file, or for one that was drawn its pixels as `packed` has them (`drawn.sysl`).
     bytes: &sync Frozen[u8]
     width: usize
     height: usize
     mark: (u64, u64)
+    drawn: bool = false
+end Picture
+
+impl Picture
+    // How many bytes it comes to: as it is held, and on the graphics device, where it is unpacked and has a third more for its smaller sizes.
+    held(&sync self) -> usize = self.bytes.len()
+    on_device(&sync self) -> usize = self.width * self.height * 16 / 3
 end Picture
 
 // The picture in these bytes, or why there is none. All of it is looked through, so one that is answered can be drawn.
@@ -30,7 +38,11 @@ read_picture(bytes: &sync Frozen[u8]) -> Result[&sync Picture, string]
 
     _ = decode(bytes.view()).map_err(why -> s"This PNG is damaged: ${why}")?
 
-    val digest = sha256(bytes.view())
+    Ok(Picture(bytes, width, height, mark_of(bytes.view())))
+end read_picture
+
+private[picture] mark_of(bytes: []const u8) -> (u64, u64)
+    val digest = sha256(bytes)
     val word = (from: usize) ->
         var n = 0u64
 
@@ -38,8 +50,8 @@ read_picture(bytes: &sync Frozen[u8]) -> Result[&sync Picture, string]
 
         n
 
-    Ok(Picture(bytes, width, height, (word(0), word(8))))
-end read_picture
+    (word(0), word(8))
+end mark_of
 
 private val SIGNATURE: []u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
@@ -68,14 +80,33 @@ end Level
 // and does not glitter.
 levels_of(picture: &sync Picture) -> Buf[Level]
     val out: Buf[Level] = buf()
-    val image = decode(picture.bytes.view()).expect("a picture that was looked through")
 
-    out.push(Level(image.width, image.height, pixels_of(image)))
+    out.push(Level(picture.width, picture.height, if picture.drawn then shaded(unpacked(picture)) else pixels_of(image_of(picture))))
 
     while out[out.len() - 1].width > 1 || out[out.len() - 1].height > 1 do out.push(halved(out[out.len() - 1]))
 
     out
 end levels_of
+
+private[picture] image_of(picture: &sync Picture) -> Image = decode(picture.bytes.view()).expect("a picture that was looked through")
+
+// A channel of a pixel that is this solid, as `Level` has it.
+private less(c: u8, a: u8) -> u8 = u8((u32(c) * u32(a) + 127) / 255)
+
+// Pixels as they are, made into those of a `Level` where they stand.
+private shaded(pixels: Buf[u8]) -> Buf[u8]
+    val p = pixels.view_mut()
+    var at = 0usize
+
+    while at < p.len
+        val a = p[at + 3]
+
+        if a < 255 then for k in at..<at + 3 do p[k] = less(p[k], a)
+
+        at += 4
+
+    pixels
+end shaded
 
 private pixels_of(image: Image) -> Buf[u8]
     val out: Buf[u8] = buf()
@@ -90,10 +121,8 @@ private pixels_of(image: Image) -> Buf[u8]
     for y in 0..<image.height
         for x in 0..<image.width
             val p = image.at(x, y)
-            val a = u32(p.a)
-            val less = (c: u8) -> u8((u32(c) * a + 127) / 255)
 
-            out.extend([less(p.r), less(p.g), less(p.b), p.a])
+            out.extend([less(p.r, p.a), less(p.g, p.a), less(p.b, p.a), p.a])
 
     out
 end pixels_of
@@ -124,6 +153,9 @@ end shares
 
 private halved(l: Level) -> Level
     val (width, height) = ((l.width / 2).max(1), (l.height / 2).max(1))
+
+    if l.width == width * 2 && l.height == height * 2 then return quartered(l)
+
     val (across, down) = (shares(l.width, width), shares(l.height, height))
     val whole = u64(l.width) * u64(l.height)
     val out: Buf[u8] = buf()
@@ -152,6 +184,28 @@ private halved(l: Level) -> Level
 
     Level(width, height, out)
 end halved
+
+// The same where both sides are even, so that each pixel is the mean of four whole ones.
+private quartered(l: Level) -> Level
+    val (width, height) = (l.width / 2, l.height / 2)
+    val out: Buf[u8] = buf()
+    val from = l.pixels.view()
+    val row = l.width * 4
+
+    out.reserve(width * height * 4)
+
+    for y in 0..<height
+        val (above, below) = (from[2 * y * row..<(2 * y + 1) * row], from[(2 * y + 1) * row..<(2 * y + 2) * row])
+        var at = 0usize
+
+        while at < row
+            for k in at..<at + 4 do out.push(u8((u32(above[k]) + u32(above[k + 4]) + u32(below[k]) + u32(below[k + 4]) + 2) / 4))
+
+            at += 8
+    end for
+
+    Level(width, height, out)
+end quartered
 
 // How a picture goes round a part or onto it.
 enum Wrap derives Eq

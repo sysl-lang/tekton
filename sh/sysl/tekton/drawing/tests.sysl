@@ -1,0 +1,311 @@
+module sh.sysl.tekton.drawing
+@tests
+
+import sh.sysl.stb.truetype.load_font
+import sh.sysl.tekton.lettering.{Align, Face, own_face, read_face}
+import sh.sysl.tekton.picture.{drawn_picture, straight_pixels}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+import sysl.math.pi
+
+// Drawing pictures: which pixels each thing covers and how much, where words stand, and what lies over what.
+
+private val FONT = embed("../lettering/inter/inter-ascii.ttf")
+
+private val BLACK: Paint = Paint(0, 0, 0, 255)
+private val WHITE: Paint = Paint(255, 255, 255, 255)
+private val RED: Paint = Paint(255, 0, 0, 255)
+
+// The pixels of a drawing, to ask about one at a time.
+private struct Seen
+    width: int
+    pixels: Buf[u8]
+
+    at(self, x: int, y: int) -> Paint
+        val i = usize(y * self.width + x) * 4
+
+        Paint(self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3])
+    end at
+
+    // How much of a pixel white covers, on black.
+    on(self, x: int, y: int) -> int = int(self.at(x, y).red)
+end Seen
+
+private seen(d: &Drawing) -> Seen = Seen(d.width, straight_pixels(d.picture()))
+
+private sheet(width: int, height: int) -> &Drawing = new_drawing(width, height, BLACK)
+
+private box(x: real, y: real, w: real, h: real, paint: Paint, edge: Option[real] = None) -> Stroke = Stroke.Rectangle(Vec2(x, y), Vec2(x + w, y + h), edge, paint)
+
+// How many pixels are covered altogether.
+private sum(s: Seen) -> real
+    var n = 0.0
+
+    for i in 0..<s.pixels.len() / 4 do n += real(s.pixels[4 * i]) / 255.0
+
+    n
+end sum
+
+private near(a: real, b: real, by: real, what: string) = assert((a - b).abs() <= by, s"${what}: ${a} and ${b}")
+
+@test
+a_rectangle_covers_its_pixels_and_shares_of_those_at_its_edge()
+    val s = seen(sheet(8, 6).with(box(2.0, 1.0, 3.0, 2.0, WHITE)))
+
+    for y in 0..<6 do for x in 0..<8 do assert_eq(s.on(x, y), if x >= 2 && x < 5 && y >= 1 && y < 3 then 255 else 0, s"${x}, ${y}")
+
+    val t = seen(sheet(8, 6).with(box(1.5, 1.25, 2.0, 1.0, WHITE)))
+
+    assert_eq((t.on(1, 1), t.on(2, 1), t.on(3, 1), t.on(1, 2), t.on(2, 2)), (96, 191, 96, 32, 64))
+
+    // One less wide than a pixel, and one that goes past every side.
+    assert_eq(seen(sheet(4, 4).with(box(1.25, 1.0, 0.5, 1.0, WHITE))).on(1, 1), 128)
+    assert_eq(sum(seen(sheet(4, 4).with(box(-100.0, -100.0, 1000.0, 1000.0, WHITE)))), 16.0)
+    assert_eq(sum(seen(sheet(4, 4).with(box(10.0, -9.0, 3.0, 3.0, WHITE)))), 0.0, "beside it")
+end a_rectangle_covers_its_pixels_and_shares_of_those_at_its_edge
+
+@test
+the_edge_of_a_rectangle_lies_inside_of_it()
+    val s = seen(sheet(10, 8).with(box(1.0, 1.0, 8.0, 6.0, WHITE, Some(2.0))))
+
+    for y in 0..<8
+        for x in 0..<10
+            val (within, hole) = (x >= 1 && x < 9 && y >= 1 && y < 7, x >= 3 && x < 7 && y >= 3 && y < 5)
+
+            assert_eq(s.on(x, y), if within && !hole then 255 else 0, s"${x}, ${y}")
+
+    assert_eq(sum(seen(sheet(10, 8).with(box(1.0, 1.0, 8.0, 6.0, WHITE, Some(3.0))))), 48.0, "one as thick as it is has no hole")
+    near(sum(seen(sheet(10, 8).with(box(1.0, 1.0, 8.0, 6.0, WHITE, Some(0.5))))), 48.0 - 7.0 * 5.0, 0.1, "half a pixel")
+end the_edge_of_a_rectangle_lies_inside_of_it
+
+@test
+a_circle_has_its_area_and_is_the_same_on_every_side()
+    val middle = Vec2(20.0, 20.0)
+    val s = seen(sheet(40, 40).with(Stroke.Shape(disc(middle, 30.0, None), WHITE)))
+
+    near(sum(s), pi * 225.0, 0.6, "its area")
+    assert_eq((s.on(20, 20), s.on(5, 20), s.on(4, 20), s.on(0, 0)), (255, s.on(34, 19), 0, 0))
+
+    for y in 0..<40 do for x in 0..<40 do assert((s.on(x, y) - s.on(39 - x, y)).abs() <= 1 && (s.on(x, y) - s.on(y, x)).abs() <= 1, s"${x}, ${y}")
+
+    val ring = seen(sheet(40, 40).with(Stroke.Shape(disc(middle, 30.0, Some(4.0)), WHITE)))
+
+    near(sum(ring), pi * (225.0 - 121.0), 0.8, "a ring's area")
+    assert_eq((ring.on(20, 20), ring.on(7, 20)), (0, 255))
+
+    // Cut by the sides of the picture, each half is half.
+    for (x, y) in [(0.0, 20.0), (40.0, 20.0), (20.0, 0.0), (20.0, 40.0)]
+        near(sum(seen(sheet(40, 40).with(Stroke.Shape(disc(Vec2(x, y), 30.0, None), WHITE)))), pi * 225.0 / 2.0, 0.6, s"about ${x}, ${y}")
+end a_circle_has_its_area_and_is_the_same_on_every_side
+
+@test
+a_line_is_as_wide_as_it_says_at_any_slope()
+    val line = (a: Vec2, b: Vec2, w: real) -> seen(sheet(60, 60).with(Stroke.Shape(bar(a, b, w), WHITE)))
+
+    val level = line(Vec2(5.0, 10.5), Vec2(25.0, 10.5), 1.0)
+
+    assert_eq((level.on(4, 10), level.on(5, 10), level.on(24, 10), level.on(25, 10), level.on(10, 9), level.on(10, 11)), (0, 255, 255, 0, 0, 0))
+
+    for (x, y) in [(50.0, 30.0), (40.0, 50.0), (10.0, 45.0), (30.0, 55.0), (9.0, 11.0)]
+        val (a, b) = (Vec2(10.0, 10.0), Vec2(x, y))
+
+        near(sum(line(a, b, 3.0)), (b - a).length() * 3.0, 0.5, s"to ${x}, ${y}")
+        near(sum(line(b, a, 3.0)), (b - a).length() * 3.0, 0.5, "and back")
+
+    assert_eq(sum(line(Vec2(5.0, 5.0), Vec2(5.0, 5.0), 3.0)), 0.0, "one that goes nowhere")
+end a_line_is_as_wide_as_it_says_at_any_slope
+
+@test
+what_goes_round_twice_is_filled_once()
+    val ring = (way: bool) ->
+        val out: Buf[Vec2] = buf()
+
+        out.extend(if way then [Vec2(1.0, 1.0), Vec2(5.0, 1.0), Vec2(5.0, 5.0), Vec2(1.0, 5.0)] else [Vec2(1.0, 1.0), Vec2(1.0, 5.0), Vec2(5.0, 5.0), Vec2(5.0, 1.0)])
+        out
+    val both = covered([ring(true), ring(true)], Field(0, 0, 6, 6))
+    val none = covered([ring(true), ring(false)], Field(0, 0, 6, 6))
+
+    assert_eq((both.cover[7], both.cover[0], none.cover[7]), (255u8, 0u8, 0u8))
+end what_goes_round_twice_is_filled_once
+
+private plain_manner(align: Align = Align.Start) -> Manner = Manner(align, 1.0, 1.2)
+
+private set(face: &Face, size: real, words: string, at: Vec2, manner: Manner = plain_manner()) -> Writing =
+    writing(new_ink(face, size).unwrap(), words, at, manner, 100000000).unwrap()
+
+// The box of what is white: the first column and row, and those after the last.
+private ink_box(s: Seen, height: int) -> (int, int, int, int)
+    var (left, top, right, bottom) = (s.width, height, 0, 0)
+
+    for y in 0..<height
+        for x in 0..<s.width
+            if s.on(x, y) > 0
+                left = left.min(x)
+                top = top.min(y)
+                right = right.max(x + 1)
+                bottom = bottom.max(y + 1)
+
+    (left, top, right, bottom)
+end ink_box
+
+@test
+words_stand_where_the_fonts_own_figures_say()
+    val font = load_font(FONT).unwrap()
+    val face = read_face(FONT, "inter.ttf").unwrap()
+    val high = real(font.glyph_box(font.glyph('H')).unwrap().unwrap().y1)
+    val scale = 40.0 / high
+    val w = set(face, 40.0, "HaT", Vec2(10.0, 60.0))
+
+    // As wide as the letters and what is between them.
+    var wide = 0
+
+    for ch in "HaT".chars do wide += font.hmetrics(font.glyph(ch)).unwrap().advance
+
+    wide += font.kern(font.glyph('H'), font.glyph('a')).unwrap() + font.kern(font.glyph('a'), font.glyph('T')).unwrap()
+    near(w.width, real(wide) * scale, 1.0e-6, "the width")
+    near(w.end_.x, 10.0 + real(wide) * scale, 1.0e-6, "where the next would begin")
+    assert_eq((w.end_.y, w.line), (60.0, (1.2 * real(font.units_per_em) * scale).round()))
+
+    // A capital is as high as it was asked for, and stands on the line: sharp at its foot and at its top.
+    val s = seen(sheet(200, 80).with(Stroke.Words(set(face, 40.0, "H", Vec2(10.0, 60.0)), WHITE)))
+    val box_ = font.glyph_box(font.glyph('H')).unwrap().unwrap()
+    val (left, top, right, bottom) = ink_box(s, 80)
+
+    assert_eq((top, bottom), (20, 60))
+    near(real(left), 10.0 + real(box_.x0) * scale, 1.2, "its left side")
+    near(real(right), 10.0 + real(box_.x1) * scale, 1.2, "its right side")
+
+    val stem = left + 2
+
+    assert_eq((s.on(stem, 19), s.on(stem, 20), s.on(stem, 59), s.on(stem, 60)), (0, 255, 255, 0))
+
+    // It covers what the font's outline goes round.
+    var area = 0.0
+
+    for ring in font.outline(font.glyph('H'), 0.01, scale).unwrap().view()
+        for i in 0..<ring.len()
+            val (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+
+            area += (a.x * b.y - a.y * b.x) / 2.0
+
+    near(sum(s), area.abs(), area.abs() * 0.003, "its area")
+end words_stand_where_the_fonts_own_figures_say
+
+@test
+words_go_by_the_pen_in_lines_and_to_a_side()
+    val face = own_face().unwrap()
+    val one = set(face, 10.0, "ab", Vec2(0.0, 0.0))
+    val two = set(face, 10.0, "ab\n", Vec2(0.0, 0.0))
+
+    assert_eq((two.width, two.end_.x, two.end_.y), (one.width, 0.0, one.line), "a line that is begun")
+    assert(one.line == one.line.round() && one.line > 10.0)
+    assert_eq(set(face, 10.0, "", Vec2(3.0, 4.4)).end_, Vec2(3.0, 4.0), "no words, and a whole row to stand on")
+    near(set(face, 10.0, "ab", Vec2(0.0, 0.0), Manner(Align.Start, 2.0, 1.2)).width, one.width * 2.0, 1.0e-9, "twice as far apart")
+    near(set(face, 10.0, "ab", Vec2(50.0, 0.0), plain_manner(Align.End)).end_.x, 50.0, 1.0e-9, "ends there")
+    near(set(face, 10.0, "ab", Vec2(50.0, 0.0), plain_manner(Align.Middle)).end_.x, 50.0 + one.width / 2.0, 1.0e-9, "has its middle there")
+    assert(set(face, 10.0, "ab  ", Vec2(0.0, 0.0)).width > one.width, "spaces are part of it")
+
+    // The second line is the first again, a line further down.
+    val s = seen(sheet(40, 40).with(Stroke.Words(set(face, 10.0, "k\nk", Vec2(2.0, 12.0)), WHITE)))
+
+    for y in 0..<14 do for x in 0..<40 do assert_eq(s.on(x, y), s.on(x, y + int(one.line)), s"${x}, ${y}")
+end words_go_by_the_pen_in_lines_and_to_a_side
+
+@test
+words_off_the_picture_or_cut_by_its_side_do_no_harm()
+    val face = own_face().unwrap()
+    val whole = seen(sheet(60, 40).with(Stroke.Words(set(face, 20.0, "W", Vec2(20.0, 30.0)), WHITE)))
+    val cut = seen(sheet(60, 40).with(Stroke.Words(set(face, 20.0, "W", Vec2(-10.0, 30.0)), WHITE)))
+
+    for y in 0..<40 do for x in 0..<30 do assert_eq(cut.on(x, y), whole.on(x + 30, y))
+
+    for at in [Vec2(-500.0, 10.0), Vec2(99999.0, 99999.0), Vec2(5.0, -400.0)]
+        assert_eq(sum(seen(sheet(60, 40).with(Stroke.Words(set(face, 20.0, "W", at), WHITE)))), 0.0)
+end words_off_the_picture_or_cut_by_its_side_do_no_harm
+
+@test
+what_a_font_has_not_is_refused_and_so_is_too_much()
+    val ink = new_ink(own_face().unwrap(), 10.0).unwrap()
+
+    assert_eq(writing(ink, "a\u{4e00}", Vec2(0.0, 0.0), plain_manner(), 1000000).err().unwrap(), "Tekton's own font has no character \"\u{4e00}\" (U+4E00)")
+    assert_eq(writing(ink, "a\tb", Vec2(0.0, 0.0), plain_manner(), 1000000).err().unwrap(), "Tekton's own font has no character U+0009")
+    assert_eq(writing(ink, "wide words", Vec2(0.0, 0.0), plain_manner(), 100).err().unwrap(), "these words come to more than 100 pixels")
+end what_a_font_has_not_is_refused_and_so_is_too_much
+
+@test
+what_is_clear_lets_what_is_under_it_through()
+    val half = Paint(255, 0, 0, 128)
+    val s = seen(sheet(2, 1).with(box(0.0, 0.0, 1.0, 1.0, half)))
+
+    assert_eq(s.at(0, 0), Paint(128, 0, 0, 255), "on what is solid")
+    assert_eq(s.at(1, 0), BLACK)
+
+    // On nothing it stays as clear as it is, in its own colour.
+    val nothing = new_drawing(2, 1, CLEAR)
+    val t = seen(nothing.with(box(0.0, 0.0, 1.0, 1.0, half)))
+
+    assert_eq((t.at(0, 0), t.at(1, 0)), (half, CLEAR))
+
+    // Two halves, one over the other: three quarters solid, and two thirds of that the upper.
+    val u = seen(nothing.with(box(0.0, 0.0, 2.0, 1.0, half)).with(box(0.0, 0.0, 1.0, 1.0, Paint(0, 0, 255, 128)))).at(0, 0)
+
+    assert((int(u.solid) - 192).abs() <= 1 && (int(u.red) - 85).abs() <= 1 && (int(u.blue) - 170).abs() <= 1, s"${u.red} ${u.blue} ${u.solid}")
+    assert_eq(seen(sheet(1, 1).with(box(0.0, 0.0, 1.0, 1.0, CLEAR))).at(0, 0), BLACK)
+end what_is_clear_lets_what_is_under_it_through
+
+@test
+another_picture_is_copied_in_where_it_is_put()
+    val small = new_drawing(3, 2, CLEAR).with(box(0.0, 0.0, 1.0, 2.0, RED)).with(Stroke.Pixel(2, 1, Paint(0, 255, 0, 128)))
+    val s = seen(sheet(6, 5).with(Stroke.Copied(small.picture(), 2, 1)))
+
+    assert_eq((s.at(2, 1), s.at(2, 2), s.at(3, 1), s.at(4, 2), s.at(2, 3)), (RED, RED, BLACK, Paint(0, 128, 0, 255), BLACK))
+
+    for (x, y, many) in [(-1, 0, 0.0), (-2, -1, 0.0), (5, 4, 1.0), (0, 4, 1.0), (0, -1, 1.0), (50, 50, 0.0), (-50, 0, 0.0)]
+        assert_eq(sum(seen(sheet(6, 5).with(Stroke.Copied(small.picture(), x, y)))), many, s"${x}, ${y}")
+end another_picture_is_copied_in_where_it_is_put
+
+@test
+a_pixel_and_a_colour_for_each()
+    val s = seen(sheet(3, 2).with(Stroke.Pixel(1, 1, RED)).with(Stroke.Pixel(3, 0, RED)).with(Stroke.Pixel(-1, 1, RED)).with(Stroke.Pixel(0, 2, RED)))
+
+    assert_eq((s.at(1, 1), sum(s)), (RED, 1.0))
+
+    val each: Buf[u8] = buf()
+
+    for i in 0..<6 do each.extend([u8(i * 10), 0, 0, if i == 5 then 0 else 255])
+
+    val t = seen(sheet(3, 2).with(Stroke.Each(each)))
+
+    assert_eq((t.on(0, 0), t.on(2, 0), t.on(1, 1), t.on(2, 1)), (0, 20, 40, 0))
+end a_pixel_and_a_colour_for_each
+
+@test
+a_drawing_is_not_changed_by_what_is_drawn_on_it()
+    val first = sheet(4, 1).with(Stroke.Pixel(0, 0, WHITE))
+    val a = first.with(Stroke.Pixel(1, 0, WHITE))
+
+    assert_eq((first.to_copy(), a.to_copy()), (1usize, 0usize))
+
+    val b = first.with(Stroke.Pixel(2, 0, WHITE)).with(Stroke.Pixel(3, 0, WHITE))
+    val ons = (d: &Drawing) ->
+        val s = seen(d)
+
+        (s.on(0, 0), s.on(1, 0), s.on(2, 0), s.on(3, 0))
+
+    assert_eq(ons(b), (255, 0, 255, 255))
+    assert_eq(ons(a), (255, 255, 0, 0))
+    assert_eq(ons(first), (255, 0, 0, 0))
+    assert_eq((first.cost, a.cost, b.cost), (5, 6, 7))
+end a_drawing_is_not_changed_by_what_is_drawn_on_it
+
+@test
+the_same_drawing_is_the_same_bytes()
+    val made = () ->
+        val face = own_face().unwrap()
+
+        sheet(200, 60).with(Stroke.Words(set(face, 14.0, "The same\nevery time", Vec2(4.3, 20.0)), WHITE)).with(Stroke.Shape(disc(Vec2(150.0, 30.0), 33.3, Some(2.2)), RED))
+            .with(Stroke.Shape(bar(Vec2(3.0, 3.0), Vec2(190.0, 51.0), 1.3), Paint(0, 90, 200, 99))).picture()
+    val (a, b) = (made(), made())
+
+    assert(a.mark == b.mark && a.bytes.view() == b.bytes.view())
+end the_same_drawing_is_the_same_bytes
