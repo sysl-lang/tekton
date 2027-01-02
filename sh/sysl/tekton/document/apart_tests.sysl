@@ -1,0 +1,225 @@
+module sh.sysl.tekton.document
+@tests
+
+import sh.sysl.manifold.{Manifold, cube, empty}
+import sh.sysl.quaternion.Quaternion
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, buf}
+
+// A scripted item as its parts: when it is shown so, its box without joining it, and what still joins it.
+
+private part(id: int, at: Vec3, turn: real = 0.0, scale: Vec3 = Vec3(1.0, 1.0, 1.0), p: Primitive = Primitive.Box, tint: int = 0, hole: bool = false) -> &Node =
+    restored_shape(id, p, Transform(at, Quaternion.from_axis_angle([0.6, 0.0, 0.8], turn), scale), tint, hole)
+
+private script() -> &Script = Script("a.sl", "", buf().freeze(), buf().freeze(), "", None, buf().freeze(), buf().freeze(), buf().freeze(), buf().freeze(), nothing_shown())
+
+private listed(nodes: []const &Node) -> Buf[&Node]
+    val out: Buf[&Node] = buf()
+
+    out.extend(nodes)
+    out
+end listed
+
+// A scripted item of these parts, and a document that holds it alone.
+private item_of(parts: []const &Node, t: Transform = identity_transform(), mirror: Mirror = NO_MIRROR, shell: Shell = NO_SHELL) -> (&Document, &Node)
+    val g = restored_script(50, script(), t, 5, false, listed(parts), mirror = mirror, shell = shell)
+    val doc = restored_document(listed([g]), 100, None, 1, rigid = false)
+
+    (doc, doc.items()[0])
+end item_of
+
+private near(a: Vec3, b: Vec3) -> bool = (a - b).length() < 1.0e-4
+
+private same_box(a: Aabb, b: Aabb) -> bool = near(a.min, b.min) && near(a.max, b.max)
+
+private shown_apart(doc: &Document, node: &Node) -> Option[&Apart] =
+    look_of(doc, node) match
+        Parts(a) -> Some(a)
+        _ -> None
+
+@test
+the_box_of_an_item_is_that_of_its_joined_solid()
+    val slanted = [part(1, Vec3(0.0, 0.0, 0.0), 0.5, Vec3(2.0, 0.5, 1.0)), part(2, Vec3(25.0, 3.0, 4.0), 1.1), part(3, Vec3(5.0, 5.0, 5.0), 0.3, Vec3(0.2, 0.2, 0.2)),
+                   part(4, Vec3(-20.0, 8.0, 2.0), 0.0, Vec3(1.0, 1.0, 3.0), Primitive.Sphere)]
+    val leaning = Transform(Vec3(7.0, -3.0, 2.0), Quaternion.from_axis_angle([0.0, 0.6, 0.8], 0.7), Vec3(1.5, 0.8, 1.1))
+
+    for mirror in [NO_MIRROR, Mirror(true, false, false), Mirror(true, true, true)]
+        for t in [identity_transform(), leaning]
+            val (doc, item) = item_of(slanted, t, mirror)
+            val (local, stands, at) = (doc.local_bounds(item), doc.bounds_of(item), doc.bounds_at(item, leaning))
+
+            assert_eq(doc.joins, 0, "told by the parts")
+
+            val mesh = doc.mesh_of(item)
+
+            assert_eq(doc.joins, 1)
+            assert(same_box(local, mesh.bounds), "its own")
+            assert(same_box(stands, mesh.bounds_after(t)), "where it stands")
+            assert(same_box(at, mesh.bounds_after(leaning)), "and were it elsewhere")
+    end for
+end the_box_of_an_item_is_that_of_its_joined_solid
+
+// Every part is drawn where the joined solid has it, and no triangle looks inward, reflected or not.
+@test
+the_parts_of_an_item_stand_where_they_are_joined()
+    for mirror in [NO_MIRROR, Mirror(true, false, false), Mirror(true, true, false)]
+        val (doc, item) = item_of([part(1, Vec3(0.0, 0.0, 0.0), 0.5), part(2, Vec3(40.0, 3.0, 4.0), 1.1, tint = 2)], mirror = mirror)
+        val apart = shown_apart(doc, item).unwrap()
+        var box: Option[Aabb] = None
+        var volume = 0.0
+
+        assert_eq(apart.leaves.len(), 2)
+        assert_eq(apart.leaves[1].tint, 2)
+
+        for leaf in apart.leaves.view()
+            val own = leaf.space.box_round(leaf.mesh)
+
+            assert(!leaf.space.reflects(), "its faces look outward")
+            assert(leaf.mesh.volume() > 0.0, "and so do its triangles")
+            volume += leaf.mesh.volume()
+            box = Some(box.map(b -> b.joined(own)).unwrap_or(own))
+
+        assert(same_box(box.unwrap(), doc.mesh_of(item).bounds), "where they are")
+        assert((volume - doc.mesh_of(item).volume()).abs() < 0.01, "they do not meet, so their volumes add up")
+    end for
+end the_parts_of_an_item_stand_where_they_are_joined
+
+@test
+only_what_is_no_more_than_its_parts_is_shown_by_them()
+    val (a, b) = (part(1, Vec3(0.0, 0.0, 0.0)), part(2, Vec3(10.0, 0.0, 0.0)))
+    val (plain, item) = item_of([a, b])
+
+    assert(shown_apart(plain, item).is_some() && awaits_joining(plain, item), "two solids")
+
+    val (one, alone) = item_of([a])
+
+    assert_eq(shown_apart(one, alone).unwrap().leaves.len(), 1, "one solid")
+
+    for (doc, other) in [item_of([a, part(3, Vec3(5.0, 0.0, 0.0), hole = true)]), item_of([a, b], shell = Shell(1.0, false))]
+        assert(shown_apart(doc, other).is_none(), "one that is cut or hollowed is joined")
+        assert(doc.joins <= 1 && doc.bounds_of(other).size().x > 14.0)
+
+    // One that is itself a hole is seen through.
+    assert(shown_apart(plain, altered(item, item.transform, item.tint, true, item.shell)).is_none(), "a hole")
+
+    // Once it is joined for something, it is drawn so.
+    val (used, whole_one) = item_of([a, b])
+
+    _ = used.solid_of(whole_one)
+    assert(shown_apart(used, whole_one).is_none() && !awaits_joining(used, whole_one))
+
+    val g = restored_group(9, identity_transform(), 1, false, listed([a, b]))
+
+    assert(!opens(g), "nor is a group made by hand")
+end only_what_is_no_more_than_its_parts_is_shown_by_them
+
+// What is joined elsewhere is drawn in the colours it was joined for and no others, and is no answer to who needs the solid.
+@test
+what_is_joined_elsewhere_is_only_for_the_picture()
+    val (doc, item) = item_of([part(1, Vec3(0.0, 0.0, 0.0), tint = 1), part(2, Vec3(10.0, 0.0, 0.0), tint = 2)])
+    val (other, same) = item_of([part(1, Vec3(0.0, 0.0, 0.0), tint = 1), part(2, Vec3(10.0, 0.0, 0.0), tint = 2)])
+
+    give_joined(doc, item, Ok((other.mesh_of(same), colors_of(other, same))))
+
+    val given = look_of(doc, item) match
+        Joined(m, colors) -> (m, colors.unwrap())
+        Parts(_) -> panic("not taken")
+
+    assert_eq(given.1.runs.len(), 2)
+    assert_eq(doc.next_revision, given.0.revision + 1, "a number of this document")
+    assert_eq(doc.joins, 0)
+
+    // In one colour all over it is the same triangles; with a part in another colour they are not told apart.
+    doc.select(Some(item.id))
+    doc.set_color(4).unwrap()
+
+    val plain = doc.items()[0]
+
+    assert(!plain.own_colors)
+
+    look_of(doc, plain) match
+        Joined(m, _) -> assert(m === given.0, "the same triangles")
+        Parts(_) -> panic("from its parts again")
+
+    val (_, changed) = item_of([part(1, Vec3(0.0, 0.0, 0.0), tint = 1), part(2, Vec3(10.0, 0.0, 0.0), tint = 3)])
+
+    changed.derived.given = item.derived.given
+    assert(shown_apart(doc, changed).is_some(), "other colours")
+    assert((doc.solid_of(item).volume() - 12000.0).abs() < 1.0e-6, "the solid is the document's own")
+    assert_eq(doc.joins, 1)
+end what_is_joined_elsewhere_is_only_for_the_picture
+
+// What the kernel cannot join is not tried again and again, and the parts are shown.
+@test
+what_cannot_be_joined_stays_as_its_parts()
+    val (doc, item) = item_of([part(1, Vec3(0.0, 0.0, 0.0)), part(2, Vec3(10.0, 0.0, 0.0))])
+
+    give_joined(doc, item, Err("no"))
+    assert(shown_apart(doc, item).is_some() && !awaits_joining(doc, item))
+end what_cannot_be_joined_stays_as_its_parts
+
+// A part the kernel makes nothing of is found without joining the item, by its id.
+@test
+a_part_that_fails_is_found_by_itself()
+    val bad = part(2, Vec3(10.0, 0.0, 0.0))
+
+    bad.derived.local = Some(solid_with_error())
+
+    val (doc, item) = item_of([part(1, Vec3(0.0, 0.0, 0.0)), bad])
+
+    assert_eq(doc.problem(), Some((2, "The kernel could not make this part")))
+    assert(doc.final_solid().is_err(), "and nothing is exported")
+    assert_eq(doc.joins, 0)
+    assert(doc.join_problem(item).is_some(), "nor could it be joined")
+
+    val (none, _) = item_of([with_nothing(1), with_nothing(2)])
+
+    assert(none.problem().is_some(), "all of them empty")
+
+    val (some, _) = item_of([part(1, Vec3(0.0, 0.0, 0.0)), with_nothing(2)])
+
+    assert(some.problem().is_none(), "but one may be")
+    assert(near(some.bounds_of(some.items()[0]).size(), Vec3(20.0, 20.0, 20.0)))
+end a_part_that_fails_is_found_by_itself
+
+private with_nothing(id: int) -> &Node
+    val n = part(id, Vec3(50.0, 0.0, 0.0))
+
+    n.derived.local = Some(nothing())
+    n
+
+// A solid the kernel has an error for: a box at no place there is.
+private solid_with_error() -> &Manifold = cube(1.0, 1.0, 1.0).translate(real.nan(), 0.0, 0.0)
+
+private nothing() -> &Manifold = empty()
+
+// Parts that only move, together or by themselves, cover one another as they would were they new.
+@test
+what_is_known_of_two_parts_holds_where_they_stand_so_to_one_another()
+    val at = (turn: real, far: real) ->
+        val q = Quaternion.from_axis_angle([0.6, 0.0, 0.8], turn)
+        val arm = Transform(Vec3(far, 2.0, 1.0), q, Vec3(1.0, 1.0, 1.0))
+        val on_arm = (id: int, p: Vec3, size: Vec3, tint: int) -> restored_shape(id, Primitive.Box, Transform(arm.apply(p), q, size), tint, false)
+
+        [on_arm(1, Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), 1), on_arm(2, Vec3(5.0, 0.0, 0.0), Vec3(1.0, 1.0, 0.5), 2),
+         part(3, Vec3(0.0, 0.0, 0.0), scale = Vec3(0.5, 1.0, 1.0), tint = 3)]
+    val (doc, _) = item_of(at(0.0, 0.0))
+    var before = doc.items()[0]
+
+    for (turn, far) in [(0.0, 0.0), (0.3, 0.0), (0.9, 12.0), (0.0, 0.0), (0.0, 4.0), (1.3, 50.0)]
+        val parts = at(turn, far)
+        val one = restored_script(50, script(), identity_transform(), 5, false, listed(parts))
+        val item = shared_items(listed([one]), Some(restored_group(0, identity_transform(), 0, false, listed([before]))))[0]
+        val (fresh, same) = item_of(parts)
+        val a = shown_apart(doc, item).unwrap()
+        val b = shown_apart(fresh, same).unwrap()
+
+        assert(b.covering.len() > 0, "something is covered")
+        assert_eq(a.covering.len(), b.covering.len(), s"as much at ${turn}, ${far}")
+        assert_eq(a.covers.view(), b.covers.view())
+
+        for i in 0..<a.covering.len() do assert((a.covering[i] - b.covering[i]).abs() < 1.0e-4, s"${i} at ${turn}, ${far}")
+
+        before = item
+    end for
+end what_is_known_of_two_parts_holds_where_they_stand_so_to_one_another

@@ -1,0 +1,113 @@
+module sh.sysl.tekton.playing
+
+import sh.sysl.tekton.document.{ColorRun, Colors, Document, Mesh, Node, colors_of, give_joined, restored_document, same_solid}
+import sh.sysl.tekton.files.{document_from_text, document_text}
+import sh.sysl.tekton.space.{Aabb, Vec3}
+import sysl.buf.{Buf, Frozen, buf}
+import sysl.raw.from_raw
+import sysl.sync.Atomic
+import sysl.threads.{Mutex, spawn}
+
+// Joining the parts of an item on a thread of its own, while the window goes on and shows them as they are.
+//
+// As with the steps of a pass, **the thread shares nothing with the document**: it reads the item from its text, joins it there, and what
+// comes back is its triangles and colours.
+
+// What came of it: the triangles and what they are drawn in, or why there are none.
+private struct Joined
+    vertices: &sync Frozen[f32]
+    indices: &sync Frozen[u32]
+    bounds: Aabb
+    smooth: bool
+    runs: &sync Frozen[ColorRun]
+    covering: &sync Frozen[f32]
+    covers: &sync Frozen[ColorRun]
+    wrong: &sync Frozen[u8]
+end Joined
+
+private struct Errand
+    text: &sync Frozen[u8]
+    made: Mutex[Option[&sync Joined]]
+    ended: Atomic[u32]
+end Errand
+
+// An item that is being joined, as it was when that began.
+struct Joining
+    private errand: &sync Errand
+    private item: &Node
+
+    is_done(&self) -> bool = self.errand.ended.load() != 0
+
+    // Give what was made to the document, if that still has an item made of the same. Answers whether it is now drawn otherwise. Asked once
+    // it is done.
+    hand_over(&self, doc: &Document) -> bool
+        for item in doc.items()
+            if same_solid(item, self.item)
+                val made = self.errand.made.with(m -> m.take()) match
+                    Some(j) -> j
+                    None ->
+                        give_joined(doc, self.item, Err("There is no room to join this group"))
+                        return false
+                val wrong = text_of(made.wrong)
+
+                if wrong != ""
+                    give_joined(doc, self.item, Err(wrong))
+                    return false
+
+                val mesh: &Mesh = Mesh(thawed(made.vertices), thawed(made.indices), made.bounds, 0, made.smooth)
+                val colors: &Colors = Colors(thawed(made.runs), thawed(made.covering), thawed(made.covers))
+
+                give_joined(doc, self.item, Ok((mesh, colors)))
+                return true
+        end for
+
+        false
+    end hand_over
+end Joining
+
+// Begin to join an item of a document that stands on the ground.
+join_aside(doc: &Document, item: &Node) -> &Joining
+    val alone: Buf[&Node] = buf()
+
+    alone.push(item)
+
+    val errand: &sync Errand = Errand(bytes_of(document_text(restored_document(alone, doc.next_id, None, 1, false))), Mutex.new(None), Atomic(0))
+
+    if spawn(&joined_there, errand.into_raw(), WORKER_STACK).is_none() then errand.ended.store(1)
+
+    Joining(errand, item)
+end join_aside
+
+private thawed[T](from: &sync Frozen[T]) -> Buf[T]
+    val out: Buf[T] = buf()
+
+    out.extend(from.view())
+    out
+end thawed
+
+private joined_there(at: *Errand)
+    val errand: &sync Errand = from_raw(at)
+    val made = joined_of(errand.text)
+
+    errand.made.with(m -> *m = Some(made))
+    errand.ended.store(1)
+end joined_there
+
+private joined_of(text: &sync Frozen[u8]) -> &sync Joined
+    val doc = document_from_text(text_of(text)) match
+        Ok(d) -> d
+        Err(why) -> return nothing_joined(why)
+    val item = doc.items()[0]
+
+    if doc.join_problem(item) is Some(why) then return nothing_joined(why)
+
+    val mesh = doc.mesh_of(item)
+    val colors = colors_of(doc, item)
+
+    Joined(mesh.vertices.copy().freeze(), mesh.indices.copy().freeze(), mesh.bounds, mesh.smooth, colors.runs.copy().freeze(),
+           colors.covering.copy().freeze(), colors.covers.copy().freeze(), bytes_of(""))
+end joined_of
+
+private nothing_joined(why: string) -> &sync Joined =
+    Joined(buf().freeze(), buf().freeze(), Aabb(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 0.0)), false, buf().freeze(), buf().freeze(), buf().freeze(),
+           bytes_of(if why == "" then "The kernel could not join this group" else why))

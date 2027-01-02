@@ -79,6 +79,7 @@ drag is one between `begin_step` and `end_step`, as a drag of a shape is.
 - **Through a new run the item keeps** its id, place, rotation, scale, colour, hole, mirror, hollow, name and
   selection. Parts take the ids of the parts they replace, in order. Equal parts keep their solids, so the kernel is
   asked only for what changed. A mirrored item is shifted so that what both runs have in common stays put.
+- **Its parts are joined only for what needs the one solid** (§ An item shown by its parts).
 - **It holds the files its script used** (`ScriptFile`), models and data alike, by the names the script gives them, so a document opens
   anywhere without them. They are found when a script is added or reloaded and at no other time: a changed parameter is
   run with what the item holds, and a name asked for the first time then is refused with a sentence that says to have the
@@ -993,7 +994,7 @@ build on an Apple silicon Mac.
 | surfaces | `surface`: a mesh as it was drawn, over `models` for its words, its filling and its mending, and over `skin` for a solid's flat faces; nothing below it knows of it (§ Surfaces as they were drawn) |
 | files | a text document format through `sysl-lang/hocon`; binary STL export |
 | scripting | slate, embedded in the application (§ Scripting) |
-| playing | the steps of a played parameter, over `script` and `document`, for the window and for `--frames` (§ Playing a parameter) |
+| playing | the steps of a played parameter, and an item joined while the window goes on, over `script` and `document`, for the window and for `--frames` (§ Playing a parameter) |
 
 SDL's `SDL_CreateGPURenderer` lets one GPU device drive both the 2D renderer syslui-sdl already uses
 and the 3D pass, so the interface and the viewport share a window.
@@ -1383,6 +1384,29 @@ the status line. A `.sl` file named on the command line with no batch option, or
 document that holds it, selected. That document has no file, so saving asks where and never writes over the script.
 Dragging the item never rewrites source, and the window has no editor for it.
 
+### An item shown by its parts
+
+A changed parameter costs the running of the script and the parts that became others. **The parts are not joined for it** (`document/apart.sysl`).
+
+- **While it changes an item is drawn from its parts**, each by the triangles of its own solid where it stands, and so it is picked, measured by range finders
+  and given its box, outline, shadow and handles. A part that is what it was, or only stands elsewhere, is on the graphics device already.
+- **Where parts of different colours have a face in one plane, the first part's is drawn over the other's**, as on the joined one. What two parts have in one
+  plane is kept from run to run for as long as they stand so to one another, so a joint that turns costs only what is at that joint.
+- **What is inside of another part is behind its faces.** So an item that is a hole, and any while a mesh is edited, which are seen through, are joined at once.
+  So is one that is hollowed, one with a part that has more than one colour, and a group somebody put together by hand.
+- **The outline of a part is taken to be a little farther away than it is**, so that none is drawn where two parts are flush. Where a part stands close before
+  another the joined one has a line that this has not.
+- **Once nothing has changed for a quarter of a second the item is joined on a thread of its own** (`playing/joining`), from its text as a step of playing is, and
+  those triangles are drawn from then on. They are for the picture alone: no command, file or figure rests on them.
+- **The solid itself is made by whoever asks**: an export, a report, a picture to a file, a cut or a group with other things, Hollow, Split, Edit Mesh, and Rigid where
+  the boxes of two things meet. It is drawn then, too.
+- **Each part is checked as soon as it is made**, and one the kernel makes nothing of is named. That the kernel cannot join parts which are each sound is found
+  by what joins them: an export or a report is refused, and the window goes on showing the parts.
+
+Of a scene of 90 parts on joints, 278,000 triangles, one step of a slider took on the machine this was measured on:
+
+@TABLE@
+
 ### Playing a parameter
 
 A number with a `min` and a `max` may have **`play`**, the seconds it takes from the one to the other, more than 0 and at most 600:
@@ -1411,7 +1435,7 @@ belt and gears, of 17 parts, took on the machine this was measured on:
 | | ms |
 |---|---|
 | running the script, and its parts built and checked | 11 |
-| joining them into the item's solid, and its triangles | 40 to 100, by what else the machine does |
+| joining them into the item's solid, and its triangles, which a slider's step does without | 40 to 100, by what else the machine does |
 | which part's colour each triangle is drawn in, and the planes parts share | 5 to 6.5 |
 | taking the triangles apart into pieces | 1.4 |
 | copying those, 500 KB, to the graphics device, the first time it is shown | 1 |
@@ -1423,8 +1447,7 @@ belt and gears, of 17 parts, took on the machine this was measured on:
   is frozen: a `Step`, which is triangles and where they stand, and holds no solid.
 - **They are made from far apart to near**, every eighth and so on, so that it plays coarsely as soon as eight are there.
 - **A step is the item's own triangles at that value**, joined as the item's are and in its colours, so it looks as the item does standing still to the
-  last pixel. To leave the joining out would take a fifth of the time, but then two parts with faces in one plane would each show
-  through the other. The triangles are taken apart into the pieces that hang together, so that one which stands still is kept and sent
+  last pixel. The triangles are taken apart into the pieces that hang together, so that one which stands still is kept and sent
   to the device once. That holds while the box round the whole item stays the same, since the kernel orders its triangles by it; and parts that
   touch are one piece, so most of the engine is kept anew for each step.
 - **The colours are worked out once, with the step**, and never while it plays.
