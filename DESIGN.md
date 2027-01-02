@@ -1685,11 +1685,11 @@ for j in file.joints do
 |---|---|---|
 | what it takes | any solid, and a joint's `at` and sometimes its `end` | a surface whose corners have shares for the joints' names |
 | good for | what has none, and where one does not want to think of it | a model that came with them, or a part that must stay stiff or go over in just one place |
-| how it bends | by the joints and a bone half way through each, with corners added where it bends | by the joints alone, each corner where they would take it, averaged by its shares; no corner is added |
+| how it bends | by the joints and a bone half way through each, with corners added where it bends | by the joints, each corner where they would take it, averaged by its shares, and mended after that; no corner is added |
 | what closes it | it is a solid already | each open edge gets a lid after the bending; nothing is mended |
 
-- **Given shares are made for that plain way of bending**, so nothing is added to it: a part that is turned far about itself is drawn in there, as in the program they were made in. Where more corners are wanted, `.finer` on the surface
-  makes them, and mixes the shares as it does the places.
+- **Given shares are made for that plain way of bending**, so that is what they get, and two things it does badly are mended without being asked: a part that turns about its own line does not sweep along what lies beside it, and what is left is made a
+  little more even (§ Skins on joints). Nothing moves at rest, and what goes with one part alone goes just where that part does. Where more corners are wanted, `.finer` on the surface makes them, and mixes the shares as it does the places.
 - **`.shared` takes a record**, with an area of that surface (§ Which part of a surface is meant) or a list of `[corner, share]` for each name, corners by their numbers from 0; those not listed have 0. Called again, it adds
   names and replaces those given again. A corner listed twice under one name is refused, and so is a share below 0.
 - **Shares go along** with the surface through every word that answers one. Only what comes of a solid has none.
@@ -1699,8 +1699,8 @@ for j in file.joints do
 - **The surface is bent as it was drawn**, so every corner it had is there by its number. It must therefore be sound as it is: no edge with more than two faces, no faces against each other, and no two openings that meet at a corner. Corners drawn
   twice in one place, as some programs write them along a seam, make the surface fall into pieces there, each closed for itself.
 - **What bends is drawn smooth**, as any solid with joints in it, whatever `smooth` says. `soft` has only to do with how finely a layer carried on it is divided.
-- **It is made for many joints.** On an Apple silicon Mac, `.shared` takes 60 thousand pairs for 20 thousand corners in 10 ms. A surface of 55 thousand triangles with 160 joints is bound in 6 ms, and a position
-  of it is bent, closed and made a shape in about 40 ms, with about as long again to look for where it goes through itself. `.reach` with a chain of 400 joints takes at most 60 ms.
+- **It is made for many joints.** On an Apple silicon Mac, `.shared` takes 60 thousand pairs for 20 thousand corners in 10 ms. A surface of 55 thousand triangles with 160 joints is bound in 20 ms, and a position
+  of it is bent, closed and made a shape in about 80 ms, with about as long again to look for where it goes through itself. `.reach` with a chain of 400 joints takes at most 60 ms.
 
 `script/lamp.sl` is the example: a desk lamp with 14 joints, read in a loop from `lamp.json` with the shares of its 1026 corners, in two positions.
 
@@ -1952,9 +1952,27 @@ a lamp's hose and a fork are bent by the same code, and its tests bend those.
 - **`closed_round`** (in `joints`) closes a chain of hinges round a thing that is known only by how far a point is from it: each joint turns
   until its link touches, or until the next one would have no room.
 
-**Bones are blended linearly**, corner by corner, with the half-way bones and the shared twist added. Three ways were compared in the same
-positions. Plain linear blending draws a forearm in when it is twisted and a shoulder when it is raised. Dual quaternions keep the
-thickness, but swell at a raised shoulder and a deep hip. The half-way bones cure what the first does wrong and add none of the second's faults.
+**Bones are blended linearly**, corner by corner. What that does badly is cured where it can be, and how depends on where the shares come from:
+
+- **Worked-out shares get the half-way bones** and the shared twist. They reach no farther than half a limb's thickness, so that is enough.
+- **Given shares are mended after the blending** (`mending.sysl`), as they often reach far: part of a limb's joint is in the side of what it stands on, 100 mm off. When the limb is then raised and turned about its
+  own line, that turn sweeps the far corners round, and they stand up as a ridge beside the limb. The blending is not what is wrong there, nor how the raise is divided among the joints: without the turn there is no ridge.
+  - **A turn about a part's own line is taken by place.** A corner that a part shares with what carries the part takes of it by how far along the part it lies: none at the joint, all at the next one. One that goes wholly with the part, or with what is on it, takes all. What is
+    taken back is smoothed over the surface. It is let go again between 150 and 180 degrees of turn, so that half a turn to the left and to the right are the same place, and no angle has a step.
+  - **Then a quarter of a delta mush** (Mancewicz and others, 2014): the bent surface is smoothed, more where a corner is shared by halves and far from the joint, and what the same smoothing took off it at rest is put back, turned as the surface is. All of it took the swell of the joint away too.
+  - Corners of one part alone, and those of an open edge, are held in all of this.
+  - **It is quick enough for every picture of a film**: of 55,000 triangles with 3,500 corners to smooth, a position takes 2.5 ms, and with 12,700 of them 23 ms. Binding takes 12 and 31 ms. Both smoothings are by conjugate gradients, as the shares are (below).
+
+These were compared on a limb raised by 166 degrees in three joints, with shares from a file, and on rods of known size:
+
+| way | the raised limb | rods |
+|---|---|---|
+| linear | a ridge beside the limb, 6 to 7 mm deep; the volume as it was | bent by 140 degrees 0.96 of the volume, wrung by 140 0.93 |
+| dual quaternions | no ridge, but 12 % more volume, a bulge | 1.00, both |
+| half-way bones | the ridge as before | 0.98 and 0.97 |
+| delta mush or its direct form (Le and Lewis, 2019), all of it | the ridge a little rounder | 0.97 bent, with half-way bones |
+| as rigid as possible (Sorkine and Alexa, 2007) | the side falls in, 13 % less | 0.95 bent |
+| the turn by place, and a quarter of a delta mush | the ridge about 3 mm deep and rounder; 3 % more volume | 0.96 bent, 0.96 wrung |
 
 **The shares of any closed surface are worked out from its joints** (`bound`), as heat that spreads from each bone over the surface (Baran and
 Popović, "Automatic Rigging and Animation of 3D Characters", 2007): a Laplacian with cotangent weights, and each corner drawn to its nearest bone with the
@@ -1992,11 +2010,14 @@ More joints, for a long solid with one after another, which takes the longest, a
 That is 3 billionths of a second for each joint and each triangle, times the square root of the triangles, and some less for the ball. **One run may come to 10 s by that count**, in which the triangles
 are those there are once the solid is divided at its joints; it is asked before the shares are worked out, so what is too much is refused at once.
 
-**Shares that were decided elsewhere are used as they are** (`bound_as_given`): each joint has one bone and no other, a corner's shares are divided by their sum, and no corner is added. The surface may be open, as a `Skin` may.
+**Shares that were decided elsewhere are used as they are** (`bound_as_given`): each joint has one bone and no other, a corner's shares are divided by their sum, and no corner is added; what the blending does badly is mended after it. The surface may be open, as a `Skin` may.
 
 **What it does badly.** The inside of a bend past about 75 degrees crosses itself, as nothing pushes the skin apart. A twist of a hinge or a ball is taken up within the
 limb's thickness, and not along the whole limb. Skin has no weight and no muscle, so a limb does not bulge: a rod loses 0.2 % of its volume at 45 degrees and 1 % at 90. Two limbs that a position brings together go through each other, which is said and not prevented. And the joints are put in by hand, in
 numbers.
+
+With given shares, what stands beside a raised limb comes out up to 11 mm wider than by blending alone, on a thing 1,700 mm high, as the turn no longer draws it in. A hinge bent by 140 degrees still loses 5 % of the volume of a rod ten times as long as it is thick, and what stands on
+the outside of it is drawn together by a quarter. On top of a joint that is folded right up, the surface is pressed into a notch. None of that is mended.
 
 **What lies on a skin takes its shares from the place it lies over** (`lying_on`), mixed evenly between the three corners of the face there.
 
@@ -2008,6 +2029,9 @@ numbers.
 - **The nearest face that looks some way** is found in the boxes that the surface keeps its triangles in, each of which also knows which ways its triangles look.
 - **It is worked out once in a run** for a solid and a skin, and counts against the same limits. 48,672 triangles over 100,352 take 0.15 s, and then 1 ms for a position and 9 ms to make a solid of it;
   12 ms in all in a script.
+- **What mends the surface under it moves it too**, by as much, so it stays over the same place. In a rod wrung by 90 degrees a layer that lay 1 mm off lies from 0.66 to 1 mm off, and by 140 from 0.25.
+- **In the narrow gap under a limb that hangs close**, two corners of a layer side by side may lie over places far apart, one on the limb and one beside it: 3 mm and 35 mm in one case. Raised, the side between them is drawn out fifty times as long, and a few faces there
+  fold over. It is no hole, but shows as a dark line where creases are shaded.
 - **Nothing pushes a layer out.** A sleeve 1 mm off a rod 20 mm thick is from 0.85 to 1.11 mm off it in a bend by 45 degrees, and in one by 90 from 0.99 to 1.19 on the outside, while inside the bend, where the
   rod goes through itself, it is up to 0.54 mm in the rod. So a thin layer shows through at a sharp bend, and waves as high as a bellows' go through each other inside one. A larger `soft` helps: with 2.5, the sleeve and the
   bellows of `script/hose.sl`, 0.4 mm off, do not touch the hose bent by 72 degrees.
