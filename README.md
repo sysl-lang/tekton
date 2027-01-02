@@ -146,6 +146,7 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 | `picking` | which shape a ray meets first, and which face, edge or corner of an editable mesh is under the pointer | |
 | `handles` | where the selection's handles land on the screen, which one a point is on, and what a drag does; the same for what is picked of an editable mesh | quaternion |
 | `draft` | the rules of drawing and editing an outline: what a drag of a corner, a handle or an arc does, snapping, measures and undo | |
+| `lettering` | words as an outline: the letters of a font laid out in lines, and joined where they meet | Manifold, stb |
 | `loft` | the solid from one outline at the bottom to another at the top: which corner goes to which, which opening to which, and whether the sides would cross | Manifold |
 | `board` | the sheet an outline is drawn and edited on: its tools, millimetres to the screen and back, what a press takes hold of, and the picture as paths | Manifold, for what crossing loops enclose |
 | `renderer` | draws a document and a handle layout into any targets it is handed | SDL_GPU |
@@ -160,3 +161,8 @@ Under `sh/sysl/tekton/`, and `main.sysl` only wires them:
 ## License
 
 [ISC](LICENSE)
+
+The font that `lettering` uses where a script names no other is Barlow Medium, © The Barlow Project Authors
+(https://github.com/jpt/barlow), under the [SIL Open Font License 1.1](sh/sysl/tekton/lettering/barlow/OFL.txt). It is in the
+program unchanged, and the package has its licence in `share/tekton/licenses/barlow.txt`. The letters the tests measure are of
+Inter, © The Inter Project Authors, under the [same licence](sh/sysl/tekton/lettering/inter/OFL.txt).

@@ -1,0 +1,311 @@
+module sh.sysl.tekton.lettering
+@tests
+
+import sh.sysl.manifold.{FillRule, Vec2 as KernelPoint, cross_section}
+import sh.sysl.tekton.profile.{Profile, flattened, from_loops, polyline}
+import sh.sysl.tekton.space.Vec2
+import sysl.buf.{Buf, buf}
+import sysl.text.repeat
+
+// Words as an outline, against what fontTools says of the letters of a small font (the oracle of the `stb` package, whose
+// fixtures these files are): Inter, whose H is 1490 units high. At a size of 14.9 mm a hundred units are a millimetre.
+//
+// `inter-ascii.ttf` and `inter-ascii.otf` are the same letters with a TrueType's curves and with a CFF's, which go round the
+// other way. Inter is by The Inter Project Authors, under the SIL Open Font License 1.1 (`inter/OFL.txt`).
+
+private val TTF = embed("inter/inter-ascii.ttf")
+private val OTF = embed("inter/inter-ascii.otf")
+private val KERN = embed("inter/inter-ascii-kern.ttf")
+
+private const MOST: usize = 5000
+
+private face(bytes: []const u8 = TTF) -> &Face = read_face(bytes, "inter.ttf").unwrap()
+
+private styled(align: Align = Align.Start, spacing: real = 1.0, line: real = 1.0, size: real = 14.9) -> Style = Style(size, align, spacing, line)
+
+private drawn(words: string, style: Style = styled(), bytes: []const u8 = TTF) -> &Profile =
+    lettered(face(bytes), words, style, MOST).map_err(why -> s"${words}: ${why}").unwrap()
+
+private why_not(words: string, style: Style = styled(), bytes: []const u8 = TTF) -> string = lettered(face(bytes), words, style, MOST).err().unwrap()
+
+// What an outline fills, its curves cut finely.
+private area(p: &Profile) -> real
+    val rings: Buf[Buf[KernelPoint]] = buf()
+    val views: Buf[[]const KernelPoint] = buf()
+
+    for points in p.polygons(512).view()
+        val ring: Buf[KernelPoint] = buf()
+
+        for q in points.view() do ring.push(KernelPoint(q.x, q.y))
+
+        rings.push(ring)
+
+    for ring in rings.view() do views.push(ring.view())
+
+    cross_section(views.view(), FillRule.EvenOdd).area()
+end area
+
+private near(got: real, wanted: real, within: real, what: string) = assert((got - wanted).abs() <= within, s"${what}: ${got}, not ${wanted}")
+
+private boxed(p: &Profile, left: real, low: real, right: real, high: real, what: string)
+    val b = box_of(p.loops.view())
+
+    near(b.min.x, left, 1.0e-6, s"${what}, its left end")
+    near(b.min.y, low, 1.0e-6, s"${what}, its foot")
+    near(b.max.x, right, 1.0e-6, s"${what}, its right end")
+    near(b.max.y, high, 1.0e-6, s"${what}, its top")
+end boxed
+
+// ## Letters
+
+@test
+letters_have_the_area_and_the_box_the_font_gives_them()
+    // In square units: the TrueType's area, the CFF's, and the box without the room on its left.
+    for (letter, ttf, otf, wide, low, high) in [("H", 697576.0, 697576.0, 11.62, 0.0, 14.9), ("A", 642341.417, 642421.2, 13.09, 0.0, 14.9),
+                                                ("O", 723113.792, 722256.2, 13.22, -0.2, 15.1), ("B", 815533.167, 815642.75, 10.44, 0.0, 14.9),
+                                                ("8", 726915.375, 726776.9, 10.23, -0.2, 15.1), ("i", 248277.917, 248117.8, 2.51, 0.0, 15.39),
+                                                ("j", 340569.917, 340241.25, 4.0, -4.18, 15.39)]
+        for (bytes, wanted) in [(TTF, ttf), (OTF, otf)]
+            val p = drawn(letter, styled(), bytes)
+
+            // `stb` puts every point on whole units, those between two of a TrueType's curves and a CFF's fractions of one.
+            near(area(p), wanted / 10000.0, wanted / 10000.0 * (if bytes == OTF then 3.0e-4 else 1.0e-3), letter)
+            boxed(p, 0.0, low, wide, high, letter)
+    end for
+end letters_have_the_area_and_the_box_the_font_gives_them
+
+@test
+holes_and_loose_pieces_are_loops_of_their_own_with_the_fonts_curves()
+    for (letter, loops) in [("H", 1usize), ("O", 2), ("B", 3), ("8", 3), ("i", 2), ("j", 2), ("iO8", 7)]
+        for bytes in [TTF, OTF] do assert_eq(drawn(letter, styled(), bytes).loops.len(), loops, letter)
+
+    assert(!drawn("H").text().contains("C") && drawn("O").text().contains("C") && drawn("iO8").text().contains("C"))
+
+@test
+size_is_the_height_of_a_capital()
+    boxed(drawn("H", styled(size = 29.8)), 0.0, 0.0, 23.24, 29.8, "twice as large")
+    near(area(drawn("O", styled(size = 1.49))), 0.723113792, 0.0005, "a tenth")
+
+@test
+spaces_draw_nothing_and_take_room()
+    // H is 1522 wide and a space 576.
+    boxed(drawn("H H"), 0.0, 0.0, 15.22 + 5.76 + 11.62, 14.9, "a space between")
+    assert_eq(drawn("  H  ").text(), drawn("H").text(), "those at the ends do not move the word")
+
+// ## Lines
+
+@test
+lines_go_down_from_the_first_by_times_the_fonts_em()
+    boxed(drawn("H\nH"), 0.0, -20.48, 11.62, 14.9, "an em is 2048 units")
+    boxed(drawn("H\nH\nH", styled(line = 1.5)), 0.0, -61.44, 11.62, 14.9, "three")
+    boxed(drawn("H\n\nH"), 0.0, -40.96, 11.62, 14.9, "one with nothing in it")
+    boxed(drawn("\nH\n"), 0.0, -20.48, 11.62, -5.58, "the first line may be empty")
+    assert_eq(drawn("H\nH").loops.len(), 2)
+end lines_go_down_from_the_first_by_times_the_fonts_em
+
+@test
+each_line_is_aligned_by_what_is_drawn_of_it()
+    val wide = 15.22 + 11.62
+
+    for (align, left, right, left_of_i) in [(Align.Start, 0.0, wide, 0.0), (Align.Middle, -wide / 2.0, wide / 2.0, -0.95), (Align.End, -wide, 0.0, -1.9)]
+        val p = drawn("HH\nI", styled(align))
+
+        boxed(p, left, -20.48, right, 14.9, "both lines")
+        near(box_of([p.loops[2]]).min.x, left_of_i, 1.0e-6, "the I")
+end each_line_is_aligned_by_what_is_drawn_of_it
+
+// ## Letters beside each other
+
+@test
+pairs_stand_as_close_as_the_font_says()
+    // A is 1413 wide, and A and V stand 140 units closer.
+    boxed(drawn("AV", styled(), KERN), 0.0, 0.0, 14.13 - 1.4 + 13.09, 14.9, "a pair of the `kern` table")
+    boxed(drawn("AV"), 0.0, 0.0, 14.13 + 13.09, 14.9, "one that stands where it is not read")
+    boxed(drawn("HH", styled(spacing = 2.0)), 0.0, 0.0, 30.44 + 11.62, 14.9, "twice as far apart")
+end pairs_stand_as_close_as_the_font_says
+
+@test
+letters_that_overlap_or_touch_are_one_piece()
+    // I is a bar 190 units wide, and the next stands 550 on.
+    for (apart, wide) in [(0.25, 3.275), (1.9 / 5.5, 3.8)]
+        for bytes in [TTF, OTF]
+            val p = drawn("II", styled(spacing = apart), bytes)
+
+            assert_eq(p.loops.len(), 1, s"${apart}")
+            near(area(p), wide * 14.9, 1.0e-4, s"${apart}")
+            boxed(p, 0.0, 0.0, wide, 14.9, s"${apart}")
+    end for
+end letters_that_overlap_or_touch_are_one_piece
+
+@test
+only_the_letters_that_meet_lose_their_curves()
+    val alone = drawn("O")
+    val p = drawn("OO\nO", styled(spacing = 0.8))
+
+    // The two above are joined, each with its hole, and the one below is as it is by itself.
+    assert_eq(p.loops.len(), 5)
+
+    // An O is 1566 units wide. What the two share is there once.
+    val rings: Buf[Buf[KernelPoint]] = buf()
+    val views: Buf[[]const KernelPoint] = buf()
+
+    for by in [0.0, 15.66 * 0.8]
+        for points in alone.polygons(512).view()
+            val ring: Buf[KernelPoint] = buf()
+
+            for q in points.view() do ring.push(KernelPoint(q.x + by, q.y))
+
+            rings.push(ring)
+
+    for ring in rings.view() do views.push(ring.view())
+
+    near(area(p), cross_section(views.view(), FillRule.NonZero).area() + area(alone), 0.6, "what they fill, with sides at most 0.01 mm inside their curves")
+    assert(area(p) < 3.0 * area(alone) - 1.0)
+
+    var curved = 0
+
+    for l in p.loops.view() do if from_loops([l]).unwrap().text().contains("C") then curved += 1
+
+    // The holes of the joined ones meet nothing.
+    assert_eq(curved, 4)
+end only_the_letters_that_meet_lose_their_curves
+
+@test
+a_curve_is_cut_no_finer_than_it_needs_and_no_coarser()
+    for size in [2.0, 14.9, 500.0]
+        for l in drawn("O8S", styled(size = size)).loops.view()
+            val sides = cut(l)
+            val fine = flattened(l, 512)
+            var farthest = 0.0
+
+            for p in fine.view()
+                var nearest = 1.0e9
+                var from = sides.start
+
+                for edge in sides.edges.view()
+                    val to = edge.end_point()
+                    val along = ((p - from).dot(to - from) / (to - from).dot(to - from)).max(0.0).min(1.0)
+
+                    nearest = nearest.min((p - from - (to - from) * along).length())
+                    from = to
+
+                farthest = farthest.max(nearest)
+            end for
+
+            assert(farthest < 0.01001, s"${size}: ${farthest}")
+            assert(farthest > 0.002, s"${size}: ${farthest}, which is finer than it needs")
+    end for
+end a_curve_is_cut_no_finer_than_it_needs_and_no_coarser
+
+@test
+a_long_text_is_cut_to_fit()
+    val long = repeat("o", 45)
+    val p = drawn(long, styled(size = 5.0))
+
+    assert(drawn("o", styled(size = 5.0)).text().contains("C") && !p.text().contains("C"))
+    assert_eq(p.loops.len(), 90)
+
+    // A ring whose sides are within 0.01 mm of it, some 20 mm of them.
+    near(area(p), 45.0 * area(drawn("o", styled(size = 5.0))), 45.0 * 20.0 * 0.01, "they are the same letters")
+end a_long_text_is_cut_to_fit
+
+// ## The rule of a font's contours
+
+private contour(corners: []const Vec2) -> Contour = contour_of(polyline(corners).unwrap().loops[0])
+
+private square(x: real, y: real, side: real, turns_left: bool = true) -> Contour =
+    if turns_left then contour([Vec2(x, y), Vec2(x + side, y), Vec2(x + side, y + side), Vec2(x, y + side)])
+    else contour([Vec2(x, y), Vec2(x, y + side), Vec2(x + side, y + side), Vec2(x + side, y)])
+
+// How many loops bound these, and what they fill.
+private filled(those: []const Contour, loops: usize, wanted: real, what: string)
+    val contours: Buf[Contour] = buf()
+
+    for c in those do contours.push(c)
+
+    val p = from_loops(boundary(contours).unwrap().view()).unwrap()
+
+    assert_eq(p.loops.len(), loops, what)
+    near(area(p), wanted, 1.0e-6, what)
+end filled
+
+@test
+what_is_inside_goes_by_the_way_the_contours_go_round()
+    filled([square(0.0, 0.0, 10.0), square(2.0, 2.0, 4.0, false)], 2, 84.0, "the other way round is a hole")
+    filled([square(0.0, 0.0, 10.0, false), square(2.0, 2.0, 4.0)], 2, 84.0, "whichever way that is")
+    filled([square(0.0, 0.0, 10.0), square(2.0, 2.0, 4.0)], 1, 100.0, "the same way round is none")
+    filled([square(0.0, 0.0, 10.0), square(2.0, 2.0, 6.0, false), square(4.0, 4.0, 2.0)], 3, 68.0, "a piece in a hole")
+    filled([square(0.0, 0.0, 10.0), square(5.0, 5.0, 10.0)], 1, 175.0, "two that overlap are joined")
+    filled([square(0.0, 0.0, 10.0, false), square(5.0, 5.0, 10.0, false)], 1, 175.0, "whichever way they go")
+    filled([square(0.0, 0.0, 20.0), square(2.0, 2.0, 6.0, false), square(5.0, 5.0, 6.0, false)], 3, 400.0 - 54.0, "what is in two holes is gone round once, backwards")
+    filled([square(0.0, 0.0, 20.0, false), square(2.0, 2.0, 6.0), square(5.0, 5.0, 6.0)], 3, 400.0 - 54.0, "and the other way")
+    filled([square(0.0, 0.0, 20.0), square(1.0, 1.0, 18.0), square(2.0, 2.0, 6.0, false), square(5.0, 5.0, 6.0, false)], 2, 400.0 - 9.0,
+           "only where both are is nothing left of two rounds")
+    filled([square(0.0, 0.0, 20.0), square(2.0, 2.0, 6.0), square(5.0, 5.0, 6.0)], 1, 400.0, "two that overlap inside another add nothing")
+
+    // A bow tie that crosses itself: both its halves are inside.
+    filled([contour([Vec2(0.0, 0.0), Vec2(10.0, 10.0), Vec2(10.0, 0.0), Vec2(0.0, 12.0)])], 2, 55.454545455, "a contour that crosses itself")
+end what_is_inside_goes_by_the_way_the_contours_go_round
+
+// ## What is refused
+
+@test
+words_that_draw_nothing_are_refused()
+    assert_eq(why_not(""), "`lettering` was given no words")
+    for none in [" ", "   ", "\n", " \n  \n"] do assert_eq(why_not(none), "`lettering` was given only spaces, which draw nothing")
+
+@test
+a_character_the_font_lacks_is_named()
+    assert_eq(why_not("Hé"), "\"inter.ttf\" has no character \"é\" (U+00E9)")
+    assert_eq(why_not("日本"), "\"inter.ttf\" has no character \"日\" (U+65E5)")
+    assert_eq(why_not("H\tH"), "\"inter.ttf\" has no character U+0009")
+    assert_eq(lettered(own_face().unwrap(), "日", styled(), MOST).err(), Some("Tekton's own font has no character \"日\" (U+65E5)"))
+end a_character_the_font_lacks_is_named
+
+@test
+what_is_no_font_is_refused()
+    val why = (bytes: []const u8) -> read_face(bytes, "a.ttf").err().unwrap()
+    val none = "\"a.ttf\" is no font: a TrueType or OpenType file (.ttf, .otf or .ttc) is wanted"
+
+    for bytes in ["", "x", "solid part\n", "wOFF and more than that"] do assert_eq(why(bytes.bytes), none, bytes)
+    for n in [12usize, 200, 1000, TTF.len / 2, TTF.len - 1000]
+        assert(why(TTF[0..<n]).starts_with("\"a.ttf\" cannot be used: the font is malformed: "), why(TTF[0..<n]))
+end what_is_no_font_is_refused
+
+// The map of the characters from A on, made to begin at I.
+@test
+a_font_with_no_h_has_nothing_to_measure_by()
+    val bytes: Buf[u8] = buf()
+
+    bytes.extend(TTF)
+    assert_eq(bytes[9029], 65)
+    bytes[9029] = 73
+    assert_eq(why_not("II", styled(), bytes.view()), "\"inter.ttf\" has no capital H, whose height `size` is")
+end a_font_with_no_h_has_nothing_to_measure_by
+
+@test
+more_than_an_outline_holds_is_refused()
+    assert_eq(why_not(repeat("8", 200)), "these words come to more than the 5000 points an outline may have, its curves cut: make them in several pieces")
+    assert_eq(why_not(repeat(" ", 5001)), "`lettering` takes at most 5000 characters")
+    assert_eq(why_not(repeat("I", 30), styled(size = 1000.0)), "these words reach more than 10000 mm from the origin")
+    assert_eq(why_not("I\nI", styled(size = 1000.0, line = 10.0)), "these words reach more than 10000 mm from the origin")
+end more_than_an_outline_holds_is_refused
+
+// ## Tekton's own font
+
+// What a label is likely to say, in capitals and small letters.
+@test
+the_own_font_draws_the_letters_of_many_languages()
+    val own = own_face().unwrap()
+
+    for words in ["ABCDEFGHIJKLM", "NOPQRSTUVWXYZ", "abcdefghijklm", "nopqrstuvwxyz", "0123456789", "ÄÖÜäöüß", "ÀÉÎÕÇåéèñø", "ŁőřšžČğİ", "!?&%@#()[]/+-=*", "°±×µ€£§"]
+        for size in [0.5, 12.0, 300.0]
+            val p = lettered(own, words, Style(size, Align.Middle, 1.0, 1.2), MOST).map_err(why -> s"${words}: ${why}").unwrap()
+
+            assert(area(p) > 0.0, words)
+
+    near(box_of(lettered(own, "H", styled(), MOST).unwrap().loops.view()).max.y, 14.9, 1.0e-6, "its H is as high as `size`")
+
+    // By its GPOS table, read on its own.
+    for (pair, closer) in [(('A', 'V'), -38), (('V', 'A'), -96), (('T', 'o'), -75), (('H', 'H'), 0)] do assert_eq(own.font.kern_chars(pair.0, pair.1), closer)
+end the_own_font_draws_the_letters_of_many_languages
