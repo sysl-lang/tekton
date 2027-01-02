@@ -337,7 +337,7 @@ A script's solid may have light of its own (`.glowing`, `script/glow_words.sysl`
 
 ```slate
 show(sphere(20).colored("#ffd080").glowing(1))
-show(sphere(20).glowing("#ff8a2a", if time % 1 < 0.5 then 1 else 0))
+show(sphere(20).glowing("#ff8a2a", if time - floor(time) < 0.5 then 1 else 0))
 ```
 
 - **How much is from 0 to 10.** At 0 the solid looks as it always did; at 1 it shows its colour, or its picture, and no light, crease or shadow changes that;
@@ -354,7 +354,7 @@ show(sphere(20).glowing("#ff8a2a", if time % 1 < 0.5 then 1 else 0))
 **It can change**, which is how a lamp blinks:
 
 - **With a parameter that is played** (§ Playing a parameter), from which the script works out the glow or the colour. Each step runs the script, but **no solid is joined
-  again where only glow, colour or picture changed**: what a solid's triangles come from does not count them (`document/sharing.sysl`). What is done again is which colour each triangle has.
+  again where only glow, colour or picture changed**: a run's item has what the one before it was joined to, where all of its parts are the same solids in the same places (`document/sharing.sysl`). What is done again is which colour each triangle has.
   A step that differs from the others in that alone still holds its own copy of the pieces that changed.
 - **In a scene that runs**, at no cost in solids, triangles or runs: `glow?name=lamp&to=1` and `color?name=sign&to=c8553d` (§ A scene that runs).
 

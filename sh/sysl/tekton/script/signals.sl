@@ -20,19 +20,18 @@ val gap = 34
 val wide = gap * lamps.length + 12
 
 // Each lamp is sunk into the panel a little, and is joined to nothing, so that it is only its light that changes.
-var panel = box(wide, 22, 50).rounded(4).colored(HOUSING)
+var panel = box(wide, 22, 50).rounded(4).at(0, 0, 40).colored(HOUSING)
 
 for i in 0..<lamps.length do
     val lamp = lamps[i]
     val x = (i - (lamps.length - 1) / 2) * gap
 
-    panel = panel - cylinder(26, 8).turned(90, 0, 0).at(x, -5, 25)
-    show(half_sphere(24).turned(90, 0, 0).at(x, -5, 25).colored(lamp.color).glowing(blinking(lamp.every)), { name: lamp.name })
+    panel = panel - cylinder(26, 8).turned(90, 0, 0).at(x, -5, 65)
+    show(half_sphere(24).turned(90, 0, 0).at(x, -5, 65).colored(lamp.color).glowing(blinking(lamp.every)), { name: lamp.name })
 
-show(panel.at(0, 0, 40))
+show(panel)
 show((cylinder(14, 42) + cylinder(70, 6)).colored(HOUSING))
 
-// The beacon's cap and its foot are one solid with the glass, which alone glows.
-val glass = cylinder(24, 26).at(0, 0, 6).colored("#ffd9a0").glowing("#ff8a2a", fading(3))
-
-show((cylinder(32, 6).colored(HOUSING) + glass + cylinder(32, 5).at(0, 0, 32).colored(HOUSING)).at(0, 0, 90), { name: "beacon" })
+// The beacon's glass is a part by itself between its foot and its cap, since a combination has one colour.
+show((cylinder(32, 6) + cylinder(10, 30) + cylinder(32, 5).at(0, 0, 32)).at(0, 0, 90).colored(HOUSING))
+show((cylinder(24, 26) - cylinder(10, 26)).at(0, 0, 96).colored("#ffd9a0").glowing("#ff8a2a", fading(3)), { name: "beacon" })
