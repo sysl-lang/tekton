@@ -1,0 +1,440 @@
+module sh.sysl.tekton.skinning
+@tests
+
+import sh.sysl.manifold.{Manifold, cube, cylinder, sphere}
+import sh.sysl.tekton.joints.{HERE, Place, Tree, fixed, hinge, new_tree}
+import sh.sysl.tekton.space.Vec3
+import sysl.buf.{Buf, buf}
+import sysl.time.monotonic
+
+// Surfaces with given shares whose limbs are turned far: what blending by itself does to them, and what is left of that.
+
+private at(x: real, y: real, z: real) -> Place = Place(Vec3(x, y, z), HERE.turn)
+private val Y: Vec3 = Vec3(0.0, 1.0, 0.0)
+private val Z: Vec3 = Vec3(0.0, 0.0, 1.0)
+
+private set(t: &Tree, values: []const real) -> Buf[Place]
+    var pose = t.start()
+
+    for i in 0..<values.len do pose = pose.with(int(i), [values[i], 0.0, 0.0])
+
+    t.places(pose)
+end set
+
+// From 0 to 1 as `v` goes from `from` to `to`.
+private over(v: real, from: real, to: real) -> real = eased((v - from) / (to - from))
+
+// Bind a surface to a tree with the shares of its parts at each place as `shared` says them, one for what stands still and then one for each part.
+private given(s: &Surface, t: &Tree, shared: (Vec3) -> Buf[real]) -> &Bound
+    val (start, of, amounts) = (buf[u32](), buf[u16](), buf[real]())
+
+    for p in s.at.view()
+        start.push(u32(of.len()))
+
+        val own = shared(p)
+
+        for i in 0..<own.len() do if own[i] > 0.0
+            of.push(u16(i))
+            amounts.push(own[i])
+
+    start.push(u32(of.len()))
+    bound_as_given(s.at, s.triangles, t, t.places(t.start()), Parted(start, of, amounts))
+end given
+
+private some(own: []const real) -> Buf[real]
+    val out: Buf[real] = buf()
+
+    out.extend(own)
+    out
+end some
+
+// The surface of a solid, divided finely near some places.
+private fine(solid: &Manifold, joints: []const Vec3, finer: real = 1.5) -> &Surface
+    val near: Buf[Vec3] = buf()
+
+    near.extend(joints)
+    refined(surface_of_solid(solid), near, finer, MOST_BENDING).unwrap()
+end fine
+
+// A rod up from the ground, 20 across and 200 long, with a joint in its middle that bends about y or turns about the rod.
+private rod_tree(axis: Vec3) -> &Tree
+    val t = new_tree()
+
+    t.add(fixed("foot", -1, at(0.0, 0.0, 0.0)))
+    t.add(hinge("middle", 0, at(0.0, 0.0, 100.0), axis, -180.0, 180.0))
+    t.add(fixed("tip", 1, at(0.0, 0.0, 100.0)))
+    t
+end rod_tree
+
+private rod_shares(p: Vec3) -> Buf[real]
+    val s = over(p.z, 80.0, 120.0)
+
+    some([0.0, 1.0 - s, s])
+end rod_shares
+
+private round_rod() -> &Manifold = cylinder(200.0, 10.0, 10.0, 48)
+private rod(axis: Vec3) -> (&Bound, &Tree)
+    val t = rod_tree(axis)
+
+    (given(fine(round_rod(), [Vec3(0.0, 0.0, 100.0)]), t, rod_shares), t)
+end rod
+
+// A limb that hangs beside a block from a joint at its top. It is lifted about y there, and a second joint farther down the limb turns it about its own
+// line. Some of each joint is in the side of the block, as it is where whoever gave the shares would have it go along.
+private limb_tree() -> &Tree
+    val t = new_tree()
+
+    t.add(fixed("block", -1, at(0.0, 0.0, 10.0)))
+    t.add(hinge("lift", 0, at(140.0, 0.0, 340.0), Y, -180.0, 180.0))
+    t.add(hinge("turn", 1, at(0.0, 0.0, -60.0), Z, -180.0, 180.0))
+    t.add(fixed("end", 2, at(0.0, 0.0, -180.0)))
+    t
+end limb_tree
+
+private limb_shares(p: Vec3) -> Buf[real]
+    val limb = over(p.x, 10.0, 150.0) * (if p.x < 75.0 then over(p.z, 150.0, 330.0) else 1.0)
+    val lower = limb * (1.0 - over(p.z, 230.0, 330.0) * (if p.x < 75.0 then 0.7 else 1.0))
+
+    some([0.0, 1.0 - limb, limb - lower, lower])
+end limb_shares
+
+private limb_solid() -> &Manifold =
+    cube(120.0, 200.0, 400.0).translate(-60.0, -100.0, 0.0)
+        .union(cylinder(240.0, 45.0, 45.0, 48).translate(140.0, 0.0, 100.0))
+        .union(sphere(45.0, 48).translate(140.0, 0.0, 340.0))
+        .union(cylinder(110.0, 45.0, 45.0, 48).rotate(0.0, 90.0, 0.0).translate(30.0, 0.0, 340.0))
+
+private limb_surface() -> &Surface = fine(limb_solid(), [Vec3(140.0, 0.0, 340.0), Vec3(60.0, 0.0, 300.0)])
+
+private limb() -> (&Bound, &Tree)
+    val t = limb_tree()
+
+    (given(limb_surface(), t, limb_shares), t)
+end limb
+
+// Where blending alone would have the corners.
+private blended(b: &Bound, now: Buf[Place]) -> Buf[Vec3]
+    val motion = b.rig.moved(now)
+    val out: Buf[Vec3] = buf()
+
+    for i in 0..<b.skin.at.len() do out.push(b.moved(motion, i, b.skin.at[i], true))
+
+    out
+end blended
+
+private volume(at: Buf[Vec3], triangles: Buf[u32]) -> real
+    var sum = 0.0
+
+    for t in 0..<triangles.len() / 3
+        sum += at[usize(triangles[3 * t])].dot(at[usize(triangles[3 * t + 1])].cross(at[usize(triangles[3 * t + 2])])) / 6.0
+
+    sum
+end volume
+
+// The farthest that any corner for which `which` holds, as it was made, is in one from where it is in the other.
+private apart(b: &Bound, p: Buf[Vec3], q: Buf[Vec3], which: (Vec3) -> bool = _ -> true) -> real
+    var most = 0.0
+
+    for i in 0..<p.len() do if which(b.skin.at[i]) then most = most.max((p[i] - q[i]).length())
+
+    most
+end apart
+
+@test("nothing moves at rest, to the last figure, and a corner of one part alone goes just where that part does")
+at_rest_and_far_off()
+    for (b, t) in [rod(Y), rod(Z), limb()]
+        val still = b.bent(t.places(t.start()))
+
+        assert(b.mending.is_some())
+
+        for i in 0..<still.len() do assert(still[i] == b.skin.at[i], "at rest")
+    end for
+
+    val (b, t) = limb()
+    val now = set(t, [0.0, -150.0, 80.0])
+    val rest = t.places(t.start())
+    val corners = b.bent(now)
+    var n = 0
+
+    for i in 0..<corners.len()
+        if b.start[i + 1] != b.start[i] + 1 then continue
+
+        val part = usize(b.bones[usize(b.start[i])]) - 1
+        val stiff = now[part].apply(rest[part].undone().apply(b.skin.at[i]))
+
+        assert((corners[i] - stiff).length() < 1.0e-9, s"corner ${i} of part ${part} is ${(corners[i] - stiff).length()} off")
+        n += 1
+    end for
+
+    assert(n > 100)
+end at_rest_and_far_off
+
+@test("a limb that turns about its own line does not take the side of the block round with it")
+what_is_beside_a_limb_stays()
+    val (b, t) = limb()
+    val block = (p: Vec3) -> p.x < 61.0 && p.z < 290.0
+
+    for lift in [0.0, -60.0, -120.0]
+        val without = set(t, [0.0, lift, 0.0])
+        val turned = set(t, [0.0, lift, 90.0])
+        val (was, is) = (apart(b, blended(b, without), blended(b, turned), block), apart(b, b.bent(without), b.bent(turned), block))
+
+        print(s"lifted by ${-lift}, the turn moves the block by ${is}, and by ${was} without the mending\n")
+        assert(was > 15.0 && is < was * 0.4, s"${is} of ${was}")
+end what_is_beside_a_limb_stays
+
+@test("volumes stay within a few per cent, and nothing goes through itself that did not by blending")
+volumes_are_kept()
+    val told = (what: string, b: &Bound, now: Buf[Place], least: real) ->
+        val whole = volume(b.skin.at, b.skin.triangles)
+        val (plain, corners) = (blended(b, now), b.bent(now))
+        val (was, is) = (volume(plain, b.skin.triangles) / whole, volume(corners, b.skin.triangles) / whole)
+
+        print(s"${what}: ${is} of the volume, and ${was} without the mending\n")
+        assert(is > least && is < 1.09, s"${what}: ${is}")
+        assert(is > was - 0.005, s"${what}: ${is} is worse than ${was}")
+        solid_of(b.skin, corners).unwrap()
+
+        if b.crossed(plain).is_none() then assert(b.crossed(corners).is_none(), s"${what}: it goes through itself")
+
+    val (lifted, t) = limb()
+
+    for a in [0.0, 40.0, 80.0, 120.0, 160.0] do told(s"a limb lifted by ${a}", lifted, set(t, [0.0, -a, 0.0]), 0.96)
+    for a in [0.0, 40.0, 80.0, 120.0, 160.0] do told(s"and turned by ${a / 2.0}", lifted, set(t, [0.0, -a, a / 2.0]), 0.96)
+
+    val (bent, u) = rod(Y)
+
+    for a in [45.0, 90.0, 140.0] do told(s"a rod bent by ${a}", bent, set(u, [0.0, a]), 0.94)
+
+    val (wrung, w) = rod(Z)
+
+    for a in [45.0, 90.0, 140.0] do told(s"a rod wrung by ${a}", wrung, set(w, [0.0, a]), 0.94)
+end volumes_are_kept
+
+@test("it goes on without a step in every angle, half a turn with the rest, and the way there is not remembered")
+no_steps()
+    for (b, t) in [rod(Y), rod(Z), limb()]
+        // A tenth of a degree moves the end of a rod 200 long by 0.35.
+        for a in [0.0, 30.0, 90.0, 139.9, 149.95, 155.0, 165.0, 170.0, 175.0, 179.0, 179.85]
+            for sign in [1.0, -1.0]
+                val (p, q) = (set(t, [0.0, sign * a, sign * a]), set(t, [0.0, sign * (a + 0.1), sign * (a + 0.1)]))
+                val step = apart(b, b.bent(p), b.bent(q))
+
+                assert(step < 1.6, s"a step of ${step} at ${sign * a}")
+
+        val round = apart(b, b.bent(set(t, [0.0, 179.9999])), b.bent(set(t, [0.0, -179.9999])))
+
+        assert(round < 0.02, s"half a turn one way and the other are ${round} apart")
+    end for
+
+    val (b, t) = limb()
+    val there = b.bent(set(t, [0.0, -130.0, 70.0])).copy()
+
+    b.bent(set(t, [0.0, 90.0, -170.0]))
+
+    val (other, _) = limb()
+
+    other.bent(set(t, [0.0, 20.0, 10.0]))
+
+    for q in [b.bent(set(t, [0.0, -130.0, 70.0])), other.bent(set(t, [0.0, -130.0, 70.0]))]
+        for i in 0..<there.len() do assert(there[i] == q[i], "the way there does not matter")
+end no_steps
+
+@test("a mirrored limb is bent the mirrored way")
+mirrored()
+    val s = limb_surface()
+    val (b, t) = (given(s, limb_tree(), limb_shares), limb_tree())
+    val (places, triangles) = (buf[Vec3](), buf[u32]())
+
+    for p in s.at.view() do places.push(Vec3(-p.x, p.y, p.z))
+    for i in 0..<s.count() do triangles.extend([s.triangles[3 * i], s.triangles[3 * i + 2], s.triangles[3 * i + 1]])
+
+    val u = new_tree()
+
+    u.add(fixed("block", -1, at(0.0, 0.0, 10.0)))
+    u.add(hinge("lift", 0, at(-140.0, 0.0, 340.0), Y, -180.0, 180.0))
+    u.add(hinge("turn", 1, at(0.0, 0.0, -60.0), Z, -180.0, 180.0))
+    u.add(fixed("end", 2, at(0.0, 0.0, -180.0)))
+
+    val m = given(surface_of(places, triangles), u, p -> limb_shares(Vec3(-p.x, p.y, p.z)))
+    val (p, q) = (b.bent(set(t, [0.0, -140.0, 75.0])), m.bent(set(u, [0.0, 140.0, -75.0])))
+
+    for i in 0..<p.len() do assert((Vec3(-p[i].x, p[i].y, p[i].z) - q[i]).length() < 1.0e-3, s"${p[i].x} ${p[i].y} ${p[i].z}")
+end mirrored
+
+@test("a whole thing that is turned is turned stiffly, bent as it is")
+turned_as_a_whole()
+    val tree = (by: real, bend: real) ->
+        val t = new_tree()
+
+        t.add(hinge("foot", -1, at(0.0, 0.0, 0.0), Z, -180.0, 180.0))
+        t.add(hinge("middle", 0, at(0.0, 0.0, 100.0), Y, -180.0, 180.0))
+        t.add(fixed("tip", 1, at(0.0, 0.0, 100.0)))
+        (t, set(t, [by, bend]))
+
+    val (t, still) = tree(0.0, 100.0)
+    val b = given(fine(round_rod(), [Vec3(0.0, 0.0, 100.0)]), t, rod_shares)
+    val (p, q) = (b.bent(still), b.bent(set(t, [130.0, 100.0])))
+    val foot = set(t, [130.0, 100.0])[0]
+
+    for i in 0..<p.len() do assert((foot.apply(p[i]) - q[i]).length() < 1.0e-3, s"corner ${i}")
+end turned_as_a_whole
+
+@test("a groove, a ridge and a small knob at a joint keep their size")
+details_are_kept()
+    // 2 deep, 2 high, and a ball of 3 that stands out of the side by 5.
+    val made = round_rod().difference(cylinder(3.0, 12.0, 12.0, 48).difference(cylinder(3.0, 8.0, 8.0, 48)).translate(0.0, 0.0, 92.0))
+        .union(cylinder(3.0, 12.0, 12.0, 48).translate(0.0, 0.0, 105.0)).union(sphere(3.0, 24).translate(0.0, 12.0, 100.0))
+    val s = fine(made, [Vec3(0.0, 0.0, 100.0)])
+
+    for (axis, turns) in [(Y, [60.0, 120.0]), (Z, [60.0, 120.0])]
+        val t = rod_tree(axis)
+        val b = given(s, t, rod_shares)
+
+        for a in turns
+            val now = set(t, [0.0, a])
+            val (plain, corners) = (blended(b, now), b.bent(now))
+
+            // How much longer the sides of the knob are.
+            val longer = (at: Buf[Vec3]) ->
+                var (sum, n) = (0.0, 0)
+
+                for i in 0..<s.triangles.len()
+                    val (v, w) = (usize(s.triangles[i]), usize(s.triangles[after(i)]))
+
+                    if s.at[v].y < 11.0 || s.at[w].y < 11.0 || (s.at[v].z - 100.0).abs() > 3.5 then continue
+
+                    sum += (at[v] - at[w]).length() / (s.at[v] - s.at[w]).length()
+                    n += 1
+
+                sum / real(n)
+
+            print(s"about ${if axis == Y then "y" else "z"} by ${a}: the knob is ${longer(corners)} of its size, ${longer(plain)} without the mending\n")
+            assert((longer(corners) - 1.0).abs() < (longer(plain) - 1.0).abs() + 0.02)
+
+            assert(b.crossed(corners).is_none() || b.crossed(plain).is_some())
+        end for
+    end for
+end details_are_kept
+
+@test("a layer stays over the surface it lies on, with its gap")
+a_layer_goes_along()
+    val (b, t) = rod(Z)
+    val l = lying_on(b, surface_of_solid(cylinder(120.0, 12.0, 12.0, 48).difference(cylinder(120.0, 11.0, 11.0, 48)).translate(0.0, 0.0, 40.0))).ok().unwrap()
+    val still = l.bent(b, t.places(t.start()))
+
+    for i in 0..<still.len() do assert(still[i] == l.skin.at[i])
+
+    val (c, u) = rod(Y)
+    val m = lying_on(c, surface_of(l.skin.at, l.skin.triangles)).ok().unwrap()
+
+    for (bound, layer, tree, what, turns) in [(b, l, t, "wrung", [30.0, 90.0, 140.0]), (c, m, u, "bent", [30.0, 60.0, 90.0])] do for a in turns
+        val now = set(tree, [0.0, a])
+        val motion = bound.rig.moved(now)
+        val plain: Buf[Vec3] = buf()
+
+        for i in 0..<layer.skin.at.len() do plain.push(mixed(motion, layer.start, layer.bones, layer.shares, i, layer.skin.at[i], true))
+
+        val (least, most) = gap(bound, layer.bent(bound, now), bound.bent(now), layer)
+        val (was, _) = gap(bound, plain, blended(bound, now), layer)
+
+        print(s"${what} by ${a}, a layer that lay 1 off lies ${least} to ${most} off, and at least ${was} without the mending\n")
+        assert(least > 0.2 && least > was - 0.1 && most < 1.05, s"${what} by ${a}: ${least} to ${most}, ${was} before")
+end a_layer_goes_along
+
+// The least and the most that the corners of the inner side of a pipe lie off the surface.
+private gap(b: &Bound, corners: Buf[Vec3], under: Buf[Vec3], l: &Lying) -> (real, real)
+    val skin = faces_of(surface_of(under, b.skin.triangles))
+    var (least, most) = (real.infinity(), -real.infinity())
+
+    for i in 0..<corners.len()
+        val p = l.skin.at[i]
+
+        if Vec3(p.x, p.y, 0.0).length() > 11.5 then continue
+
+        val spot = skin.nearest(corners[i], NO_WAY, -1.0, None).unwrap()
+        val far = if (corners[i] - spot.at).dot(skin.up(spot)) < 0.0 then -spot.far else spot.far
+
+        least = least.min(far)
+        most = most.max(far)
+    end for
+
+    (least, most)
+end gap
+
+@test("surfaces with little to them, open ones and broken ones are bent as far as there is anything to bend")
+odd_ones()
+    val t = rod_tree(Z)
+    val now = set(t, [0.0, 90.0])
+    val triangles: Buf[u32] = buf()
+    val places: Buf[Vec3] = buf()
+
+    places.extend([Vec3(10.0, 0.0, 90.0), Vec3(0.0, 10.0, 100.0), Vec3(10.0, 0.0, 110.0), Vec3(10.0, 5.0, 100.0), Vec3(10.0, 5.0, 100.0), Vec3(50.0, 0.0, 100.0)])
+
+    // No triangle at all, one with its edges open, and one of no size beside it with a corner that is in none.
+    for add in [buf[u32](), some_corners([0, 1, 2]), some_corners([3, 4, 3])]
+        triangles.extend(add.view())
+
+        val b = given(surface_of(places, triangles), t, rod_shares)
+        val corners = b.bent(now)
+
+        for p in corners.view() do assert(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+
+        assert(apart(b, b.bent(t.places(t.start())), b.skin.at) == 0.0)
+    end for
+
+    // The corners of an open edge go as joints alone would take them but for the turn, so two edges that lie together stay together.
+    val open = surface_of_solid(round_rod().refine(3))
+    val (left, right) = (buf[u32](), buf[u32]())
+
+    for i in 0..<open.count()
+        val (a, b, c) = open.corners(i)
+
+        (if a.x + b.x + c.x < 0.0 then left else right).extend([open.triangles[3 * i], open.triangles[3 * i + 1], open.triangles[3 * i + 2]])
+
+    val (p, q) = (given(surface_of(open.at, left), t, rod_shares).bent(now), given(surface_of(open.at, right), t, rod_shares).bent(now))
+    val used = (of: Buf[u32], v: usize) -> of.view().any(w -> usize(w) == v)
+    var n = 0
+
+    for v in 0..<open.at.len() do if used(left, v) && used(right, v)
+        assert((p[v] - q[v]).length() < 1.0e-9, "two edges that lay together")
+        n += 1
+
+    assert(n > 10)
+
+    // A surface whose corners each go with one part has nothing to mend.
+    assert(given(open, t, p -> some([0.0, if p.z < 100.0 then 1.0 else 0.0, if p.z < 100.0 then 0.0 else 1.0])).mending.is_none())
+end odd_ones
+
+private some_corners(of: []const u32) -> Buf[u32]
+    val out: Buf[u32] = buf()
+
+    out.extend(of)
+    out
+end some_corners
+
+@test("fifty thousand triangles are mended in a moment")
+a_large_surface_is_mended()
+    val s = surface_of_solid(cylinder(200.0, 10.0, 10.0, 96).refine(12))
+    val t = rod_tree(Z)
+
+    // Shared near the joint alone, and by half the rod on either side of it, so that nearly every corner is smoothed.
+    for (near, shared) in [("near the joint", rod_shares), ("everywhere", shared_everywhere)]
+        val began = monotonic()
+        val b = given(s, t, shared)
+        val bound_at = monotonic()
+
+        b.bent(set(t, [0.0, 90.0]))
+
+        val bent_at = monotonic()
+
+        blended(b, set(t, [0.0, 90.0]))
+
+        print(s"${s.count()} triangles shared ${near}, ${b.mending.unwrap().loose.len()} corners smoothed: bound in ${bound_at - began}, bent in ${bent_at - bound_at}, blended alone in ${monotonic() - bent_at}\n")
+end a_large_surface_is_mended
+
+private shared_everywhere(p: Vec3) -> Buf[real]
+    val s = over(p.z, 0.0, 200.0)
+
+    some([0.0, 1.0 - s, s])
+end shared_everywhere
